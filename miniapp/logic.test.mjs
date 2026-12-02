@@ -166,7 +166,7 @@ check("names replies through the SDK: value, busy, refusal, missing, unclear", [
   SDK.reply("Module not connected: names").missing,
   SDK.reply("").unclear], [true, true, "ask for access first", true, true]);
 check("Vest's Names words are the SDK's shared ones", L.requestLine === SDK.requestLine, true);
-check("zone check", [L.zoneProblem({ zone: { channel: "2DA7" } }, "2da7"), /Switch Names Wallet to the bridge test network/.test(L.zoneProblem({ zone: { channel: "01" } }, "2da7")), L.zoneProblem({}, "2da7")], ["", true, ""]);
+check("zone check", [L.zoneProblem({ zone: { channel: "0404" } }, "0404"), /Switch Names Wallet to Vest's network/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404")), /Switch Names Wallet to lez-testnet/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404", "lez-testnet")), L.zoneProblem({}, "0404")], ["", true, true, ""]);
 check("request lines", [L.requestLine({ state: "pending" }, "the claim"), L.requestLine({ state: "rejected" }, "the claim"), L.requestLine({ state: "done" }), L.requestOpen({ state: "running" }), L.requestOpen({ state: "done" })],
   ["Waiting for you to approve the claim in Names Wallet.", "You declined the claim in Names Wallet. Nothing was sent.", "", true, false]);
 check("namesAccounts joins balances and keeps missing balances unknown (null)", L.namesAccounts({ accounts: [{ account: "Public/A", account_kind: "public" }, { account: "Private/B", account_kind: "private" }] }, [{ account: "Public/A", balance: "12" }]),

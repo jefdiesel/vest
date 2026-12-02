@@ -1,25 +1,28 @@
-//! The chain the module talks to: a `names-network` file (format 1 or 2, the network file spec
-//! the Logos apps share), or the built-in profile of the public LEZ rc3 demo chain.
+//! The chain the module talks to: a network profile JSON (`lez-testnet.json` / `lez_version`
+//! format, or `names-network/1` or `/2`), or the built-in profile of the official LEZ v0.4.1
+//! testnet (`https://testnet.lez.logos.co`).
 //!
-//! The file names the chain id, the RPC and the program ids (`programs.vesting`,
-//! `programs.token`, `programs.lns_registry`; base58 or hex). Settings may override single
-//! fields; a non-loopback RPC is always checked against the chain id (`getChannelId`) before
-//! anything is read or sent.
+//! The file names the channel id, the zone id, the RPC and the program ids (`programs.vesting`,
+//! `programs.token`, `programs.registry` / `programs.lns_registry`; base58 or hex). Settings may
+//! override single fields; a non-loopback RPC is always checked against the pinned channel id
+//! (`getChannelId`) and zone id (`getZoneId`) before anything is read or sent.
 
 use serde_json::Value;
 use vesting_core::AccountId;
 use vesting_sdk::names::parse_address;
 
-/// The built-in profile: the public rc3 demo chain and this program's deployment on it.
-pub const BUILT_IN: &str = include_str!("../network/rc3-demo.json");
+/// The built-in profile: the official LEZ v0.4.1 testnet (`https://testnet.lez.logos.co`).
+pub const BUILT_IN: &str = include_str!("../network/lez-testnet.json");
 
-/// The wire families this build speaks (`lez_release.wire`).
-const WIRES: &[&str] = &["rc3"];
+/// The LEZ versions / wire families this build speaks.
+const WIRES: &[&str] = &["0.4.1"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
     pub name: String,
+    pub lez_version: String,
     pub chain_id: String,
+    pub zone_id: String,
     pub rpc: String,
     pub program: Option<AccountId>,
     pub token_program: Option<AccountId>,
@@ -32,31 +35,67 @@ pub struct Network {
 }
 
 fn program(file: &Value, role: &str) -> Result<Option<AccountId>, String> {
-    match file.pointer(&format!("/programs/{role}/id")) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(id)) => parse_address(id)
+    let Some(entry) = file.pointer(&format!("/programs/{role}")) else {
+        return Ok(None);
+    };
+    let raw = match entry {
+        Value::Null => return Ok(None),
+        Value::String(id) => Some(id.as_str()),
+        Value::Object(map) => match map.get("id") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(id)) => Some(id.as_str()),
+            Some(_) => return Err(format!("programs.{role}.id must be a string")),
+        },
+        _ => return Err(format!("programs.{role} must be a string or object")),
+    };
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(id) => parse_address(id)
             .map(Some)
-            .ok_or_else(|| format!("programs.{role}.id '{id}' is not a 32-byte account")),
-        Some(_) => Err(format!("programs.{role}.id must be a string")),
+            .ok_or_else(|| format!("programs.{role} '{id}' is not a 32-byte account")),
     }
 }
 
-/// Read a network file. Refuses a file for another LEZ line or a wire this build can't speak.
+fn hex_field(file: &Value, key: &str) -> String {
+    file.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_lowercase()
+}
+
+/// Read a network profile. Refuses a file for another LEZ line or a wire this build can't speak.
 pub fn parse(text: &str, source: &str) -> Result<Network, String> {
     let file: Value =
         serde_json::from_str(text).map_err(|e| format!("network file {source}: {e}"))?;
     let format = file.get("format").and_then(Value::as_str).unwrap_or("");
-    if !matches!(format, "names-network/1" | "names-network/2") {
+    let lez_version = file
+        .get("lez_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(version) = lez_version {
+        if !WIRES.contains(&version) {
+            return Err(format!(
+                "this build can't use this network (LEZ '{version}', need 0.4.1); update the Vesting module"
+            ));
+        }
+    } else if matches!(format, "names-network/1" | "names-network/2") {
+        let lez = file.get("lez").and_then(Value::as_str).unwrap_or("");
+        if lez != "0.4" {
+            return Err(format!(
+                "network file {source}: LEZ {lez} (this build speaks LEZ 0.4 only)"
+            ));
+        }
+    } else {
         return Err(format!(
-            "network file {source}: format '{format}' is not names-network/1 or /2"
+            "network file {source}: format '{format}' is not a network profile (lez_version) or names-network/1 or /2"
         ));
     }
-    let lez = file.get("lez").and_then(Value::as_str).unwrap_or("");
-    if lez != "0.4" {
-        return Err(format!(
-            "network file {source}: LEZ {lez} (this build speaks LEZ 0.4 only)"
-        ));
-    }
+
     if let Some(wire) = file.pointer("/lez_release/wire").and_then(Value::as_str) {
         if !WIRES.contains(&wire) {
             return Err(format!(
@@ -71,17 +110,35 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
             .trim()
             .to_string()
     };
-    // A v1 file has only the `registry` mirror for the LNS registry.
+    let chain_id = {
+        let ch = hex_field(&file, "channel_id");
+        if ch.is_empty() {
+            hex_field(&file, "chain_id")
+        } else {
+            ch
+        }
+    };
+    let zone_id = hex_field(&file, "zone_id");
+    // Support `programs.lns_registry`, `programs.registry`, and v1 top-level `registry`.
     let lns_registry = match program(&file, "lns_registry")? {
         Some(id) => Some(id),
-        None => file
-            .get("registry")
-            .and_then(Value::as_str)
-            .and_then(parse_address),
+        None => match program(&file, "registry")? {
+            Some(id) => Some(id),
+            None => file
+                .get("registry")
+                .and_then(Value::as_str)
+                .and_then(parse_address),
+        },
     };
+    let resolved_version = lez_version
+        .or_else(|| file.pointer("/lez_release/wire").and_then(Value::as_str))
+        .unwrap_or("0.4.1")
+        .to_string();
     Ok(Network {
         name: text_field("name"),
-        chain_id: text_field("chain_id").to_lowercase(),
+        lez_version: resolved_version,
+        chain_id,
+        zone_id,
         rpc: text_field("rpc"),
         program: program(&file, "vesting")?,
         token_program: program(&file, "token")?,
@@ -122,20 +179,36 @@ pub fn is_loopback(rpc: &str) -> bool {
         )
 }
 
-/// The chain id an RPC serves (`getChannelId`), lower-case hex.
-pub fn channel_id(client: &vesting_sdk::names::RpcClient) -> Result<String, String> {
-    let answer = client
-        .call("getChannelId", serde_json::json!([]))
-        .map_err(|e| format!("getChannelId: {e}"))?;
+fn decode_hex_id(method: &str, answer: Value) -> Result<String, String> {
     match answer {
-        Value::String(id) => Ok(id.trim_start_matches("0x").to_lowercase()),
+        Value::String(id) => Ok(id
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_lowercase()),
         Value::Array(bytes) => Ok(bytes
             .iter()
             .filter_map(Value::as_u64)
             .map(|b| format!("{:02x}", b as u8))
             .collect()),
-        other => Err(format!("getChannelId: unexpected answer {other}")),
+        other => Err(format!("{method}: unexpected answer {other}")),
     }
+}
+
+/// The chain id an RPC serves (`getChannelId`), lower-case hex.
+pub fn channel_id(client: &vesting_sdk::names::RpcClient) -> Result<String, String> {
+    let answer = client
+        .call("getChannelId", serde_json::json!([]))
+        .map_err(|e| format!("getChannelId: {e}"))?;
+    decode_hex_id("getChannelId", answer)
+}
+
+/// The zone id an RPC serves (`getZoneId`), lower-case hex.
+pub fn zone_id(client: &vesting_sdk::names::RpcClient) -> Result<String, String> {
+    let answer = client
+        .call("getZoneId", serde_json::json!([]))
+        .map_err(|e| format!("getZoneId: {e}"))?;
+    decode_hex_id("getZoneId", answer)
 }
 
 #[cfg(test)]
@@ -168,26 +241,31 @@ mod tests {
     #[test]
     fn the_built_in_profile_names_this_deployment() {
         let net = built_in();
-        assert_eq!(net.rpc, "https://lez.nameswallet.app/");
-        assert_eq!(net.chain_id.len(), 64);
+        assert_eq!(net.name, "lez-testnet");
+        assert_eq!(net.lez_version, "0.4.1");
+        assert_eq!(net.rpc, "https://testnet.lez.logos.co");
         assert_eq!(
-            hex::encode(net.program.unwrap()),
-            "1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d"
+            net.chain_id,
+            "0404040404040404040404040404040404040404040404040404040404040404"
         );
         assert_eq!(
-            hex::encode(net.token_program.unwrap()),
-            "d3116a21a92edc916e96a757c8cb4712018d9be7456e4f2e9bdefcac51661ea5"
+            net.zone_id,
+            "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
         );
-        assert!(net.lns_registry.is_some());
-        // The site's FLOOR_BLOCK (nameswallet-site site/vest/network.js): the program's first
-        // transaction is in block 38738.
-        assert_eq!(net.vesting_floor, Some(38700));
+        // Vesting and token programs are not yet deployed on v0.4.1.
+        assert_eq!(net.program, None);
+        assert_eq!(net.token_program, None);
+        assert_eq!(
+            net.lns_registry,
+            parse_address("7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U")
+        );
+        assert_eq!(net.vesting_floor, None);
     }
 
     #[test]
     fn a_v1_file_and_refusals() {
         let v1 = r#"{"format":"names-network/1","lez":"0.4","chain_id":"AB","rpc":"https://x/",
-                     "registry":"6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"}"#;
+                     "registry":"7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U"}"#;
         let net = parse(v1, "v1.json").unwrap();
         assert_eq!(net.chain_id, "ab");
         assert!(net.lns_registry.is_some());
@@ -195,9 +273,11 @@ mod tests {
         assert_eq!(net.vesting_floor, None);
         let other_line = r#"{"format":"names-network/2","lez":"0.5"}"#;
         assert!(parse(other_line, "x").unwrap_err().contains("0.4 only"));
-        let other_wire = r#"{"format":"names-network/1","lez":"0.4","lez_release":{"wire":"0.4"}}"#;
+        let other_wire = r#"{"format":"names-network/1","lez":"0.4","lez_release":{"wire":"rc3"}}"#;
         assert!(parse(other_wire, "x").unwrap_err().contains("can't use"));
+        let old_profile = r#"{"name":"rc3","lez_version":"0.4.0-rc3","rpc":"https://x/"}"#;
+        assert!(parse(old_profile, "x").unwrap_err().contains("can't use"));
         assert!(is_loopback("http://127.0.0.1:3071"));
-        assert!(!is_loopback("https://lez.nameswallet.app/"));
+        assert!(!is_loopback("https://testnet.lez.logos.co"));
     }
 }

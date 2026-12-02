@@ -1,4 +1,4 @@
-//! LEZ rc3 backend for the vesting SDK (feature `lez`).
+//! LEZ v0.4.1 backend for the vesting SDK (feature `lez`).
 //!
 //! It talks to the vesting program in `program/` (crate `vesting-program`) through its own types,
 //! so there is no second copy of the wire format. Reads decode the schedule actor's state, which
@@ -46,6 +46,39 @@ pub fn transaction_accounts(rpc: &str, hash: &str) -> Result<Vec<[u8; 32]>, Stri
             .map(|id| id.into_value())
             .collect()),
     }
+}
+
+/// Query `getZoneId` on `rpc` (LEZ v0.4.1), returning the 32-byte zone identifier.
+#[cfg(all(feature = "lez", feature = "guard"))]
+pub fn fetch_zone_id(rpc: &str) -> Result<[u8; 32], String> {
+    let request = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getZoneId", "params": [] });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getZoneId: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getZoneId: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getZoneId: {e}"))?;
+    let result = answer
+        .get("result")
+        .ok_or_else(|| format!("getZoneId: no result: {text:.200}"))?;
+    let bytes: Vec<u8> = match result {
+        serde_json::Value::String(id) => hex::decode(id.trim_start_matches("0x"))
+            .map_err(|e| format!("getZoneId: invalid hex '{id}': {e}"))?,
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_u64()
+                    .and_then(|b| u8::try_from(b).ok())
+                    .ok_or_else(|| "getZoneId: bad byte in array".to_string())
+            })
+            .collect::<Result<Vec<u8>, String>>()?,
+        other => return Err(format!("getZoneId: unexpected answer {other}")),
+    };
+    bytes
+        .try_into()
+        .map_err(|_| "getZoneId: expected 32-byte zone id".to_string())
 }
 
 /// For the RPC relay (`rpc_guard`): the hash of a `sendTransaction`'s transaction, as
@@ -116,6 +149,8 @@ mod backend_impl {
         wallet_storage: PathBuf,
         password: String,
         sequencer: url::Url,
+        /// Pinned LEZ v0.4.1 zone ID for zone-bound signing and `getZoneId` verification.
+        zone_id: Option<[u8; 32]>,
         program: AccountId,
         token_program: Option<AccountId>,
         sponsor: Option<Sponsor>,
@@ -213,6 +248,7 @@ mod backend_impl {
                 wallet_storage,
                 password,
                 sequencer,
+                zone_id: None,
                 program: AccountId::new(program),
                 token_program: None,
                 sponsor: None,
@@ -238,6 +274,34 @@ mod backend_impl {
             self.caching = on;
             self.programs.lock().map(|mut p| p.clear()).ok();
             self.reads.lock().map(|mut r| r.clear()).ok();
+        }
+
+        /// Pin the LEZ v0.4.1 zone ID: passed to `WalletConfigOverrides.zone_id` for
+        /// zone-bound signing and checked against `getZoneId` before sending.
+        pub fn set_zone_id(&mut self, zone_id: [u8; 32]) {
+            self.zone_id = Some(zone_id);
+        }
+
+        pub fn zone_id(&self) -> Option<[u8; 32]> {
+            self.zone_id
+        }
+
+        /// Verify that the sequencer's `getZoneId` matches the pinned `zone_id` (when set).
+        pub fn verify_zone(&self) -> Result<(), BackendError> {
+            #[cfg(feature = "guard")]
+            if let Some(expected) = self.zone_id {
+                let served = super::fetch_zone_id(self.sequencer.as_str())
+                    .map_err(BackendError::Io)?;
+                if served != expected {
+                    return Err(BackendError::Io(format!(
+                        "{} serves zone {}, not {}: refusing to sign on the wrong zone",
+                        self.sequencer,
+                        hex::encode(served),
+                        hex::encode(expected)
+                    )));
+                }
+            }
+            Ok(())
         }
 
         /// The 0.4 token program for token schedules (`--token` other than zero).
@@ -307,7 +371,9 @@ mod backend_impl {
                     sequencer_addr: self.sequencer.clone(),
                     basic_auth: None,
                 }),
+                zone_id: self.zone_id.map(Into::into),
                 gas_limit: self.gas_limit,
+                seq_tx_poll_max_blocks: Some(60),
                 ..WalletConfigOverrides::default()
             };
             let mut wallet = WalletCore::new_update_chain(
@@ -499,6 +565,7 @@ mod backend_impl {
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
         ) -> Result<Sent, BackendError> {
+            self.verify_zone()?;
             let mut wallet = self.wallet()?;
             let catalog = self.catalog(&wallet, &programs).await?;
             let sent = wallet
@@ -903,8 +970,9 @@ mod backend_impl {
             payer: [u8; 32],
             immutable: bool,
         ) -> Result<([u8; 32], String), BackendError> {
-            /// `program_loader_core::MAX_SEGMENT_DATA_LEN` at v0.4.0-rc3.
+            /// `program_loader_core::MAX_SEGMENT_DATA_LEN` (verify against LEZ v0.4.1).
             const MAX_SEGMENT_DATA_LEN: usize = 96 * 1024;
+            self.verify_zone()?;
             let program = Program::new(elf.to_vec().into())
                 .map_err(|e| BackendError::Io(format!("bad ELF: {e}")))?;
             let image: String = program
@@ -1066,11 +1134,26 @@ mod backend_impl {
     }
 
     /// The LEZ wallet's own command line (accounts, transfers, `program-loader deploy`, ...), on the
-    /// wallet in `LEE_WALLET_HOME_DIR`, against `sequencer`.
-    pub fn wallet_cli(sequencer: &str, args: Vec<String>) -> Result<(), String> {
+    /// wallet in `LEE_WALLET_HOME_DIR`, against `sequencer` (with optional pinned `zone_id`).
+    pub fn wallet_cli(
+        sequencer: &str,
+        zone_id: Option<[u8; 32]>,
+        args: Vec<String>,
+    ) -> Result<(), String> {
         use clap::Parser as _;
         use wallet::cli::{execute_subcommand, Args};
         use wallet::utils::{fetch_config_path, fetch_persistent_storage_path};
+        #[cfg(feature = "guard")]
+        if let Some(expected) = zone_id {
+            let served = super::fetch_zone_id(sequencer)?;
+            if served != expected {
+                return Err(format!(
+                    "{sequencer} serves zone {}, not {}: refusing to run on the wrong zone",
+                    hex::encode(served),
+                    hex::encode(expected)
+                ));
+            }
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1081,6 +1164,8 @@ mod backend_impl {
                     sequencer_addr: url::Url::parse(sequencer).map_err(|e| e.to_string())?,
                     basic_auth: None,
                 }),
+                zone_id: zone_id.map(Into::into),
+                seq_tx_poll_max_blocks: Some(60),
                 ..WalletConfigOverrides::default()
             };
             let Args {

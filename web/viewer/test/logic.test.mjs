@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { base58Encode, fromBase64 } from '../logos-sdk/util.js';
 import {
-  DEFAULT_PROGRAM, claimableAt, classifyInput, decodeScheduleState, decodeVestingEvent,
+  claimableAt, classifyInput, decodeScheduleState, decodeVestingEvent,
   describeSchedule, grouped, lockedAt, nextUnlock, scheduleAddress, vestedAt,
 } from '../logic.mjs';
 
@@ -76,8 +76,18 @@ test('decodes a VestingEvent', () => {
 
 test('PDA derivation has a fixed vector', async () => {
   const creator = base58Encode(new Uint8Array(32).fill(1));
-  assert.equal(DEFAULT_PROGRAM, '2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2');
-  assert.equal(await scheduleAddress(DEFAULT_PROGRAM, creator, 's'), 'DatwjdUNZmUVRzAUvNvUqZ4ar5apmER3GKDdc8B1QqDQ');
+  const testProgram = '2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2';
+  assert.equal(await scheduleAddress(testProgram, creator, 's'), 'DatwjdUNZmUVRzAUvNvUqZ4ar5apmER3GKDdc8B1QqDQ');
+});
+
+test('viewer network profile targets LEZ v0.4.1 testnet', () => {
+  const profile = JSON.parse(readFileSync(new URL('../network.json', import.meta.url), 'utf8'));
+  assert.equal(profile.lez_version, '0.4.1');
+  assert.equal(profile.rpc, 'https://testnet.lez.logos.co');
+  assert.equal(profile.channel_id, '0404040404040404040404040404040404040404040404040404040404040404');
+  assert.equal(profile.zone_id, '52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb');
+  assert.equal(profile.programs.registry, '7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U');
+  assert.equal(profile.programs.vesting, '');
 });
 
 test('input classification and amount formatting', () => {

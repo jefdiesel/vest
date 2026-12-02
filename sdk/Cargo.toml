@@ -5,13 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# The real LEZ rc3 backend. Off by default: the wire module and its offline tests build without
+# The real LEZ v0.4.1 backend. Off by default: the wire module and its offline tests build without
 # the chain's heavy proving dependencies.
 lez = [
     "dep:anyhow", "dep:lee_core", "dep:lee", "dep:common", "dep:wallet",
     "dep:vesting-program", "dep:token_core", "dep:clap", "dep:sequencer_service_rpc", "dep:tokio", "dep:url", "dep:serde", "dep:serde_json",
-    "dep:risc0-zkvm", "dep:risc0-binfmt", "dep:risc0-circuit-recursion", "dep:risc0-circuit-rv32im",
-    "dep:risc0-circuit-keccak", "dep:risc0-groth16", "dep:risc0-zkp", "dep:risc0-core",
+    "dep:risc0-zkvm", "dep:risc0-binfmt",
 ]
 
 # LNS names for account arguments (`vesting_sdk::names`): the CLI and the Basecamp module resolve
@@ -35,25 +34,18 @@ clap = { version = "4", optional = true }
 hex = "0.4"
 borsh = { version = "1", features = ["derive"] }
 
-# LEZ rc3, pinned to the spike's upstream revision bafd07be (tag v0.4.0-rc3).
+# LEZ v0.4.1, pinned to upstream commit 347821138182b9daf09b5a8472ef003d959f51b2 (tag v0.4.1).
 anyhow = { version = "1", optional = true }
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["host"], optional = true }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"], optional = true }
 # `prove`: private claims are proven in-process (RISC0_PROVER=local), never through an external r0vm.
-lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["prove"], optional = true }
-common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", optional = true }
-wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", optional = true }
-sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["client"], optional = true }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["prove"], optional = true }
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", optional = true }
+wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", optional = true }
+sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["client"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 url = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-# The exact risc0 versions of LEZ rc3 (as the spike and the RFP-022 bridge CLI pin them): other
-# versions make receipts the rc3 sequencer refuses.
-risc0-zkvm = { version = "=3.0.5", default-features = false, features = ["std"], optional = true }
-risc0-binfmt = { version = "=3.0.4", optional = true }
-risc0-circuit-recursion = { version = "=4.0.4", default-features = false, optional = true }
-risc0-circuit-rv32im = { version = "=4.0.4", default-features = false, optional = true }
-risc0-circuit-keccak = { version = "=4.0.5", default-features = false, optional = true }
-risc0-groth16 = { version = "=3.0.4", default-features = false, optional = true }
-risc0-zkp = { version = "=3.0.4", default-features = false, optional = true }
-risc0-core = { version = "=3.0.1", default-features = false, optional = true }
+# RISC Zero 3.1.0 matching LEZ v0.4.1.
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"], optional = true }
+risc0-binfmt = { version = "3.0.6", optional = true }

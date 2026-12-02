@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Everything the Vest Basecamp module does, behind JSON-in/JSON-out calls (the module crate in ../rust-lib is a thin trait over it)"
 
 [features]
-# The chain: the SDK's LezBackend (a LEZ rc3 wallet + RPC from the settings). Without it the module
+# The chain: the SDK's LezBackend (a LEZ v0.4.1 wallet + RPC from the settings). Without it the module
 # keeps schedules in a JSON file and moves nothing: that is only for tests.
 lez = ["vesting-sdk/lez"]
 
@@ -15,10 +15,10 @@ vesting-sdk = { path = "../../../sdk", features = ["names", "guard"] }
 vesting-core = { path = "../../../core" }
 # The program's own types: the claim message Names Wallet signs, and the schedule state it reads.
 vesting-program = { path = "../../../program" }
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 # The chain's block and transaction types (`getBlockRange` answers base64 borsh `common::block::Block`):
 # `discover` reads Vest's accounts from the blocks with them. Same tag as the SDK's LEZ crates.
-common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 borsh = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

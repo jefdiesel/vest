@@ -5,7 +5,6 @@
 
 import { Reader, base58Decode, base58Encode, pad32, sha256, utf8 } from './logos-sdk/util.js';
 
-export const DEFAULT_PROGRAM = '2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2';
 const SEED_TAG = utf8.encode('/RFP017/vesting/schedule/v1');
 const PDA_PREFIX = pad32('/LEE/v0.2/AccountId/PDA/');
 const MAX_TRANCHES = 64;
@@ -222,10 +221,10 @@ export function describeSchedule(schedule, now) {
   };
 }
 
-/** What the address box means. A name is lowercase letters/digits/hyphens, like LNS. */
+/** What the address box means. A name is lowercase letters/digits/hyphens (no `--`), like LNS v8. */
 export function classifyInput(text) {
   const value = String(text ?? '').trim();
-  if (/^[a-z0-9-]{1,32}$/.test(value)) return { type: 'name', value };
+  if (/^(?!-)[a-z0-9-]{1,32}(?<!-)$/.test(value) && !value.includes('--')) return { type: 'name', value };
   if (base58Decode(value)?.length === 32) return { type: 'account', value };
   throw new Error('Enter an address or an LNS name.');
 }

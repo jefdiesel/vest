@@ -1,12 +1,12 @@
-//! End to end (RFP-017 Supportability 2, Functionality 6): a LEZ v0.4.0-rc3 standalone sequencer
+//! End to end (RFP-017 Supportability 2, Functionality 6): a LEZ v0.4.1 standalone sequencer
 //! runs in this process (its home made by the `sequencer_service setup` binary), `scripts/e2e.sh`
 //! drives every operation through the vesting CLI over its RPC, and the program's events are read
 //! back from the sequencer's own event store (the storage behind `getEvents`), which the JSON-RPC
 //! of a standalone sequencer does not serve.
 //!
 //! Ignored by default; run with `cargo test -p vesting-e2e -- --ignored --nocapture` and:
-//!   SEQ_BIN      sequencer_service binary (v0.4.0-rc3, `--features standalone`), for `setup`
-//!   LOCAL_JSON   rc3 lez/sequencer/service/networks/local.json
+//!   SEQ_BIN      sequencer_service binary (v0.4.1, `--features standalone`), for `setup`
+//!   LOCAL_JSON   v0.4.1 lez/sequencer/service/networks/local.json
 //!   VESTING_BIN  the vesting CLI (built with --features lez)
 //!   VESTING_ELF, TOKEN_ELF   guest ELFs (target/riscv-guest/.../vesting_guest.bin, token_guest.bin)
 //!   E2E_PORT     optional RPC port (default 3071)
@@ -61,7 +61,10 @@ async fn every_operation_on_a_standalone_sequencer() {
     config["home"] = serde_json::json!(home);
     config["block_create_timeout"] = serde_json::json!("3s");
     config["gossip"] = serde_json::Value::Null;
-    config["cross_zone"] = serde_json::Value::Null;
+    // LEZ v0.4.0+ removed `cross_zone` from sequencer config; remove the key if present.
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("cross_zone");
+    }
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     // 2. The sequencer, in process, serving JSON-RPC on loopback.

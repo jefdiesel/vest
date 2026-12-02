@@ -13,7 +13,7 @@ case "$O" in /*) ;; *) O="$PWD/$O" ;; esac
 rm -rf "$O"; mkdir -p "$O/module/rust-lib/vest/miniapp/module" "$O/app"
 X=(--exclude target --exclude 'result*' --exclude generated --exclude vest --exclude logos-rust-sdk-src)
 rsync -a "${X[@]}" "$R/miniapp/module/" "$O/module/" --exclude core --exclude stage.sh
-for d in core sdk program vendor; do rsync -a "${X[@]}" "$R/$d" "$O/module/rust-lib/vest/"; done
+for d in core sdk program vendor networks; do rsync -a "${X[@]}" "$R/$d" "$O/module/rust-lib/vest/"; done
 rsync -a "${X[@]}" "$R/miniapp/module/core" "$O/module/rust-lib/vest/miniapp/module/"
 rsync -a "${X[@]}" "$R/miniapp/" "$O/app/" --exclude module --exclude tools --exclude '*.test.mjs' --exclude README.md
 echo "staged in $O"

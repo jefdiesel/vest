@@ -49,15 +49,24 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub now: Option<u64>,
 
+    /// Network profile name (`lez-testnet`) or path to a JSON profile (sets default RPC,
+    /// zone ID, program IDs and LNS registry; explicit flags override).
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
     /// LEZ sequencer URL. With --wallet, selects the real LEZ backend; JSON stays default.
     #[arg(long, global = true)]
     pub network: Option<String>,
 
-    /// Wallet directory holding wallet_config.json and storage.json (for --network).
+    /// Expected LEZ v0.4.1 zone ID (64 hex chars) for zone-bound signing and `getZoneId` checks.
+    #[arg(long, global = true)]
+    pub zone_id: Option<String>,
+
+    /// Wallet directory holding wallet_config.json and storage.json (for --network / --profile).
     #[arg(long, global = true)]
     pub wallet: Option<PathBuf>,
 
-    /// Deployed vesting program account (required with --network).
+    /// Deployed vesting program account (required with --network unless set in --profile).
     #[arg(long, global = true)]
     pub program: Option<AccountArg>,
 
@@ -78,7 +87,7 @@ pub struct Cli {
     pub sponsor_per_claim: u128,
 
     /// LEZ: the most execution gas a public transaction may declare (the wallet's default is
-    /// 2,000,000; LEZ rc3's cap is 10,000,000). Large batches need more than the default.
+    /// 2,000,000; LEZ v0.4.1's cap is 10,000,000). Large batches need more than the default.
     #[arg(long, global = true)]
     pub gas_limit: Option<u64>,
 

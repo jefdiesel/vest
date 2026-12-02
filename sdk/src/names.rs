@@ -1,7 +1,7 @@
 //! LNS names for account arguments (feature `names`), shared by the CLI and the Basecamp module.
 //!
 //! An account argument may be an address (64 hex characters, or base58 with or without a
-//! `Public/` / `Private/` prefix) or a logos-names v5 name. Names are resolved at the moment of
+//! `Public/` / `Private/` prefix) or an LNS v8 name. Names are resolved at the moment of
 //! the action through the LNS registry (`logos-sdk`'s `lns` crate, vendored); only the resolved
 //! address is stored on chain. A small local book remembers name → address so `show`, `list` and
 //! events can display names when a reverse lookup exists.
@@ -9,7 +9,7 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use borsh::BorshDeserialize;
-use logos_lns::{derive, normalize_name, record_address};
+use logos_lns::{decode_record, derive, normalize_name, price_tier_for_len, tiered_record_address};
 use logos_rpc::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,10 +18,8 @@ use std::fs;
 use std::path::Path;
 use vesting_core::AccountId;
 
-const GRACE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const RECORD_SEAL: &[u8] = b"logos-names/v5/record";
 const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameError {
@@ -155,7 +153,8 @@ struct ProfileWire {
     texts: Vec<(String, String)>,
 }
 
-/// Resolve one argument. A name is looked up now; an address is returned as-is.
+/// Resolve one argument. A name is looked up now against LNS v8 (tiered slot ID);
+/// an address is returned as-is.
 pub fn resolve(
     client: Option<&Client>,
     lns: Option<AccountId>,
@@ -178,58 +177,27 @@ pub fn resolve(
     };
 
     let derived = derive(&name);
-    let record = record_address(&lee_account(&lns), &derived.id);
+    let record_account = tiered_record_address(&lee_account(&lns), &name, &derived.id);
     let bytes = client
-        .get_actor_state(&base58_lee(&record), &base58(&lns))
+        .get_actor_state(&base58_lee(&record_account), &base58(&lns))
         .map_err(|error| NameError::Rpc(error.to_string()))?;
     if bytes.is_empty() {
         return Err(NameError::UnknownName { name });
     }
-    if bytes.len() < 45 {
-        return Err(NameError::Rpc("truncated name record".into()));
+    let record = decode_record(&bytes, &derived.key, &name)
+        .map_err(|error| NameError::Rpc(error.to_string()))?;
+    if record.gone(now) {
+        return Err(NameError::ExpiredName {
+            name,
+            expires: record.expires,
+        });
     }
-    let expires = u64::from_le_bytes(bytes[33..41].try_into().unwrap());
-    if expires != u64::MAX && now >= expires.saturating_add(GRACE_MS) {
-        return Err(NameError::ExpiredName { name, expires });
-    }
-    let sealed_len = u32::from_le_bytes(bytes[41..45].try_into().unwrap()) as usize;
-    let sealed = bytes
-        .get(45..45 + sealed_len)
-        .ok_or_else(|| NameError::Rpc("truncated name record profile".into()))?;
-    // A name whose holder published no profile (an empty or short sealed part) has no account
-    // to pay: Names Wallet reads it the same way.
-    if sealed.len() < NONCE_LEN + TAG_LEN {
-        return Err(NameError::NoOwner { name });
-    }
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&derived.key));
-    let plain = cipher
-        .decrypt(
-            Nonce::from_slice(&sealed[..NONCE_LEN]),
-            Payload {
-                msg: &sealed[NONCE_LEN..],
-                aad: RECORD_SEAL,
-            },
-        )
-        .map_err(|_| NameError::NoOwner { name: name.clone() })?;
-    // The plaintext is padded to a multiple of 256 with zero bytes. Do not
-    // simply trim trailing zeroes: a profile ending in a zero u32 (for example
-    // an empty text list) would lose real bytes. Find the longest prefix that
-    // is a complete borsh profile instead.
-    let mut decoded = None;
-    for end in (1..=plain.len()).rev() {
-        if let Ok(wire) = ProfileWire::try_from_slice(&plain[..end]) {
-            decoded = Some(wire);
-            break;
-        }
-    }
-    let profile = decoded.ok_or_else(|| NameError::NoOwner { name: name.clone() })?;
-    if profile.name != name {
-        return Err(NameError::NoOwner { name });
-    }
-    let account_bytes = profile
+    let profile = record
+        .profile
+        .ok_or_else(|| NameError::NoOwner { name: name.clone() })?;
+    let account = profile
         .account
         .ok_or_else(|| NameError::NoOwner { name: name.clone() })?;
-    let account: AccountId = account_bytes;
     book.remember(&account, &name);
     Ok((account, Some(name)))
 }
@@ -238,16 +206,8 @@ fn lee_account(account: &AccountId) -> logos_accounts::AccountId {
     logos_accounts::AccountId::new(*account)
 }
 
-/// Test support for crates that resolve names (the module's tests): the RPC answer a v5 LNS
-/// registry gives for `name` held by `account` until `expires` (ms; `u64::MAX`: never), for a
-/// `logos_rpc::MockRpc` queued with `push_ok("getAccountView", ...)`.
-#[doc(hidden)]
-pub fn mock_record_answer(
-    lns: &AccountId,
-    name: &str,
-    account: &AccountId,
-    expires: u64,
-) -> serde_json::Value {
+/// Encode an LNS v8 `NameRecord` for tests (matches `names_core::NameRecord`).
+fn encode_v8_record(name: &str, account: &AccountId, expires: u64) -> Vec<u8> {
     let derived = derive(name);
     let wire = ProfileWire {
         name: name.to_string(),
@@ -270,13 +230,35 @@ pub fn mock_record_answer(
             },
         )
         .expect("seal");
-    let mut bytes = vec![7u8];
-    bytes.extend_from_slice(&[1u8; 32]);
-    bytes.extend_from_slice(&expires.to_le_bytes());
+    let mut bytes = vec![8u8]; // version = 8
+    bytes.extend_from_slice(&[1u8; 32]); // owner
+    bytes.extend_from_slice(&expires.to_le_bytes()); // expires
     bytes.extend_from_slice(&((nonce.len() + sealed.len()) as u32).to_le_bytes());
     bytes.extend_from_slice(&nonce);
     bytes.extend_from_slice(&sealed);
-    bytes.extend_from_slice(&[0, 0]); // not claimed, no deed
+    bytes.push(0); // claimed = false
+    bytes.push(price_tier_for_len(name.len())); // price_tier
+    bytes.extend_from_slice(&[2u8; 32]); // generation
+    bytes.push(0); // subname_sale = None
+    bytes.extend_from_slice(&[3u8; 32]); // nft_token_id
+    bytes.push(0); // nft_shielded = false
+    bytes.push(0); // listing = None
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // listing_nonce = 0
+    bytes.push(0); // site_listed = None
+    bytes
+}
+
+/// Test support for crates that resolve names (the module's tests): the RPC answer an LNS v8
+/// registry gives for `name` held by `account` until `expires` (ms; `u64::MAX`: never), for a
+/// `logos_rpc::MockRpc` queued with `push_ok("getAccountView", ...)`.
+#[doc(hidden)]
+pub fn mock_record_answer(
+    lns: &AccountId,
+    name: &str,
+    account: &AccountId,
+    expires: u64,
+) -> serde_json::Value {
+    let bytes = encode_v8_record(name, account, expires);
     serde_json::json!({ "data": { "actor_states": { base58(lns): bytes } } })
 }
 
@@ -286,40 +268,7 @@ mod tests {
     use logos_rpc::{json, MockRpc};
     use std::sync::Arc;
 
-    fn record_with_account(name: &str, account: &AccountId, expires: u64) -> Vec<u8> {
-        let derived = derive(name);
-        let wire = ProfileWire {
-            name: name.to_string(),
-            account: Some(*account),
-            npk: None,
-            vpk: Vec::new(),
-            texts: Vec::new(),
-        };
-        let mut plain = borsh::to_vec(&wire).unwrap();
-        while !plain.len().is_multiple_of(256) {
-            plain.push(0);
-        }
-        let nonce = [0u8; NONCE_LEN];
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&derived.key));
-        let sealed = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plain,
-                    aad: RECORD_SEAL,
-                },
-            )
-            .unwrap();
-        let mut bytes = vec![7u8];
-        bytes.extend_from_slice(&[1u8; 32]);
-        bytes.extend_from_slice(&expires.to_le_bytes());
-        bytes.extend_from_slice(&((nonce.len() + sealed.len()) as u32).to_le_bytes());
-        bytes.extend_from_slice(&nonce);
-        bytes.extend_from_slice(&sealed);
-        bytes.push(0); // claimed
-        bytes.push(0); // no deed
-        bytes
-    }
+    const GRACE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
     fn client_with(_name: &str, lns: &AccountId, record: Vec<u8>) -> Client {
         let rpc = Arc::new(MockRpc::new());
@@ -358,7 +307,7 @@ mod tests {
     fn a_name_resolves_and_is_remembered() {
         let lns = [0x07u8; 32];
         let target = [2u8; 32];
-        let record = record_with_account("alice", &target, u64::MAX);
+        let record = encode_v8_record("alice", &target, u64::MAX);
         let client = client_with("alice", &lns, record);
         let mut book = NameBook::default();
         let (found, name) = resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap();
@@ -395,7 +344,7 @@ mod tests {
             }
         );
 
-        let expired = record_with_account("old", &[3u8; 32], 1_000);
+        let expired = encode_v8_record("old", &[3u8; 32], 1_000);
         let client = client_with("old", &lns, expired);
         assert!(matches!(
             resolve(Some(&client), Some(lns), &mut book, "old", 1_001 + GRACE_MS).unwrap_err(),

@@ -1,0 +1,6 @@
+{
+  "default": "lez-testnet",
+  "networks": [
+    "lez-testnet"
+  ]
+}

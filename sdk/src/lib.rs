@@ -7,15 +7,20 @@
 pub mod backend;
 pub mod client;
 pub mod error;
-/// LEZ rc3 backend. The `wire` mirror and its offline tests build with no chain dependencies;
+/// LEZ v0.4.1 backend. The `wire` mirror and its offline tests build with no chain dependencies;
 /// `LezBackend` itself needs the `lez` feature.
 pub mod lez;
 /// LNS names for account arguments (feature `names`).
 #[cfg(feature = "names")]
 pub mod names;
+/// Editable LEZ v0.4.1 network profiles (feature `names`).
+#[cfg(feature = "names")]
+pub mod network;
 /// A paced, retrying relay in front of a public RPC (feature `guard`).
 #[cfg(feature = "guard")]
 pub mod rpc_guard;
+/// Public transaction timestamp window helpers for 60 s blocks.
+pub mod time_window;
 
 pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
 pub use client::{pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary};

@@ -1,5 +1,5 @@
 #!/bin/bash
-# End to end on a LEZ v0.4.0-rc3 sequencer, through the vesting CLI only (built with --features lez):
+# End to end on a LEZ v0.4.1 sequencer, through the vesting CLI only (built with --features lez):
 # deploy, native and token schedules, every operation, refusals, a batch, private claims, and the
 # pre-claim summary's simulated fee (public, private native, private token).
 #
@@ -53,15 +53,17 @@ wait_claimable() { # id: until the chain says something is claimable
 
 echo "== setup in $W"
 if [ -z "${CREATOR:-}" ]; then
-  c wallet account import public --private-key "$PAYER_KEY" > "$W/import.out" 2>&1 || { cat "$W/import.out"; exit 1; }
+  c wallet account import public --secret "$PAYER_KEY" > "$W/import.out" 2>&1 || { cat "$W/import.out"; exit 1; }
   CREATOR=$(b58 Public < "$W/import.out")
 fi
 b wallet check-health > /dev/null 2>&1
 acct() { b wallet account new "$1" 2>&1; }
-o=$(acct public); B=$(echo "$o" | b58 Public); BPK=$(echo "$o" | sed -n 's/^With pk //p')
-o=$(acct public); B2=$(echo "$o" | b58 Public); B2PK=$(echo "$o" | sed -n 's/^With pk //p')
+# LEZ v0.4.1 public accounts have a 66-hex (33-byte) initial key; funding an unseen account requires --to-initial-key.
+init_key() { grep -oE '[0-9a-fA-F]{66}' | head -1; }
+o=$(acct public); B=$(echo "$o" | b58 Public); BIK=$(echo "$o" | init_key)
+o=$(acct public); B2=$(echo "$o" | b58 Public); B2IK=$(echo "$o" | init_key)
 P1=$(acct private | b58 Private); P2=$(acct private | b58 Private)
-for pk in $BPK $B2PK; do c wallet auth-transfer send --from "Public/$CREATOR" --to-pk "$pk" --amount 50000000 > /dev/null 2>&1 || { echo "funding failed"; exit 1; }; done
+for ik in $BIK $B2IK; do c wallet auth-transfer send --from "Public/$CREATOR" --to-initial-key "$ik" --amount 50000000 > /dev/null 2>&1 || { echo "funding failed"; exit 1; }; done
 C=$(hex "$CREATOR"); BH=$(hex "$B"); B2H=$(hex "$B2"); P1H=$(hex "$P1"); P2H=$(hex "$P2")
 echo "creator $CREATOR beneficiary $B new beneficiary $B2 private $P1 $P2" | tee -a "$RES"
 

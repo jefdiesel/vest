@@ -1,5 +1,5 @@
 // Account helpers: ids from public keys, base58 formatting, PDA derivation and known programs.
-// Follows lee_core::account (LEZ rc3) and the explorer's decode.js. Zero runtime dependencies.
+// Follows lee_core::account (LEZ v0.4.1) and the explorer's decode.js. Zero runtime dependencies.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { base58Decode, base58Encode, concat, fromHex, pad32, sha256, utf8 } from './util.js';
@@ -9,9 +9,9 @@ export const NATIVE_PROGRAM = '11111111111111111111111111111111';
 /** AccountId [0xFE; 32]: the program loader. */
 export const LOADER_PROGRAM = 'JAQ5MVHbCkSYRzXunsrNuM2m1LS859PGveHfoYPAmcvZ';
 export const CLOCK_PROGRAM = '2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z';
-export const REGISTRY_PROGRAM = '7sGWX1JTYoD2GFs69sWdX9PqJzhpcdk8ouZBu3BYeY82';
 
 const PUBLIC_ID_PREFIX = pad32('/LEE/v0.3/AccountId/Public/');
+const SCHNORR_ID_PREFIX = pad32('/LEE/v0.3/AccountId/Public/Schn/');
 const PDA_PREFIX = pad32('/LEE/v0.2/AccountId/PDA/');
 
 export const formatAccount = (bytes) => base58Encode(bytes);
@@ -26,12 +26,27 @@ export const isAccount = (text) => {
   try { parseAccount(text); return true; } catch { return false; }
 };
 
-/** The public account id of a signer's 32-byte public key (lee signature/public_key.rs). */
-export async function accountOfKey(publicKey) {
-  const key = typeof publicKey === 'string' ? fromHex(publicKey) : publicKey;
-  if (key.length !== 32) throw new Error('a public key is 32 bytes');
-  return base58Encode(await sha256(PUBLIC_ID_PREFIX, key));
+/**
+ * The public account id of a signer's initial key (LEZ v0.4.1 `AccountId::for_initial_key`).
+ * Accepts either a 32-byte Schnorr public key or a 33-byte Borsh `InitialKey::Schnorr`
+ * (`0x00 || 32-byte key`) as Uint8Array or hex.
+ */
+export async function accountOfInitialKey(initialKey) {
+  const raw = typeof initialKey === 'string' ? fromHex(initialKey) : initialKey;
+  let key;
+  if (raw.length === 32) {
+    key = raw;
+  } else if (raw.length === 33 && raw[0] === 0) {
+    key = raw.subarray(1);
+  } else {
+    throw new Error('an initial key is 32 bytes (Schnorr key) or 33 bytes (0x00 + Schnorr key)');
+  }
+  const commitment = await sha256(SCHNORR_ID_PREFIX, key);
+  return base58Encode(await sha256(PUBLIC_ID_PREFIX, commitment));
 }
+
+/** Alias of `accountOfInitialKey` for a 32-byte Schnorr public key (LEZ v0.4.1). */
+export const accountOfKey = accountOfInitialKey;
 
 /** SPEL compute_pda seed helper: UTF-8 zero-padded to 32 bytes. */
 export const seedStr = (text) => pad32(text);

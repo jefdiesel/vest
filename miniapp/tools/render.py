@@ -41,12 +41,21 @@ LIST = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
              {"beneficiary": False, "creator": True, "cancel_authority": True, "milestone_authority": True},
              beneficiary=OTHER, signalled=[True, False]),
 ]}
+with open(os.path.join(HERE, "..", "module", "core", "network", "lez-testnet.json"), encoding="utf-8") as _f:
+    PROFILE = json.load(_f)
+PROFILE_PROGRAMS = PROFILE.get("programs", {})
+SAMPLE_PROGRAM = PROFILE_PROGRAMS.get("vesting") or "11111111111111111111111111111111"
+
 SETTINGS = {"ok": True, "connected": True, "status": "ready", "chain": True, "has_password": False, "data_dir": "~/Library/Application Support/Logos/vesting",
-            "settings": {"network_file": "", "rpc": "", "chain_id": "", "program": "", "token_program": "", "lns_registry": "", "clock_elf": ""},
-            "network": {"name": "Bridge test network", "source": "built-in", "rpc": "https://lez.nameswallet.app/",
-                        "chain_id": "2da7f7dfb6e51a28c942ea80391aa518253ec515e98d28cb4d83cc9e16ff5374",
-                        "program": "2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2", "token_program": "FCvRhHFsraY3pBKajWtvC1QCsvXw7MCeYBbNgMnjNzqz",
-                        "lns_registry": "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA"}}
+            "settings": {"network_file": "", "rpc": "", "chain_id": "", "zone_id": "", "program": "", "token_program": "", "lns_registry": "", "clock_elf": ""},
+            "network": {"name": PROFILE.get("name", "lez-testnet"), "source": "built-in",
+                        "lez_version": PROFILE.get("lez_version", "0.4.1"),
+                        "rpc": PROFILE.get("rpc", ""),
+                        "chain_id": PROFILE.get("channel_id", ""),
+                        "zone_id": PROFILE.get("zone_id", ""),
+                        "program": PROFILE_PROGRAMS.get("vesting") or None,
+                        "token_program": PROFILE_PROGRAMS.get("token") or None,
+                        "lns_registry": PROFILE_PROGRAMS.get("registry") or None}}
 ACCOUNTS = {"ok": True, "accounts": [
     {"id": ME, "base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "private": False, "balance": "28431410", "balance_display": "0.02843141 LEZ", "name": "alice"},
     {"id": PRIV, "base58": "3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR", "private": True, "balance": "0", "balance_display": "0 LEZ", "name": None}]}
@@ -71,7 +80,7 @@ NOT_GRANTED = {"connected": False, "accounts": []}
 WALLET_ON = {"get_config": dict(CONFIG, features=["call_reads_clock"]), "granted_accounts": GRANTED, "account_balances": []}
 DONE_GUIDE = dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"]))
 NAMES_ROW = {"name": "names", "moduleName": "names", "type": "core", "category": "wallet", "displayName": "Names", "version": "0.19.0"}
-CLAIM_CALL = {"ok": True, "program": "2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2", "accounts_json": "[]", "instruction_hex": "05",
+CLAIM_CALL = {"ok": True, "program": SAMPLE_PROGRAM, "accounts_json": "[]", "instruction_hex": "05",
               "amount": "31333", "amount_display": lez("31333"), "summary": "Claim", "caller": "Public/2BhK"}
 
 # Schedules arriving by themselves: two to claim (one from bob), one still unvested, one finished.

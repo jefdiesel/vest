@@ -1,7 +1,7 @@
 {
   "version": "2",
   "name": "vesting",
-  "docs": "Vest: RFP-017 token vesting on LEZ v0.4.0-rc3. Messages are root calls to the caller's own actor (X, V); state lives at the schedule actor (S, V), S = for_public_pda(V, SHA256('/RFP017/vesting/schedule/v1' || creator || nonce)).",
+  "docs": "Vest: RFP-017 token vesting on LEZ v0.4.1. Messages are root calls to the caller's own actor (X, V); state lives at the schedule actor (S, V), S = for_public_pda(V, SHA256('/RFP017/vesting/schedule/v1' || creator || nonce)).",
   "messages": [
     {
       "name": "Create",

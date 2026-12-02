@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "End-to-end test: an in-process LEZ rc3 standalone sequencer, scripts/e2e.sh through the CLI, events read back from the sequencer's own store"
+description = "End-to-end test: an in-process LEZ v0.4.1 standalone sequencer, scripts/e2e.sh through the CLI, events read back from the sequencer's own store"
 
 [dependencies]
 
@@ -15,8 +15,8 @@ borsh = { version = "1", features = ["derive"] }
 hex = "0.4"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["host"] }
-sequencer_service = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["standalone", "prove"] }
-sequencer_storage_actor = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
-common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }
+sequencer_service = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["standalone", "prove"] }
+sequencer_storage_actor = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 kameo = "0.22.2"

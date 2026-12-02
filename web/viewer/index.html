@@ -17,28 +17,55 @@
   .err { color: #a00; }
 </style>
 <h1>Vesting schedules (read-only)</h1>
-<p class="note">Static viewer for LEZ 0.4 schedules on the Logos test network. It only reads chain state; it never signs or sends.</p>
+<p class="note">Static viewer for LEZ v0.4.1 schedules. Defaults load from <code>network.json</code>. It only reads chain state; it never signs or sends.</p>
+<p class="note" id="profile-note"></p>
 
-<label>Node address <input id="rpc" value="https://lez.nameswallet.app/"></label>
-<label>Vesting program (change if it is redeployed) <input id="program" value="2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2"></label>
-<label>Schedule address, creator address, or LNS name <input id="input" placeholder="address or name, e.g. jef05"></label>
+<label>Node address <input id="rpc" placeholder="Loaded from network.json"></label>
+<label>Vesting program <input id="program" placeholder="Not yet deployed on v0.4.1 — enter a deployed program ID"></label>
+<label>Schedule address, creator address, or LNS name <input id="input" placeholder="address or name, e.g. alice"></label>
 <label>Schedule label (optional: used with the creator to find it) <input id="nonce" placeholder="a short label"></label>
 <button id="go">Read schedule</button>
 <div id="status"></div>
 <div id="result"></div>
 
 <script type="module">
-  import { run } from './viewer.mjs';
+  import { loadProfile, run } from './viewer.mjs';
+  const rpcInput = document.querySelector('#rpc');
+  const programInput = document.querySelector('#program');
+  const profileNote = document.querySelector('#profile-note');
+  let profile = null;
+
+  try {
+    profile = await loadProfile('./network.json');
+    const defaultRpc = profile?.web?.rpc || profile?.rpc || '';
+    const defaultProgram = profile?.programs?.vesting || '';
+    if (defaultRpc) rpcInput.value = defaultRpc;
+    if (defaultProgram) programInput.value = defaultProgram;
+    const label = profile?.web?.label || profile?.name || 'network profile';
+    const version = profile?.lez_version ? ` (LEZ v${profile.lez_version})` : '';
+    const zone = profile?.zone_id ? ` · zone ${profile.zone_id.slice(0, 12)}…` : '';
+    profileNote.textContent = `Profile: ${label}${version}${zone}`;
+  } catch (error) {
+    profileNote.textContent = `Could not load network.json: ${error?.message ?? error}`;
+  }
+
   const button = document.querySelector('#go');
   button.addEventListener('click', async () => {
     button.disabled = true;
     button.textContent = 'Reading schedule…';
     document.querySelector('#status').textContent = '';
+    document.querySelector('#status').className = '';
     document.querySelector('#result').replaceChildren();
     try {
+      const rpcUrl = rpcInput.value.trim();
+      const profileRpc = (profile?.web?.rpc || profile?.rpc || '').trim();
+      const sameRpc = profileRpc && rpcUrl.replace(/\/+$/, '') === profileRpc.replace(/\/+$/, '');
       await run({
-        rpcUrl: document.querySelector('#rpc').value.trim(),
-        program: document.querySelector('#program').value.trim(),
+        rpcUrl,
+        program: programInput.value.trim(),
+        lnsProgram: profile?.programs?.registry || '',
+        zoneId: sameRpc ? (profile?.zone_id || '') : '',
+        channelId: sameRpc ? (profile?.channel_id || '') : '',
         input: document.querySelector('#input').value.trim(),
         nonce: document.querySelector('#nonce').value.trim(),
         status: document.querySelector('#status'),

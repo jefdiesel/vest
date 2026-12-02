@@ -1,5 +1,5 @@
 // Read the LEZ clock (block id + timestamp) through the single RPC door.
-// ClockAccountData is `{ block_id: u64, timestamp: u64 }` (LEZ rc3 clock_core).
+// ClockAccountData is `{ block_id: u64, timestamp: u64 }` (LEZ v0.4.1 clock_core).
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { builtinProgram, CLOCK_PROGRAM } from './accounts.js';

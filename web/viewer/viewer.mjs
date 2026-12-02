@@ -3,11 +3,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { Client } from './logos-sdk/rpc.js';
-import { clock, labels, lns } from './logos-sdk/index.js';
+import { clock, lns } from './logos-sdk/index.js';
+import { toHex } from './logos-sdk/util.js';
 import {
   amountText, classifyInput, decodeScheduleState, decodeVestingEvent, describeSchedule,
   scheduleAddress,
 } from './logic.mjs';
+
+/** Load the active network profile (`./network.json` by default). */
+export async function loadProfile(url = './network.json') {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Could not load network profile (${response.status})`);
+  return response.json();
+}
+
+function normalizeHex(value) {
+  if (typeof value === 'string') return value.trim().replace(/^0x/i, '').toLowerCase();
+  if (Array.isArray(value)) return toHex(Uint8Array.from(value));
+  return '';
+}
+
+async function verifyChain(client, { zoneId, channelId }) {
+  if (channelId) {
+    const served = normalizeHex(await client.call('getChannelId', []));
+    const want = normalizeHex(channelId);
+    if (served && served !== want) {
+      throw new Error(`Node serves channel ${served}, not expected ${want}.`);
+    }
+  }
+  if (zoneId) {
+    const served = normalizeHex(await client.call('getZoneId', []));
+    const want = normalizeHex(zoneId);
+    if (served && served !== want) {
+      throw new Error(`Node serves zone ${served}, not expected ${want}.`);
+    }
+  }
+}
 
 function actorState(value, program) {
   const states = value?.data?.actor_states ?? value?.data?.shards ?? {};
@@ -21,7 +52,7 @@ async function readState(client, program, account) {
   return bytes ? decodeScheduleState(bytes) : null;
 }
 
-/** Event history is best effort: many rc3 RPCs do not serve getEvents at all. */
+/** Event history is best effort: some LEZ RPCs do not serve getEvents at all. */
 async function readEvents(client, program, schedule) {
   const shapes = [[program], [{ program_account_id: program }], []];
   for (const params of shapes) {
@@ -87,14 +118,23 @@ function showSchedule(schedule, details, history, container) {
   container.append(card);
 }
 
-export async function run({ rpcUrl, program, input, nonce, status, result }) {
+export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, input, nonce, status, result }) {
+  if (!rpcUrl) throw new Error('Enter a node RPC address (or load network.json).');
+  if (!program) {
+    throw new Error('No vesting program is configured for this network yet. Enter a deployed vesting program ID.');
+  }
   const client = new Client({ url: rpcUrl, ratePerSec: 4, burst: 1 });
+  if (zoneId || channelId) {
+    status.textContent = 'Checking network zone…';
+    await verifyChain(client, { zoneId, channelId });
+  }
   const kind = classifyInput(input);
   let account = kind.value;
 
   if (kind.type === 'name') {
+    if (!lnsProgram) throw new Error('No LNS registry program is configured in the network profile. Enter an address instead.');
     status.textContent = `Resolving ${input}…`;
-    const record = await lns.resolveName(client, labels.LNS_PROGRAM, input);
+    const record = await lns.resolveName(client, lnsProgram, input);
     account = lns.publicView(record)?.publicAccount;
     if (!account) throw new Error(`No public account is published on that LNS name. Enter the address instead.`);
   }

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Guest builds: the vesting program and, for tests, the 0.4 token program"
 
 [build-dependencies]
-risc0-build = "=3.0.5"
+risc0-build = "3.0.7"
 
 [package.metadata.risc0]
 methods = ["vesting_guest", "token_guest"]

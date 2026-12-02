@@ -4,7 +4,7 @@
 # Offline: LEZ_INITIAL_STATE_RS=<path to lez/testnet_initial_state/src/lib.rs at that commit>.
 # Never echo the output: assign it, then pass it to the wallet.
 set -euo pipefail
-COMMIT=bafd07be0701398f9bc435f73ab05e9a7936c301 # v0.4.0-rc3; move it with LEZ_COMMIT in e2e.yml
+COMMIT=347821138182b9daf09b5a8472ef003d959f51b2 # v0.4.1; move it with LEZ_COMMIT in e2e.yml
 WANT=a89a780d7847621eac3e8cf7ac358c7d3272be81b3a96681a7ef0022998aec55 # sha256 of the hex text
 URL=https://raw.githubusercontent.com/logos-blockchain/logos-execution-zone/$COMMIT/lez/testnet_initial_state/src/lib.rs
 if [ -n "${LEZ_INITIAL_STATE_RS:-}" ]; then

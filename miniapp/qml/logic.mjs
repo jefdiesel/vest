@@ -597,7 +597,7 @@ export function clean(text) {
     return String(text == null ? "" : text).replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩]/g, "").slice(0, 200)
 }
 
-/// "https://lez.nameswallet.app/" → "lez.nameswallet.app".
+/// "https://testnet.lez.logos.co" → "testnet.lez.logos.co".
 export function hostOf(url) {
     var m = /^[a-z]+:\/\/([^\/?#]+)/i.exec(String(url == null ? "" : url))
     return m ? m[1] : String(url == null ? "" : url)
@@ -628,11 +628,18 @@ export const requestLine = SDK.requestLine
 export const requestOpen = SDK.requestOpen
 
 /// What Vest says when Names Wallet is on another network than Vest's.
-export const OTHER_ZONE = "Names Wallet is on another network. Switch Names Wallet to the bridge test network (in Names Wallet: Settings, Network), then come back."
+export const OTHER_ZONE = "Names Wallet is on another network. Switch Names Wallet to Vest's network (in Names Wallet: Settings, Network), then come back."
+
+/// Same message, naming the active network profile when known.
+export function otherZoneMessage(networkName) {
+    var net = clean(networkName)
+    if (!net) return OTHER_ZONE
+    return "Names Wallet is on another network. Switch Names Wallet to " + net + " (in Names Wallet: Settings, Network), then come back."
+}
 
 /// The `get_config` zone check: "" when Names Wallet is on `chainId`, else what to do.
-export function zoneProblem(config, chainId) {
-    return SDK.zoneMatches(config, chainId) ? "" : OTHER_ZONE
+export function zoneProblem(config, chainId, networkName) {
+    return SDK.zoneMatches(config, chainId) ? "" : otherZoneMessage(networkName)
 }
 
 /// What the payout box resolved to through Names Wallet (the SDK's `resolve`), as the line

@@ -66,10 +66,22 @@ fn settings_persist_and_name_the_built_in_network() {
     assert_eq!(settings["ok"], true);
     assert_eq!(settings["connected"], true);
     assert_eq!(settings["network"]["source"], "built-in");
+    assert_eq!(settings["network"]["name"], "lez-testnet");
+    assert_eq!(settings["network"]["lez_version"], "0.4.1");
+    assert_eq!(settings["network"]["rpc"], "https://testnet.lez.logos.co");
     assert_eq!(
-        settings["network"]["program"],
-        "2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2"
+        settings["network"]["chain_id"],
+        "0404040404040404040404040404040404040404040404040404040404040404"
     );
+    assert_eq!(
+        settings["network"]["zone_id"],
+        "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
+    );
+    assert_eq!(
+        settings["network"]["lns_registry"],
+        "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U"
+    );
+    assert_eq!(settings["network"]["program"], Value::Null);
     // The password is held in memory, never written.
     parse(module.configure(r#"{"password":"secret","clock_elf":"/x/clock.bin"}"#));
     let saved = std::fs::read_to_string(module.dir.join("settings.json")).unwrap();
@@ -92,7 +104,7 @@ fn a_network_file_and_overrides() {
         &file,
         json!({
             "format": "names-network/1", "version": 2, "lez": "0.4", "name": "Test chain",
-            "chain_id": "AB".repeat(32), "rpc": "https://rpc.example/",
+            "chain_id": "AB".repeat(32), "zone_id": "CD".repeat(32), "rpc": "https://rpc.example/",
             "programs": { "vesting": { "id": hex_id(7) }, "token": null }
         })
         .to_string(),
@@ -106,14 +118,16 @@ fn a_network_file_and_overrides() {
     );
     assert_eq!(settings["network"]["name"], "Test chain");
     assert_eq!(settings["network"]["chain_id"], "ab".repeat(32));
+    assert_eq!(settings["network"]["zone_id"], "cd".repeat(32));
     assert_eq!(settings["network"]["program"], names::base58(&[7u8; 32]));
     assert_eq!(
         settings["network"]["token_program"],
         names::base58(&[8u8; 32])
     );
-    // Another RPC is another chain: the file's chain id no longer applies to it.
+    // Another RPC is another chain: the file's chain id and zone id no longer apply to it.
     let settings = parse(module.configure(r#"{"rpc":"http://127.0.0.1:3071"}"#));
     assert_eq!(settings["network"]["chain_id"], "");
+    assert_eq!(settings["network"]["zone_id"], "");
     // A file for another LEZ line is refused.
     std::fs::write(&file, r#"{"format":"names-network/2","lez":"0.5"}"#).unwrap();
     let refused = parse(module.configure(r#"{"rpc":""}"#));
@@ -427,8 +441,18 @@ fn clock_answer(timestamp: u64) -> Value {
 fn names_module(rpc: Arc<MockRpc>) -> Module {
     let mut module = fresh(0, 9);
     module.set_chain_client(RpcClient::new(rpc));
-    let answer =
-        parse(module.configure(r#"{"signer":"names","rpc":"http://127.0.0.1:9","chain_id":""}"#));
+    let answer = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex_id(0x99),
+            })
+            .to_string(),
+        ),
+    );
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(answer["signer"], "names");
     module

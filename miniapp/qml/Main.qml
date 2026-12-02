@@ -36,7 +36,7 @@ Item {
     NamesWallet { id: wallet; app: "vesting_ui"; bridge: typeof logos !== "undefined" ? logos : null }
     // "checking" | "missing" | "otherZone" | "disconnected" | "asking" | "connected"
     readonly property string namesState: wallet.status
-    readonly property string namesProblem: namesState === "otherZone" ? Logic.OTHER_ZONE : wallet.problem
+    readonly property string namesProblem: namesState === "otherZone" ? Logic.otherZoneMessage(root.networkName) : wallet.problem
     property var accessRequest: null           // the connect request while it waits
     property var claimRequest: null            // the claim request while it waits
     property var claimWatch: null              // its watch (withdraw)
@@ -396,6 +396,7 @@ Item {
         networkFileField.text = s.network_file || ""
         rpcField.text = s.rpc || ""
         chainField.text = s.chain_id || ""
+        zoneField.text = s.zone_id || ""
         programField.text = s.program || ""
         tokenProgramField.text = s.token_program || ""
         lnsField.text = s.lns_registry || ""
@@ -441,6 +442,7 @@ Item {
         resetScan()
         var patch = {
             network_file: networkFileField.text.trim(), rpc: rpcField.text.trim(), chain_id: chainField.text.trim(),
+            zone_id: zoneField.text.trim(),
             program: programField.text.trim(), token_program: tokenProgramField.text.trim(),
             lns_registry: lnsField.text.trim(), clock_elf: clockField.text.trim()
         }
@@ -761,7 +763,7 @@ Item {
             }
             Card {
                 visible: root.namesState === "otherZone" && root.tab !== "settings"
-                Heading { text: "Switch Names Wallet to the bridge test network" }
+                Heading { text: root.networkName !== "" ? "Switch Names Wallet to " + Logic.clean(root.networkName) : "Switch Names Wallet to Vest's network" }
                 Body { text: root.namesProblem }
                 Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
             }
@@ -1290,8 +1292,10 @@ Item {
                 look: root.look
                 title: "Network"
                 summary: root.info && root.info.network && root.info.network.name ? Logic.clean(root.info.network.name) : ""
+                FactRow { look: root.look; key: "LEZ"; value: root.info && root.info.network ? root.info.network.lez_version || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "RPC"; value: root.info && root.info.network ? root.info.network.rpc || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Chain"; value: root.info && root.info.network ? root.info.network.chain_id || "" : ""; monospace: true }
+                FactRow { look: root.look; key: "Zone"; value: root.info && root.info.network ? root.info.network.zone_id || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Vest program"; value: root.info && root.info.network ? root.info.network.program || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Token program"; value: root.info && root.info.network ? root.info.network.token_program || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "LNS registry"; value: root.info && root.info.network ? root.info.network.lns_registry || "" : ""; monospace: true }
@@ -1303,6 +1307,8 @@ Item {
                 Field { id: rpcField; look: root.look; Layout.fillWidth: true; code: true }
                 Label { text: "Chain id" }
                 Field { id: chainField; look: root.look; Layout.fillWidth: true; code: true }
+                Label { text: "Zone id" }
+                Field { id: zoneField; look: root.look; Layout.fillWidth: true; code: true }
                 Label { text: "Vest program" }
                 Field { id: programField; look: root.look; Layout.fillWidth: true; code: true }
                 Label { text: "Token program" }

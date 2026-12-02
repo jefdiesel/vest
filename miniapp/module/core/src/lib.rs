@@ -126,13 +126,14 @@ const DEFAULT_SIGNER: &str = "wallet";
 pub struct Settings {
     /// Who signs: "names" (Names Wallet) or "wallet" (the wallet folder below). Empty: the default.
     pub signer: String,
-    /// A LEZ rc3 wallet folder (`wallet_config.json` + `storage.json`), for signer "wallet".
+    /// A LEZ v0.4.1 wallet folder (`wallet_config.json` + `storage.json`), for signer "wallet".
     pub wallet_dir: String,
-    /// A `names-network` file; empty: the built-in profile (the public rc3 demo chain).
+    /// A network profile JSON file; empty: the built-in profile (official LEZ v0.4.1 testnet).
     pub network_file: String,
     /// Overrides of single network fields.
     pub rpc: String,
     pub chain_id: String,
+    pub zone_id: String,
     pub program: String,
     pub token_program: String,
     pub lns_registry: String,
@@ -326,13 +327,27 @@ impl Module {
         };
         if !s.rpc.trim().is_empty() {
             net.rpc = s.rpc.trim().to_string();
-            // Another RPC is another chain unless a chain id says otherwise.
+            // Another RPC is another chain unless a chain id / zone id says otherwise.
             net.chain_id = String::new();
+            net.zone_id = String::new();
             // ... and the file's first Vest block is not known for it.
             net.vesting_floor = None;
         }
         if !s.chain_id.trim().is_empty() {
-            net.chain_id = s.chain_id.trim().to_lowercase();
+            net.chain_id = s
+                .chain_id
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X")
+                .to_lowercase();
+        }
+        if !s.zone_id.trim().is_empty() {
+            net.zone_id = s
+                .zone_id
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X")
+                .to_lowercase();
         }
         if let Some(program) = id(&s.program, "program")? {
             if net.program != Some(program) {
@@ -387,27 +402,40 @@ impl Module {
         self.signer() == "names"
     }
 
-    /// The chain check: the RPC must serve the network's chain (a local RPC may go unchecked).
+    /// The chain check: the RPC must serve the network's chain and zone (a local RPC may go
+    /// unchecked when neither id is pinned).
     fn check_chain(&mut self, net: &Network) -> Result<(), String> {
         if net.rpc.is_empty() {
             return Err("no RPC: set one, or a network file".into());
         }
-        if net.chain_id.is_empty() {
+        if net.chain_id.is_empty() && net.zone_id.is_empty() {
             if !network::is_loopback(&net.rpc) {
                 return Err(format!(
-                    "{} is not a local RPC: give its chain id (or a network file)",
+                    "{} is not a local RPC: give its chain id or zone id (or a network file)",
                     net.rpc
                 ));
             }
             return Ok(());
         }
         let via = self.rpc_url(&net.rpc)?;
-        let served = network::channel_id(&names::http_client(&via))?;
-        if served != net.chain_id {
-            return Err(format!(
-                "{} serves chain {served}, not {}: check the RPC and the network",
-                net.rpc, net.chain_id
-            ));
+        let client = names::http_client(&via);
+        if !net.chain_id.is_empty() {
+            let served = network::channel_id(&client)?;
+            if served != net.chain_id {
+                return Err(format!(
+                    "{} serves chain {served}, not {}: check the RPC and the network",
+                    net.rpc, net.chain_id
+                ));
+            }
+        }
+        if !net.zone_id.is_empty() {
+            let served_zone = network::zone_id(&client)?;
+            if served_zone != net.zone_id {
+                return Err(format!(
+                    "{} serves zone {served_zone}, not {}: check the RPC and the network",
+                    net.rpc, net.zone_id
+                ));
+            }
         }
         Ok(())
     }
@@ -463,6 +491,11 @@ impl Module {
                 self.password.clone(),
             )
             .map_err(|e| e.to_string())?;
+            if !net.zone_id.is_empty() {
+                let zone = vesting_sdk::network::parse_hex32(&net.zone_id)
+                    .map_err(|e| format!("zone_id: {e}"))?;
+                backend.set_zone_id(zone);
+            }
             if let Some(token_program) = net.token_program {
                 backend.set_token_program(token_program);
             }
@@ -637,7 +670,8 @@ impl Module {
         }
         let net = match network {
             Ok(net) => json!({
-                "name": net.name, "source": net.source, "rpc": net.rpc, "chain_id": net.chain_id,
+                "name": net.name, "source": net.source, "lez_version": net.lez_version,
+                "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
                 "program": net.program.map(|p| b58(&p)),
                 "token_program": net.token_program.map(|p| b58(&p)),
                 "lns_registry": net.lns_registry.map(|p| b58(&p)),
@@ -1308,6 +1342,27 @@ impl Module {
                     "{} serves chain {served}, not {}: check the RPC and the network",
                     net.rpc, net.chain_id
                 ));
+            }
+            if !net.zone_id.is_empty() {
+                let served_zone = match pace.call(&client, "getZoneId", json!([]))? {
+                    Value::String(id) => id
+                        .trim()
+                        .trim_start_matches("0x")
+                        .trim_start_matches("0X")
+                        .to_lowercase(),
+                    Value::Array(bytes) => bytes
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|b| format!("{:02x}", b as u8))
+                        .collect(),
+                    other => return Err(format!("getZoneId: unexpected answer {other}")),
+                };
+                if served_zone != net.zone_id {
+                    return Err(format!(
+                        "{} serves zone {served_zone}, not {}: check the RPC and the network",
+                        net.rpc, net.zone_id
+                    ));
+                }
             }
             let floor = net.vesting_floor.unwrap_or(0);
             let mut dirty = false;

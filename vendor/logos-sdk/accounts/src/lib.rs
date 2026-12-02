@@ -163,6 +163,35 @@ pub fn derive_pda(program: &AccountId, seed: &[u8; 32]) -> AccountId {
     AccountId::new(hash.finalize().into())
 }
 
+/// LEZ v0.4.1 public account-ID derivation from an initial key (`for_initial_key`):
+/// `sha256("/LEE/v0.3/AccountId/Public/\0\0\0\0\0" ‖ sha256("/LEE/v0.3/AccountId/Public/Schn/" ‖ commitment))`.
+///
+/// Accepts a 33-byte Schnorr initial key (`0x00 || 32-byte commitment`, 66 hex chars)
+/// or a raw 32-byte Schnorr key commitment.
+pub fn account_id_for_initial_key(initial_key: &[u8]) -> Result<AccountId, AccountsError> {
+    const PUBLIC_ID_PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00";
+    const SCHNORR_ID_PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/Schn/";
+    let commitment = match initial_key {
+        [0x00, rest @ ..] if rest.len() == 32 => rest,
+        bytes if bytes.len() == 32 => bytes,
+        _ => {
+            return Err(AccountsError::BadAccount(
+                "initial key must be 33 bytes (0x00 || 32-byte Schnorr commitment) or 32 bytes"
+                    .into(),
+            ));
+        }
+    };
+    let mut inner = Sha256::new();
+    inner.update(SCHNORR_ID_PREFIX);
+    inner.update(commitment);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(PUBLIC_ID_PREFIX);
+    outer.update(inner_hash);
+    Ok(AccountId::new(outer.finalize().into()))
+}
+
 /// Accounts are written as base58 in JSON-RPC and in the CLI.
 pub fn format_account(id: &AccountId) -> String {
     id.to_string()
@@ -229,5 +258,26 @@ mod tests {
         let private = AccountRef::private(id);
         assert!(!public.kind.is_private());
         assert!(private.kind.is_private());
+    }
+
+    #[test]
+    fn initial_key_derives_v041_public_account_id() {
+        let commitment = [0x11u8; 32];
+        let mut initial_key = [0u8; 33];
+        initial_key[0] = 0x00;
+        initial_key[1..].copy_from_slice(&commitment);
+        let derived = account_id_for_initial_key(&initial_key).unwrap();
+        assert_eq!(derived, account_id_for_initial_key(&commitment).unwrap());
+
+        let mut inner = Sha256::new();
+        inner.update(b"/LEE/v0.3/AccountId/Public/Schn/");
+        inner.update(commitment);
+        let mut outer = Sha256::new();
+        outer.update(b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00");
+        outer.update(inner.finalize());
+        assert_eq!(derived, AccountId::new(outer.finalize().into()));
+
+        assert!(account_id_for_initial_key(&[0x01; 33]).is_err());
+        assert!(account_id_for_initial_key(&[0u8; 31]).is_err());
     }
 }

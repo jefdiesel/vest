@@ -1,4 +1,4 @@
-//! The RFP-017 vesting program for LEZ v0.4.0-rc3: a thin shell around `vesting-core`, which holds
+//! The RFP-017 vesting program for LEZ v0.4.1: a thin shell around `vesting-core`, which holds
 //! every rule. This crate only routes messages, reads the clock, keeps state and moves tokens.
 //!
 //! # Accounts

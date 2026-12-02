@@ -16,6 +16,7 @@ use vesting_core::{
     CreateParams, Event, Schedule, ScheduleKind, VestingError,
 };
 use vesting_sdk::names::{self, NameBook, NameError, RpcClient as Client};
+use vesting_sdk::network::{self as net_profile, NetworkProfile};
 #[cfg(feature = "lez")]
 use vesting_sdk::LezBackend;
 use vesting_sdk::{AccountRef, PreClaimSummary};
@@ -77,15 +78,21 @@ struct NamesCtx {
 }
 
 impl NamesCtx {
-    fn from_cli(cli: &Cli) -> Result<Self, String> {
+    fn from_cli(cli: &Cli, profile: Option<&NetworkProfile>) -> Result<Self, String> {
         let book = NameBook::open(&cli.names)?;
-        let (client, lns) = match (&cli.lns, cli.lns_rpc.as_deref().or(cli.network.as_deref())) {
-            (Some(arg), Some(url)) => {
-                let id = parse_address(arg.text())?;
-                (Some(names::http_client(url)), Some(id))
-            }
+        let effective_rpc = cli
+            .lns_rpc
+            .as_deref()
+            .or(cli.network.as_deref())
+            .or_else(|| profile.map(|p| p.rpc.as_str()).filter(|s| !s.is_empty()));
+        let lns_id = match &cli.lns {
+            Some(arg) => Some(parse_address(arg.text())?),
+            None => profile.and_then(|p| p.lns_registry),
+        };
+        let (client, lns) = match (lns_id, effective_rpc) {
+            (Some(id), Some(url)) => (Some(names::http_client(url)), Some(id)),
             (Some(_), None) => {
-                return Err("--lns needs --lns-rpc <url> or --network <url>".into());
+                return Err("--lns needs --lns-rpc <url>, --network <url>, or --profile".into());
             }
             (None, _) => (None, None),
         };
@@ -149,25 +156,60 @@ fn summary_of<B: Backend>(
     })
 }
 
-/// `--network` + `--wallet` select the LEZ backend; the JSON file stays the default.
+/// `--network` (or `--profile`) + `--wallet` select the LEZ backend; the JSON file stays default.
 fn execute(cli: &Cli) -> Result<Vec<String>, String> {
-    let mut ctx = NamesCtx::from_cli(cli)?;
-    let result = execute_with(cli, &mut ctx);
+    let profile = match &cli.profile {
+        Some(spec) => Some(net_profile::load_profile(spec)?),
+        None => None,
+    };
+    let mut ctx = NamesCtx::from_cli(cli, profile.as_ref())?;
+    let result = execute_with(cli, profile.as_ref(), &mut ctx);
     // Keep name → address mappings even when an action was refused: resolving
     // a name never sends anything by itself.
     ctx.save()?;
     result
 }
 
-fn execute_with(cli: &Cli, ctx: &mut NamesCtx) -> Result<Vec<String>, String> {
-    if cli.network.is_some() || cli.wallet.is_some() {
-        let (Some(network), Some(wallet)) = (&cli.network, &cli.wallet) else {
-            return Err("--network and --wallet must be given together".into());
+fn resolve_zone_id(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    rpc: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    if let Some(explicit) = &cli.zone_id {
+        return net_profile::parse_hex32(explicit, "--zone-id").map(Some);
+    }
+    if let Some(profile) = profile {
+        // Only apply the profile's zone pin if the RPC was not overridden to another endpoint.
+        if cli.network.is_none() || cli.network.as_deref() == Some(profile.rpc.as_str()) {
+            return profile.zone_id_bytes();
+        }
+    }
+    // Fail closed when targeting the official testnet RPC without an explicit --zone-id.
+    let official = net_profile::default_profile();
+    if rpc.trim_end_matches('/') == official.rpc.trim_end_matches('/') {
+        return official.zone_id_bytes();
+    }
+    Ok(None)
+}
+
+fn execute_with(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    ctx: &mut NamesCtx,
+) -> Result<Vec<String>, String> {
+    let network_url = cli
+        .network
+        .as_deref()
+        .or_else(|| profile.map(|p| p.rpc.as_str()).filter(|s| !s.is_empty()));
+    if network_url.is_some() || cli.wallet.is_some() {
+        let (Some(network), Some(wallet)) = (network_url, &cli.wallet) else {
+            return Err("--network (or --profile) and --wallet must be given together".into());
         };
+        let zone_id = resolve_zone_id(cli, profile, network)?;
         #[cfg(feature = "lez")]
         if let Command::Wallet { args } = &cli.command {
             std::env::set_var("LEE_WALLET_HOME_DIR", wallet);
-            vesting_sdk::lez::wallet_cli(network, args.clone())?;
+            vesting_sdk::lez::wallet_cli(network, zone_id, args.clone())?;
             return Ok(Vec::new());
         }
         let needs_program = !matches!(
@@ -179,8 +221,16 @@ fn execute_with(cli: &Cli, ctx: &mut NamesCtx) -> Result<Vec<String>, String> {
         );
         let program = match &cli.program {
             Some(account) => ctx.resolve(account)?,
-            None if !needs_program => [0u8; 32],
-            None => return Err("--program <account> is required with --network".into()),
+            None => match profile.and_then(|p| p.vesting) {
+                Some(id) => id,
+                None if !needs_program => [0u8; 32],
+                None => {
+                    return Err(
+                        "--program <account> is required with --network (not yet set in profile)"
+                            .into(),
+                    );
+                }
+            },
         };
         #[cfg(feature = "lez")]
         {
@@ -192,9 +242,12 @@ fn execute_with(cli: &Cli, ctx: &mut NamesCtx) -> Result<Vec<String>, String> {
                 &cli.lez_map,
             )
             .map_err(|error| error.to_string())?;
+            if let Some(zone_id) = zone_id {
+                backend.set_zone_id(zone_id);
+            }
             let token_program = match &cli.token_program {
                 Some(account) => Some(ctx.resolve(account)?),
-                None => None,
+                None => profile.and_then(|p| p.token),
             };
             if let Some(token_program) = token_program {
                 backend.set_token_program(token_program);
@@ -289,7 +342,7 @@ fn execute_with(cli: &Cli, ctx: &mut NamesCtx) -> Result<Vec<String>, String> {
         }
         #[cfg(not(feature = "lez"))]
         {
-            let _ = (network, wallet, program, ctx);
+            let _ = (network, wallet, program, zone_id, ctx);
             Err("this CLI was built without the `lez` feature: rebuild with --features lez".into())
         }
     } else {
