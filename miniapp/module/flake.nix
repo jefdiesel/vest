@@ -55,9 +55,15 @@
       systems = builtins.attrNames rapidsnarkZip;
       # The Logos blockchain circuits (in the LEZ wallet's dependencies) download their prebuilt
       # libraries in a build script, which a sandboxed Linux build cannot: the same release
-      # archive is fetched here and handed in through LBC_ROOT_DIR. (macOS builds unsandboxed
-      # and keeps the build script's own download.)
+      # archive is fetched here and handed in through LBC_ROOT_DIR. macOS takes it the same way:
+      # its build script's own download lands in a cache under the build HOME in /private/tmp,
+      # which macOS empties of old files while keeping the folders, and the script then finds the
+      # folder and skips the download (the 2026-12-02 build failed on it).
       circuitsTarball = {
+        aarch64-darwin = {
+          url = "https://github.com/logos-blockchain/logos-blockchain-circuits/releases/download/v0.5.7/logos-blockchain-circuits-v0.5.7-macos-aarch64.tar.gz";
+          sha256 = "75a52885bf3b3aad513457f929fe4842cd51b3c46226e145f21a0858bb8b4b25";
+        };
         x86_64-linux = {
           url = "https://github.com/logos-blockchain/logos-blockchain-circuits/releases/download/v0.5.7/logos-blockchain-circuits-v0.5.7-linux-x86_64.tar.gz";
           sha256 = "92a0c6ad810d486631518b7b9b247a2b66f66af6f8f8ddce381acbbdfedc0f7f";
@@ -105,6 +111,7 @@
               rustEnv = {
                 HOME = "/private/tmp/vest-module-build-home";
                 RAPIDSNARK_LIB_DIR = "${rapidsnark}";
+                LBC_ROOT_DIR = "${circuits}";
               };
             } else {
               # Linux: risc0 proves on the CPU (its C++ kernels; no Metal, and no CUDA feature).

@@ -38,7 +38,8 @@
   try {
     profile = await loadProfile('./network.json');
     const defaultRpc = profile?.web?.rpc || profile?.rpc || '';
-    const defaultProgram = profile?.programs?.vesting || '';
+    const vestingEntry = profile?.programs?.vesting;
+    const defaultProgram = (vestingEntry && typeof vestingEntry === 'object' ? vestingEntry.id : vestingEntry) || '';
     if (defaultRpc) rpcInput.value = defaultRpc;
     if (defaultProgram) programInput.value = defaultProgram;
     const label = profile?.web?.label || profile?.name || 'network profile';

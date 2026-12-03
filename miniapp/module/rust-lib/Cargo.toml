@@ -27,8 +27,6 @@ logos-rust-sdk = { path = "../logos-rust-sdk-src" }
 # the flake hands its prebuilt archives in through RAPIDSNARK_LIB_DIR.
 rust-rapidsnark = { git = "https://github.com/logos-blockchain/logos-blockchain-rust-rapidsnark.git", rev = "e91187f8ccb5bbfc7bb00dac88169112428da78f", features = ["static-rapidsnark"] }
 
-# Same patches LEZ v0.4.1 applies, so the standalone module workspace matches the zone.
-[patch.crates-io]
-keccak = { git = "https://github.com/logos-blockchain/sponges", rev = "3a56e99771beedf04946eab21a4a62adc2951377" }
-curve25519-dalek = { git = "https://github.com/risc0/curve25519-dalek", rev = "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32" }
-crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", rev = "3ab63a6f1048833f7047d5a50532e4a4cc789384" }
+# No [patch.crates-io] here: LEZ's keccak / curve25519-dalek / crypto-bigint patches are RISC Zero
+# guest accelerations, and this host-only plugin builds no guest. Its nix vendoring also cannot
+# resolve git patch sources offline (the build failed on them, 2026-12-02).

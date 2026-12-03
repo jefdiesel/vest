@@ -87,7 +87,7 @@ test('viewer network profile targets LEZ v0.4.1 testnet', () => {
   assert.equal(profile.channel_id, '0404040404040404040404040404040404040404040404040404040404040404');
   assert.equal(profile.zone_id, '52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb');
   assert.equal(profile.programs.registry, '7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U');
-  assert.equal(profile.programs.vesting, '');
+  assert.equal(profile.programs.vesting, 'H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN');
 });
 
 test('input classification and amount formatting', () => {

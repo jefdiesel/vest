@@ -252,14 +252,20 @@ mod tests {
             net.zone_id,
             "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
         );
-        // Vesting and token programs are not yet deployed on v0.4.1.
-        assert_eq!(net.program, None);
-        assert_eq!(net.token_program, None);
+        // The Vest program and its 0.4 token program on the official testnet (2026-12-02).
+        assert_eq!(
+            net.program,
+            parse_address("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN")
+        );
+        assert_eq!(
+            net.token_program,
+            parse_address("DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD")
+        );
         assert_eq!(
             net.lns_registry,
             parse_address("7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U")
         );
-        assert_eq!(net.vesting_floor, None);
+        assert_eq!(net.vesting_floor, Some(2690));
     }
 
     #[test]

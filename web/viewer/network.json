@@ -1,13 +1,13 @@
 {
   "name": "lez-testnet",
-  "about": "The public LEZ testnet (Logos), LEZ v0.4.1. Official testnet RPC, channel and zone pinned from https://testnet.lez.logos.co. Vesting and token programs not yet deployed on v0.4.1.",
+  "about": "The public LEZ testnet (Logos), LEZ v0.4.1: RPC, channel and zone read from https://testnet.lez.logos.co. Vest program and its 0.4 token program deployed 2026-12-02 (deploy/RUNBOOK.md); no Vest transaction before floor_block.",
   "lez_version": "0.4.1",
   "rpc": "https://testnet.lez.logos.co",
   "channel_id": "0404040404040404040404040404040404040404040404040404040404040404",
   "zone_id": "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb",
   "programs": {
-    "vesting": "",
-    "token": "",
+    "vesting": "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN",
+    "token": "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD",
     "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
     "nft": "7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po"
   },

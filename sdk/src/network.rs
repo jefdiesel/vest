@@ -231,8 +231,14 @@ mod tests {
             "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
         );
         assert!(p.zone_id_bytes().unwrap().is_some());
-        assert_eq!(p.vesting, None);
-        assert_eq!(p.token, None);
+        assert_eq!(
+            p.vesting.map(|id| crate::names::base58(&id)),
+            Some("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN".to_string())
+        );
+        assert_eq!(
+            p.token.map(|id| crate::names::base58(&id)),
+            Some("DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD".to_string())
+        );
         assert_eq!(
             p.lns_registry.map(|id| crate::names::base58(&id)),
             Some("7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U".to_string())
