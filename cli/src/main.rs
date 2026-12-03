@@ -227,7 +227,13 @@ fn execute_with(
         #[cfg(feature = "lez")]
         if let Command::Wallet { args } = &cli.command {
             std::env::set_var("LEE_WALLET_HOME_DIR", wallet);
-            vesting_sdk::lez::wallet_cli(network, zone_id, args.clone())?;
+            // `--dry-run` is also this CLI's own global flag, which clap takes before the wallet's
+            // arguments: hand it on, so `vesting wallet --dry-run ...` never sends.
+            let mut args = args.clone();
+            if cli.dry_run && !args.iter().any(|a| a == "--dry-run") {
+                args.insert(0, "--dry-run".to_string());
+            }
+            vesting_sdk::lez::wallet_cli(network, zone_id, args)?;
             return Ok(Vec::new());
         }
         let needs_program = !matches!(

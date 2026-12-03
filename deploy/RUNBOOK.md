@@ -28,10 +28,10 @@ v0.4.1 chain, then a create + claim smoke) and `deploy/params.toml` (the templat
    ```
    (`SHA256SUMS` in the artifact must equal the pinned sha256.)
 2. **Build the CLI** with the LEZ backend: `cargo build --release -p vesting-cli --features lez`.
-3. **Rehearse** on a local v0.4.1 chain (sequencer_service v0.4.1 built with
-   `--features standalone,rpc,prove`; dev-mode execution):
+3. **Rehearse** on a local v0.4.1 chain (`vest-local-chain`: a standalone sequencer in process,
+   `cargo build --release -p vesting-e2e --bin vest-local-chain`; dev-mode execution):
    ```
-   SEQ_BIN=... LOCAL_JSON=<LEZ v0.4.1>/lez/sequencer/service/networks/local.json VESTING_CLI=... VESTING_ELF=... deploy/rehearse.sh <dir>
+   CHAIN_BIN=target/release/vest-local-chain LOCAL_JSON=<LEZ v0.4.1>/lez/sequencer/service/networks/local.json VESTING_CLI=... VESTING_ELF=... deploy/rehearse.sh <dir>
    ```
    It checks the dry run sends nothing, the image gate refuses a wrong id, the deploy, a rerun that
    skips everything, the deploy's cost, and a create + claim through the deployed program.

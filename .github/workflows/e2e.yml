@@ -51,35 +51,17 @@ jobs:
           rzup install cargo-risczero 3.1.0
           rzup install rust
 
-      - name: Restore the standalone sequencer (per LEZ commit)
-        id: seqcache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/lez-seq
-          key: lez-seq-standalone-${{ env.LEZ_COMMIT }}
-      - name: Build sequencer_service --features standalone at ${{ env.LEZ_TAG }}
-        if: steps.seqcache.outputs.cache-hit != 'true'
+      - name: LEZ's local network config at ${{ env.LEZ_TAG }} (the in-process sequencer's genesis)
         run: |
-          git clone --quiet --depth 1 --branch "$LEZ_TAG" https://github.com/logos-blockchain/logos-execution-zone.git "$RUNNER_TEMP/lez"
-          test "$(git -C "$RUNNER_TEMP/lez" rev-parse --short=8 HEAD)" = "$LEZ_COMMIT"
-          (cd "$RUNNER_TEMP/lez" && cargo build --release --features standalone -p sequencer_service)
           mkdir -p ~/lez-seq
-          cp "$RUNNER_TEMP/lez/target/release/sequencer_service" ~/lez-seq/
-          cp "$RUNNER_TEMP/lez/lez/sequencer/service/networks/local.json" ~/lez-seq/
-          rm -rf "$RUNNER_TEMP/lez"
-      - name: Save the standalone sequencer
-        if: steps.seqcache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/lez-seq
-          key: lez-seq-standalone-${{ env.LEZ_COMMIT }}
+          curl -fsSL --retry 3 -o ~/lez-seq/local.json \
+            "https://raw.githubusercontent.com/logos-blockchain/logos-execution-zone/$LEZ_TAG/lez/sequencer/service/networks/local.json"
 
       - uses: Swatinem/rust-cache@v2
       - name: Build the CLI (LEZ backend) and the guests
         run: cargo build --release -p vesting-cli -p vesting-methods --features vesting-cli/lez
       - name: End to end (in-process sequencer, dev-mode proofs)
         env:
-          SEQ_BIN: /home/runner/lez-seq/sequencer_service
           LOCAL_JSON: /home/runner/lez-seq/local.json
           VESTING_BIN: ${{ github.workspace }}/target/release/vesting
           VESTING_ELF: ${{ github.workspace }}/target/riscv-guest/vesting-methods/vesting_guest/riscv32im-risc0-zkvm-elf/release/vesting_guest.bin

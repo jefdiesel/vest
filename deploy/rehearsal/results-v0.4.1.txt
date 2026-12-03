@@ -1,0 +1,12 @@
+deploy/rehearse.sh on a local LEZ v0.4.1 chain (vest-local-chain, 3 s blocks, dev-mode execution), 2026-12-02,
+on the Mac mini. ELFs: native builds of this branch (vesting 2efba1ea…b9c1, token 3a926ae5…fa3c); the rehearsal pins
+the given ELFs' own ids. Fees at the genesis minimum (base fee 8/8, as the official testnet quoted the same day).
+PASS [0:03] chain up at http://127.0.0.1:3972 (zone 44bf393ccfd4bdf32559eb4eeff586fd57a1228985476ac2dd9fbfa95845ccd4)
+PASS [0:18] payer Public/GXfo2qj2mBt4WJ55zB93FS88UyXDUe7cAPXp6FaAhGR2 funded: 2000000000
+PASS [0:19] dry run: prints the plan, no account made, nothing sent
+PASS [0:20] image gate: a send with a wrong pinned id refuses, nothing sent
+PASS [2:11] deploy.sh --send: deployed and read back
+PASS [2:12] rerun: resumes, skips the deployed program, spends nothing
+PASS [2:12] spent on the deploy: 10622984 (payer 2000000000 -> 1989377016), vesting + token
+PASS [2:37] smoke: native schedule created (731b43212630be0c79aaaf05803c8db067747fac4174a2b99725592cfb5881e0)
+PASS [2:49] smoke: the beneficiary claimed (claimed 588700)

@@ -1,0 +1,46 @@
+scripts/e2e.sh on an in-process LEZ v0.4.1 standalone sequencer (cargo test --release -p vesting-e2e), 2026-12-02,
+on the Mac mini; dev-mode receipts (RISC0_DEV_MODE=1). Native guest builds of this branch. 43 PASS, 0 FAIL.
+creator 7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain beneficiary DqxN4a45oiUzKVRPCx48AAiwiCwzkUQ37BBsAzvHfFW9 new beneficiary FwsvVYa8ZoDLniHHoMcvW4spHETC8RDxgeGcww3CtvRB private 3vEo31v6HSoxHgzqxXupjfSFY7bgJip2dqtKNf7382fx dL9drSRf3MLJH7EvcpQiTdmmS7W5JE1uxssVFEYkUZy
+PASS deploy-vesting  :: program 1d8fab1a85d0a8bd64f1cffb356322a0c6d4822916617d101f87b514a86eacb8 
+PASS deploy-token  :: program bd8e08b6c8123ddb7a2a14998fcfe3d8c80cbb328349e11ef788ea3c19b05bc9 
+PASS token-new tx 007acb3bbffe05afffa7facd80eb102093e7716478f56d70d527141e7ad8a8ff block 47 :: definition 88495e139045c9bfc66eada7fd73479a9c7867a698270cec0b689f800807dd52 
+PASS token-init-B tx 960422de4d05c33a33d9b2a1fdc95b493f5cbc0befedc7687b27da62fa152154 block 51 :: 
+PASS create-linear tx e6b24749ea5b8c0d689dc8b2929e981d0ce4dbc07e0dbd45db0779ad360b40b3 block 56 :: created schedule 0 
+PASS summary-public  :: estimated fee: 469664 native LEZ, paid by the claiming public account (reserve 585664) fee check: ok (the payer will have 49678480) 
+PASS claim-public tx 134e5dd5bd8a76f268888704285de01bce65952dfac7592a4edc75847560f5ae block 60 :: claimed 202602777 
+PASS summary-private-native  :: estimated fee: 5564864 native LEZ, paid by the claiming public account (reserve 5664792) fee check: ok (the payer will have 251811593) 
+PASS claim-private-native tx eb1376c5c49b2b8f000febe40f56614f1d3555af40d1c4e5118e6ad128547c1d block 64 :: estimated fee: 5564864 native LEZ, paid by the claiming public account (reserve 5664792) fee check: ok (the payer will have 251811593) 
+PASS balance-P1  :: 
+PASS create-cliff tx 92a2457dd490c63b416334b093c8d23b4c96d2819cec21cb2f4b80fbdeaef248 block 68 :: created schedule 1 
+PASS claim-before-cliff  :: error: Nothing is claimable yet: the cliff is at 1796262314000 ms. The whole accrued amount unlocks then. (code 9) 
+PASS claim-after-cliff tx 97601360188f7a7d1f2fa53dba4881c73ae4282faea21e78237375b53d9d717f block 82 :: claimed 835081 
+PASS cancel tx b2f559a74504b2a73c5363563c61ab5999179d7e8c06e7883c1d9d5188078b8a block 86 :: refunded 8968230 to the creator 
+PASS cancel-again  :: error: This schedule has already been cancelled. (code 15) 
+PASS claim-after-cancel tx ffabfb7fc42ddbeddce0fa6787b91d12517ac8c3628995b11ef060308a66fcaf block 91 :: claimed 196689 
+PASS show-cancelled  :: 
+PASS create-milestone tx 9541f7cc5911c2d0b3309fce392fda5f3a1ee31d0029a58fc369469ad49016d8 block 95 :: created schedule 2 
+PASS claim-before-signal  :: error: Nothing is claimable yet: waiting for the milestone authority to signal the next tranche. (code 9) 
+PASS signal-0 tx 41a7c7c35ca2d0d866ebb86dba5402dc51282e46c295eec65fb1b81e78ecc045 block 99 :: signalled milestone 0: unlocked 3000000 
+PASS signal-0-again  :: error: Milestone 0 was already signalled; it cannot unlock twice. (code 18) 
+PASS claim-tranche-0 tx 58085186ac8eec07a0f88f1a248b5accf8b029f804fb594df29ed6da05fe3e1a block 103 :: claimed 3000000 
+PASS make-irrevocable tx b1eaca4b74a738fecfb30ef929059cc2e9ca33ff463239725f903ec20e0b552c block 107 :: schedule 2 is now irrevocable 
+PASS cancel-irrevocable  :: error: This schedule is irrevocable and cannot be cancelled. (code 14) 
+PASS transfer tx 507f32f626f440668a1394038d16bff0e3870b2de3fa24435439e79641e82928 block 111 :: beneficiary of schedule 2 is now FwsvVYa8ZoDLniHHoMcvW4spHETC8RDxgeGcww3CtvRB 
+PASS signal-1 tx b025920ca69ed09fb00cf38b6984c4a89d714c1620c7a58def98c408247fc1f4 block 115 :: signalled milestone 1: unlocked 2000000 
+PASS claim-old-beneficiary  :: error: Only the current beneficiary may claim or transfer this position. (code 10) 
+PASS claim-new-beneficiary tx cebed8360a3d782fdd56892e04a638f66cfcdfb7ce4a98de02e6cdce89fc1be9 block 119 :: claimed 2000000 
+PASS create-authorities tx 1b62308348b8bd766dd11785d3bafd9b67485c4c996faf3bdd99e20e0dc62e0f block 123 :: created schedule 3 
+PASS signal-by-creator  :: error: Only the milestone authority may signal milestones on this schedule. (code 12) 
+PASS signal-by-authority tx 0b89883f474bac9e63e01a65c431500515045b381b0ff0bd464b183377dfbb41 block 127 :: signalled milestone 0: unlocked 1000000 
+PASS cancel-by-creator  :: error: Only the cancellation authority may cancel this schedule or make it irrevocable. (code 11) 
+PASS cancel-by-authority tx 02b81a0414f0b82c5cf40cd731a2e4cc62d390324e5e0562f2f4224cb1fef2cb block 131 :: refunded 3000000 to the creator 
+PASS claim-after-authority-cancel tx c33111c7c04ba610c8f67cdc7f28643a8ea2ad66b7e2f64a77d595e8424d639c block 135 :: claimed 1000000 
+PASS create-batch tx 9a9ba1effcb9c66066d5502d330dd3bc32333b69076b0085bebc3e8719b3e4e4 block 139 :: created schedule 4 created schedule 5 
+PASS create-token tx 32590f43ac893ede607d62d7c8cf7757cc5c0141f86992fa3d548cd00ed7416b block 144 :: created schedule 7 
+PASS claim-token-public tx 73c3048c527797a5d8f671e573a2c09181b945b5912b00b3c538309dcfa18f1f block 148 :: claimed 66310000 
+PASS summary-token-private  :: estimated fee: 5983064 native LEZ, paid by the private destination, from what the claim brings it (reserve 9722479) fee check: ok (the payer will have 12000000) 
+PASS claim-token-private tx aaa44e1c9f09902c0e90b469958e14c770e6752adb0b7d549f0dad4eb1b9bb84 block 152 :: estimated fee: 5983032 native LEZ, paid by the private destination, from what the claim brings it (reserve 9722427) fee check: ok (the payer will have 12000000) 
+PASS balance-P2  :: 
+PASS cancel-token tx fcd073a6a02ac7de70aa90695dc1c73103c5b86eac1660981acfbd5b84397584 block 156 :: refunded 511872728 to the creator 
+PASS claim-token-rest tx accfeb9347416eb76545ea73ef6c7bdce4f79dd3f2039d644bd747a007ffbf42 block 160 :: claimed 10909091 
+PASS balance-creator  :: 

@@ -1,11 +1,10 @@
 //! End to end (RFP-017 Supportability 2, Functionality 6): a LEZ v0.4.1 standalone sequencer
-//! runs in this process (its home made by the `sequencer_service setup` binary), `scripts/e2e.sh`
+//! runs in this process (its home made as `sequencer_service setup` makes it), `scripts/e2e.sh`
 //! drives every operation through the vesting CLI over its RPC, and the program's events are read
 //! back from the sequencer's own event store (the storage behind `getEvents`), which the JSON-RPC
 //! of a standalone sequencer does not serve.
 //!
 //! Ignored by default; run with `cargo test -p vesting-e2e -- --ignored --nocapture` and:
-//!   SEQ_BIN      sequencer_service binary (v0.4.1, `--features standalone`), for `setup`
 //!   LOCAL_JSON   v0.4.1 lez/sequencer/service/networks/local.json
 //!   VESTING_BIN  the vesting CLI (built with --features lez)
 //!   VESTING_ELF, TOKEN_ELF   guest ELFs (target/riscv-guest/.../vesting_guest.bin, token_guest.bin)
@@ -39,33 +38,10 @@ async fn every_operation_on_a_standalone_sequencer() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(3071);
 
-    // 1. A fresh chain home from LEZ's own setup (keys, channel, genesis of local.json).
-    let status = Command::new(env("SEQ_BIN"))
-        .args([
-            "setup",
-            home.to_str().unwrap(),
-            "--config",
-            &env("LOCAL_JSON"),
-        ])
-        .args([
-            "--funding-public-key",
-            "0101010101010101010101010101010101010101010101010101010101010100",
-            "--create-channel",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "sequencer setup failed");
+    // 1. A fresh chain home from LEZ's own setup (keys, channel, genesis of local.json), made in
+    // process the way `sequencer_service setup --create-channel` makes it.
+    vesting_e2e::setup_home(&home, std::path::Path::new(&env("LOCAL_JSON")));
     let config_path = home.join("sequencer_config.json");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-    config["home"] = serde_json::json!(home);
-    config["block_create_timeout"] = serde_json::json!("3s");
-    config["gossip"] = serde_json::Value::Null;
-    // LEZ v0.4.0+ removed `cross_zone` from sequencer config; remove the key if present.
-    if let Some(obj) = config.as_object_mut() {
-        obj.remove("cross_zone");
-    }
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     // 2. The sequencer, in process, serving JSON-RPC on loopback.
     let sequencer_config = sequencer_service::SequencerConfig::from_path(&config_path).unwrap();

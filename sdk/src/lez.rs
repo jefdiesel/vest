@@ -874,7 +874,7 @@ mod backend_impl {
             ];
             let clock_mention =
                 Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id());
-            let mut fee_payer = None;
+            let fee_payer = None;
             let instruction = match event {
                 Event::Claimed { to_private, at, .. } => {
                     // The queued target is used up by this claim either way, and only a private
@@ -919,7 +919,19 @@ mod backend_impl {
                                 accounts.push(native);
                                 accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                             }
-                            fee_payer = Some(target);
+                            // LEZ v0.4.1: a named private payer must hold the fee before the
+                            // transaction (its public part can fail, so the fee must come from its
+                            // note). Unnamed, the wallet takes a private account that holds it, or
+                            // else the public signer (the beneficiary claiming) pays the fee: the
+                            // wallet reads that payer's balance from its native actor, so the
+                            // transaction names it.
+                            let _ = target;
+                            if wallet.resolve_private_account(caller).is_none() {
+                                accounts.push(
+                                    Self::identity(&wallet, caller)
+                                        .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
+                                );
+                            }
                             alias
                         }
                         None => {

@@ -6,7 +6,19 @@ license.workspace = true
 publish = false
 description = "End-to-end test: an in-process LEZ v0.4.1 standalone sequencer, scripts/e2e.sh through the CLI, events read back from the sequencer's own store"
 
+[features]
+# The in-process sequencer, for tests/chain.rs and the vest-local-chain binary.
+chain = ["dep:sequencer_service", "dep:serde_json", "dep:tokio"]
+default = ["chain"]
+
+[[bin]]
+name = "vest-local-chain"
+required-features = ["chain"]
+
 [dependencies]
+sequencer_service = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["standalone", "prove"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"], optional = true }
 
 [dev-dependencies]
 vesting-program = { path = "../program" }

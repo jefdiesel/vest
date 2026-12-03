@@ -2,18 +2,18 @@
 # Rehearses deploy/deploy.sh on a fresh local LEZ v0.4.1 chain (a standalone sequencer on
 # loopback), then smoke-tests the deployed program with the vesting CLI.
 #
-#   SEQ_BIN=... VESTING_CLI=... VESTING_ELF=... [TOKEN_ELF=...] [LOCAL_JSON=...] deploy/rehearse.sh [DIR]
+#   CHAIN_BIN=... LOCAL_JSON=... VESTING_CLI=... VESTING_ELF=... [TOKEN_ELF=...] deploy/rehearse.sh [DIR]
 #
-#   SEQ_BIN      sequencer_service v0.4.1 built with --features standalone,rpc,prove
-#   LOCAL_JSON   v0.4.1 lez/sequencer/service/networks/local.json (default: next to SEQ_BIN's
-#                cargo checkout is not known, so give it)
+#   CHAIN_BIN    vest-local-chain (cargo build --release -p vesting-e2e --bin vest-local-chain):
+#                a standalone LEZ v0.4.1 sequencer in process
+#   LOCAL_JSON   LEZ v0.4.1 lez/sequencer/service/networks/local.json
 #   VESTING_CLI  the vesting CLI (--features lez)
 #   VESTING_ELF, TOKEN_ELF   guest ELFs to deploy (any build: the rehearsal pins their own ids)
 #   PORT         RPC port (default 3972)
 # Dev-mode execution (RISC0_DEV_MODE=1). Results in DIR/results.txt (default deploy/rehearsal-run).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-: "${SEQ_BIN:?}" "${VESTING_CLI:?}" "${VESTING_ELF:?}" "${LOCAL_JSON:?}"
+: "${CHAIN_BIN:?}" "${VESTING_CLI:?}" "${VESTING_ELF:?}" "${LOCAL_JSON:?}"
 DIR=${1:-$HERE/rehearsal-run}; PORT=${PORT:-3972}; RPC=http://127.0.0.1:$PORT
 export RISC0_DEV_MODE=1 LEE_WALLET_PASSWORD=
 rm -rf "$DIR"; mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
@@ -26,17 +26,8 @@ ikey() { grep -oE 'initial key [0-9a-f]{64,66}' | head -1 | awk '{print $3}'; }
 vc() { local w=$1; shift; "$VESTING_CLI" --network "$RPC" --wallet "$w" --state "$DIR/st.json" --lez-map "$DIR/ids-$(basename "$w").json" --names "$DIR/names.json" "$@"; }
 
 # 1. chain
-"$SEQ_BIN" setup "$DIR/seq" --config "$LOCAL_JSON" --funding-public-key 0101010101010101010101010101010101010101010101010101010101010100 --create-channel > "$DIR/setup.log" 2>&1 || { cat "$DIR/setup.log"; exit 1; }
-python3 - "$DIR/seq/sequencer_config.json" <<'PY'
-import json, os, sys
-p = sys.argv[1]; c = json.load(open(p))
-c["home"] = os.path.dirname(p); c["block_create_timeout"] = "3s"; c["gossip"] = None
-c.pop("cross_zone", None)
-c["genesis"]["salt"] = os.urandom(32).hex()  # each rehearsal chain its own zone
-json.dump(c, open(p, "w"), indent=2)
-PY
-"$SEQ_BIN" start "$DIR/seq" --create-channel --rpc-listen-address "127.0.0.1:$PORT" > "$DIR/seq.log" 2>&1 &
-SEQ_PID=$!; trap 'kill $SEQ_PID 2>/dev/null' EXIT
+"$CHAIN_BIN" "$DIR" "$PORT" "$LOCAL_JSON" > "$DIR/seq.log" 2>&1 &
+SEQ_PID=$!; trap 'kill -INT $SEQ_PID 2>/dev/null' EXIT
 for _ in $(seq 1 60); do curl -sf -m 2 -X POST "$RPC" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getLastBlockId","params":[]}' >/dev/null && break; sleep 2; done
 curl -sf -m 2 -X POST "$RPC" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getZoneId","params":[]}' > "$DIR/zone.json" && ok "chain up at $RPC (zone $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$DIR/zone.json"))" || { bad "chain did not start"; tail -20 "$DIR/seq.log"; exit 1; }
 CHANNEL=$(curl -sf -X POST "$RPC" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getChannelId","params":[]}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"])')
