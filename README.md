@@ -12,14 +12,14 @@ Licence: MIT OR Apache-2.0.
 | Part | What it does |
 | --- | --- |
 | `core/` (`vesting-core`) | Every vesting rule: schedule maths, state, all transitions as pure functions, stable error codes, borsh events. No LEZ dependency. |
-| `program/` (`vesting-program`) | The LEZ v0.4.0-rc3 program. It routes messages, reads the clock, stores the core `Schedule` and moves native LEZ or 0.4 tokens from a per-schedule escrow; one event per transition. |
-| `methods/` | Guest builds (risc0): the program, and the 0.4 token program (logos-blockchain/lez-programs `cad71fc`) for tests and deployments. |
+| `program/` (`vesting-program`) | The LEZ v0.4.1 program. It routes messages, reads the clock, stores the core `Schedule` and moves native LEZ or 0.4 tokens from a per-schedule escrow; one event per transition. |
+| `methods/` | Guest builds (risc0 3.1.0): the program, and the 0.4 token program (`vendor/lez-programs-token`: logos-blockchain/lez-programs `472ea41`, its LEZ v0.4.x branch, rebuilt on v0.4.1) for tests and deployments. Native by default; `RISC0_USE_DOCKER=1` builds in RISC Zero's pinned Docker builder (`deploy/repro-build.sh`). |
 | `sdk/` (`vesting-sdk`) | `Client` with the full lifecycle and the `Backend` trait, including the pre-claim summary with the claim's simulated fee; feature `lez` adds `LezBackend`, which talks to the program through a LEZ wallet (public and private claims, dry runs, deploy, token helpers); feature `names` the LNS resolver. |
 | `cli/` (`vesting-cli`) | The `vesting` binary: a JSON-file backend for trying the rules offline, the chain with `--network`/`--wallet` (feature `lez`); LNS names accepted for every account. |
 | `idl/`, `idl-check/` | The SPEL v2 IDL of the program, checked byte for byte against the program's own encoding. |
 | `miniapp/` | Basecamp packages: the `vesting` core module (`miniapp/module`, Rust over the SDK on the chain) and the `vesting_ui` app (QML). |
 | `web/viewer/` | A static, read-only page that reads a schedule from the chain and shows vested, claimable, locked and the next unlock. |
-| `e2e/`, `scripts/` | End to end on an in-process standalone rc3 sequencer driving `scripts/e2e.sh` (CI: `.github/workflows/e2e.yml`); measurement and public-chain smoke scripts. |
+| `e2e/`, `scripts/` | End to end on an in-process standalone LEZ v0.4.1 sequencer driving `scripts/e2e.sh` (CI: `.github/workflows/e2e.yml`); measurement and public-chain smoke scripts. |
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
@@ -38,14 +38,14 @@ node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs reference/fauc
 ```
 
 The program's guests and the LEZ backend need the risc0 toolchain (`rzup install rust`,
-`rzup install cargo-risczero 3.0.5`):
+`rzup install cargo-risczero 3.1.0`):
 
 ```sh
 cargo build --release -p vesting-cli -p vesting-methods --features vesting-cli/lez
 # guests: target/riscv-guest/vesting-methods/{vesting_guest,token_guest}/riscv32im-risc0-zkvm-elf/release/*.bin
 ```
 
-End to end, as CI runs it (needs an rc3 `sequencer_service` built with `--features standalone`
+End to end, as CI runs it (needs a LEZ v0.4.1 `sequencer_service` built with `--features standalone`
 and its `networks/local.json`; dev-mode proofs):
 
 ```sh

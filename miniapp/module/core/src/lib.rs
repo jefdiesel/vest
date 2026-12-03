@@ -492,8 +492,7 @@ impl Module {
             )
             .map_err(|e| e.to_string())?;
             if !net.zone_id.is_empty() {
-                let zone = vesting_sdk::network::parse_hex32(&net.zone_id)
-                    .map_err(|e| format!("zone_id: {e}"))?;
+                let zone = vesting_sdk::network::parse_hex32(&net.zone_id, "zone_id")?;
                 backend.set_zone_id(zone);
             }
             if let Some(token_program) = net.token_program {

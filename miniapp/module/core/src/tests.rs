@@ -573,14 +573,16 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
     );
 }
 
-/// The clock entry Names Wallet 0.18 takes, with the rc3 clock's ids.
+/// The clock entry Names Wallet 0.18 takes, with the LEZ v0.4.1 clock's ids (read on the official
+/// testnet 2026-12-02: account 4Bdcj… holds the clock under program 7timEoFD…, the system program
+/// name "clock"; rc3's built-in id was 2hwaRW8s…).
 #[test]
-fn the_clock_entry_names_the_rc3_clock() {
+fn the_clock_entry_names_the_v041_clock() {
     assert_eq!(
         names_backend::clock_entry(),
         json!({
             "account": "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT",
-            "program": "2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z",
+            "program": "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2",
         })
     );
 }

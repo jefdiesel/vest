@@ -4,8 +4,11 @@
 
 export const NATIVE_PROGRAM = '11111111111111111111111111111111';
 export const LOADER_PROGRAM = 'JAQ5MVHbCkSYRzXunsrNuM2m1LS859PGveHfoYPAmcvZ';
-export const FEE_PROGRAM = '2TsGdKDWTY92X4vSBZzjzemZpThhyqNEdZJj3xBrQ9AZ';
-export const CLOCK_PROGRAM = '2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z';
+// LEZ v0.4.1 system programs: PDA([0xFD; 32], sha256("/LEE/SystemUpgrader/v1/Name" || name)).
+export const FEE_PROGRAM = 'A4mG7xw3u7HTf93mshirDTaxTNRe1XoxsNULwTdHEagv';
+export const CLOCK_PROGRAM = '7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2';
+export const BRIDGE_PROGRAM = 'FWNkCaAi28cvmPWSyGKyrXrpzBcKDnws79b2oihTkTbB';
+export const STAKE_PROGRAM = 'Eh9qoActBRwoXhy6A2taVbanTVTCRnggNP9yfJSBkE9x';
 
 const BUILT_IN = 'Built into LEZ';
 
@@ -14,7 +17,8 @@ export const LABELS = {
   [LOADER_PROGRAM]: { name: 'Program loader', by: BUILT_IN },
   [FEE_PROGRAM]: { name: 'Fees', by: BUILT_IN },
   [CLOCK_PROGRAM]: { name: 'Clock', by: BUILT_IN },
-  '5NbpF2r22SE97w1PhFcy5JBwfRrRrUvJToLzUR94EtyW': { name: 'Sequencer stake', by: BUILT_IN },
+  [BRIDGE_PROGRAM]: { name: 'Bridge', by: BUILT_IN },
+  [STAKE_PROGRAM]: { name: 'Sequencer stake', by: BUILT_IN },
 };
 
 export const labelOf = (program) => LABELS[program] || null;

@@ -8,7 +8,11 @@ import { base58Decode, base58Encode, concat, fromHex, pad32, sha256, utf8 } from
 export const NATIVE_PROGRAM = '11111111111111111111111111111111';
 /** AccountId [0xFE; 32]: the program loader. */
 export const LOADER_PROGRAM = 'JAQ5MVHbCkSYRzXunsrNuM2m1LS859PGveHfoYPAmcvZ';
-export const CLOCK_PROGRAM = '2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z';
+/** LEZ v0.4.1 system programs live at PDA([0xFD; 32], sha256("/LEE/SystemUpgrader/v1/Name" || name)):
+ * the clock's program (name "clock"), and the account holding its state. Checked on the official
+ * testnet 2026-12-02 (rc3's built-in clock id was 2hwaRW8s…). */
+export const CLOCK_PROGRAM = '7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2';
+export const CLOCK_ACCOUNT = '4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT';
 
 const PUBLIC_ID_PREFIX = pad32('/LEE/v0.3/AccountId/Public/');
 const SCHNORR_ID_PREFIX = pad32('/LEE/v0.3/AccountId/Public/Schn/');

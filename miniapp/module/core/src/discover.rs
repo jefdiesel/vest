@@ -154,7 +154,8 @@ pub fn vest_accounts(
             common::transaction::LeeTransaction::PrivacyPreserving(t) => &t.message.public_context,
         };
         let hash = hex::encode(tx.hash().0);
-        for actor in &context.actors {
+        // LEZ v0.4.1: the public context maps each actor to its authority.
+        for (actor, _) in &context.actors {
             if actor.program_account_id.value() == program {
                 let account = *actor.account_id.value();
                 if !out

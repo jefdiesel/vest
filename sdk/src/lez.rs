@@ -51,7 +51,8 @@ pub fn transaction_accounts(rpc: &str, hash: &str) -> Result<Vec<[u8; 32]>, Stri
 /// Query `getZoneId` on `rpc` (LEZ v0.4.1), returning the 32-byte zone identifier.
 #[cfg(all(feature = "lez", feature = "guard"))]
 pub fn fetch_zone_id(rpc: &str) -> Result<[u8; 32], String> {
-    let request = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getZoneId", "params": [] });
+    let request =
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getZoneId", "params": [] });
     let text = ureq::post(rpc)
         .set("Content-Type", "application/json")
         .send_string(&request.to_string())
@@ -96,8 +97,31 @@ pub fn tx_hash_hook() -> Box<crate::rpc_guard::TxHash> {
     })
 }
 
+/// The RISC Zero image id of a guest ELF (hex, as the program header stores it), computed
+/// offline, and the number of program-loader segments its user ELF takes (96 KiB each,
+/// `program_loader::MAX_SEGMENT_DATA_LEN` in LEZ v0.4.1): what a deployment of `elf` holds and needs.
+#[cfg(feature = "lez")]
+pub fn image_id(elf: &[u8]) -> Result<(String, usize), String> {
+    const MAX_SEGMENT_DATA_LEN: usize = 96 * 1024;
+    let id = risc0_binfmt::compute_image_id(elf).map_err(|error| error.to_string())?;
+    let user_elf = risc0_binfmt::ProgramBinary::decode(elf)
+        .map_err(|error| error.to_string())?
+        .user_elf
+        .len();
+    Ok((id.to_string(), user_elf.div_ceil(MAX_SEGMENT_DATA_LEN)))
+}
+
+/// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
+/// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
+/// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
+#[cfg(feature = "lez")]
+pub const SEQ_TX_POLL_MAX_BLOCKS: usize = 15;
+#[cfg(feature = "lez")]
+pub const SEQ_POLL_MAX_RETRIES: u64 = 15;
+
 #[cfg(feature = "lez")]
 mod backend_impl {
+    use super::{SEQ_POLL_MAX_RETRIES, SEQ_TX_POLL_MAX_BLOCKS};
     use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
     use lee::privacy_preserving_transaction::circuit::ProgramCatalog;
     use lee::program::Program;
@@ -290,8 +314,8 @@ mod backend_impl {
         pub fn verify_zone(&self) -> Result<(), BackendError> {
             #[cfg(feature = "guard")]
             if let Some(expected) = self.zone_id {
-                let served = super::fetch_zone_id(self.sequencer.as_str())
-                    .map_err(BackendError::Io)?;
+                let served =
+                    super::fetch_zone_id(self.sequencer.as_str()).map_err(BackendError::Io)?;
                 if served != expected {
                     return Err(BackendError::Io(format!(
                         "{} serves zone {}, not {}: refusing to sign on the wrong zone",
@@ -371,9 +395,12 @@ mod backend_impl {
                     sequencer_addr: self.sequencer.clone(),
                     basic_auth: None,
                 }),
-                zone_id: self.zone_id.map(Into::into),
+                zone_id: self
+                    .zone_id
+                    .map(|zone| Some(sequencer_service_protocol::ZoneId(zone))),
                 gas_limit: self.gas_limit,
-                seq_tx_poll_max_blocks: Some(60),
+                seq_tx_poll_max_blocks: Some(SEQ_TX_POLL_MAX_BLOCKS),
+                seq_poll_max_retries: Some(SEQ_POLL_MAX_RETRIES),
                 ..WalletConfigOverrides::default()
             };
             let mut wallet = WalletCore::new_update_chain(
@@ -417,7 +444,7 @@ mod backend_impl {
         fn identity(wallet: &WalletCore<SequencerClient>, account: AccountId) -> AccountIdentity {
             if let Some(private) = wallet.resolve_private_account(account) {
                 private
-            } else if wallet.get_account_public_signing_key(account).is_some() {
+            } else if wallet.get_account_initial_key(account).is_some() {
                 AccountIdentity::Public(account)
             } else {
                 AccountIdentity::PublicNoSign(account)
@@ -876,7 +903,7 @@ mod backend_impl {
                             let authorizes = matches!(asset, Asset::Token { .. });
                             let mut mention = identity.clone().select_program_actor_state(escrow);
                             if !authorizes {
-                                mention = mention.receiving();
+                                mention = mention.without_authorization();
                             }
                             mention.address_openings.insert(opening);
                             accounts.push(mention);
@@ -1164,8 +1191,9 @@ mod backend_impl {
                     sequencer_addr: url::Url::parse(sequencer).map_err(|e| e.to_string())?,
                     basic_auth: None,
                 }),
-                zone_id: zone_id.map(Into::into),
-                seq_tx_poll_max_blocks: Some(60),
+                zone_id: zone_id.map(|zone| Some(sequencer_service_protocol::ZoneId(zone))),
+                seq_tx_poll_max_blocks: Some(SEQ_TX_POLL_MAX_BLOCKS),
+                seq_poll_max_retries: Some(SEQ_POLL_MAX_RETRIES),
                 ..WalletConfigOverrides::default()
             };
             let Args {

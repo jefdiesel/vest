@@ -711,7 +711,12 @@ mod tests {
         [nonce.as_slice(), sealed.as_slice()].concat()
     }
 
-    fn record_bytes_v7(version: u8, sealed: &[u8], claimed: Option<u8>, deed: Option<u8>) -> Vec<u8> {
+    fn record_bytes_v7(
+        version: u8,
+        sealed: &[u8],
+        claimed: Option<u8>,
+        deed: Option<u8>,
+    ) -> Vec<u8> {
         let mut bytes = vec![version];
         bytes.extend_from_slice(&[1u8; 32]);
         bytes.extend_from_slice(&10_000u64.to_le_bytes());

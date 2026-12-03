@@ -1,0 +1,17 @@
+# Vendored from logos-blockchain/lez-programs programs/token at 472ea41 (see ../README.md).
+[package]
+name = "token_program"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lints.rust]
+unexpected_cfgs = "allow"
+
+[dependencies]
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+token_core = { path = "../core" }
+borsh = { version = "1.5", features = ["derive"] }
+
+[dev-dependencies]
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }

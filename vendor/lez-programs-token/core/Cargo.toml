@@ -1,0 +1,17 @@
+# Vendored from logos-blockchain/lez-programs programs/token/core at 472ea41 (PR #494, "LEZ v0.4.x
+# upgrade branch"; Logos has no lez-programs commit on LEZ v0.4.1 yet). Unchanged source; only the
+# LEZ pin moves from v0.4.0-rc6 to v0.4.1 and the optional SPEL IDL markers are left off. See ../README.md.
+[package]
+name = "token_core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lints.rust]
+unexpected_cfgs = "allow"
+
+[dependencies]
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+borsh = { version = "1.5", features = ["derive"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }

@@ -221,6 +221,13 @@ pub enum Command {
         args: Vec<String>,
     },
 
+    /// LEZ: print `<image id> <segments> <path>` for each guest ELF (offline; the deploy kit's
+    /// image gate and segment count).
+    ImageId {
+        #[arg(required = true)]
+        elfs: Vec<PathBuf>,
+    },
+
     /// LEZ: deploy a program ELF (updatable unless --immutable); prints its id and image id.
     Deploy {
         #[arg(long)]

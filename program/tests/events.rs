@@ -35,7 +35,12 @@ fn deliver(
     handle(&ReceiveInput {
         receiver: Actor::new(to, V),
         from,
-        is_authorized: authorized,
+        // LEZ v0.4.1: authority is a grant over the receiver.
+        grants: if authorized {
+            std::collections::BTreeSet::from([Actor::new(to, V)])
+        } else {
+            std::collections::BTreeSet::new()
+        },
         pre_state: ActorState::from(pre.to_vec()),
         message,
     })

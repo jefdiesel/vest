@@ -1,60 +1,93 @@
-# Reproducible build of the on-chain guests (Vest and the token program) in RISC Zero's Docker
-# builder, on a plain x86 runner. Prints each image id and compares it with the deployment listed
-# in docs/IDL.md, so anyone can check that the program on chain is the code in this repository.
+# Reproducible build of Vest's on-chain guests (vesting_guest, token_guest) in RISC Zero's
+# digest-pinned Docker builder (deploy/repro-build.sh), twice on two fresh runners, then a compare
+# job: both builds must give the same image ids and ELF sha256. The output is the content of
+# deploy/expected-image-ids.txt (the deploy kit's image gate) and both ELFs as artifacts, so anyone
+# can check that the program on chain is the code in this repository.
 name: reproducible-build
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['methods/**', 'program/**', 'core/**', 'vendor/**', 'Cargo.lock', '.github/workflows/reproducible.yml']
+    paths: ['methods/**', 'program/**', 'core/**', 'vendor/**', 'Cargo.lock', 'deploy/repro-build.sh', '.github/workflows/reproducible.yml']
+
+permissions:
+  contents: read
+
 jobs:
-  guests:
+  build:
+    name: Docker guest build ${{ matrix.build }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [a, b]
     env:
-      # The builder image with RISC Zero's Rust 1.97, the toolchain the deployed guests were built
-      # with (cargo-risczero 3.0.5's default image ships Rust 1.88, too old for Cargo.lock).
-      RISC0_DOCKER_CONTAINER_TAG: r0.1.97.0
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
-      - name: Install rzup (risc0 toolchain)
+        with:
+          persist-credentials: false
+      - name: Runner
         run: |
-          curl -L https://risczero.com/install | bash
-          echo "$HOME/.risc0/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.risc0/bin:$PATH"
-          rzup install cargo-risczero 3.0.5
-          rzup install rust
-      - name: Build the guests in RISC Zero's Docker builder
+          echo "CPUs $(nproc), memory $(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo) GB"
+          docker version --format 'docker {{.Server.Version}}'
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+      - name: Rust toolchain (rust-toolchain.toml)
         run: |
-          set -o pipefail
-          for g in vesting_guest token_guest; do
-            echo "== $g"
-            cargo risczero build --manifest-path methods/$g/Cargo.toml 2>&1 | tee "$g.log"
-          done
-      - name: Compare with the deployment in docs/IDL.md
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+      - name: RISC Zero Rust toolchain (rzup 0.5.0, rust 1.97.0)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
+          cargo install rzup --version 0.5.0 --locked
+          rzup install rust 1.97.0
+          rzup show
+      - name: Build both guests in Docker
+        run: |
+          start=$(date +%s)
+          bash deploy/repro-build.sh --out "$RUNNER_TEMP/out" --jobs "$(nproc)"
+          echo "build took $(( $(date +%s) - start )) s"
+          cat "$RUNNER_TEMP/out/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vest-guests-${{ matrix.build }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+
+  compare:
+    name: Build a equals build b
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/builds
+      - name: Same image ids and ELF sha256; compare with the pinned file
+        run: |
+          B="$RUNNER_TEMP/builds"
+          grep -v '^#' "$B/vest-guests-a/expected-image-ids.txt" > "$B/a.txt"
+          grep -v '^#' "$B/vest-guests-b/expected-image-ids.txt" > "$B/b.txt"
+          diff -u "$B/a.txt" "$B/b.txt"
+          diff -u "$B/vest-guests-a/SHA256SUMS" "$B/vest-guests-b/SHA256SUMS"
+          cmp "$B/vest-guests-a/vesting_guest.bin" "$B/vest-guests-b/vesting_guest.bin"
+          cmp "$B/vest-guests-a/token_guest.bin" "$B/vest-guests-b/token_guest.bin"
           {
-            echo "## Reproducible guest build"
+            echo "## Reproducible guest build (two runners, identical)"
             echo
-            echo "| Guest | Image id built here |"
-            echo "|---|---|"
-            for g in vesting_guest token_guest; do
-              id=$(grep -o -i -E 'ImageID: [0-9a-f]{64}' "$g.log" | head -1 | awk '{print $2}')
-              echo "| $g | \`$id\` |"
-            done
-            echo
-            dep=$(grep '1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d' docs/IDL.md | grep -oE '[0-9a-f]{64}' | sed -n 2p)
-            echo "Deployed (docs/IDL.md): Vest image \`$dep\`."
-            v=$(grep -o -i -E 'ImageID: [0-9a-f]{64}' vesting_guest.log | head -1 | awk '{print $2}')
-            if [ -n "$dep" ] && [ "$v" = "$dep" ]; then
-              echo "**Match:** the Vest image built from this commit is the one deployed."
-            else
-              echo "**Differs:** the Vest image built from this commit is not the deployed one (the deployment may predate this commit, or was not built in Docker)."
+            echo '```'
+            cat "$B/vest-guests-a/expected-image-ids.txt"
+            echo '```'
+            if [ -f deploy/expected-image-ids.txt ]; then
+              if diff <(grep -v '^#' deploy/expected-image-ids.txt) "$B/a.txt" >/dev/null; then
+                echo "**Match:** these are the ids pinned in deploy/expected-image-ids.txt."
+              else
+                echo "**Differs** from deploy/expected-image-ids.txt (pinned for another commit or LEZ version)."
+              fi
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Publish the built guests
-        uses: actions/upload-artifact@v4
-        with:
-          name: vest-guests-${{ github.sha }}
-          path: |
-            target/riscv32im-risc0-zkvm-elf/docker/*.bin
-          if-no-files-found: error

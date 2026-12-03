@@ -36,31 +36,9 @@ use lee_core::{
 };
 use vesting_core as core;
 
-pub mod clock {
-    //! The clock's interface, vendored from LEZ rc3 `lez/programs/clock/core` (same borsh layout).
-    use super::*;
-    pub const CLOCK_PROGRAM_ACCOUNT_ID: AccountId =
-        AccountId::new(*b"/LEZ/ClockProgramAccount/0000000");
-    #[derive(Debug, Clone, Copy, BorshSerialize, BorshDeserialize)]
-    pub enum Message {
-        Tick { timestamp: Timestamp, block_id: u64 },
-        ReadBlockId { granularity: u64 },
-        ReadTimestamp { granularity: Timestamp },
-    }
-    #[derive(Debug, Clone, Copy, BorshSerialize, BorshDeserialize)]
-    pub enum Reply {
-        BlockId(u64),
-        Timestamp(Timestamp),
-    }
-    #[must_use]
-    pub fn clock_account_id() -> AccountId {
-        AccountId::from_builtin_program_name(b"clock")
-    }
-    #[must_use]
-    pub fn clock_actor() -> Actor {
-        Actor::new(CLOCK_PROGRAM_ACCOUNT_ID, clock_account_id())
-    }
-}
+/// The clock's interface: LEZ v0.4.1 `clock_core` (its id comes from the system program name
+/// "clock", no longer the rc3 built-in program name, so it is not vendored any more).
+pub use clock_core as clock;
 
 /// What a schedule escrows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -263,7 +241,7 @@ pub fn handle(input: &ReceiveInput) -> Response {
 
 fn on_instruction(input: &ReceiveInput) -> Response {
     assert!(
-        input.is_authorized,
+        input.is_authorized(),
         "vesting: {} did not authorize this call",
         input.receiver.account_id
     );
@@ -294,12 +272,15 @@ fn on_instruction(input: &ReceiveInput) -> Response {
                             sponsor.is_none(),
                             "vesting: a fee sponsor is for token schedules"
                         );
-                        r.send_sync(
-                            Actor::native_balance(me),
-                            &native_token::Message::Transfer {
-                                to: s,
-                                amount: total,
-                            },
+                        r.send(
+                            SyncMessage::new(
+                                Actor::native_balance(me),
+                                &native_token::Message::Transfer {
+                                    to: s,
+                                    amount: total,
+                                },
+                            )
+                            .with_lent_grant(input),
                         )
                     }
                     Asset::Token {
@@ -314,20 +295,26 @@ fn on_instruction(input: &ReceiveInput) -> Response {
                                 )
                                 .with_pda_seeds([seed]),
                             )
-                            .send_sync(
-                                Actor::new(me, t),
-                                &token_core::Message::Transfer {
-                                    to: s,
-                                    amount: total,
-                                },
+                            .send(
+                                SyncMessage::new(
+                                    Actor::new(me, t),
+                                    &token_core::Message::Transfer {
+                                        to: s,
+                                        amount: total,
+                                    },
+                                )
+                                .with_lent_grant(input),
                             );
                         match sponsor {
-                            Some(sp) if sp.deposit > 0 => r.send_sync(
-                                Actor::native_balance(me),
-                                &native_token::Message::Transfer {
-                                    to: s,
-                                    amount: sp.deposit,
-                                },
+                            Some(sp) if sp.deposit > 0 => r.send(
+                                SyncMessage::new(
+                                    Actor::native_balance(me),
+                                    &native_token::Message::Transfer {
+                                        to: s,
+                                        amount: sp.deposit,
+                                    },
+                                )
+                                .with_lent_grant(input),
                             ),
                             _ => r,
                         }
@@ -354,14 +341,17 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             to: dest,
             to_private,
             as_of,
-        } => Response::keep_state().send(to(
-            schedule,
-            &Internal::ClaimAsOf {
-                to: dest,
-                to_private,
-                as_of,
-            },
-        )),
+        } => Response::keep_state().send(
+            to(
+                schedule,
+                &Internal::ClaimAsOf {
+                    to: dest,
+                    to_private,
+                    as_of,
+                },
+            )
+            .with_grants(grants_over(input, dest)),
+        ),
         Instruction::Cancel { schedule } => at_clock(schedule, Op::Cancel, FIXED_GRANULARITY),
         Instruction::MakeIrrevocable { schedule } => {
             at_clock(schedule, Op::MakeIrrevocable, FIXED_GRANULARITY)
@@ -449,7 +439,15 @@ fn on_internal(input: &ReceiveInput) -> Response {
         } => {
             let s = load(input);
             assert!(s.pending.is_none(), "vesting: a clock read is pending");
-            run_op(me, s, caller, Op::Claim { to, to_private }, as_of).timestamp_window(as_of..)
+            run_op(
+                me,
+                s,
+                caller,
+                Op::Claim { to, to_private },
+                as_of,
+                &grants_over(input, to),
+            )
+            .timestamp_window(as_of..)
         }
     }
 }
@@ -486,17 +484,30 @@ fn on_clock(input: &ReceiveInput) -> Response {
             s.schedule = Some(state);
             save(&s).event(event(me, e))
         }
-        Pending::Op { caller, op } => run_op(me, s, caller, op, now),
+        Pending::Op { caller, op } => run_op(me, s, caller, op, now, &[]),
     }
 }
 
-/// Runs one core operation at time `t` and makes its payments.
+/// The grants `input` holds over actors of `account` (LEZ v0.4.1 passes authority only by
+/// explicit grants: a handler may hand on a grant it holds, nothing more).
+fn grants_over(input: &ReceiveInput, account: AccountId) -> Vec<Actor> {
+    input
+        .grants
+        .iter()
+        .copied()
+        .filter(|grant| grant.account_id == account)
+        .collect()
+}
+
+/// Runs one core operation at time `t` and makes its payments. `lent`: grants this delivery holds
+/// over the claim's destination (a private token claim's alias authorizes its new holding).
 fn run_op(
     me: AccountId,
     mut s: ScheduleState,
     caller: AccountId,
     op: Op,
     t: Timestamp,
+    lent: &[Actor],
 ) -> Response {
     let state = s.schedule.take().expect("vesting: schedule not created");
     let creator = AccountId::new(state.creator);
@@ -515,10 +526,14 @@ fn run_op(
                     if to_private {
                         // The alias's holding (a no-op when it exists): the transaction authorizes
                         // the private account, the definition answers through the alias.
-                        sends.push(SyncMessage::new(
-                            Actor::new(to, program),
-                            &token_core::Message::InitializeHolding { definition },
-                        ));
+                        let holding = Actor::new(to, program);
+                        sends.push(
+                            SyncMessage::new(
+                                holding,
+                                &token_core::Message::InitializeHolding { definition },
+                            )
+                            .with_grants(lent.iter().copied().filter(|g| *g == holding)),
+                        );
                         let draw = s.per_claim.min(s.float);
                         if draw > 0 {
                             s.float -= draw;

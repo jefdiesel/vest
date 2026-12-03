@@ -1,0 +1,28 @@
+# deploy/deploy.sh parameters: the TEMPLATE (keep it a template; the live file lives next to the
+# deployer wallet, outside git). Public ids and paths only: lib.py refuses key-like fields.
+
+[network]
+name = "lez-testnet"
+# The official LEZ v0.4.1 testnet (networks/lez-testnet.json).
+rpc_url = "https://testnet.lez.logos.co"
+expected_channel_id = "0404040404040404040404040404040404040404040404040404040404040404"
+expected_zone_id = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
+lez_version = "0.4.1"
+# true only for a local chain (deploy/rehearse.sh writes its own params with true).
+rehearsal = false
+
+[accounts]
+# The deployer wallet's funded payer: Public/<base58> without the prefix.
+payer = ""
+
+[artifacts]
+# The Docker-built ELFs from the reproducible-build workflow (artifact vest-guests-a).
+vesting_elf = ""
+# Empty: no token program is deployed. Set it to deploy the LEZ 0.4 token program as well.
+token_elf = ""
+expected_image_ids_file = "expected-image-ids.txt"
+
+[tooling]
+# The vesting CLI built with --features lez (cargo build --release -p vesting-cli --features lez).
+vesting_cli = ""
+state_file = "state/deploy-state.env"

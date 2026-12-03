@@ -46,7 +46,10 @@ impl NetworkProfile {
 
 /// Parse a 64-character hex identifier (optional `0x` prefix) into 32 bytes.
 pub fn parse_hex32(text: &str, field: &str) -> Result<[u8; 32], String> {
-    let bare = text.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let bare = text
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
     let bytes = hex::decode(bare).map_err(|e| format!("{field}: invalid hex '{text}': {e}"))?;
     bytes
         .try_into()
@@ -124,7 +127,9 @@ pub fn parse_profile(text: &str, source: &str) -> Result<NetworkProfile, String>
     .trim_start_matches("0x")
     .to_lowercase();
 
-    let zone_id = text_field("zone_id").trim_start_matches("0x").to_lowercase();
+    let zone_id = text_field("zone_id")
+        .trim_start_matches("0x")
+        .to_lowercase();
     if !zone_id.is_empty() {
         parse_hex32(&zone_id, "zone_id")?;
     }
@@ -237,7 +242,9 @@ mod tests {
     #[test]
     fn refuses_rc3_wire_and_wrong_lez_version() {
         let rc3 = r#"{"format":"names-network/1","lez":"0.4","lez_release":{"wire":"rc3"}}"#;
-        assert!(parse_profile(rc3, "rc3").unwrap_err().contains("wire 'rc3'"));
+        assert!(parse_profile(rc3, "rc3")
+            .unwrap_err()
+            .contains("wire 'rc3'"));
         let wrong_ver = r#"{"name":"x","lez_version":"0.4.0","rpc":"https://x"}"#;
         assert!(parse_profile(wrong_ver, "v")
             .unwrap_err()

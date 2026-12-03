@@ -197,6 +197,24 @@ fn execute_with(
     profile: Option<&NetworkProfile>,
     ctx: &mut NamesCtx,
 ) -> Result<Vec<String>, String> {
+    if let Command::ImageId { elfs } = &cli.command {
+        #[cfg(feature = "lez")]
+        return elfs
+            .iter()
+            .map(|path| {
+                let elf =
+                    fs::read(path).map_err(|error| format!("{}: {}", path.display(), error))?;
+                let (id, segments) = vesting_sdk::lez::image_id(&elf)
+                    .map_err(|error| format!("{}: {}", path.display(), error))?;
+                Ok(format!("{id} {segments} {}", path.display()))
+            })
+            .collect();
+        #[cfg(not(feature = "lez"))]
+        {
+            let _ = elfs;
+            return Err("image-id needs the CLI built with --features lez".into());
+        }
+    }
     let network_url = cli
         .network
         .as_deref()
@@ -658,6 +676,7 @@ fn run<B: Backend>(
         }
 
         Command::Import { .. }
+        | Command::ImageId { .. }
         | Command::Deploy { .. }
         | Command::Wallet { .. }
         | Command::TokenNew { .. }

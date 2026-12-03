@@ -149,3 +149,32 @@ Because no shell commands or builds were run in this job, the following must be 
 2. **LNS v8 subname resolution (`label.parent`):** `logos-lns` and `web/viewer/logos-sdk/lns.js` now expose `subname_record_address` / `subnameRecordAddress` and handle v8 top-level names (tiered slot IDs + v8 `NameRecord`), while `resolve` currently resolves top-level names only because `sub_id` derivation lives in `names_seal` (not included in `ref/`). Should Vest also resolve one-level subnames (`label.parent`), and if so, what is the exact `sub_id` derivation?
 3. **Basecamp package versions & Names Wallet minimum version:** Should `vest/miniapp/metadata.json` (`0.6.3`) and `vest/miniapp/module/metadata.json` (`0.5.3`) be bumped for the v0.4.1 release, and should `NamesWalletSDK.mjs` / `NamesWallet.qml` be updated from the v0.4.1 Names repo (updating their SHA-256 pins in `miniapp/logic.test.mjs`) if Names Wallet 0.19+ adds zone-ID checks alongside channel-ID checks?
 4. **Docs & prose cleanup:** Should `vest/README.md` and `vest/docs/` be updated now or after the v0.4.1 vesting program is deployed and its address is filled into `lez-testnet.json`?
+
+---
+
+## 5. Resolved on the first compile (branch `vest-041`, 2026-12-02)
+
+Checked against the real sources: LEZ v0.4.1 at 3478211 (cargo checkout) and the official testnet.
+
+1. **lez-programs for v0.4.1:** no lez-programs commit builds on v0.4.1. Logos's LEZ 0.4 port is
+   PR #494 (`refactor/lez-v0.4.x`, newest 472ea41, pins v0.4.0-rc6 + risc0 3.1.0); every newer
+   0.4 branch (`ata`, `token-mint-authority`, `stablecoin`) leaves `programs/token` as it is there.
+   Cargo cannot patch one tag of a git repository with another of the same repository, so
+   `token_core` / `token_program` are vendored from 472ea41 into `vendor/lez-programs-token/`
+   (sources unchanged, manifests on v0.4.1). Its `Message` and state encoding are the rc3 pin's
+   (`cad71fc`); the program changed (explicit grants, below).
+2. **Clock:** the vendored rc3 clock was wrong on v0.4.1: the clock is now a *system* program
+   (`AccountId::from_system_program_name("clock")` = `7timEoFD…ki2`, account `4Bdcj…RWNT`, read live
+   on the official testnet), no longer `from_builtin_program_name` (`2hwaRW8s…`). The program uses
+   `clock_core` v0.4.1; the web viewer's clock read and labels were fixed the same way.
+3. **Authority is explicit grants in v0.4.1:** `ReceiveInput.is_authorized` is a method over
+   `grants`, and a sync message carries only the grants its sender attaches. The program now lends
+   the caller's grant on every transfer out of the caller (`with_lent_grant`), and a private token
+   claim's alias grant travels root → schedule → holding (`grants_over`). PDA seeds still grant
+   the schedule's own escrow.
+4. **`WalletConfigOverrides`:** `zone_id` is `Option<Option<ZoneId>>` (`ZoneId([u8; 32])` from
+   `sequencer_service_protocol`); `seq_tx_poll_max_blocks` / `seq_poll_max_retries` are set to 15
+   (`SEQ_TX_POLL_MAX_BLOCKS`, `SEQ_POLL_MAX_RETRIES`), enough for 60 s blocks with sequencers taking
+   turns. Wallet renames: `get_account_public_signing_key` → `get_account_initial_key`,
+   `AccountMention::receiving` → `without_authorization`; `public_context.actors` is a map.
+5. **Lockfile:** every `risc0-*` crate resolves to the version in LEZ v0.4.1's own `Cargo.lock`.

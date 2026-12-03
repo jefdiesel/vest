@@ -2,17 +2,17 @@
 // ClockAccountData is `{ block_id: u64, timestamp: u64 }` (LEZ v0.4.1 clock_core).
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { builtinProgram, CLOCK_PROGRAM } from './accounts.js';
+import { CLOCK_ACCOUNT, CLOCK_PROGRAM } from './accounts.js';
 import { decodeBytes, Reader } from './util.js';
 
-export { CLOCK_PROGRAM };
-export const clockAccountId = () => builtinProgram('clock');
+export { CLOCK_ACCOUNT, CLOCK_PROGRAM };
 
-/** Read the clock. `client` is rpc.Client (or any object with `call`). */
+/** Read the clock: the actor (CLOCK_ACCOUNT, CLOCK_PROGRAM). `client` is rpc.Client (or any object with `call`). */
 export async function read(client) {
-  const account = await clockAccountId();
-  const value = await client.call('getAccountView', [account]);
-  const bytes = decodeBytes(value, 'clock account view');
+  const value = await client.call('getAccountView', [{ account_id: CLOCK_ACCOUNT, program_account_id: CLOCK_PROGRAM }]);
+  const states = value?.data?.actor_states ?? value?.data?.shards ?? {};
+  if (!states[CLOCK_PROGRAM]) throw new Error('no clock state');
+  const bytes = decodeBytes(states[CLOCK_PROGRAM], 'clock account view');
   if (bytes.length < 16) throw new Error('clock state is truncated');
   const reader = new Reader(bytes);
   const clock = { blockId: reader.u64(), timestamp: reader.u64() };

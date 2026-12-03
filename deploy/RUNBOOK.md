@@ -1,0 +1,71 @@
+# Deploying Vest on the official LEZ v0.4.1 testnet
+
+The kit: `deploy/deploy.sh` (resumable deploy with an image gate and a dry run), `deploy/lib.py`
+(chain reads, the gate, params checks; `lib.py self-test`), `deploy/repro-build.sh` (the
+reproducible Docker build of both guests), `deploy/rehearse.sh` (the whole kit on a fresh local
+v0.4.1 chain, then a create + claim smoke) and `deploy/params.toml` (the template).
+
+## What is fixed at deploy, what is not
+
+- The program is **updatable**: its id is its header account, whose key (in the deployer wallet)
+  can `program-loader update` it. Back the wallet folder up right after the deploy.
+- Nothing else is fixed at deploy: Vest has no configuration step, admin or fee. Schedules carry
+  their own rules.
+- The image is the reproducible Docker build of this commit's `methods/vesting_guest`. Its id
+  changes with every LEZ tag (the ELF embeds the LEZ checkout path and crate hashes), so it is
+  re-pinned per LEZ version.
+
+## Steps (on the deploy machine; never the laptop disk)
+
+1. **Pin the image ids.** Run the reproducible-build workflow on the branch to deploy:
+   ```
+   gh workflow run reproducible.yml -R jefdiesel/vest --ref <branch>
+   ```
+   Both runners must agree (its compare job). Copy the run's `expected-image-ids.txt` content to
+   `deploy/expected-image-ids.txt`, commit it, and download the ELFs:
+   ```
+   gh run download <run id> -R jefdiesel/vest -n vest-guests-a -D <dir>
+   ```
+   (`SHA256SUMS` in the artifact must equal the pinned sha256.)
+2. **Build the CLI** with the LEZ backend: `cargo build --release -p vesting-cli --features lez`.
+3. **Rehearse** on a local v0.4.1 chain (sequencer_service v0.4.1 built with
+   `--features standalone,rpc,prove`; dev-mode execution):
+   ```
+   SEQ_BIN=... LOCAL_JSON=<LEZ v0.4.1>/lez/sequencer/service/networks/local.json VESTING_CLI=... VESTING_ELF=... deploy/rehearse.sh <dir>
+   ```
+   It checks the dry run sends nothing, the image gate refuses a wrong id, the deploy, a rerun that
+   skips everything, the deploy's cost, and a create + claim through the deployed program.
+4. **The deployer wallet** (a new folder, mode 700, with its password in a mode-600 file next to
+   it; never printed):
+   ```
+   LEE_WALLET_PASSWORD="$(cat <dir>/wallet-password)" LEE_WALLET_HOME_DIR=<dir>/wallet vesting --network https://testnet.lez.logos.co --wallet <dir>/wallet wallet account new public
+   ```
+   The vesting CLI never prints the new wallet's recovery phrase: the wallet folder and its
+   password are the backup. Fund the payer it prints (an unseen account is paid with
+   `--to-initial-key <its initial key>`).
+5. **Params:** copy `deploy/params.toml` next to the wallet, fill `[accounts].payer`,
+   `[artifacts]` (the Docker ELFs; `token_elf` too to deploy the token program) and
+   `[tooling].vesting_cli`.
+6. **Dry run** (sends nothing, makes no account):
+   ```
+   LEE_WALLET_HOME_DIR=<dir>/wallet LEE_WALLET_PASSWORD_FILE=<dir>/wallet-password deploy/deploy.sh --params <dir>/params.toml
+   ```
+7. **Deploy** (resumable: rerun the same command after any stop):
+   ```
+   LEE_WALLET_HOME_DIR=<dir>/wallet LEE_WALLET_PASSWORD_FILE=<dir>/wallet-password deploy/deploy.sh --params <dir>/params.toml --send
+   ```
+   Output: `state/deployed-ids.env` and `state/network.json` next to the params.
+8. **Back up** the wallet folder (it holds the upgrade key): a mode-600 tar outside the folder.
+9. **Clients:** put the program id into `networks/lez-testnet.json`,
+   `miniapp/module/core/network/lez-testnet.json` and `web/viewer/network.json` (`programs.vesting`,
+   plus `floor_block`, the deploy's block, for the mini-app's discovery), and the deployment row
+   of `docs/IDL.md`.
+
+## If something stops
+
+- Rerun the same command: each step reads the chain first and skips what is done.
+- "header holds image X, not Y": the ELF is not the pinned one.
+- A deploy that wrote segments but no header: segments are write-once; delete the `VEST_SEG*` lines
+  from the state file to make new ones, and rerun.
+- Inclusion on the official testnet can take several minutes (60 s blocks, sequencers take
+  turns); the CLI waits 15 blocks before giving up.
