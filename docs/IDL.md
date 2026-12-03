@@ -61,7 +61,7 @@ The root message is the borsh enum `Instruction`, sent to the caller's own actor
 | Tag | Instruction | Caller `X` | Accounts besides `(X, V)` | Clock |
 |---|---|---|---|---|
 | 0 | `Create { schedules: Vec<NewSchedule> }` | creator (pays) | per schedule `(S, V)`, `(S, native|T)` (+ `(S, native)` with a sponsor); `(X, native|T)`; `(D, T)` for tokens | yes |
-| 1 | `Claim { schedule, to, to_private: bool, granularity: u64 }` | beneficiary | `(S, V)`, `(S, escrow)`, destination | yes, rounded down to `granularity` ms (≥ 1) |
+| 1 | `Claim { schedule, to, to_private: bool, granularity: u64 }` | beneficiary | `(S, V)`, `(S, escrow)`, destination | yes, rounded down to `granularity` ms (≥ 1); public claims only (`to_private = false`; private claims must use `ClaimAsOf`) |
 | 2 | `ClaimAsOf { schedule, to, to_private: bool, as_of: u64 }` | beneficiary | as `Claim` | no: pays what vested by `as_of`; the transaction is valid only in blocks with timestamp ≥ `as_of` |
 | 3 | `Cancel { schedule }` | cancel authority | `(S, V)`, `(S, escrow)`, creator's escrow actor (refund) | yes, 1 ms (fixed) |
 | 4 | `MakeIrrevocable { schedule }` | cancel authority or creator | `(S, V)` | yes |
@@ -73,10 +73,13 @@ Notes:
   and stores the schedule) and then the escrow transfer from the creator: a native `Transfer`, or
   `InitializeHolding` on `(S, T)` (seeded) + token `Transfer`, and the sponsor deposit. At most
   `MAX_BATCH` = 140 schedules (measured limit, see `docs/COSTS.md`).
-- **Claims to a private account** (`to_private = true`) go to a one-time alias. For a token, the
-  program first sends `InitializeHolding` to `(to, T)` (a no-op when the holding exists; the
-  transaction authorizes the private account), then draws `min(per_claim, float)` native LEZ from
-  `(S, native)` to the same alias, so a fresh private account can pay its in-proof fee.
+- **Claims to a private account** (`to_private = true`) must use `ClaimAsOf` and go to a one-time
+  alias. For a token, the program first sends `InitializeHolding` to `(to, T)` (a no-op when the
+  holding exists; the transaction authorizes the private account), then draws `min(per_claim, float)`
+  native LEZ from `(S, native)` to the same alias. Note: on LEZ v0.4.1, a private transaction's fee
+  must come from a pre-existing balance (a pre-funded private account in the wallet or the public
+  beneficiary caller), not from native LEZ received inside the claim itself; the sponsor draw tops
+  up the alias after the claim rather than self-funding a zero-balance first claim.
 - When nothing more can ever be claimed (claimed = total, or = vested at cancellation), the unused
   float goes back to the creator in the same transaction.
 - **Cancel** refunds `total − vested_at_cancel` to the creator; what vested stays claimable.

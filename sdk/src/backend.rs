@@ -31,10 +31,11 @@ impl std::error::Error for BackendError {}
 /// Who pays a transaction's fee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeePayer {
-    /// The signing caller's public account (every public transaction).
+    /// The signing caller's public account (every public transaction, and private claims
+    /// when the wallet falls back to the public beneficiary to pay the fee).
     Caller,
-    /// The private destination of a private claim: a native claim pays from what it receives,
-    /// a token claim from the native LEZ its schedule's fee float sends with it.
+    /// A pre-funded private account in the wallet (on LEZ v0.4.1, private transaction fees
+    /// must come from a pre-existing balance, not from tokens/LEZ received inside the claim).
     ClaimTarget,
 }
 
@@ -48,18 +49,39 @@ pub struct FeeEstimate {
     /// the surplus of a public reserve is not charged).
     pub reserve: Amount,
     pub payer: FeePayer,
-    /// Native LEZ the payer will have to pay with, when the backend can tell: a public caller's
-    /// balance; for a private claim, the target's balance plus what the claim itself brings
-    /// (the claimed native LEZ, or a token schedule's per-claim float).
+    /// Pre-existing native LEZ balance of the fee payer chosen by the wallet, when the backend
+    /// can tell. On LEZ v0.4.1, neither public nor private fees can be paid out of what a claim
+    /// itself receives.
     pub available: Option<Amount>,
     /// Why the simulated action would revert (a reverted public action still pays its fee).
     pub revert_reason: Option<String>,
 }
 
 impl FeeEstimate {
+    /// Build a fee estimate for a LEZ v0.4.1 private claim from the wallet's chosen fee payer
+    /// and its pre-existing native balance (never adding what the claim itself brings).
+    pub fn for_private_claim(
+        fee: Amount,
+        reserve: Amount,
+        payer_is_private: bool,
+        pre_existing_balance: Amount,
+    ) -> Self {
+        Self {
+            fee,
+            reserve,
+            payer: if payer_is_private {
+                FeePayer::ClaimTarget
+            } else {
+                FeePayer::Caller
+            },
+            available: Some(pre_existing_balance),
+            revert_reason: None,
+        }
+    }
+
     /// What the payer must have for the transaction to be admitted: a public payer the reserve
-    /// (admission holds the fee at the gas limit, at least `fee`); a private claim's payer the
-    /// fee (LEZ clamps a private reserve to the payer's balance).
+    /// (admission holds the fee at the gas limit, at least `fee`); a private payer the fee
+    /// (LEZ clamps a private reserve to the payer's balance).
     pub fn needed(&self) -> Amount {
         match self.payer {
             FeePayer::Caller => self.reserve.max(self.fee),
@@ -77,6 +99,13 @@ impl FeeEstimate {
 pub trait Backend {
     /// Current time in milliseconds, or an override for testing.
     fn now(&self) -> Timestamp;
+
+    /// Current time in milliseconds, returning an error if a chain backend's clock read fails.
+    /// Local/in-memory backends whose clock cannot fail inherit `Ok(self.now())`.
+    fn try_now(&self) -> Result<Timestamp, BackendError> {
+        Ok(self.now())
+    }
+
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError>;
     fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError>;
     fn next_id(&mut self) -> ScheduleId;
@@ -88,6 +117,12 @@ pub trait Backend {
     /// blinded alias; other backends ignore it. Account *kind* is never taken from the caller —
     /// LEZ asks the wallet. Defaults to a no-op so existing backends need no change.
     fn set_claim_target(&mut self, _target: [u8; 32]) {}
+
+    /// The chain's current clock timestamp for the next `ClaimAsOf` (distinct from `event.at`,
+    /// which applies `max(now, state.last_time)`). When the canonical clock steps backwards below
+    /// `last_time`, passing `now` keeps `.timestamp_window(as_of..)` immediately valid while the
+    /// program still applies `state.effective_time(as_of)` on chain.
+    fn set_claim_as_of(&mut self, _as_of: Timestamp) {}
 
     /// The account acting in the next transition (the transaction's signer on LEZ). The client
     /// sets it before every operation; other backends ignore it.

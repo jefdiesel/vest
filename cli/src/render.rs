@@ -41,7 +41,7 @@ pub fn fee_lines(summary: &vesting_sdk::PreClaimSummary) -> Vec<String> {
     };
     let payer = match estimate.payer {
         FeePayer::Caller => "the claiming public account",
-        FeePayer::ClaimTarget => "the private destination, from what the claim brings it",
+        FeePayer::ClaimTarget => "a pre-funded private account in the wallet",
     };
     let mut lines = vec![format!(
         "estimated fee: {} native LEZ, paid by {} (reserve {})",
@@ -212,5 +212,11 @@ mod tests {
         // A private payer's reserve is clamped to its balance: the fee decides.
         let lines = fee_lines(&summary(341_088, 425_032, 350_000, FeePayer::ClaimTarget));
         assert!(lines[1].starts_with("fee check: ok"), "{lines:?}");
+        assert!(
+            lines[0].contains("pre-funded private account"),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("what the claim brings it"), "{}", lines[0]);
     }
 }

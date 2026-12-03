@@ -126,6 +126,19 @@ impl NamesCtx {
         self.resolve_text(arg.text())
     }
 
+    fn resolve_public_role(
+        &mut self,
+        arg: &AccountArg,
+        field: &str,
+    ) -> Result<vesting_core::AccountId, String> {
+        if arg.text().trim().starts_with("Private/") {
+            return Err(format!(
+                "{field}: a private account cannot hold a schedule role (clock-reading operations must be public); use a public address"
+            ));
+        }
+        self.resolve(arg)
+    }
+
     fn display(&self, account: &vesting_core::AccountId) -> String {
         self.book.display(account)
     }
@@ -180,7 +193,9 @@ fn resolve_zone_id(
     }
     if let Some(profile) = profile {
         // Only apply the profile's zone pin if the RPC was not overridden to another endpoint.
-        if cli.network.is_none() || cli.network.as_deref() == Some(profile.rpc.as_str()) {
+        if cli.network.as_deref().map_or(true, |network| {
+            network.trim_end_matches('/') == profile.rpc.trim_end_matches('/')
+        }) {
             return profile.zone_id_bytes();
         }
     }
@@ -358,7 +373,9 @@ fn execute_with(
                 )]);
             }
             // On LEZ the time comes from the chain's clock; --now applies to the JSON backend.
-            let now = backend.now();
+            let now = backend
+                .try_now()
+                .map_err(|error| format!("could not read the chain's clock: {error}"))?;
             if now == 0 {
                 return Err("could not read the chain's clock: try again".into());
             }
@@ -442,19 +459,21 @@ fn run<B: Backend>(
         } => {
             let schedule_kind = build_kind(*kind, *start, *cliff, *end, tranches)?;
             let params = CreateParams {
-                creator: ctx.resolve(creator)?,
-                beneficiary: ctx.resolve(beneficiary)?,
+                creator: ctx.resolve_public_role(creator, "creator")?,
+                beneficiary: ctx.resolve_public_role(beneficiary, "beneficiary")?,
                 token: ctx.resolve(token)?,
                 total: *total,
                 kind: schedule_kind,
                 cancelable: Some(*cancelable),
                 transferable: Some(*transferable),
                 cancel_authority: match cancel_authority {
-                    Some(account) => Some(ctx.resolve(account)?),
+                    Some(account) => Some(ctx.resolve_public_role(account, "cancel_authority")?),
                     None => None,
                 },
                 milestone_authority: match milestone_authority {
-                    Some(account) => Some(ctx.resolve(account)?),
+                    Some(account) => {
+                        Some(ctx.resolve_public_role(account, "milestone_authority")?)
+                    }
                     None => None,
                 },
             };
@@ -513,7 +532,7 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
             let target = match to_private {
@@ -544,7 +563,7 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
             let (to_private, destination) = match to_private {
@@ -553,15 +572,15 @@ fn run<B: Backend>(
                     // cannot make an account private. This only names the destination.
                     let target = ctx.resolve(account)?;
                     // The private path's fee check (RFP Usability 4): simulate the claim first
-                    // and refuse one whose private destination could not pay its fee.
+                    // and refuse one whose fee payer could not pay its fee.
                     if state.claimable_at(now) > 0 {
                         let summary = summary_of(backend, *schedule, caller, Some(target))?;
                         for line in render::fee_lines(&summary) {
                             println!("{}", line);
                         }
-                        if summary.fee_covered == Some(false) {
+                        if summary.fee.is_some() && summary.fee_covered != Some(true) {
                             return Err(
-                                "error: the private destination could not pay the claim's fee; nothing was sent"
+                                "error: the fee payer could not pay the claim's fee; nothing was sent"
                                     .into(),
                             );
                         }
@@ -587,6 +606,7 @@ fn run<B: Backend>(
             }
             let (next, _local, event) =
                 claim(&state, caller, now, to_private).map_err(claim_failure)?;
+            backend.set_claim_as_of(now);
             save_result(backend, caller, *schedule, &next, &event)?;
             // What the ledger (on LEZ, the chain) recorded, not the local estimate.
             let next = load(backend, *schedule)?;
@@ -608,7 +628,7 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.cancel_authority,
             };
             let (next, _local, event) = cancel(&state, caller, now).map_err(core_error)?;
@@ -633,7 +653,7 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.cancel_authority,
             };
             let (next, event) = make_irrevocable(&state, caller, now).map_err(core_error)?;
@@ -648,7 +668,7 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.milestone_authority,
             };
             let (next, amount, event) =
@@ -667,12 +687,13 @@ fn run<B: Backend>(
         } => {
             let state = load(backend, *schedule)?;
             let caller = match as_account {
-                Some(account) => ctx.resolve(account)?,
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
-            let (next, event) =
-                transfer_beneficiary(&state, caller, ctx.resolve(new_beneficiary)?, now)
-                    .map_err(core_error)?;
+            let new_beneficiary =
+                ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
+            let (next, event) = transfer_beneficiary(&state, caller, new_beneficiary, now)
+                .map_err(core_error)?;
             save_result(backend, caller, *schedule, &next, &event)?;
             Ok(vec![format!(
                 "beneficiary of schedule {} is now {}",
@@ -730,5 +751,174 @@ fn run<B: Backend>(
             }
             Ok(lines)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_zone_id_normalizes_trailing_slashes_against_profile_rpc() {
+        let profile = NetworkProfile {
+            name: "custom".into(),
+            lez_version: "0.4.1".into(),
+            rpc: "https://rpc.example/".into(),
+            channel_id: String::new(),
+            zone_id: "ab".repeat(32),
+            vesting: None,
+            token: None,
+            lns_registry: None,
+            nft: None,
+            vesting_floor: None,
+            source: "custom.json".into(),
+        };
+        let cli = Cli::parse_from([
+            "vesting",
+            "--network",
+            "https://rpc.example",
+            "list",
+        ]);
+        let got = resolve_zone_id(&cli, Some(&profile), "https://rpc.example").unwrap();
+        assert_eq!(got, Some([0xabu8; 32]));
+
+        // Overriding --network to a genuinely different endpoint still drops the profile zone pin.
+        let other = Cli::parse_from([
+            "vesting",
+            "--network",
+            "https://other.example",
+            "list",
+        ]);
+        let dropped = resolve_zone_id(&other, Some(&profile), "https://other.example").unwrap();
+        assert_eq!(dropped, None);
+    }
+
+    #[test]
+    fn private_accounts_are_refused_in_schedule_roles_but_allowed_for_to_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names = dir.path().join("names.json");
+        let pub_a = format!("Public/{}", names::base58(&[1u8; 32]));
+        let pub_b = format!("Public/{}", names::base58(&[2u8; 32]));
+        let priv_p = format!("Private/{}", names::base58(&[3u8; 32]));
+        let zero = hex::encode([0u8; 32]);
+
+        // Private beneficiary in `create` is refused.
+        let bad_create = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--now",
+            "500",
+            "create",
+            "--creator",
+            &pub_a,
+            "--beneficiary",
+            &priv_p,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "1000",
+        ]);
+        let err = execute(&bad_create).unwrap_err();
+        assert!(err.contains("private account"), "{err}");
+
+        // Private creator in `create-batch` is refused.
+        let batch_file = dir.path().join("batch.json");
+        std::fs::write(
+            &batch_file,
+            serde_json::json!([{
+                "creator": &priv_p,
+                "beneficiary": &pub_b,
+                "token": &zero,
+                "total": "1000",
+                "kind": { "type": "linear", "start": 0, "end": 1000 }
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let bad_batch = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--now",
+            "500",
+            "create-batch",
+            batch_file.to_str().unwrap(),
+        ]);
+        let err = execute(&bad_batch).unwrap_err();
+        assert!(err.contains("private account"), "{err}");
+
+        // Public create succeeds, and Private/ destination on `claim --to-private` still works.
+        let ok_create = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--now",
+            "500",
+            "create",
+            "--creator",
+            &pub_a,
+            "--beneficiary",
+            &pub_b,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "1000",
+            "--transferable",
+            "true",
+        ]);
+        assert!(execute(&ok_create).is_ok());
+
+        // Transfer to a private account is refused.
+        let bad_transfer = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--now",
+            "500",
+            "transfer",
+            "0",
+            &priv_p,
+        ]);
+        let err = execute(&bad_transfer).unwrap_err();
+        assert!(err.contains("private account"), "{err}");
+
+        // Claiming to --to-private with Private/ succeeds.
+        let ok_claim = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--now",
+            "500",
+            "claim",
+            "0",
+            "--to-private",
+            &priv_p,
+            "--yes",
+        ]);
+        assert!(execute(&ok_claim).is_ok());
     }
 }

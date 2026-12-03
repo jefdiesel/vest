@@ -315,3 +315,116 @@ fn only_the_beneficiary_claims() {
         .unwrap(),
     );
 }
+
+#[test]
+#[should_panic(expected = "private claims must use ClaimAsOf")]
+fn clock_claim_refuses_to_private() {
+    let (s, _, _) = create(
+        ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        10_000,
+        false,
+    );
+    let _ = deliver(
+        BENE,
+        None,
+        true,
+        &[],
+        borsh::to_vec(&Instruction::Claim {
+            schedule: s,
+            to: BENE2,
+            to_private: true,
+            granularity: 1,
+        })
+        .unwrap(),
+    );
+}
+
+#[test]
+fn claim_as_of_private_token_forwards_holding_grant() {
+    let token_program = AccountId::new([0xBB; 32]);
+    let definition = AccountId::new([0xCC; 32]);
+    let alias = AccountId::new([0xDD; 32]);
+    let s = schedule_address(&V, &CREATOR, &NONCE);
+    let params = NewSchedule {
+        nonce: NONCE,
+        beneficiary: BENE,
+        asset: Asset::Token {
+            program: token_program,
+            definition,
+        },
+        total: 10_000,
+        kind: ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        cancelable: None,
+        transferable: None,
+        cancel_authority: None,
+        milestone_authority: None,
+        sponsor: None,
+    };
+    let r = deliver(
+        s,
+        Some(Actor::new(CREATOR, V)),
+        true,
+        &[],
+        borsh::to_vec(&Internal::Create(params)).unwrap(),
+    );
+    let pending = state_of(&r, &[]);
+    let reply = deliver(
+        s,
+        Some(clock::clock_actor()),
+        false,
+        &pending,
+        borsh::to_vec(&clock::Reply::Timestamp(1_000)).unwrap(),
+    );
+    let state = state_of(&reply, &pending);
+
+    let holding = Actor::new(alias, token_program);
+    let forwarded = handle(&ReceiveInput {
+        receiver: Actor::new(BENE, V),
+        from: None,
+        grants: std::collections::BTreeSet::from([Actor::new(BENE, V), holding]),
+        pre_state: ActorState::from(Vec::new()),
+        message: borsh::to_vec(&Instruction::ClaimAsOf {
+            schedule: s,
+            to: alias,
+            to_private: true,
+            as_of: 6_000,
+        })
+        .unwrap(),
+    });
+    assert_eq!(forwarded.sync_messages.len(), 1);
+    assert_eq!(
+        forwarded.sync_messages[0],
+        lee_core::program::SyncMessage::new(
+            Actor::new(s, V),
+            &Internal::ClaimAsOf {
+                to: alias,
+                to_private: true,
+                as_of: 6_000,
+            },
+        )
+        .with_grants([holding])
+    );
+
+    let executed = handle(&ReceiveInput {
+        receiver: Actor::new(s, V),
+        from: Some(Actor::new(BENE, V)),
+        grants: std::collections::BTreeSet::from([holding]),
+        pre_state: ActorState::from(state),
+        message: forwarded.sync_messages[0].message.clone(),
+    });
+    assert_eq!(executed.sync_messages.len(), 2);
+    assert_eq!(
+        executed.sync_messages[0],
+        lee_core::program::SyncMessage::new(
+            holding,
+            &token_core::Message::InitializeHolding { definition },
+        )
+        .with_grants([holding])
+    );
+}

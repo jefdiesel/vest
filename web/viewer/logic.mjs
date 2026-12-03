@@ -3,7 +3,8 @@
 // No DOM, no chain calls. Node-testable against recorded fixtures.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Reader, base58Decode, base58Encode, pad32, sha256, utf8 } from './logos-sdk/util.js';
+import { Reader, base58Decode, base58Encode, fromHex, pad32, sha256, utf8 } from './logos-sdk/util.js';
+import { isValidName, normalizeName } from './logos-sdk/lns.js';
 
 const SEED_TAG = utf8.encode('/RFP017/vesting/schedule/v1');
 const PDA_PREFIX = pad32('/LEE/v0.2/AccountId/PDA/');
@@ -173,47 +174,71 @@ export function nextUnlock(schedule, now) {
   if (schedule.kind === 'milestone') {
     for (let index = 0; index < schedule.tranches.length; index += 1) {
       const word = Math.floor(index / 64), bit = BigInt(index % 64);
-      if (!((schedule.signalled[word] ?? 0n) & (1n << bit))) {
+      if (!((schedule.signalled[word] ?? BigInt(0)) & (BigInt(1) << bit))) {
         return { at: null, text: `milestone ${index + 1} is waiting to be unlocked` };
       }
     }
     return { at: null, text: 'all milestones unlocked' };
   }
+  if (schedule.claimed >= schedule.total) return { at: null, text: 'fully claimed' };
   const nowBig = BigInt(now);
-  if (schedule.kind === 'cliff-linear' && nowBig < BigInt(schedule.cliff)) {
+  const lastTime = schedule.lastTime ?? BigInt(0);
+  const effective = nowBig > lastTime ? nowBig : lastTime;
+  const endBig = BigInt(schedule.end);
+  if (schedule.kind === 'cliff-linear' && effective < BigInt(schedule.cliff)) {
     return { at: BigInt(schedule.cliff), text: 'cliff' };
   }
-  if (nowBig >= BigInt(schedule.end)) return { at: null, text: 'fully unlocked' };
-  // claimable_at is monotone: binary search the first time it becomes positive (as core does).
-  let low = nowBig + 1n, high = BigInt(schedule.end);
+  if (effective >= endBig) return { at: null, text: 'fully unlocked' };
+  const current = claimableAt(schedule, effective);
+  if (claimableAt(schedule, endBig) <= current) return { at: null, text: 'fully unlocked' };
+  // claimableAt is monotone: binary search the first time claimable grows above `current` (as core does).
+  let low = effective + BigInt(1), high = endBig;
   while (low < high) {
-    const mid = low + (high - low) / 2n;
-    if (claimableAt(schedule, mid) > 0n) high = mid; else low = mid + 1n;
+    const mid = low + (high - low) / BigInt(2);
+    if (claimableAt(schedule, mid) > current) high = mid; else low = mid + BigInt(1);
   }
   return { at: low, text: 'unlocking evenly' };
 }
 
 // ── presentation ─────────────────────────────────────────────────────────────────────
 
+export const NATIVE_TOKEN = '00'.repeat(32);
+export const LEZ_DECIMALS = 9;
+const LEZ_BASE = BigInt(1_000_000_000);
+
+export function isNativeToken(token) {
+  return token === undefined || token === null || token === '' || String(token).toLowerCase() === NATIVE_TOKEN;
+}
+
 export function grouped(value) {
   const text = String(value);
   return /^\d+$/.test(text) ? text.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : text;
 }
 
-export function amountText(value) { return `${grouped(value)} LEZ`; }
+export function amountText(value, token = NATIVE_TOKEN) {
+  const amount = typeof value === 'bigint' ? value : BigInt(value);
+  if (!isNativeToken(token)) return `${grouped(amount)} units`;
+  const whole = amount / LEZ_BASE;
+  const frac = amount % LEZ_BASE;
+  if (frac === BigInt(0)) return `${grouped(whole)} LEZ`;
+  const fracStr = frac.toString().padStart(LEZ_DECIMALS, '0').replace(/0+$/, '');
+  return `${grouped(whole)}.${fracStr} LEZ`;
+}
 
 export function describeSchedule(schedule, now) {
   if (!schedule) return null;
   const next = nextUnlock(schedule, now);
+  const fmt = (value) => amountText(value, schedule.token);
+  const stillClaimable = claimableAt(schedule, now);
   return {
     kind: schedule.kind,
-    total: amountText(schedule.total),
-    vested: amountText(vestedAt(schedule, now)),
-    claimed: amountText(schedule.claimed),
-    claimable: amountText(claimableAt(schedule, now)),
-    locked: amountText(lockedAt(schedule, now)),
+    total: fmt(schedule.total),
+    vested: fmt(vestedAt(schedule, now)),
+    claimed: fmt(schedule.claimed),
+    claimable: fmt(stillClaimable),
+    locked: fmt(lockedAt(schedule, now)),
     nextUnlock: next.at === null ? next.text : `${next.text} at ${new Date(Number(next.at)).toISOString()}`,
-    cancelled: schedule.cancelled ? `yes at ${new Date(Number(schedule.cancelled.at)).toISOString()} (${amountText(schedule.cancelled.vestedAtCancel)} still claimable)` : 'no',
+    cancelled: schedule.cancelled ? `yes at ${new Date(Number(schedule.cancelled.at)).toISOString()} (${fmt(stillClaimable)} still claimable)` : 'no',
     transferable: schedule.transferable ? 'yes' : 'no',
     creator: schedule.creator,
     beneficiary: schedule.beneficiary,
@@ -221,10 +246,22 @@ export function describeSchedule(schedule, now) {
   };
 }
 
-/** What the address box means. A name is lowercase letters/digits/hyphens (no `--`), like LNS v8. */
+/** What the address box means: a 32-byte address (base58, optional `Public/`, or 64-char hex)
+ * or an LNS v8 name (normalized via `lns.normalizeName`). */
 export function classifyInput(text) {
-  const value = String(text ?? '').trim();
-  if (/^(?!-)[a-z0-9-]{1,32}(?<!-)$/.test(value) && !value.includes('--')) return { type: 'name', value };
-  if (base58Decode(value)?.length === 32) return { type: 'account', value };
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) throw new Error('Enter an address or an LNS name.');
+  const bare = trimmed.replace(/^Public\//, '');
+  if (/^(?:0x)?[0-9a-fA-F]{64}$/.test(bare)) {
+    return { type: 'account', value: base58Encode(fromHex(bare)) };
+  }
+  if (bare.length >= 32 && bare.length <= 44 && base58Decode(bare)?.length === 32) {
+    return { type: 'account', value: bare };
+  }
+  if (trimmed !== bare) {
+    throw new Error('Enter an address or an LNS name.');
+  }
+  const normalized = normalizeName(trimmed);
+  if (isValidName(normalized)) return { type: 'name', value: normalized };
   throw new Error('Enter an address or an LNS name.');
 }

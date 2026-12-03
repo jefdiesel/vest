@@ -64,6 +64,8 @@ impl Known {
 pub struct ScanState {
     pub format: String,
     pub chain_id: String,
+    /// The LEZ v0.4.1 zone id (hex), empty when the network pins none.
+    pub zone_id: String,
     /// The Vest program, base58.
     pub program: String,
     /// Where this chain's scan started.
@@ -87,9 +89,14 @@ pub struct ScanState {
 
 impl ScanState {
     pub fn fresh(chain_id: &str, program: &AccountId, floor: u64) -> Self {
+        Self::fresh_in_zone(chain_id, "", program, floor)
+    }
+
+    pub fn fresh_in_zone(chain_id: &str, zone_id: &str, program: &AccountId, floor: u64) -> Self {
         Self {
             format: FORMAT.into(),
             chain_id: chain_id.into(),
+            zone_id: zone_id.into(),
             program: base58(program),
             floor,
             ..Self::default()

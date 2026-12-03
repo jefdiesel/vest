@@ -630,4 +630,44 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const dtf = readFileSync(new URL("./qml/kit/DateTimeField.qml", import.meta.url), "utf8");
   check("DateTimeField: Done commits the typed hour and minute first",
     /function done\(\) \{[\s\S]{0,160}setHour\(hourInput\.text\)[\s\S]{0,40}setMinute\(minuteInput\.text\)[\s\S]{0,40}field\.ms = Logic\.atLocal/.test(dtf), true);
+
+  // Finding #3: zone_id and sequencer verification when channel matches or chain_id is blank.
+  const ch = "04".repeat(32), z1 = "52".repeat(32), z2 = "aa".repeat(32);
+  check("zoneProblem checks zone_id and sequencer fallback", [
+    L.zoneProblem({ zone: { channel: ch, zone_id: z1 } }, ch, "lez-testnet", z1, "https://testnet.lez.logos.co"),
+    /Switch Names Wallet to lez-testnet/.test(L.zoneProblem({ zone: { channel: ch, zone_id: z2 } }, ch, "lez-testnet", z1, "https://testnet.lez.logos.co")),
+    /Switch Names Wallet to lez-testnet/.test(L.zoneProblem({ zone: { channel: ch }, sequencer: "https://other.example/" }, ch, "lez-testnet", z1, "https://testnet.lez.logos.co")),
+    L.zoneProblem({ zone: { channel: ch }, sequencer: "https://testnet.lez.logos.co/" }, ch, "lez-testnet", z1, "https://testnet.lez.logos.co"),
+    /Switch Names Wallet to custom/.test(L.zoneProblem({ zone: {}, sequencer: "https://other.example" }, "", "custom", z1, "https://rpc.example")),
+    L.zoneProblem({ zone: { channel: ch } }, ch, "lez-testnet", z1, "https://testnet.lez.logos.co")
+  ], ["", true, true, "", true, ""]);
+  check("Main.qml checks zoneMismatch against zone_id and rpc", [
+    qml.includes("Logic.zoneProblem(wallet.config, info.network.chain_id, root.networkName, info.network.zone_id, info.network.rpc)"),
+    qml.includes("if (w.state !== \"connected\" || root.zoneMismatch)")
+  ], [true, true]);
+
+  // Finding #5: Settings is reachable when disconnected, on another zone, or missing wallet.
+  check("Main.qml exposes Settings when the menu is hidden and on error/otherZone cards", [
+    qml.includes('visible: !root.menuShown; text: "Settings"; onPressed: root.tab = "settings"'),
+    qml.includes('text: "Network settings"; onPressed: root.tab = "settings"')
+  ], [true, true]);
+
+  // Finding #6: schedule code copy uses base58 consistently across detail and managed schedules.
+  check("Main.qml copies base58 schedule codes consistently", [
+    qml.includes('root.copy(Logic.base58Of(root.selected.address), "Schedule code")'),
+    qml.includes('root.copy(Logic.base58Of(managed.modelData.address), "Schedule code")')
+  ], [true, true]);
+
+  // Finding #14: labelled strips Public/ and resolves hex names; createSummary includes beneficiary_base58.
+  const b58Hex = L.base58Of(HEXID);
+  check("labelled strips Public/ prefix and resolves LNS names from hex map", [
+    L.labelled("Public/" + b58Hex, NAMES),
+    L.labelled("Public/" + ID, {}),
+    L.labelled("Public/" + ID, {}).startsWith("Public…")
+  ], ["alice · " + L.short(b58Hex), L.short(ID), false]);
+  check("createSummary includes shortened beneficiary_base58 when present",
+    L.createSummary({ summary: "S", amount_display: "1 LEZ", beneficiary_base58: "76DoKtAcVM98avrHdPV7PiUgzCz5mAUJWJKdv5Tbj8ub" }, "jefdiesel"),
+    "Create a Vest schedule: 1 LEZ from this account, to jefdiesel (76DoKt…j8ub)");
+  check("Main.qml passes caller_hex || caller to Logic.labelled",
+    qml.includes("Logic.labelled(r.caller_hex || r.caller, root.names)"), true);
 }

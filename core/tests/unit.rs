@@ -572,3 +572,24 @@ fn signalled_total_saturates_on_overflow() {
     s.signalled = vec![3];
     assert_eq!(s.signalled_total(), u128::MAX);
 }
+
+#[test]
+fn next_unlock_waits_for_claimable_to_grow_not_t_plus_one() {
+    // 10 tokens over 10,000 ms: one token unlocks every 1,000 ms.
+    let mut s = linear(10, 0, 10_000);
+    assert_eq!(s.claimable_at(5_000), 5);
+    assert_eq!(next_unlock(&s, 5_000), Some(6_000));
+    assert_eq!(next_unlock(&s, 5_999), Some(6_000));
+    assert_eq!(next_unlock(&s, 9_500), Some(10_000));
+    assert_eq!(next_unlock(&s, 10_000), None);
+
+    // Partial claim still waits for the next newly vesting unit.
+    s.claimed = 2;
+    assert_eq!(s.claimable_at(5_000), 3);
+    assert_eq!(next_unlock(&s, 5_000), Some(6_000));
+
+    // Cliff-linear after the cliff also finds the true next growth time.
+    let cliff = cliff_linear(10, 0, 3_000, 10_000);
+    assert_eq!(next_unlock(&cliff, 2_000), Some(3_000));
+    assert_eq!(next_unlock(&cliff, 3_000), Some(4_000));
+}

@@ -110,7 +110,7 @@ function showSchedule(schedule, details, history, container) {
     const list = document.createElement('ul');
     for (const event of history.events) {
       const item = document.createElement('li');
-      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
+      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount, schedule.token)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
       list.append(item);
     }
     card.append(list);
@@ -133,8 +133,8 @@ export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, inpu
 
   if (kind.type === 'name') {
     if (!lnsProgram) throw new Error('No LNS registry program is configured in the network profile. Enter an address instead.');
-    status.textContent = `Resolving ${input}…`;
-    const record = await lns.resolveName(client, lnsProgram, input);
+    status.textContent = `Resolving ${kind.value}…`;
+    const record = await lns.resolveUsing(client, lnsProgram, kind.value);
     account = lns.publicView(record)?.publicAccount;
     if (!account) throw new Error(`No public account is published on that LNS name. Enter the address instead.`);
   }

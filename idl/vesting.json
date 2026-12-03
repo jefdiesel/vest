@@ -21,7 +21,7 @@
     {
       "name": "Claim",
       "tag": 1,
-      "docs": "Beneficiary: pay what vested by the clock (rounded down to `granularity` ms, at least 1) to `to`.",
+      "docs": "Beneficiary: pay what vested by the clock (rounded down to `granularity` ms, at least 1) to `to`. Public claims only (`to_private: false`); private claims must use `ClaimAsOf`.",
       "fields": [
         {
           "name": "schedule",

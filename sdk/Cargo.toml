@@ -8,6 +8,7 @@ license.workspace = true
 # The real LEZ v0.4.1 backend. Off by default: the wire module and its offline tests build without
 # the chain's heavy proving dependencies.
 lez = [
+    "guard",
     "dep:anyhow", "dep:lee_core", "dep:lee", "dep:common", "dep:wallet",
     "dep:vesting-program", "dep:token_core", "dep:clap", "dep:sequencer_service_rpc", "dep:sequencer_service_protocol", "dep:tokio", "dep:url", "dep:serde", "dep:serde_json",
     "dep:risc0-zkvm", "dep:risc0-binfmt",

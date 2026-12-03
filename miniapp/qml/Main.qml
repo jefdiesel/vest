@@ -34,8 +34,10 @@ Item {
 
     // ── Names Wallet (the Names Wallet SDK) ────────────────────────────────────────
     NamesWallet { id: wallet; app: "vesting_ui"; bridge: typeof logos !== "undefined" ? logos : null }
+    readonly property bool zoneMismatch: wallet.config !== null && info !== null && info.network !== null
+        && Logic.zoneProblem(wallet.config, info.network.chain_id, root.networkName, info.network.zone_id, info.network.rpc) !== ""
     // "checking" | "missing" | "otherZone" | "disconnected" | "asking" | "connected"
-    readonly property string namesState: wallet.status
+    readonly property string namesState: root.zoneMismatch && (wallet.status === "connected" || wallet.status === "disconnected" || wallet.status === "asking") ? "otherZone" : wallet.status
     readonly property string namesProblem: namesState === "otherZone" ? Logic.otherZoneMessage(root.networkName) : wallet.problem
     property var accessRequest: null           // the connect request while it waits
     property var claimRequest: null            // the claim request while it waits
@@ -173,7 +175,7 @@ Item {
     function readNames() {
         stopBalanceRetry()
         wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
-            if (w.state !== "connected") { loading = false; return }
+            if (w.state !== "connected" || root.zoneMismatch) { loading = false; return }
             namesAccountsRead(w.accounts)
         })
     }
@@ -567,7 +569,7 @@ Item {
             wallet.proposeCall(r.program, r.accounts_json, r.instruction_hex, summary, {
                 sent: function(v) {
                     root.writeRequest = { request: v.request, built: r, done: done, what: thing }
-                    root.say("In Names Wallet, choose " + Logic.labelled(r.caller, root.names) + " and approve. You come back here after.")
+                    root.say("In Names Wallet, choose " + Logic.labelled(r.caller_hex || r.caller, root.names) + " and approve. You come back here after.")
                 },
                 done: function(v) {
                     root.writeRequest = null
@@ -736,6 +738,7 @@ Item {
                     networkDetail: root.info && root.info.network && root.info.network.rpc ? Logic.hostOf(root.info.network.rpc) : ""
                 }
                 Link { look: root.look; Layout.alignment: Qt.AlignTop; visible: root.connected; text: root.showGuide ? "Hide steps" : "Steps"; onPressed: root.showGuide ? root.finishGuide() : root.guideOpen = true }
+                Link { look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown; text: "Settings"; onPressed: root.tab = "settings" }
             }
 
             // ── The wallet: none, several, not running, another network, asking ──────
@@ -743,7 +746,11 @@ Item {
                 visible: ["missing", "none", "unsupported"].indexOf(root.namesState) >= 0 && root.tab !== "settings"
                 Heading { text: "Vest needs Names Wallet" }
                 Body { text: root.namesProblem }
-                Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
+                RowLayout {
+                    spacing: 16
+                    Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
+                    Link { look: root.look; text: "Network settings"; onPressed: root.tab = "settings" }
+                }
             }
             Card {
                 visible: root.namesState === "choose" && root.tab !== "settings"
@@ -765,7 +772,11 @@ Item {
                 visible: root.namesState === "otherZone" && root.tab !== "settings"
                 Heading { text: root.networkName !== "" ? "Switch Names Wallet to " + Logic.clean(root.networkName) : "Switch Names Wallet to Vest's network" }
                 Body { text: root.namesProblem }
-                Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
+                RowLayout {
+                    spacing: 16
+                    Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
+                    Link { look: root.look; text: "Network settings"; onPressed: root.tab = "settings" }
+                }
             }
             // ── Steps: what to do, one at a time ─────────────────────────────────────
             // The first screen: pick what you came to do, then numbered steps. The step you are
@@ -985,8 +996,8 @@ Item {
                     visible: !!(root.selected && root.selected.address)
                     spacing: 16
                     Text { textFormat: Text.PlainText; text: "Schedule code"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: look.px(132) }
-                    Text { textFormat: Text.PlainText; text: root.selected && root.selected.address ? Logic.short(root.selected.address) : ""; color: look.ink; font.family: look.mono; font.pixelSize: look.px(13) }
-                    Link { look: root.look; text: "Copy schedule code"; onPressed: root.copy(root.selected.address, "Schedule code") }
+                    Text { textFormat: Text.PlainText; text: root.selected && root.selected.address ? Logic.short(Logic.base58Of(root.selected.address)) : ""; color: look.ink; font.family: look.mono; font.pixelSize: look.px(13) }
+                    Link { look: root.look; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(root.selected.address), "Schedule code") }
                 }
 
                 // Claim: where to, then the confirmation.
@@ -1048,8 +1059,8 @@ Item {
             TechDetails {
                 visible: root.receiving && root.selected !== null
                 look: root.look
-                summary: root.selected && root.selected.address ? "Schedule " + Logic.short(root.selected.address) : ""
-                FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? root.selected.address : ""; monospace: true }
+                summary: root.selected && root.selected.address ? "Schedule " + Logic.short(Logic.base58Of(root.selected.address)) : ""
+                FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? Logic.base58Of(root.selected.address) : ""; monospace: true }
                 FactRow { look: root.look; key: "Receives"; value: root.selected ? root.selected.beneficiary : ""; monospace: true }
                 FactRow { look: root.look; key: "Creator"; value: root.selected ? root.selected.creator : ""; monospace: true }
                 FactRow { look: root.look; key: "Token"; value: root.selected ? root.selected.token : ""; monospace: true }
@@ -1243,7 +1254,7 @@ Item {
                             text: "Receives " + Logic.labelled(managed.modelData.beneficiary, root.names) + " · claimed " + managed.modelData.claimed_display
                                 + (managed.modelData.cancelled ? " · cancelled" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
                         }
-                        Link { look: root.look; visible: !!managed.modelData.address; text: "Copy schedule code"; onPressed: root.copy(managed.modelData.address, "Schedule code") }
+                        Link { look: root.look; visible: !!managed.modelData.address; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(managed.modelData.address), "Schedule code") }
 
                         Flow {
                             visible: root.canWrite && !Logic.isClosed(managed.modelData)
@@ -1289,6 +1300,7 @@ Item {
 
             TechDetails {
                 visible: root.tab === "settings"
+                open: !root.chainOpen || root.namesState === "otherZone"
                 look: root.look
                 title: "Network"
                 summary: root.info && root.info.network && root.info.network.name ? Logic.clean(root.info.network.name) : ""

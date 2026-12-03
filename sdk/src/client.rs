@@ -70,7 +70,9 @@ pub fn pre_claim_summary<B: Backend>(
     caller: AccountId,
     destination: AccountRef,
 ) -> Result<PreClaimSummary, SdkError> {
-    let now = backend.now();
+    let now = backend
+        .try_now()
+        .map_err(|error| SdkError::Backend(error.to_string()))?;
     let state = backend
         .load(id)
         .map_err(|error| SdkError::Backend(error.to_string()))?;
@@ -87,6 +89,7 @@ pub fn pre_claim_summary<B: Backend>(
             backend.set_claim_target(destination.id);
         }
         backend.set_caller(caller);
+        backend.set_claim_as_of(now);
         fee = backend
             .estimate_fee(id, &next, &event)
             .map_err(|error| SdkError::Backend(error.to_string()))?;
@@ -120,6 +123,12 @@ impl<B: Backend> Client<B> {
         self.backend.now()
     }
 
+    pub fn try_now(&self) -> Result<Timestamp, SdkError> {
+        self.backend
+            .try_now()
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
     fn schedule(&self, id: ScheduleId) -> Result<Schedule, SdkError> {
         self.backend
             .load(id)
@@ -140,7 +149,8 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: CreateParams,
     ) -> Result<(ScheduleId, Schedule, Event), SdkError> {
-        let (state, event) = create(params, self.now())?;
+        let now = self.try_now()?;
+        let (state, event) = create(params, now)?;
         let id = self.backend.next_id();
         self.backend.set_caller(state.creator);
         self.record(id, &state, event.clone())?;
@@ -152,7 +162,8 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: Vec<CreateParams>,
     ) -> Result<Vec<(ScheduleId, Schedule, Event)>, SdkError> {
-        let (states, events) = create_batch(params, self.now())?;
+        let now = self.try_now()?;
+        let (states, events) = create_batch(params, now)?;
         let mut created = Vec::with_capacity(states.len());
         for (state, event) in states.into_iter().zip(events) {
             let id = self.backend.next_id();
@@ -176,7 +187,8 @@ impl<B: Backend> Client<B> {
     }
 
     pub fn claimable(&self, id: ScheduleId) -> Result<Amount, SdkError> {
-        Ok(claimable(&self.schedule(id)?, self.now()))
+        let now = self.try_now()?;
+        Ok(claimable(&self.schedule(id)?, now))
     }
 
     /// Pre-claim summary with the simulated fee (RFP Usability 4); see [`pre_claim_summary`].
@@ -215,8 +227,10 @@ impl<B: Backend> Client<B> {
         target: Option<AccountId>,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
         let state = self.schedule(id)?;
-        let (next, _local, event) = claim(&state, caller, self.now(), to_private)?;
+        let now = self.try_now()?;
+        let (next, _local, event) = claim(&state, caller, now, to_private)?;
         self.backend.set_caller(caller);
+        self.backend.set_claim_as_of(now);
         if let Some(target) = target {
             self.backend.set_claim_target(target);
         }
@@ -258,7 +272,8 @@ impl<B: Backend> Client<B> {
         caller: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
         let state = self.schedule(id)?;
-        let (next, _local, event) = cancel(&state, caller, self.now())?;
+        let now = self.try_now()?;
+        let (next, _local, event) = cancel(&state, caller, now)?;
         self.backend.set_caller(caller);
         self.record(id, &next, event.clone())?;
         let after = self.schedule(id)?;
@@ -274,7 +289,8 @@ impl<B: Backend> Client<B> {
         caller: AccountId,
     ) -> Result<(Schedule, Event), SdkError> {
         let state = self.schedule(id)?;
-        let (next, event) = make_irrevocable(&state, caller, self.now())?;
+        let now = self.try_now()?;
+        let (next, event) = make_irrevocable(&state, caller, now)?;
         self.backend.set_caller(caller);
         self.record(id, &next, event.clone())?;
         Ok((next, event))
@@ -287,7 +303,8 @@ impl<B: Backend> Client<B> {
         index: usize,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
         let state = self.schedule(id)?;
-        let (next, amount, event) = signal_milestone(&state, caller, index, self.now())?;
+        let now = self.try_now()?;
+        let (next, amount, event) = signal_milestone(&state, caller, index, now)?;
         self.backend.set_caller(caller);
         self.record(id, &next, event.clone())?;
         Ok((next, amount, event))
@@ -300,7 +317,8 @@ impl<B: Backend> Client<B> {
         new_beneficiary: AccountId,
     ) -> Result<(Schedule, Event), SdkError> {
         let state = self.schedule(id)?;
-        let (next, event) = transfer_beneficiary(&state, caller, new_beneficiary, self.now())?;
+        let now = self.try_now()?;
+        let (next, event) = transfer_beneficiary(&state, caller, new_beneficiary, now)?;
         self.backend.set_caller(caller);
         self.record(id, &next, event.clone())?;
         Ok((next, event))

@@ -55,6 +55,9 @@ impl vesting_sdk::Backend for AppBackend {
     fn now(&self) -> vesting_core::Timestamp {
         each!(self, b => b.now())
     }
+    fn try_now(&self) -> Result<vesting_core::Timestamp, vesting_sdk::BackendError> {
+        each!(self, b => b.try_now())
+    }
     fn load(&self, id: u64) -> Result<Schedule, vesting_sdk::BackendError> {
         each!(self, b => b.load(id))
     }
@@ -72,6 +75,9 @@ impl vesting_sdk::Backend for AppBackend {
     }
     fn set_claim_target(&mut self, t: [u8; 32]) {
         each!(self, b => b.set_claim_target(t))
+    }
+    fn set_claim_as_of(&mut self, as_of: vesting_core::Timestamp) {
+        each!(self, b => b.set_claim_as_of(as_of))
     }
     fn set_caller(&mut self, c: [u8; 32]) {
         each!(self, b => b.set_caller(c))
@@ -440,6 +446,26 @@ impl Module {
         Ok(())
     }
 
+    /// Deterministic per-(zone_id, chain_id, program) path for a local schedule ID map, so
+    /// switching networks or upgrading programs never leaks dead schedule IDs into `list()`.
+    fn id_map_path(&self, kind: &str, net: &Network, program: &AccountId) -> PathBuf {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [
+            net.zone_id.as_bytes(),
+            b"|",
+            net.chain_id.as_bytes(),
+            b"|",
+            program.as_slice(),
+        ] {
+            for &byte in part {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        self.dir
+            .join(format!("vesting-{kind}-ids-{hash:016x}.json"))
+    }
+
     /// Open the backend from the settings (the chain check first).
     fn open(&mut self) -> Result<(), String> {
         let net = self.effective_network()?;
@@ -455,10 +481,11 @@ impl Module {
                 Some(client) => client,
                 None => names::http_client(&self.rpc_url(&net.rpc)?),
             };
+            let map_path = self.id_map_path("names", &net, &program);
             let backend = names_backend::NamesBackend::open(
                 reads,
                 program,
-                &self.dir.join("vesting-names-ids.json"),
+                &map_path,
                 self.names_accounts.clone(),
             )
             .map_err(|e| e.to_string())?;
@@ -482,12 +509,13 @@ impl Module {
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from);
             let via = self.rpc_url(&net.rpc)?;
+            let map_path = self.id_map_path("lez", &net, &program);
             let mut backend = vesting_sdk::LezBackend::open_with_password(
                 &via,
                 Path::new(&wallet_dir),
                 program,
                 clock_elf,
-                &self.dir.join("vesting-lez-ids.json"),
+                &map_path,
                 self.password.clone(),
             )
             .map_err(|e| e.to_string())?;
@@ -764,7 +792,7 @@ impl Module {
             let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
             let on_chain = self.names_mode() || cfg!(feature = "lez");
             let client = self.client()?;
-            let now = client.now();
+            let now = client.try_now().map_err(|e| e.message())?;
             // A failed clock read is 0: say so, never show every schedule as of 1970.
             if now == 0 && on_chain {
                 return Err("could not read the chain's clock".into());
@@ -793,6 +821,7 @@ impl Module {
                     }
                     let mut row = wire::schedule_json(*id, state, now);
                     row["address"] = json!(address.map(hex::encode));
+                    row["address_base58"] = json!(address.as_ref().map(b58));
                     row["mine"] = json!({
                         "beneficiary": mine.contains(&state.beneficiary),
                         "creator": mine.contains(&state.creator),
@@ -811,7 +840,7 @@ impl Module {
     /// `Client::now()`: the time all display maths use (the chain's clock on LEZ).
     pub fn now(&mut self) -> String {
         answer(|| {
-            let now = self.client()?.now();
+            let now = self.client()?.try_now().map_err(|e| e.message())?;
             if now == 0 {
                 return Err("could not read the chain's clock".into());
             }
@@ -978,9 +1007,9 @@ impl Module {
                     .client()?
                     .pre_claim_summary(id, caller, destination)
                     .map_err(|e| e.message())?;
-                if summary.fee_covered == Some(false) {
+                if summary.fee.is_some() && summary.fee_covered != Some(true) {
                     return Err(format!(
-                        "The private account could not pay the claim's fee ({}); nothing was sent.",
+                        "The fee payer could not pay the claim's fee ({}); nothing was sent.",
                         display::amount(summary.estimated_fee)
                     ));
                 }
@@ -1199,6 +1228,7 @@ impl Module {
                 .and_then(|r| r["name"].as_str().map(str::to_string))
                 .unwrap_or_else(|| b58(&beneficiary));
             call["amount_display"] = json!(display::amount(total));
+            call["beneficiary_base58"] = json!(b58(&beneficiary));
             call["summary"] = json!(format!(
                 "Create a Vest schedule: {} from this account, vesting to {to}",
                 display::amount(total)
@@ -1342,8 +1372,8 @@ impl Module {
                     net.rpc, net.chain_id
                 ));
             }
-            if !net.zone_id.is_empty() {
-                let served_zone = match pace.call(&client, "getZoneId", json!([]))? {
+            let served_zone = if !net.zone_id.is_empty() {
+                let z: String = match pace.call(&client, "getZoneId", json!([]))? {
                     Value::String(id) => id
                         .trim()
                         .trim_start_matches("0x")
@@ -1356,21 +1386,30 @@ impl Module {
                         .collect(),
                     other => return Err(format!("getZoneId: unexpected answer {other}")),
                 };
-                if served_zone != net.zone_id {
+                if z != net.zone_id {
                     return Err(format!(
-                        "{} serves zone {served_zone}, not {}: check the RPC and the network",
+                        "{} serves zone {z}, not {}: check the RPC and the network",
                         net.rpc, net.zone_id
                     ));
                 }
-            }
+                z
+            } else {
+                String::new()
+            };
             let floor = net.vesting_floor.unwrap_or(0);
             let mut dirty = false;
             let mut state = match discover::ScanState::load(&self.dir) {
-                Some(saved) if saved.chain_id == served && saved.program == b58(&program) => saved,
-                // Another chain (a reset) or another program: start over.
+                Some(saved)
+                    if saved.chain_id == served
+                        && saved.zone_id == served_zone
+                        && saved.program == b58(&program) =>
+                {
+                    saved
+                }
+                // Another chain (a reset), another zone, or another program: start over.
                 _ => {
                     dirty = true;
-                    discover::ScanState::fresh(&served, &program, floor)
+                    discover::ScanState::fresh_in_zone(&served, &served_zone, &program, floor)
                 }
             };
             let tip = pace
@@ -1378,7 +1417,7 @@ impl Module {
                 .as_u64()
                 .ok_or("getLastBlockId: expected a block number")?;
             if state.last_block.is_some_and(|last| tip < last) {
-                state = discover::ScanState::fresh(&served, &program, floor);
+                state = discover::ScanState::fresh_in_zone(&served, &served_zone, &program, floor);
                 dirty = true;
             }
             if state.tip != tip {
@@ -1661,6 +1700,7 @@ impl Module {
             let state = discover::ScanState::load(&self.dir).filter(|s| {
                 net.program.map(|p| b58(&p)) == Some(s.program.clone())
                     && (net.chain_id.is_empty() || net.chain_id == s.chain_id)
+                    && (net.zone_id.is_empty() || net.zone_id == s.zone_id)
             });
             let Some(state) = state else {
                 return Ok(ok(json!({

@@ -188,8 +188,13 @@ impl Schedule {
             return None;
         }
 
+        let current = self.claimable_at(t);
+        if self.claimable_at(end) <= current {
+            return None;
+        }
+
         // `claimable_at` is monotone in t, so binary search for the first time
-        // at which vested exceeds what has already been claimed.
+        // at which claimable grows beyond what is already claimable at `t`.
         let mut lo = t.saturating_add(1);
         let mut hi = end;
         if lo > hi {
@@ -197,7 +202,7 @@ impl Schedule {
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.claimable_at(mid) > 0 {
+            if self.claimable_at(mid) > current {
                 hi = mid;
             } else {
                 lo = mid + 1;

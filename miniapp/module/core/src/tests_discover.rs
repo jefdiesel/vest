@@ -938,7 +938,9 @@ fn deleted_id_map_reimports_schedule_even_when_in_state_imported() {
         .contains(S1));
 
     // Delete the backend's id map while state.imported still records S1.
-    std::fs::remove_file(module.dir.join("vesting-names-ids.json")).unwrap();
+    let net = module.effective_network().unwrap();
+    let prog = net.program.unwrap();
+    std::fs::remove_file(module.id_map_path("names", &net, &prog)).unwrap();
     let mut reopened = Module::new(&module.dir);
     reopened.set_chain_client(RpcClient::new(rpc.clone()));
     reopened.set_scan_client(RpcClient::new(rpc.clone()));
@@ -1071,4 +1073,91 @@ fn save_writes_atomically_and_leaves_no_tmp_file() {
     assert!(!dir.join(format!("{}.tmp", discover::STATE_FILE)).exists());
     assert_eq!(discover::ScanState::load(&dir), Some(state));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_zone_id_resets_scan_state_and_isolates_id_map() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, 38738);
+    give(&mut module, &[PAYEE]);
+
+    // 1. id_map_path scopes by (zone_id, chain_id, program), so changing zone_id or program
+    // gives a fresh ID map and never queries dead schedules from an older deployment.
+    let mut net_a = module.effective_network().unwrap();
+    net_a.chain_id = CHAIN.to_string();
+    net_a.zone_id = "aa".repeat(32);
+    let mut net_b = net_a.clone();
+    net_b.zone_id = "bb".repeat(32);
+    let prog_a = id(PROGRAM);
+    let prog_b = [0x77u8; 32];
+    assert_ne!(
+        module.id_map_path("names", &net_a, &prog_a),
+        module.id_map_path("names", &net_b, &prog_a)
+    );
+    assert_ne!(
+        module.id_map_path("names", &net_a, &prog_a),
+        module.id_map_path("names", &net_a, &prog_b)
+    );
+    assert_ne!(
+        module.id_map_path("lez", &net_a, &prog_a),
+        module.id_map_path("lez", &net_b, &prog_a)
+    );
+
+    // Import S1 under PROGRAM, then switch to prog_b: list() must not query S1.
+    start(&rpc, 38738);
+    rpc.push_ok("getBlockRange", block_38738());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s1()); // import
+    assert_eq!(parse(module.discover(""))["found"], json!([S1]));
+
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    let switched = parse(
+        module.configure(&json!({ "program": names::base58(&prog_b) }).to_string()),
+    );
+    assert_eq!(switched["ok"], true, "{switched}");
+    let views_before = calls(&rpc, "getAccountView").len();
+    rpc.push_ok("getAccountView", clock(1795194400000));
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["schedules"], json!([]));
+    // Only the clock read ran; zero getAccountView calls for dead schedule S1.
+    assert_eq!(calls(&rpc, "getAccountView").len(), views_before + 1);
+
+    // 2. ScanState keys on zone_id as well as (chain_id, program).
+    let p = vesting_core::CreateParams::linear(id(CREATOR), id(PAYEE), [0; 32], 1_000, 0, 1_000);
+    let schedule = vesting_core::create(p, 0).unwrap().0;
+    let mut saved = discover::ScanState::fresh_in_zone(CHAIN, &"aa".repeat(32), &prog_a, 38738);
+    saved.last_block = Some(38738);
+    saved.schedules.insert(
+        S1.to_string(),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&schedule).unwrap()),
+            native: true,
+            block: 38738,
+        },
+    );
+    saved.save(&module.dir).unwrap();
+
+    // Switch settings back to PROGRAM with zone_id "bb..": incoming() ignores zone "aa.." scan,
+    // and discover() resets ScanState to zone "bb..".
+    module.settings.program = String::new();
+    module.settings.zone_id = "bb".repeat(32);
+    let inc = parse(module.incoming(&json!([PAYEE]).to_string()));
+    assert_eq!(inc["ok"], true, "{inc}");
+    assert_eq!(inc["schedules"], json!([]));
+
+    rpc.push_ok("getChannelId", chain_id());
+    rpc.push_ok("getZoneId", json!("bb".repeat(32)));
+    rpc.push_ok("getLastBlockId", json!(38738));
+    rpc.push_ok("getBlockRange", empty_range(38738, 38738));
+    let reset = parse(module.discover(""));
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert_eq!(reset["known"], 0);
+    assert_eq!(reset["from_block"], 38738);
+    assert_eq!(
+        discover::ScanState::load(&module.dir).unwrap().zone_id,
+        "bb".repeat(32)
+    );
 }

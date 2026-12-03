@@ -328,14 +328,17 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             to: dest,
             to_private,
             granularity,
-        } => at_clock(
-            schedule,
-            Op::Claim {
-                to: dest,
-                to_private,
-            },
-            granularity.max(1),
-        ),
+        } => {
+            assert!(!to_private, "vesting: private claims must use ClaimAsOf");
+            at_clock(
+                schedule,
+                Op::Claim {
+                    to: dest,
+                    to_private,
+                },
+                granularity.max(1),
+            )
+        }
         Instruction::ClaimAsOf {
             schedule,
             to: dest,

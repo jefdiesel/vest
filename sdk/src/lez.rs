@@ -183,6 +183,7 @@ mod backend_impl {
         map: IdMap,
         pending: Option<(ScheduleId, Schedule)>,
         claim_target: Option<AccountId>,
+        claim_as_of: Option<Timestamp>,
         caller: Option<[u8; 32]>,
         dry_run: bool,
         /// The report of the last dry-run send.
@@ -281,6 +282,7 @@ mod backend_impl {
                 map,
                 pending: None,
                 claim_target: None,
+                claim_as_of: None,
                 caller: None,
                 dry_run: false,
                 dry_report: None,
@@ -312,7 +314,6 @@ mod backend_impl {
 
         /// Verify that the sequencer's `getZoneId` matches the pinned `zone_id` (when set).
         pub fn verify_zone(&self) -> Result<(), BackendError> {
-            #[cfg(feature = "guard")]
             if let Some(expected) = self.zone_id {
                 let served =
                     super::fetch_zone_id(self.sequencer.as_str()).map_err(BackendError::Io)?;
@@ -395,9 +396,7 @@ mod backend_impl {
                     sequencer_addr: self.sequencer.clone(),
                     basic_auth: None,
                 }),
-                zone_id: self
-                    .zone_id
-                    .map(|zone| Some(sequencer_service_protocol::ZoneId(zone))),
+                zone_id: Some(self.zone_id.map(sequencer_service_protocol::ZoneId)),
                 gas_limit: self.gas_limit,
                 seq_tx_poll_max_blocks: Some(SEQ_TX_POLL_MAX_BLOCKS),
                 seq_poll_max_retries: Some(SEQ_POLL_MAX_RETRIES),
@@ -449,6 +448,19 @@ mod backend_impl {
             } else {
                 AccountIdentity::PublicNoSign(account)
             }
+        }
+
+        fn ensure_public_role(
+            wallet: &WalletCore<SequencerClient>,
+            account: AccountId,
+            role: &str,
+        ) -> Result<(), BackendError> {
+            if wallet.resolve_private_account(account).is_some() {
+                return Err(BackendError::Io(format!(
+                    "{role}: a private account cannot hold a schedule role (clock-reading operations must be public); use a public address"
+                )));
+            }
+            Ok(())
         }
 
         fn nosign(account: AccountId, program: AccountId) -> AccountMention {
@@ -699,6 +711,7 @@ mod backend_impl {
                     .creator,
             );
             let wallet = self.wallet()?;
+            Self::ensure_public_role(&wallet, creator, "creator")?;
             let mut schedules = Vec::new();
             let mut accounts =
                 vec![Self::identity(&wallet, creator).select_program_actor_state(self.program)];
@@ -707,6 +720,17 @@ mod backend_impl {
                 if AccountId::new(state.creator) != creator {
                     return Err(BackendError::Io("a batch has one creator".into()));
                 }
+                Self::ensure_public_role(&wallet, AccountId::new(state.beneficiary), "beneficiary")?;
+                Self::ensure_public_role(
+                    &wallet,
+                    AccountId::new(state.cancel_authority),
+                    "cancel_authority",
+                )?;
+                Self::ensure_public_role(
+                    &wallet,
+                    AccountId::new(state.milestone_authority),
+                    "milestone_authority",
+                )?;
                 let n = self.new_schedule(*id, state)?;
                 let address = schedule_address(&self.program, &creator, &n.nonce);
                 let escrow = Self::escrow_program(n.asset);
@@ -794,14 +818,8 @@ mod backend_impl {
             }
         }
 
-        /// The fee estimate of a dry-run report: who pays, and what they will have to pay with.
-        fn fee_estimate(
-            &self,
-            report: &DryRunReport,
-            id: ScheduleId,
-            event: &Event,
-            target: Option<AccountId>,
-        ) -> Result<FeeEstimate, BackendError> {
+        /// The fee estimate of a dry-run report: who pays, and their pre-existing native balance.
+        fn fee_estimate(&self, report: &DryRunReport) -> Result<FeeEstimate, BackendError> {
             match report {
                 DryRunReport::Public {
                     fee,
@@ -819,31 +837,19 @@ mod backend_impl {
                 DryRunReport::Private {
                     fee, fee_at_head, ..
                 } => {
-                    let payer = target.unwrap_or(fee.payer);
-                    let held = self.balances(payer.into_value(), None)?.0;
-                    // What the claim brings the payer before its fee is taken: the native LEZ it
-                    // claims, or a token schedule's per-claim draw on the creator's float.
-                    let brings = match event {
-                        Event::Claimed { amount, .. } => {
-                            let address = self.address_of(id)?;
-                            let wallet = self.wallet()?;
-                            let chain = self
-                                .chain_state(&wallet, address)?
-                                .ok_or(BackendError::NotFound(id))?;
-                            match chain.asset {
-                                Asset::Native => *amount,
-                                Asset::Token { .. } => chain.per_claim.min(chain.float),
-                            }
-                        }
-                        _ => 0,
-                    };
-                    Ok(FeeEstimate {
-                        fee: *fee_at_head,
-                        reserve: fee.reserve,
-                        payer: FeePayer::ClaimTarget,
-                        available: Some(held.saturating_add(brings)),
-                        revert_reason: None,
-                    })
+                    // LEZ v0.4.1: a private transaction's fee must come from a pre-existing
+                    // balance of the fee payer chosen by WalletCore (either a pre-funded private
+                    // account or the public beneficiary caller), never from what the claim brings.
+                    let wallet = self.wallet()?;
+                    let is_private_payer = wallet.get_account_private(fee.payer).is_some();
+                    drop(wallet);
+                    let held = self.balances(fee.payer.into_value(), None)?.0;
+                    Ok(FeeEstimate::for_private_claim(
+                        *fee_at_head,
+                        fee.reserve,
+                        is_private_payer,
+                        held,
+                    ))
                 }
             }
         }
@@ -867,6 +873,7 @@ mod backend_impl {
                 .take()
                 .map(AccountId::new)
                 .unwrap_or_else(|| AccountId::new(state.beneficiary));
+            Self::ensure_public_role(&wallet, caller, "caller")?;
             let mut accounts = vec![
                 Self::identity(&wallet, caller).select_program_actor_state(self.program),
                 Self::nosign(address, self.program),
@@ -941,11 +948,12 @@ mod backend_impl {
                             target
                         }
                     };
+                    let as_of = self.claim_as_of.take().map_or(*at, |now| now.min(*at));
                     Instruction::ClaimAsOf {
                         schedule: address,
                         to: destination,
                         to_private: *to_private,
-                        as_of: *at,
+                        as_of,
                     }
                 }
                 Event::Cancelled { .. } => {
@@ -974,6 +982,7 @@ mod backend_impl {
                     }
                 }
                 Event::BeneficiaryTransferred { new, .. } => {
+                    Self::ensure_public_role(&wallet, AccountId::new(*new), "new_beneficiary")?;
                     accounts.push(clock_mention);
                     Instruction::TransferBeneficiary {
                         schedule: address,
@@ -1182,7 +1191,6 @@ mod backend_impl {
         use clap::Parser as _;
         use wallet::cli::{execute_subcommand, Args};
         use wallet::utils::{fetch_config_path, fetch_persistent_storage_path};
-        #[cfg(feature = "guard")]
         if let Some(expected) = zone_id {
             let served = super::fetch_zone_id(sequencer)?;
             if served != expected {
@@ -1203,7 +1211,7 @@ mod backend_impl {
                     sequencer_addr: url::Url::parse(sequencer).map_err(|e| e.to_string())?,
                     basic_auth: None,
                 }),
-                zone_id: zone_id.map(|zone| Some(sequencer_service_protocol::ZoneId(zone))),
+                zone_id: Some(zone_id.map(sequencer_service_protocol::ZoneId)),
                 seq_tx_poll_max_blocks: Some(SEQ_TX_POLL_MAX_BLOCKS),
                 seq_poll_max_retries: Some(SEQ_POLL_MAX_RETRIES),
                 ..WalletConfigOverrides::default()
@@ -1291,22 +1299,30 @@ mod backend_impl {
     }
 
     impl Backend for LezBackend {
+        /// The chain's clock (the last block's timestamp), failing explicitly on RPC/decode error.
+        fn try_now(&self) -> Result<Timestamp, BackendError> {
+            self.runtime.block_on(async {
+                let wallet = self.wallet()?;
+                let state = Self::public_state(
+                    &wallet,
+                    clock::CLOCK_PROGRAM_ACCOUNT_ID,
+                    clock::clock_account_id(),
+                )
+                .await
+                .map_err(|e| BackendError::Io(format!("could not read the chain's clock: {e}")))?;
+                let (_, timestamp): (u64, u64) = borsh::from_slice(&state).map_err(|e| {
+                    BackendError::Decode(format!("could not read the chain's clock: {e}"))
+                })?;
+                if timestamp == 0 {
+                    return Err(BackendError::Io("could not read the chain's clock".into()));
+                }
+                Ok(timestamp)
+            })
+        }
+
         /// The chain's clock (the last block's timestamp).
         fn now(&self) -> Timestamp {
-            self.runtime
-                .block_on(async {
-                    let wallet = self.wallet()?;
-                    let state = Self::public_state(
-                        &wallet,
-                        clock::CLOCK_PROGRAM_ACCOUNT_ID,
-                        clock::clock_account_id(),
-                    )
-                    .await?;
-                    let (_, timestamp): (u64, u64) = borsh::from_slice(&state)
-                        .map_err(|e| BackendError::Decode(e.to_string()))?;
-                    Ok::<Timestamp, BackendError>(timestamp)
-                })
-                .unwrap_or_default()
+            self.try_now().unwrap_or_default()
         }
 
         fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
@@ -1344,6 +1360,10 @@ mod backend_impl {
             self.claim_target = Some(AccountId::new(target));
         }
 
+        fn set_claim_as_of(&mut self, as_of: Timestamp) {
+            self.claim_as_of = Some(as_of);
+        }
+
         fn set_caller(&mut self, caller: [u8; 32]) {
             self.caller = Some(caller);
         }
@@ -1376,7 +1396,6 @@ mod backend_impl {
             state: &Schedule,
             event: &Event,
         ) -> Result<Option<FeeEstimate>, BackendError> {
-            let target = self.claim_target;
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
@@ -1392,7 +1411,7 @@ mod backend_impl {
                     return Err(BackendError::Io("the dry run reported nothing".into()))
                 }
             };
-            self.fee_estimate(&report, id, event, target).map(Some)
+            self.fee_estimate(&report).map(Some)
         }
     }
 }

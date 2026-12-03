@@ -428,8 +428,16 @@ export function nameOf(account, names) {
 
 /// "alice · 0a1b2c…7f8e" for a known name, else just the short account.
 export function labelled(account, names) {
-    var name = nameOf(account, names)
-    var shown = short(base58Of(account))
+    var raw = String(account == null ? "" : account).trim()
+    var bare = raw.replace(/^(Public|Private)\//, "")
+    var name = nameOf(bare, names)
+    if (!name && names && bare !== "" && !HEX.test(bare)) {
+        var keys = Object.keys(names)
+        for (var i = 0; i < keys.length; i++) {
+            if (base58Of(keys[i]) === bare) { name = names[keys[i]]; break }
+        }
+    }
+    var shown = short(base58Of(bare))
     return name ? name + " · " + shown : shown
 }
 
@@ -637,9 +645,29 @@ export function otherZoneMessage(networkName) {
     return "Names Wallet is on another network. Switch Names Wallet to " + net + " (in Names Wallet: Settings, Network), then come back."
 }
 
-/// The `get_config` zone check: "" when Names Wallet is on `chainId`, else what to do.
-export function zoneProblem(config, chainId, networkName) {
-    return SDK.zoneMatches(config, chainId) ? "" : otherZoneMessage(networkName)
+function normHexId(v) {
+    return String(v == null ? "" : v).trim().replace(/^0x/i, "").toLowerCase()
+}
+
+function normRpc(v) {
+    return String(v == null ? "" : v).trim().replace(/\/+$/, "").toLowerCase()
+}
+
+/// The `get_config` zone check: "" when Names Wallet matches Vest's chain, zone and
+/// (when the wallet omits zone_id) sequencer; else what to do.
+export function zoneProblem(config, chainId, networkName, zoneId, rpc) {
+    if (!SDK.zoneMatches(config, chainId)) return otherZoneMessage(networkName)
+    var cfg = config || {}
+    var zone = cfg.zone || {}
+    var wantZone = normHexId(zoneId)
+    var haveZone = normHexId(zone.zone_id || cfg.zone_id || "")
+    if (wantZone && haveZone && wantZone !== haveZone) return otherZoneMessage(networkName)
+    var wantChain = normHexId(chainId)
+    var wantRpc = normRpc(rpc)
+    var haveRpc = normRpc(cfg.sequencer || "")
+    if (!haveZone && (wantZone || !wantChain) && wantRpc && haveRpc && wantRpc !== haveRpc)
+        return otherZoneMessage(networkName)
+    return ""
 }
 
 /// What the payout box resolved to through Names Wallet (the SDK's `resolve`), as the line

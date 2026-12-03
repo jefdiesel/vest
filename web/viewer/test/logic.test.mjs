@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { base58Encode, fromBase64 } from '../logos-sdk/util.js';
+import { forwardOf } from '../logos-sdk/lns.js';
 import {
-  claimableAt, classifyInput, decodeScheduleState, decodeVestingEvent,
+  amountText, claimableAt, classifyInput, decodeScheduleState, decodeVestingEvent,
   describeSchedule, grouped, lockedAt, nextUnlock, scheduleAddress, vestedAt,
 } from '../logic.mjs';
 
@@ -62,7 +63,7 @@ test('next unlock text and time', () => {
   assert.equal(nextUnlock(cliff, 400).at, 401n);
   assert.match(nextUnlock(state('milestone').schedule, 0).text, /milestone 2/);
   assert.equal(nextUnlock(state('cancelled').schedule, 0).at, null);
-  assert.equal(describeSchedule(cliff, 700).claimable, '600 LEZ');
+  assert.equal(describeSchedule(cliff, 700).claimable, '0.0000006 LEZ');
   assert.match(describeSchedule(cliff, 700).cancelled, /^no$/);
 });
 
@@ -91,8 +92,62 @@ test('viewer network profile targets LEZ v0.4.1 testnet', () => {
 });
 
 test('input classification and amount formatting', () => {
+  const b58 = base58Encode(new Uint8Array(32).fill(1));
+  const hex = '01'.repeat(32);
+  const zeroB58 = '1'.repeat(32); // 32 lowercase/digit chars that decode to 32 zero bytes
   assert.deepEqual(classifyInput('  jef05 '), { type: 'name', value: 'jef05' });
-  assert.equal(classifyInput(base58Encode(new Uint8Array(32).fill(1))).type, 'account');
+  assert.deepEqual(classifyInput('Alice.LEZ'), { type: 'name', value: 'alice' });
+  assert.deepEqual(classifyInput('@bob'), { type: 'name', value: 'bob' });
+  assert.deepEqual(classifyInput('lns:carol'), { type: 'name', value: 'carol' });
+  assert.deepEqual(classifyInput(b58), { type: 'account', value: b58 });
+  assert.deepEqual(classifyInput(`Public/${b58}`), { type: 'account', value: b58 });
+  assert.deepEqual(classifyInput(hex), { type: 'account', value: b58 });
+  assert.deepEqual(classifyInput(`0x${hex}`), { type: 'account', value: b58 });
+  assert.deepEqual(classifyInput(zeroB58), { type: 'account', value: zeroB58 });
+  assert.throws(() => classifyInput('Public/alice'), /address/);
   assert.throws(() => classifyInput('!!'), /address/);
   assert.equal(grouped(1234567n), '1,234,567');
+});
+
+test('amount formatting uses 9 decimals for LEZ, units for tokens, and claimable for cancelled', () => {
+  assert.equal(amountText(0n), '0 LEZ');
+  assert.equal(amountText(1_000_000_000n), '1 LEZ');
+  assert.equal(amountText(94_138_000n), '0.094138 LEZ');
+  assert.equal(amountText(1_500_000_000_000n), '1,500 LEZ');
+  assert.equal(amountText(1_000_000n, '07'.repeat(32)), '1,000,000 units');
+
+  const tokenSchedule = { ...state('linear').schedule, token: '07'.repeat(32) };
+  assert.equal(describeSchedule(tokenSchedule, 500).total, '1,000 units');
+  assert.equal(describeSchedule(tokenSchedule, 500).claimable, '500 units');
+
+  const cancelled = state('cancelled').schedule; // vestedAtCancel = 500n, claimed = 250n
+  assert.match(describeSchedule(cancelled, 9999).cancelled, /0\.00000025 LEZ still claimable/);
+  const claimedOut = { ...cancelled, claimed: 500n };
+  assert.match(describeSchedule(claimedOut, 9999).cancelled, /\(0 LEZ still claimable\)/);
+});
+
+test('nextUnlock waits for claimable to grow, respects lastTime, and stops when fully claimed', () => {
+  const sparse = {
+    ...state('linear').schedule,
+    total: 10n,
+    claimed: 0n,
+    start: 0,
+    end: 10_000,
+    lastTime: 0n,
+  };
+  assert.deepEqual(nextUnlock(sparse, 5_000), { at: 6_000n, text: 'unlocking evenly' });
+  assert.deepEqual(nextUnlock({ ...sparse, claimed: 2n }, 5_000), { at: 6_000n, text: 'unlocking evenly' });
+  assert.deepEqual(nextUnlock({ ...sparse, claimed: 10n }, 5_000), { at: null, text: 'fully claimed' });
+
+  // Cliff schedule with lastTime already past cliff must not show the past cliff.
+  const pastCliff = { ...state('cliff').schedule, lastTime: 500n };
+  assert.deepEqual(nextUnlock(pastCliff, 200), { at: 501n, text: 'unlocking evenly' });
+});
+
+test('viewer follows LNS forwards via resolveUsing', () => {
+  const viewerSrc = readFileSync(new URL('../viewer.mjs', import.meta.url), 'utf8');
+  assert.ok(viewerSrc.includes('lns.resolveUsing('), 'viewer.mjs must call lns.resolveUsing');
+  assert.ok(!viewerSrc.includes('lns.resolveName('), 'viewer.mjs must not call lns.resolveName');
+  assert.equal(forwardOf({ name: 'alice', texts: { forward: 'Bob.LEZ' } }), 'bob');
+  assert.equal(forwardOf({ name: 'alice', texts: { forward: 'alice' } }), null);
 });

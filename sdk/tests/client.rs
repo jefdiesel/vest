@@ -7,6 +7,7 @@ use vesting_sdk::*;
 #[derive(Default)]
 struct MemoryBackend {
     now: Timestamp,
+    clock_error: Option<String>,
     next_id: ScheduleId,
     schedules: BTreeMap<ScheduleId, Schedule>,
     events: Vec<Event>,
@@ -16,6 +17,7 @@ struct MemoryBackend {
     estimated: Vec<(ScheduleId, Event, Option<[u8; 32]>)>,
     caller: Option<[u8; 32]>,
     target: Option<[u8; 32]>,
+    claim_as_of: Option<Timestamp>,
 }
 
 impl MemoryBackend {
@@ -30,6 +32,12 @@ impl MemoryBackend {
 impl Backend for MemoryBackend {
     fn now(&self) -> Timestamp {
         self.now
+    }
+    fn try_now(&self) -> Result<Timestamp, BackendError> {
+        if let Some(error) = &self.clock_error {
+            return Err(BackendError::Io(error.clone()));
+        }
+        Ok(self.now)
     }
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
         self.schedules
@@ -61,6 +69,9 @@ impl Backend for MemoryBackend {
     }
     fn set_claim_target(&mut self, target: [u8; 32]) {
         self.target = Some(target);
+    }
+    fn set_claim_as_of(&mut self, as_of: Timestamp) {
+        self.claim_as_of = Some(as_of);
     }
     fn estimate_fee(
         &mut self,
@@ -346,4 +357,66 @@ fn a_public_payer_needs_the_reserve_a_private_one_the_fee() {
     assert_eq!(estimate.needed(), 1_000);
     assert_eq!(estimate.covered(), Some(true));
     assert_eq!(chain_fee(1_000, None, FeePayer::Caller).covered(), None);
+}
+
+#[test]
+fn private_claim_fee_estimate_uses_pre_existing_balance_and_real_payer_kind() {
+    // Public fallback (beneficiary pays): needs reserve.max(fee), never adds `brings`.
+    let public_fallback = FeeEstimate::for_private_claim(1_000, 2_000, false, 50_000);
+    assert_eq!(public_fallback.payer, FeePayer::Caller);
+    assert_eq!(public_fallback.needed(), 2_000);
+    assert_eq!(public_fallback.covered(), Some(true));
+
+    let public_short = FeeEstimate::for_private_claim(1_000, 2_000, false, 1_500);
+    assert_eq!(public_short.payer, FeePayer::Caller);
+    assert_eq!(public_short.covered(), Some(false));
+
+    // Pre-funded private payer: needs fee, uses pre-existing balance (0 fails even if claim > fee).
+    let private_zero = FeeEstimate::for_private_claim(1_000, 2_000, true, 0);
+    assert_eq!(private_zero.payer, FeePayer::ClaimTarget);
+    assert_eq!(private_zero.needed(), 1_000);
+    assert_eq!(private_zero.covered(), Some(false));
+
+    let private_funded = FeeEstimate::for_private_claim(1_000, 2_000, true, 1_200);
+    assert_eq!(private_funded.payer, FeePayer::ClaimTarget);
+    assert_eq!(private_funded.covered(), Some(true));
+}
+
+#[test]
+fn failed_clock_read_aborts_summary_and_client_ops_instead_of_using_zero() {
+    let mut client = Client::new(MemoryBackend::new(500));
+    let (id, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+
+    client.backend_mut().clock_error = Some("could not read the chain's clock".into());
+    for err in [
+        client
+            .pre_claim_summary(id, B, AccountRef::private(C))
+            .unwrap_err(),
+        client.claimable(id).unwrap_err(),
+        client.claim_public(id, B).unwrap_err(),
+        client
+            .claim_private(id, B, AccountRef::private(C))
+            .unwrap_err(),
+        client.cancel(id, A).unwrap_err(),
+        client.create(linear_params(100, 0, 100)).unwrap_err(),
+    ] {
+        assert_eq!(err.code(), 1000, "expected Backend error, got {err:?}");
+        assert!(err.message().contains("clock"), "{err}");
+    }
+}
+
+#[test]
+fn claim_passes_raw_clock_as_of_when_clock_steps_backwards() {
+    let mut client = Client::new(MemoryBackend::new(600));
+    let (id, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+    // Cancel at 600 so last_time = 600 and vested_at_cancel = 600 (nothing claimed yet).
+    client.cancel(id, A).unwrap();
+
+    // Canonical clock steps backwards to 550 (< last_time 600).
+    client.backend_mut().now = 550;
+    let (_, amount, event) = client.claim_public(id, B).unwrap();
+    assert_eq!(amount, 600);
+    assert!(matches!(event, Event::Claimed { at: 600, .. }));
+    // Backend receives raw clock 550 for ClaimAsOf.as_of so timestamp_window(550..) stays valid.
+    assert_eq!(client.backend().claim_as_of, Some(550));
 }

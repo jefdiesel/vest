@@ -153,8 +153,37 @@ struct ProfileWire {
     texts: Vec<(String, String)>,
 }
 
-/// Resolve one argument. A name is looked up now against LNS v8 (tiered slot ID);
-/// an address is returned as-is.
+fn fetch_profile(
+    client: &Client,
+    lns: AccountId,
+    name: &str,
+    now: u64,
+) -> Result<logos_lns::Profile, NameError> {
+    let derived = derive(name);
+    let record_account = tiered_record_address(&lee_account(&lns), name, &derived.id);
+    let bytes = client
+        .get_actor_state(&base58_lee(&record_account), &base58(&lns))
+        .map_err(|error| NameError::Rpc(error.to_string()))?;
+    if bytes.is_empty() {
+        return Err(NameError::UnknownName {
+            name: name.to_string(),
+        });
+    }
+    let record = decode_record(&bytes, &derived.key, name)
+        .map_err(|error| NameError::Rpc(error.to_string()))?;
+    if record.gone(now) {
+        return Err(NameError::ExpiredName {
+            name: name.to_string(),
+            expires: record.expires,
+        });
+    }
+    record.profile.ok_or_else(|| NameError::NoOwner {
+        name: name.to_string(),
+    })
+}
+
+/// Resolve one argument. A name is looked up now against LNS v8 (tiered slot ID),
+/// following a `forward` text record one hop (SPEC.md §7); an address is returned as-is.
 pub fn resolve(
     client: Option<&Client>,
     lns: Option<AccountId>,
@@ -176,28 +205,23 @@ pub fn resolve(
         return Err(NameError::LnsNotConfigured { name });
     };
 
-    let derived = derive(&name);
-    let record_account = tiered_record_address(&lee_account(&lns), &name, &derived.id);
-    let bytes = client
-        .get_actor_state(&base58_lee(&record_account), &base58(&lns))
-        .map_err(|error| NameError::Rpc(error.to_string()))?;
-    if bytes.is_empty() {
-        return Err(NameError::UnknownName { name });
-    }
-    let record = decode_record(&bytes, &derived.key, &name)
-        .map_err(|error| NameError::Rpc(error.to_string()))?;
-    if record.gone(now) {
-        return Err(NameError::ExpiredName {
-            name,
-            expires: record.expires,
-        });
-    }
-    let profile = record
-        .profile
-        .ok_or_else(|| NameError::NoOwner { name: name.clone() })?;
-    let account = profile
+    let profile = fetch_profile(client, lns, &name, now)?;
+    let forward = profile
+        .text("forward")
+        .map(normalize_name)
+        .filter(|target| !target.is_empty() && logos_lns::is_valid_name(target) && target != &name);
+    let (resolved_name, resolved_profile) = match forward {
+        Some(target) => {
+            let forwarded = fetch_profile(client, lns, &target, now)?;
+            (target, forwarded)
+        }
+        None => (name.clone(), profile),
+    };
+    let account = resolved_profile
         .account
-        .ok_or_else(|| NameError::NoOwner { name: name.clone() })?;
+        .ok_or_else(|| NameError::NoOwner {
+            name: resolved_name,
+        })?;
     book.remember(&account, &name);
     Ok((account, Some(name)))
 }
@@ -206,15 +230,23 @@ fn lee_account(account: &AccountId) -> logos_accounts::AccountId {
     logos_accounts::AccountId::new(*account)
 }
 
-/// Encode an LNS v8 `NameRecord` for tests (matches `names_core::NameRecord`).
-fn encode_v8_record(name: &str, account: &AccountId, expires: u64) -> Vec<u8> {
+/// Encode an LNS v8 `NameRecord` with optional account and text entries (matches `names_core::NameRecord`).
+fn encode_v8_record_with_texts(
+    name: &str,
+    account: Option<&AccountId>,
+    expires: u64,
+    texts: &[(&str, &str)],
+) -> Vec<u8> {
     let derived = derive(name);
     let wire = ProfileWire {
         name: name.to_string(),
-        account: Some(*account),
+        account: account.copied(),
         npk: None,
         vpk: Vec::new(),
-        texts: Vec::new(),
+        texts: texts
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
     };
     let mut plain = borsh::to_vec(&wire).expect("borsh");
     while !plain.len().is_multiple_of(256) {
@@ -246,6 +278,11 @@ fn encode_v8_record(name: &str, account: &AccountId, expires: u64) -> Vec<u8> {
     bytes.extend_from_slice(&0u64.to_le_bytes()); // listing_nonce = 0
     bytes.push(0); // site_listed = None
     bytes
+}
+
+/// Encode an LNS v8 `NameRecord` for tests (matches `names_core::NameRecord`).
+fn encode_v8_record(name: &str, account: &AccountId, expires: u64) -> Vec<u8> {
+    encode_v8_record_with_texts(name, Some(account), expires, &[])
 }
 
 /// Test support for crates that resolve names (the module's tests): the RPC answer an LNS v8
@@ -357,5 +394,84 @@ mod tests {
         let mut book = NameBook::default();
         let error = resolve(None, None, &mut book, "alice", 0).unwrap_err();
         assert!(error.to_string().contains("--lns"));
+    }
+
+    #[test]
+    fn forward_is_followed_one_hop_and_overrides_old_account() {
+        let lns = [0x07u8; 32];
+        let old_alice = [1u8; 32];
+        let bob = [2u8; 32];
+        let program_owned = base58(&lns);
+        let program = program_owned.as_str();
+
+        // alice still has an old account AND forward = "bob.lez": must resolve to bob.
+        let rpc = Arc::new(MockRpc::new());
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("alice", Some(&old_alice), u64::MAX, &[("forward", "Bob.LEZ")]) } } }),
+        );
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record("bob", &bob, u64::MAX) } } }),
+        );
+        let client = Client::new(rpc);
+        let mut book = NameBook::default();
+        let (found, name) = resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap();
+        assert_eq!(found, bob);
+        assert_eq!(name.as_deref(), Some("alice"));
+        assert_eq!(book.label(&bob), Some("alice"));
+
+        // alice has account: None and forward = "bob": succeeds instead of NoOwner.
+        let rpc = Arc::new(MockRpc::new());
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("alice", None, u64::MAX, &[("forward", "bob")]) } } }),
+        );
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record("bob", &bob, u64::MAX) } } }),
+        );
+        let client = Client::new(rpc);
+        let (found, _) = resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap();
+        assert_eq!(found, bob);
+
+        // Self-forward is ignored and falls back to own account.
+        let rpc = Arc::new(MockRpc::new());
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("alice", Some(&old_alice), u64::MAX, &[("forward", "alice")]) } } }),
+        );
+        let client = Client::new(rpc);
+        let (found, _) = resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap();
+        assert_eq!(found, old_alice);
+
+        // Only one hop is followed: alice -> bob -> carol stops at bob.
+        let rpc = Arc::new(MockRpc::new());
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("alice", None, u64::MAX, &[("forward", "bob")]) } } }),
+        );
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("bob", Some(&bob), u64::MAX, &[("forward", "carol")]) } } }),
+        );
+        let client = Client::new(rpc);
+        let (found, _) = resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap();
+        assert_eq!(found, bob);
+
+        // Forwarding to an unregistered target fails with UnknownName(target).
+        let rpc = Arc::new(MockRpc::new());
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: encode_v8_record_with_texts("alice", Some(&old_alice), u64::MAX, &[("forward", "ghost")]) } } }),
+        );
+        rpc.push_ok("getAccountView", json!(null));
+        let client = Client::new(rpc);
+        assert_eq!(
+            resolve(Some(&client), Some(lns), &mut book, "alice", 1_000).unwrap_err(),
+            NameError::UnknownName {
+                name: "ghost".into()
+            }
+        );
     }
 }

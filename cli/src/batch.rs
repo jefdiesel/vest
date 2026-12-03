@@ -38,6 +38,11 @@ impl BatchParams {
         F: FnMut(&str) -> Result<AccountId, String>,
     {
         let mut account = |text: &str, field: &str| {
+            if field != "token" && text.trim().starts_with("Private/") {
+                return Err(format!(
+                    "{field}: a private account cannot hold a schedule role (clock-reading operations must be public); use a public address"
+                ));
+            }
             resolve(text).map_err(|error| format!("{}: {}", field, error))
         };
         let kind = match self.kind {

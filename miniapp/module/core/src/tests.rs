@@ -81,7 +81,14 @@ fn settings_persist_and_name_the_built_in_network() {
         settings["network"]["lns_registry"],
         "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U"
     );
-    assert_eq!(settings["network"]["program"], Value::Null);
+    assert_eq!(
+        settings["network"]["program"],
+        "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+    );
+    assert_eq!(
+        settings["network"]["token_program"],
+        "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+    );
     // The password is held in memory, never written.
     parse(module.configure(r#"{"password":"secret","clock_elf":"/x/clock.bin"}"#));
     let saved = std::fs::read_to_string(module.dir.join("settings.json")).unwrap();
@@ -497,6 +504,7 @@ fn names_wallet_claims_with_a_program_call_it_can_carry() {
         call["caller"],
         format!("Public/{}", names::base58(&[2; 32]))
     );
+    assert_eq!(call["caller_hex"], hex_id(2));
     // The message is the program's ClaimAsOf at the network's time, to the beneficiary itself.
     let expected = vesting_program::Instruction::ClaimAsOf {
         schedule: lee_core::account::AccountId::new(s),
@@ -524,6 +532,11 @@ fn names_wallet_claims_with_a_program_call_it_can_carry() {
     let listed = parse(module.list());
     assert_eq!(
         listed["schedules"][0]["mine"]["beneficiary"], true,
+        "{listed}"
+    );
+    assert_eq!(
+        listed["schedules"][0]["address_base58"],
+        names::base58(&s),
         "{listed}"
     );
 }
@@ -616,6 +629,8 @@ fn names_wallet_creates_a_schedule_with_a_call_that_reads_the_clock() {
         call["caller"],
         format!("Public/{}", names::base58(&[1; 32]))
     );
+    assert_eq!(call["caller_hex"], hex_id(1));
+    assert_eq!(call["beneficiary_base58"], names::base58(&[2; 32]));
     assert!(
         call["summary"]
             .as_str()
@@ -860,4 +875,41 @@ fn a_token_schedule_is_not_shown_as_lez() {
     assert_eq!(token["total_display"], "1,000,000 units");
     assert_eq!(token["claimable_display"], "500,000 units");
     assert_eq!(listed["schedules"][1]["total_display"], "1 LEZ");
+}
+
+#[test]
+fn names_wallet_claim_call_uses_raw_clock_when_clock_steps_backwards() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    // Schedule cancelled at t = 600: last_time = 600, vested_at_cancel = 600, claimed = 0.
+    let base = linear_schedule();
+    let (cancelled, _, _) = vesting_core::cancel(&base, [1; 32], 600).unwrap();
+    assert_eq!(cancelled.last_time, 600);
+    let s = [0x47u8; 32];
+    for _ in 0..3 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &cancelled, vesting_program::Asset::Native),
+        );
+    }
+    // Canonical chain clock stepped backwards to 550 (< last_time 600).
+    rpc.push_ok("getAccountView", clock_answer(550));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    parse(module.set_accounts(
+        &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public" }]).to_string(),
+    ));
+    let call = parse(module.claim_call(0));
+    assert_eq!(call["ok"], true, "{call}");
+    assert_eq!(call["amount"], "600");
+    assert_eq!(call["as_of"], 550);
+    let bytes = hex::decode(call["instruction_hex"].as_str().unwrap()).unwrap();
+    let expected = vesting_program::Instruction::ClaimAsOf {
+        schedule: lee_core::account::AccountId::new(s),
+        to: lee_core::account::AccountId::new([2; 32]),
+        to_private: false,
+        as_of: 550,
+    };
+    assert_eq!(bytes, borsh::to_vec(&expected).unwrap());
 }

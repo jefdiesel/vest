@@ -157,20 +157,17 @@ impl NamesBackend {
         let schedule = state
             .schedule
             .ok_or("this schedule is still being created; try again in a moment")?;
-        let now = self.now();
-        if now == 0 {
-            return Err("could not read the network's clock".into());
-        }
-        let (_, amount, event) =
+        let now = self.try_now().map_err(|e| e.to_string())?;
+        let (_, amount, _event) =
             vesting_core::claim(&schedule, caller, now, false).map_err(|e| e.message())?;
-        let Event::Claimed { at, .. } = event else {
-            return Err("unexpected claim".into());
-        };
+        // Pass raw chain clock `now` (not `event.at = max(now, last_time)`): the program applies
+        // `state.effective_time(as_of)` on chain, while `.timestamp_window(now..)` stays valid
+        // even if canonical time steps backwards below `schedule.last_time`.
         let instruction = Instruction::ClaimAsOf {
             schedule: lee(address),
             to: lee(caller),
             to_private: false,
-            as_of: at,
+            as_of: now,
         };
         let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
         let s = base58(&address);
@@ -182,8 +179,9 @@ impl NamesBackend {
             "instruction_hex": hex::encode(message),
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
+            "caller_hex": hex::encode(caller),
             "schedule_address": hex::encode(address),
-            "as_of": at,
+            "as_of": now,
         }))
     }
 }
@@ -201,10 +199,7 @@ impl NamesBackend {
         if params.token != [0u8; 32] {
             return Err(NO_TOKENS.into());
         }
-        let now = self.now();
-        if now == 0 {
-            return Err("could not read the network's clock".into());
-        }
+        let now = self.try_now().map_err(|e| e.to_string())?;
         vesting_core::create(params.clone(), now).map_err(|e| e.message())?;
         let creator = lee(params.creator);
         let program = lee(self.program);
@@ -246,6 +241,7 @@ impl NamesBackend {
             "instruction_hex": hex::encode(message),
             "amount": params.total.to_string(),
             "caller": format!("Public/{}", base58(&params.creator)),
+            "caller_hex": hex::encode(params.creator),
             "schedule_address": s,
             "schedule_address_hex": hex::encode(address),
         }))
@@ -274,10 +270,7 @@ impl NamesBackend {
         let schedule = state
             .schedule
             .ok_or("this schedule is still being created; try again in a moment")?;
-        let now = self.now();
-        if now == 0 {
-            return Err("could not read the network's clock".into());
-        }
+        let now = self.try_now().map_err(|e| e.to_string())?;
         let schedule_id = lee(address);
         let s = base58(&address);
         let mut accounts = vec![json!(s), json!({ "account": s, "balance": true })];
@@ -330,21 +323,33 @@ impl NamesBackend {
             "instruction_hex": hex::encode(message),
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
+            "caller_hex": hex::encode(caller),
             "schedule_address": s,
         }))
     }
 }
 
 impl Backend for NamesBackend {
-    /// The network's clock (the last block's timestamp); 0 when it can't be read.
-    fn now(&self) -> Timestamp {
+    /// The network's clock (the last block's timestamp), failing explicitly on RPC/decode error.
+    fn try_now(&self) -> Result<Timestamp, BackendError> {
         let clock_account = clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value();
         let clock_program = clock::clock_account_id().into_value();
-        self.rpc
+        let bytes = self
+            .rpc
             .get_actor_state(&base58(&clock_account), &base58(&clock_program))
-            .ok()
-            .and_then(|bytes| borsh::from_slice::<(u64, u64)>(&bytes).ok())
-            .map_or(0, |(_, timestamp)| timestamp)
+            .map_err(|e| BackendError::Io(format!("could not read the network's clock: {e}")))?;
+        let (_, timestamp): (u64, u64) = borsh::from_slice(&bytes).map_err(|e| {
+            BackendError::Decode(format!("could not read the network's clock: {e}"))
+        })?;
+        if timestamp == 0 {
+            return Err(BackendError::Io("could not read the network's clock".into()));
+        }
+        Ok(timestamp)
+    }
+
+    /// The network's clock (the last block's timestamp); 0 when it can't be read.
+    fn now(&self) -> Timestamp {
+        self.try_now().unwrap_or_default()
     }
 
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
