@@ -43,7 +43,8 @@ LIST = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
 ]}
 with open(os.path.join(HERE, "..", "module", "core", "network", "lez-testnet.json"), encoding="utf-8") as _f:
     PROFILE = json.load(_f)
-PROFILE_PROGRAMS = PROFILE.get("programs", {})
+# A program entry is an id, or an object with its id (and, for Vest, its floor block).
+PROFILE_PROGRAMS = {k: (v.get("id") if isinstance(v, dict) else v) for k, v in PROFILE.get("programs", {}).items()}
 SAMPLE_PROGRAM = PROFILE_PROGRAMS.get("vesting") or "11111111111111111111111111111111"
 
 SETTINGS = {"ok": True, "connected": True, "status": "ready", "chain": True, "has_password": False, "data_dir": "~/Library/Application Support/Logos/vesting",
