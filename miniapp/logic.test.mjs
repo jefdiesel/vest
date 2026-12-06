@@ -156,9 +156,9 @@ check("clean and hostOf", [L.clean("a\u202eb\u0007c"), L.hostOf("https://lez.nam
 // ── Names Wallet ───────────────────────────────────────────────────────────────────
 // The Names Wallet SDK, copied unchanged from the Names repository (sdk/qml/): its own tests are
 // there (sdk/NamesWalletSDK.test.mjs). A new copy changes these hashes on purpose.
-const SDK_FILES = { "NamesWalletSDK.mjs": "8c99685f365fc12b21d0d0caf907e941902a7e3a86e16b41abe0c23e0c56c993", "NamesWallet.qml": "a8bbe1528c91b2410770279a1d054d35d18d69b8355cc0f3286e7df4cdb1f08e" };
-check("the Names Wallet SDK is version 1.0.0, unchanged", [SDK.VERSION, ...Object.keys(SDK_FILES).map(f => createHash("sha256").update(readFileSync(new URL("./qml/" + f, import.meta.url))).digest("hex"))],
-  ["1.0.0", ...Object.values(SDK_FILES)]);
+const SDK_FILES = { "NamesWalletSDK.mjs": "b9445478a0852cd89db4224da4beff824c93eb6615325e0fd23f6d8e0377b39c", "NamesWallet.qml": "a8bbe1528c91b2410770279a1d054d35d18d69b8355cc0f3286e7df4cdb1f08e" };
+check("the Names Wallet SDK is version 1.0.1 (Basecamp 0.4.1: no package_manager), unchanged", [SDK.VERSION, ...Object.keys(SDK_FILES).map(f => createHash("sha256").update(readFileSync(new URL("./qml/" + f, import.meta.url))).digest("hex"))],
+  ["1.0.1", ...Object.values(SDK_FILES)]);
 check("names replies through the SDK: value, busy, refusal, missing, unclear", [
   SDK.reply(JSON.stringify({ success: true, value: { connected: true }, error: null })).value.connected,
   SDK.reply(JSON.stringify({ success: false, busy: true, value: null, error: "The wallet is busy; still working." })).busy,
