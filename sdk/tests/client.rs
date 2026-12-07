@@ -420,3 +420,21 @@ fn claim_passes_raw_clock_as_of_when_clock_steps_backwards() {
     // Backend receives raw clock 550 for ClaimAsOf.as_of so timestamp_window(550..) stays valid.
     assert_eq!(client.backend().claim_as_of, Some(550));
 }
+
+#[test]
+fn non_canonical_token_program_error_has_stable_code_and_plain_message() {
+    let err = SdkError::NonCanonicalTokenProgram {
+        program: [0x11; 32],
+        expected: Some([0x22; 32]),
+    };
+    assert_eq!(err.code(), 1002);
+    assert!(err
+        .message()
+        .starts_with("Vest only accepts tokens made with the network's token program"));
+    let uninit = SdkError::NonCanonicalTokenProgram {
+        program: [0x11; 32],
+        expected: None,
+    };
+    assert_eq!(uninit.code(), 1002);
+    assert!(uninit.message().contains("not initialized"));
+}

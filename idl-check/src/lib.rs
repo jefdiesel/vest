@@ -12,7 +12,8 @@ mod tests {
     use sha2::Digest;
     use vesting_core::{CancelRecord, Event, Schedule, ScheduleKind};
     use vesting_program::{
-        Asset, Instruction, NewSchedule, Op, Pending, ScheduleState, Sponsor, VestingEvent,
+        Asset, ConfigInitializedEvent, ConfigState, Instruction, NewSchedule, Op, Pending,
+        ScheduleState, Sponsor, VestingEvent, CONFIG_STATE_TAG, CONFIG_VERSION,
     };
 
     fn idl() -> Value {
@@ -181,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn the_idl_is_spel_v2_with_all_seven_messages_in_tag_order() {
+    fn the_idl_is_spel_v2_with_all_eight_messages_in_tag_order() {
         let idl = idl();
         assert_eq!(idl["version"], "2");
         assert_eq!(idl["state"], json!({ "defined": "ScheduleState" }));
@@ -200,7 +201,8 @@ mod tests {
                 "Cancel",
                 "MakeIrrevocable",
                 "SignalMilestone",
-                "TransferBeneficiary"
+                "TransferBeneficiary",
+                "InitConfig"
             ]
         );
         for (index, m) in idl["messages"].as_array().unwrap().iter().enumerate() {
@@ -264,6 +266,13 @@ mod tests {
                     new_beneficiary: t,
                 },
                 json!({ "schedule": h(1), "new_beneficiary": h(2) }),
+            ),
+            (
+                "InitConfig",
+                Instruction::InitConfig {
+                    token_program: a(5),
+                },
+                json!({ "token_program": h(5) }),
             ),
         ];
         for (name, real, values) in cases {
@@ -361,6 +370,20 @@ mod tests {
                 borsh::to_vec(&real).unwrap()
             );
         }
+        let cfg = ConfigState {
+            tag: CONFIG_STATE_TAG,
+            version: CONFIG_VERSION,
+            token_program: a(5),
+        };
+        let cfg_v = json!({
+            "tag": CONFIG_STATE_TAG,
+            "version": CONFIG_VERSION,
+            "token_program": h(5),
+        });
+        assert_eq!(
+            encode(&idl, &json!({ "defined": "ConfigState" }), &cfg_v),
+            borsh::to_vec(&cfg).unwrap()
+        );
     }
 
     #[test]
@@ -430,7 +453,7 @@ mod tests {
             ),
         ];
         let events = idl["events"].as_array().unwrap();
-        assert_eq!(events.len(), cases.len());
+        assert_eq!(events.len(), cases.len() + 1);
         for (name, event, value) in cases {
             let entry = events
                 .iter()
@@ -455,5 +478,30 @@ mod tests {
                 "{name} data"
             );
         }
+        let cfg_entry = events
+            .iter()
+            .find(|e| e["name"] == "ConfigInitialized")
+            .expect("no event ConfigInitialized");
+        let cfg_selector =
+            hex::encode(&sha2::Sha256::digest(b"vesting::ConfigInitialized")[..8]);
+        assert_eq!(
+            cfg_entry["selector"], cfg_selector,
+            "ConfigInitialized selector"
+        );
+        assert_eq!(
+            hex::decode(&cfg_selector).unwrap(),
+            vesting_program::config_initialized_selector(),
+            "ConfigInitialized: the program's selector"
+        );
+        let cfg_real = ConfigInitializedEvent {
+            config: a(1),
+            token_program: a(5),
+        };
+        let cfg_value = json!({ "config": h(1), "token_program": h(5) });
+        assert_eq!(
+            encode(&idl, &cfg_entry["type"], &cfg_value),
+            borsh::to_vec(&cfg_real).unwrap(),
+            "ConfigInitialized data"
+        );
     }
 }

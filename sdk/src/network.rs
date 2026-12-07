@@ -212,6 +212,78 @@ pub fn fetch_zone_id(client: &RpcClient) -> Result<String, String> {
     decode_hex_rpc(answer, "getZoneId")
 }
 
+/// True when `url` points to a loopback host (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_rpc(url: &str) -> bool {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// True when `url` targets the official Logos LEZ v0.4.1 testnet RPC from the built-in profile.
+pub fn is_official_testnet_rpc(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let official = default_profile().rpc;
+    !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(official.trim_end_matches('/'))
+}
+
+/// Resolve the effective canonical token program id, refusing overrides when targeting a pinned
+/// network profile or the official testnet RPC (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
+///
+/// Overrides are permitted only on local loopback RPCs or custom profiles without a pinned
+/// `programs.token` entry.
+pub fn resolve_token_program(
+    explicit: Option<AccountId>,
+    profile: Option<&NetworkProfile>,
+    rpc: Option<&str>,
+    rpc_overridden: bool,
+) -> Result<Option<AccountId>, String> {
+    let pinned = if rpc.is_some_and(is_official_testnet_rpc) {
+        default_profile().token
+    } else if let Some(p) = profile {
+        let same_rpc = !rpc_overridden
+            || rpc.is_some_and(|r| {
+                r.trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(p.rpc.trim().trim_end_matches('/'))
+            });
+        if same_rpc {
+            p.token
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(requested) = explicit {
+        if let Some(expected) = pinned {
+            if requested != expected {
+                return Err(format!(
+                    "Vest only accepts tokens made with the network's token program: cannot override --token-program on this network (pinned to {}, got {}).",
+                    crate::names::base58(&expected),
+                    crate::names::base58(&requested)
+                ));
+            }
+        }
+        return Ok(Some(requested));
+    }
+
+    Ok(pinned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +327,58 @@ mod tests {
         assert!(parse_profile(wrong_ver, "v")
             .unwrap_err()
             .contains("0.4.1 only"));
+    }
+
+    #[test]
+    fn resolve_token_program_refuses_override_on_pinned_profile_and_official_testnet() {
+        let def = default_profile();
+        let canonical = def.token.unwrap();
+        let rogue = [0x99u8; 32];
+
+        // Built-in profile pins canonical token program: matching override or None is accepted.
+        assert_eq!(
+            resolve_token_program(None, Some(&def), Some(&def.rpc), false).unwrap(),
+            Some(canonical)
+        );
+        assert_eq!(
+            resolve_token_program(Some(canonical), Some(&def), Some(&def.rpc), false).unwrap(),
+            Some(canonical)
+        );
+
+        // Overriding with another token program against the pinned profile is refused.
+        let err =
+            resolve_token_program(Some(rogue), Some(&def), Some(&def.rpc), false).unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+
+        // Targeting the official testnet RPC without a profile still refuses overrides.
+        let err = resolve_token_program(
+            Some(rogue),
+            None,
+            Some("https://testnet.lez.logos.co/"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+
+        // Loopback devnet RPC allows an explicit --token-program.
+        assert!(is_loopback_rpc("http://127.0.0.1:18080"));
+        assert!(is_loopback_rpc("http://localhost:8080/"));
+        assert!(is_loopback_rpc("http://[::1]:8080"));
+        assert!(!is_loopback_rpc("https://testnet.lez.logos.co"));
+        assert_eq!(
+            resolve_token_program(Some(rogue), None, Some("http://127.0.0.1:18080"), true).unwrap(),
+            Some(rogue)
+        );
+        // Overriding RPC away from a pinned profile to a local node allows explicit --token-program.
+        assert_eq!(
+            resolve_token_program(
+                Some(rogue),
+                Some(&def),
+                Some("http://127.0.0.1:18080"),
+                true
+            )
+            .unwrap(),
+            Some(rogue)
+        );
     }
 }

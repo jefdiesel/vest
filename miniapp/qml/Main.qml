@@ -26,6 +26,8 @@ Item {
 
     // ── The vesting module ─────────────────────────────────────────────────────────
     property var schedules: []                 // Logic.fromModule rows of `list`
+    property var hiddenSchedules: []           // non-canonical token schedules hidden by `list`
+    property var skippedNonCanonical: []       // non-canonical token schedules skipped by `discover`
     property var names: ({})                   // the module's name book: hex account -> name
     property var accounts: []                  // the accounts Vest may use (`accounts`)
     property var info: null                    // `settings`: network, connection, signer
@@ -172,6 +174,8 @@ Item {
     readonly property bool menuShown: connected
     readonly property string scanText: scanBusy && scan === null ? "Looking for schedules on the chain…" : Logic.scanLine(scan)
     readonly property string newText: Logic.newLine(newFound, names)
+    readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
+    readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: schedules.filter(function(s) {
         return s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority })
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
@@ -420,6 +424,7 @@ Item {
             call("settings", [], function(again) { if (again.ok) info = again })
             if (!l.ok) { say(l.error || "Couldn't read your schedules.", true); return }
             schedules = (l.schedules || []).map(Logic.fromModule)
+            hiddenSchedules = l.hidden || []
             names = l.names || ({})
             learnNames()
             if (l.time) effectiveTime = l.time
@@ -474,6 +479,7 @@ Item {
         scanStarted = false
         scan = null
         newFound = []
+        skippedNonCanonical = []
         scanProblem = ""
         scanFoundUnread = false
     }
@@ -541,6 +547,7 @@ Item {
         cTokenDef = ""
         cSponsorOn = false
         schedules = []
+        hiddenSchedules = []
         call("set_accounts", ["[]"], function() {})
     }
 
@@ -577,6 +584,7 @@ Item {
             }
             scanProblem = ""
             scan = r
+            skippedNonCanonical = r.skipped_non_canonical || []
             if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
             if (r.done) scanTimer.restart()
             else Qt.callLater(discoverOnce)
@@ -668,10 +676,11 @@ Item {
         busy = true
         workingOn = "settings"
         resetScan()
+        var tokenProgOverride = root.tokenProgramLocked && rpcField.text.trim() === "" ? "" : tokenProgramField.text.trim()
         var patch = {
             network_file: networkFileField.text.trim(), rpc: rpcField.text.trim(), chain_id: chainField.text.trim(),
             zone_id: zoneField.text.trim(),
-            program: programField.text.trim(), token_program: tokenProgramField.text.trim(),
+            program: programField.text.trim(), token_program: tokenProgOverride,
             lns_registry: lnsField.text.trim(), clock_elf: clockField.text.trim()
         }
         call("configure", [JSON.stringify(patch)], function(r) {
@@ -1592,6 +1601,11 @@ Item {
             }
 
             // Looking for schedules on the chain: a quiet line, and one when new ones arrive.
+            Body {
+                objectName: "vest.hiddenNonCanonical"
+                visible: root.connected && root.hiddenSchedulesText !== ""
+                text: root.hiddenSchedulesText
+            }
             Text {
                 textFormat: Text.PlainText
                 visible: root.connected && root.scanText !== "" && root.scanProblem === ""
@@ -2085,6 +2099,17 @@ Item {
                         onTextChanged: root.clearCreateError()
                     }
                     Text {
+                        objectName: "vest.customTokenCanonicalNote"
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: customTokenField.text.trim() === ""
+                        text: "Must be a token made with the network's token program."
+                        color: look.dim
+                        font.family: look.sans
+                        font.pixelSize: look.px(14)
+                    }
+                    Text {
                         objectName: "vest.customTokenHint"
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
@@ -2467,7 +2492,12 @@ Item {
                 Label { text: "Vest program" }
                 Field { id: programField; objectName: "vest.programField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.program ? "Now: " + root.info.network.program : "" }
                 Label { text: "Token program" }
-                Field { id: tokenProgramField; objectName: "vest.tokenProgramField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.token_program ? "Now: " + root.info.network.token_program : "" }
+                Field { id: tokenProgramField; objectName: "vest.tokenProgramField"; look: root.look; Layout.fillWidth: true; code: true; readOnly: root.tokenProgramLocked; hint: root.info && root.info.network && root.info.network.token_program ? "Now: " + root.info.network.token_program : "" }
+                Body {
+                    objectName: "vest.tokenProgramPinnedNote"
+                    visible: root.tokenProgramLocked
+                    text: "Pinned by this network. Switch to a local or custom RPC to use another token program."
+                }
                 Label { text: "LNS registry" }
                 Field { id: lnsField; objectName: "vest.lnsField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.lns_registry ? "Now: " + root.info.network.lns_registry : "" }
                 Label { text: "Clock program file (only if the network doesn't serve it)" }

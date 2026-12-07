@@ -471,6 +471,16 @@ fn clock_answer(timestamp: u64) -> Value {
     json!({ "data": { "actor_states": { names::base58(&program): borsh::to_vec(&(7u64, timestamp)).unwrap() } } })
 }
 
+fn config_answer(program: &[u8; 32], token_program: &[u8; 32]) -> Value {
+    let cfg = vesting_program::ConfigState {
+        tag: vesting_program::CONFIG_STATE_TAG,
+        version: vesting_program::CONFIG_VERSION,
+        token_program: lee_core::account::AccountId::new(*token_program),
+    };
+    let bytes = borsh::to_vec(&cfg).unwrap();
+    json!({ "data": { "actor_states": { names::base58(program): bytes } } })
+}
+
 /// A module that signs with Names Wallet, reading a scripted chain; schedule account S pays B.
 fn names_module(rpc: Arc<MockRpc>) -> Module {
     let mut module = fresh(0, 0);
@@ -590,19 +600,26 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
             "{answer}"
         );
     }
-    // A token schedule can't be claimed through Names yet either.
-    let program = module.effective_network().unwrap().program.unwrap();
+    // A canonical token schedule can't be publicly claimed through Names yet either.
+    let net = module.effective_network().unwrap();
+    let program = net.program.unwrap();
+    let tok_prog = net.token_program.unwrap();
     let token = vesting_program::Asset::Token {
-        program: lee_core::account::AccountId::new([5; 32]),
+        program: lee_core::account::AccountId::new(tok_prog),
         definition: lee_core::account::AccountId::new([6; 32]),
     };
-    for _ in 0..3 {
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &linear_schedule(), token),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    for _ in 0..2 {
         rpc.push_ok(
             "getAccountView",
             schedule_answer(&program, &linear_schedule(), token),
         );
     }
-    parse(module.import_schedule(&hex_id(0x45)));
+    assert_eq!(parse(module.import_schedule(&hex_id(0x45)))["ok"], true);
     parse(module.set_accounts(
         &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])) }]).to_string(),
     ));
@@ -1125,10 +1142,10 @@ fn names_wallet_builds_a_private_claim_call() {
 fn names_wallet_builds_a_token_private_claim_call() {
     let _serial = lock();
     let rpc = Arc::new(MockRpc::new());
-    let mut module = names_module(rpc.clone());
-    let program = module.effective_network().unwrap().program.unwrap();
     let tok_prog = [0x61u8; 32];
     let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
     let asset = vesting_program::Asset::Token {
         program: lee_core::account::AccountId::new(tok_prog),
         definition: lee_core::account::AccountId::new(tok_def),
@@ -1149,7 +1166,12 @@ fn names_wallet_builds_a_token_private_claim_call() {
         ),
     );
     // Unsponsored token schedule (float = 0), with no token definition state -> falls back to "units".
-    for _ in 0..3 {
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    for _ in 0..2 {
         rpc.push_ok(
             "getAccountView",
             schedule_answer(&program, &schedule, asset),
@@ -1165,6 +1187,9 @@ fn names_wallet_builds_a_token_private_claim_call() {
     let call = &built["call"];
     let sb = names::base58(&s);
     let pb = names::base58(&program);
+    let cfg_b58 = names::base58(
+        &vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value(),
+    );
     let tpb = names::base58(&tok_prog);
     let tdb = names::base58(&tok_def);
     assert_eq!(call["programs"], json!([pb, tpb]));
@@ -1173,6 +1198,7 @@ fn names_wallet_builds_a_token_private_claim_call() {
         call["accounts"],
         json!([
             { "account": sb, "program": pb },
+            { "account": cfg_b58, "program": pb },
             { "account": sb, "program": tpb },
             { "actor": "account", "program": tpb, "openings": true },
             { "account": tdb, "program": tpb },
@@ -1489,11 +1515,12 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
         module
             .set_accounts(&json!([{ "account": pub_text, "account_kind": "public" }]).to_string()),
     );
-    // Import schedule.
+    // Import schedule (reads schedule + on-chain config once, then caches config).
     rpc.push_ok(
         "getAccountView",
         schedule_answer(&program, &schedule, asset),
     );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
     assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
 
     // First list(): clock, schedule, then token definition read (VESTTEST).
@@ -1580,7 +1607,8 @@ fn token_holdings_reads_public_holdings_and_definitions() {
             .to_string(),
         ),
     );
-    // Account 1 holds 1,000,000 of tok_def ("Acme"); account 2 holds none; private 5 is skipped.
+    // On-chain config (cached), then account 1 holds 1,000,000 of tok_def ("Acme"), account 2 holds none; private 5 is skipped.
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -1664,7 +1692,19 @@ fn names_wallet_builds_a_token_create_call_matching_the_cli() {
             .to_string(),
         ),
     );
-    // 1. creator token holding, 2. clock, 3. empty schedule address, 4. token definition.
+    // 1. on-chain config, 2. token definition, 3. creator token holding, 4. clock, 5. empty schedule address.
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: "Acme".into(),
+                total_supply: 10_000_000,
+                authority: None,
+            }),
+        ),
+    );
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -1677,17 +1717,6 @@ fn names_wallet_builds_a_token_create_call_matching_the_cli() {
     );
     rpc.push_ok("getAccountView", clock_answer(400));
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
-    rpc.push_ok(
-        "getAccountView",
-        token_state_answer(
-            &tok_prog,
-            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
-                name: "Acme".into(),
-                total_supply: 10_000_000,
-                authority: None,
-            }),
-        ),
-    );
 
     let row = json!({
         "creator": hex_id(1),
@@ -1742,7 +1771,8 @@ fn names_wallet_builds_a_token_create_call_matching_the_cli() {
     assert_eq!(call["schedule_address_hex"], hex::encode(address.value()));
 
     // Exact CLI actor order (sdk/src/lez.rs::send_create): creator holding, definition, schedule
-    // state, schedule holding, clock (root actor (creator, vesting) is prepended by Names Wallet).
+    // state, schedule holding, config PDA, clock (root actor (creator, vesting) is prepended by Names Wallet).
+    let cfg_b58 = names::base58(&vesting_program::config_address(&program_id).into_value());
     let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
     assert_eq!(
         accounts,
@@ -1751,6 +1781,7 @@ fn names_wallet_builds_a_token_create_call_matching_the_cli() {
             { "account": db, "program": tpb },
             { "account": s, "seed": seed },
             { "account": s, "seed": seed, "program": tpb },
+            cfg_b58,
             names_backend::clock_entry(),
         ])
     );
@@ -1774,6 +1805,18 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
             .to_string(),
         ),
     );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: "Acme".into(),
+                total_supply: 10_000_000,
+                authority: None,
+            }),
+        ),
+    );
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -1786,17 +1829,6 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
     );
     rpc.push_ok("getAccountView", clock_answer(400));
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
-    rpc.push_ok(
-        "getAccountView",
-        token_state_answer(
-            &tok_prog,
-            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
-                name: "Acme".into(),
-                total_supply: 10_000_000,
-                authority: None,
-            }),
-        ),
-    );
 
     let row = json!({
         "creator": hex_id(1),
@@ -1843,7 +1875,8 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
     let seed = hex::encode(vesting_program::schedule_seed(&creator, &n.nonce).as_ref());
 
     // Exact CLI actor order (sdk/src/lez.rs::send_create) with sponsor: creator holding,
-    // definition, creator LEZ, schedule state, schedule holding, schedule LEZ float, clock.
+    // definition, creator LEZ, schedule state, schedule holding, schedule LEZ float, config PDA, clock.
+    let cfg_b58 = names::base58(&vesting_program::config_address(&program_id).into_value());
     let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
     assert_eq!(
         accounts,
@@ -1854,6 +1887,7 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
             { "account": s, "seed": seed },
             { "account": s, "seed": seed, "program": tpb },
             { "account": s, "seed": seed, "balance": true },
+            cfg_b58,
             names_backend::clock_entry(),
         ])
     );
@@ -1888,13 +1922,28 @@ fn names_wallet_token_create_call_refusals() {
         row.to_string()
     };
 
-    // 1. No holding at all on the paying account.
+    let program = module.effective_network().unwrap().program.unwrap();
+    let unnamed_def = || {
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: String::new(),
+                total_supply: 10_000,
+                authority: None,
+            }),
+        )
+    };
+
+    // 1. No holding at all on the paying account (config read once and cached, then def, then empty holding).
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    rpc.push_ok("getAccountView", unnamed_def());
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
     let r = parse(module.create_call(&base_row("1000", None, None)));
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].as_str().unwrap().contains("no holding"), "{r}");
 
     // 2. Paying account holds a different token definition.
+    rpc.push_ok("getAccountView", unnamed_def());
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -1913,6 +1962,7 @@ fn names_wallet_token_create_call_refusals() {
     );
 
     // 3. Not enough tokens in the paying account's holding (never labelled "LEZ").
+    rpc.push_ok("getAccountView", unnamed_def());
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -2102,5 +2152,198 @@ fn names_call_summaries_use_short_schedule_code_not_local_id() {
             .unwrap()
             .starts_with(&format!("Create a Vest schedule ({created_code}):")),
         "{created}"
+    );
+}
+
+#[test]
+fn settings_token_program_override_is_refused_on_pinned_profile_and_official_testnet() {
+    let _serial = lock();
+    let mut module = fresh(0, 0);
+
+    // Built-in profile pins token_program.
+    let s = parse(module.settings());
+    assert_eq!(s["network"]["token_program_pinned"], true, "{s}");
+
+    // Trying to override token_program on the built-in profile fails closed.
+    let rogue = names::base58(&[0x77u8; 32]);
+    let bad = parse(module.configure(&json!({ "token_program": rogue }).to_string()));
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot override token_program"),
+        "{bad}"
+    );
+
+    // Targeting the official testnet RPC explicitly still pins token_program.
+    let bad_rpc = parse(
+        module.configure(
+            &json!({
+                "rpc": "https://testnet.lez.logos.co",
+                "token_program": rogue,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(bad_rpc["ok"], false, "{bad_rpc}");
+    assert!(
+        bad_rpc["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot override token_program"),
+        "{bad_rpc}"
+    );
+
+    // Overriding RPC to loopback unpins token_program so local devnets can set one.
+    let ok_local = parse(
+        module.configure(
+            &json!({
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "token_program": rogue,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(ok_local["ok"], true, "{ok_local}");
+    assert_eq!(ok_local["network"]["token_program_pinned"], false);
+    assert_eq!(ok_local["network"]["token_program"], rogue);
+}
+
+#[test]
+fn non_canonical_token_and_uninitialized_config_fail_closed_everywhere() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let canonical_tp = [0x88u8; 32];
+    let rogue_tp = [0x91u8; 32];
+    let def_id = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), canonical_tp);
+    let program = module.effective_network().unwrap().program.unwrap();
+    let pub1 = format!("Public/{}", names::base58(&[1; 32]));
+    parse(
+        module.set_accounts(
+            &json!([{ "account": pub1, "account_kind": "public", "balance": "20000000" }]).to_string(),
+        ),
+    );
+
+    let canonical_asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(canonical_tp),
+        definition: lee_core::account::AccountId::new(def_id),
+    };
+    let rogue_asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(rogue_tp),
+        definition: lee_core::account::AccountId::new(def_id),
+    };
+    let tok_sched = vesting_core::create(
+        vesting_core::CreateParams::linear([1; 32], [2; 32], def_id, 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    // 1. Uninitialized config PDA (C, V): import_schedule, token_holdings, and create_call fail closed.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &tok_sched, canonical_asset),
+    );
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // empty (C, V)
+    let imp_uninit = parse(module.import_schedule(&hex_id(0x51)));
+    assert_eq!(imp_uninit["ok"], false, "{imp_uninit}");
+    assert!(
+        imp_uninit["error"]
+            .as_str()
+            .unwrap()
+            .contains("network's token program"),
+        "{imp_uninit}"
+    );
+
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // empty (C, V)
+    let hold_uninit = parse(module.token_holdings());
+    assert_eq!(hold_uninit["ok"], false, "{hold_uninit}");
+    assert!(
+        hold_uninit["error"]
+            .as_str()
+            .unwrap()
+            .contains("network's token program"),
+        "{hold_uninit}"
+    );
+
+    // Native schedule still imports and lists cleanly while config is uninitialized.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &linear_schedule(), vesting_program::Asset::Native),
+    );
+    assert_eq!(parse(module.import_schedule(&hex_id(0x52)))["ok"], true);
+
+    // 2. Initialized config PDA (C, V) with canonical_tp:
+    // Importing a schedule with rogue_tp fails with the exact plain message.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &tok_sched, rogue_asset),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &canonical_tp));
+    let imp_rogue = parse(module.import_schedule(&hex_id(0x53)));
+    assert_eq!(imp_rogue["ok"], false, "{imp_rogue}");
+    assert_eq!(
+        imp_rogue["error"],
+        "Vest only accepts tokens made with the network's token program."
+    );
+
+    // 3. Custom token from another program in create_call returns the exact refusal text.
+    // (Config is now cached; token_definition_of under canonical_tp returns empty.)
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let bad_custom = parse(
+        module.create_call(
+            &json!({
+                "creator": hex_id(1),
+                "beneficiary": hex_id(2),
+                "token": names::base58(&[0x77u8; 32]),
+                "total": "1000",
+                "kind": linear(500, 1_500),
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(bad_custom["ok"], false, "{bad_custom}");
+    assert_eq!(
+        bad_custom["error"],
+        "Vest only accepts tokens made with the network's token program."
+    );
+
+    // 4. list() hides any already-mapped rogue token schedule and explains why (never a silent drop).
+    // Seed a rogue schedule directly into the local id map, as could exist before upgrade.
+    let net = module.effective_network().unwrap();
+    let map_path = module.id_map_path("names", &net, &program);
+    let mut map: Value = serde_json::from_slice(&std::fs::read(&map_path).unwrap()).unwrap();
+    map["ids"]["9"] = json!(hex_id(0x54));
+    std::fs::write(&map_path, serde_json::to_vec(&map).unwrap()).unwrap();
+    // Reopen backend so it loads the updated id map.
+    let mut reopened = Module::new(&module.dir);
+    reopened.set_chain_client(RpcClient::new(rpc.clone()));
+    parse(reopened.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": "20000000" }]).to_string(),
+    ));
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &linear_schedule(), vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &tok_sched, rogue_asset),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &canonical_tp));
+    let listed = parse(reopened.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+    let hidden = listed["hidden"].as_array().unwrap();
+    assert_eq!(hidden.len(), 1, "{listed}");
+    assert_eq!(hidden[0]["id"], 9);
+    assert_eq!(hidden[0]["address_base58"], names::base58(&[0x54u8; 32]));
+    assert_eq!(
+        hidden[0]["reason"],
+        "Vest only accepts tokens made with the network's token program."
     );
 }

@@ -556,6 +556,8 @@ fn error_codes_are_stable_and_messages_are_actionable() {
             expected: 1,
             got: 2,
         },
+        VestingError::NonCanonicalTokenProgram,
+        VestingError::InvalidTokenDefinition,
     ];
     let mut codes: Vec<u32> = errors.iter().map(|e| e.code()).collect();
     codes.sort_unstable();

@@ -7,6 +7,7 @@ Rectangle {
     property alias text: input.text
     property string hint: ""
     property bool code: false
+    property bool readOnly: false
     property string glyph: ""
     property int size: 17
     signal accepted()
@@ -14,14 +15,15 @@ Rectangle {
     radius: 6
     color: look.slate
     border.width: 1
-    border.color: input.activeFocus ? look.brass : look.line
+    border.color: !field.readOnly && input.activeFocus ? look.brass : look.line
     TextInput {
         id: input
         anchors.fill: parent
         anchors.leftMargin: 12
         anchors.rightMargin: field.glyph !== "" ? 36 : 12
         verticalAlignment: TextInput.AlignVCenter
-        color: look.ink
+        readOnly: field.readOnly
+        color: field.readOnly ? look.dim : look.ink
         selectionColor: look.brass
         selectedTextColor: look.slate
         font.family: field.code ? look.mono : look.sans

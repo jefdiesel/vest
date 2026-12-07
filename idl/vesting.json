@@ -1,7 +1,7 @@
 {
   "version": "2",
   "name": "vesting",
-  "docs": "Vest: RFP-017 token vesting on LEZ v0.4.1. Messages are root calls to the caller's own actor (X, V); state lives at the schedule actor (S, V), S = for_public_pda(V, SHA256('/RFP017/vesting/schedule/v1' || creator || nonce)).",
+  "docs": "Vest: RFP-017 token vesting on LEZ v0.4.1. Messages are root calls to the caller's own actor (X, V); schedule state lives at (S, V), S = for_public_pda(V, SHA256('/RFP017/vesting/schedule/v1' || creator || nonce)), and the write-once canonical token program config lives at (C, V), C = for_public_pda(V, SHA256('/RFP017/vesting/config/v1')).",
   "messages": [
     {
       "name": "Create",
@@ -115,6 +115,17 @@
           "type": "account_id"
         }
       ]
+    },
+    {
+      "name": "InitConfig",
+      "tag": 7,
+      "docs": "Program header key (V, V) only, write-once: initialize the config PDA (C, V) with the canonical token program id.",
+      "fields": [
+        {
+          "name": "token_program",
+          "type": "account_id"
+        }
+      ]
     }
   ],
   "state": {
@@ -161,6 +172,13 @@
       "selector": "b1ee48fe41415029",
       "type": {
         "defined": "VestingEvent"
+      }
+    },
+    {
+      "name": "ConfigInitialized",
+      "selector": "0000000000000000",
+      "type": {
+        "defined": "ConfigInitializedEvent"
       }
     }
   ],
@@ -681,6 +699,40 @@
           "type": {
             "defined": "Event"
           }
+        }
+      ]
+    },
+    {
+      "name": "ConfigState",
+      "kind": "struct",
+      "docs": "The write-once config actor (C, V): leading tag 0xC0, version 1, and canonical token program id.",
+      "fields": [
+        {
+          "name": "tag",
+          "type": "u8"
+        },
+        {
+          "name": "version",
+          "type": "u8"
+        },
+        {
+          "name": "token_program",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "ConfigInitializedEvent",
+      "kind": "struct",
+      "docs": "Emitted once when InitConfig initializes (C, V).",
+      "fields": [
+        {
+          "name": "config",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program",
+          "type": "account_id"
         }
       ]
     }

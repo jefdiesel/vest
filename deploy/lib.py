@@ -4,6 +4,7 @@
   lib.py params FILE                         params.toml as JSON (refuses key-like fields)
   lib.py network-check RPC CHANNEL ZONE VER  the chain's channel, zone and LEZ version vs the pins
   lib.py header-image RPC PROGRAM            image id a program header holds (exit 1: none)
+  lib.py config-token RPC PROGRAM            canonical token program pinned in (C, V) (exit 1: uninit)
   lib.py check-images EXPECTED VEST_ELF VEST_ID [TOKEN_ELF TOKEN_ID]   the image gate
   lib.py write-profile OUT NAME RPC VER CHANNEL ZONE VESTING TOKEN     a networks/*.json profile
   lib.py self-test
@@ -25,6 +26,10 @@ HERE = Path(__file__).resolve().parent
 VERSIONS_FILE = HERE.parent / "networks" / "lez-versions.json"
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 LOADER = bytes([0xFE] * 32)
+PDA_PREFIX = b"/LEE/v0.2/AccountId/PDA/".ljust(32, b"\0")
+CONFIG_SEED_TAG = b"/RFP017/vesting/config/v1"
+CONFIG_STATE_TAG = 0xC0
+CONFIG_VERSION = 1
 FORBIDDEN = ("key", "secret", "password", "mnemonic", "phrase", "seed")
 
 
@@ -157,6 +162,34 @@ def cmd_header_image(args):
     return 1
 
 
+def config_address(program_bytes: bytes) -> bytes:
+    seed = hashlib.sha256(CONFIG_SEED_TAG).digest()
+    return hashlib.sha256(PDA_PREFIX + program_bytes + seed).digest()
+
+
+def decode_config_state(raw: bytes) -> bytes | None:
+    if not raw:
+        return None
+    if len(raw) != 34 or raw[0] != CONFIG_STATE_TAG or raw[1] != CONFIG_VERSION:
+        raise ValueError(f"unexpected config state ({len(raw)} bytes)")
+    return raw[2:34]
+
+
+def config_token_program(rpc_url: str, program_text: str) -> str | None:
+    prog = account(program_text)
+    st = actor_state(rpc_url, config_address(prog), prog)
+    tp = decode_config_state(st)
+    return b58encode(tp) if tp else None
+
+
+def cmd_config_token(args):
+    tp = config_token_program(args[0], args[1])
+    if tp:
+        print(tp)
+        return 0
+    return 1
+
+
 def load_expected(path):
     out = {}
     for line in Path(path).read_text().splitlines():
@@ -215,6 +248,16 @@ def cmd_self_test():
     assert account(sample.hex()) == sample
     assert scan_forbidden({"accounts": {"payer": "x"}, "keys": {"secret": "y"}}) == ["keys", "keys.secret"]
     assert scan_forbidden({"artifacts": {"expected_image_ids_file": "x"}}) == []
+    c1 = config_address(sample)
+    assert len(c1) == 32 and c1 == config_address(sample) and c1 != sample
+    assert c1 != config_address(bytes([7] * 32))
+    assert decode_config_state(b"") is None
+    assert decode_config_state(bytes([CONFIG_STATE_TAG, CONFIG_VERSION]) + sample) == sample
+    try:
+        decode_config_state(bytes([1, CONFIG_VERSION]) + sample)
+        raise AssertionError("bad config tag must raise")
+    except ValueError:
+        pass
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         elf = Path(d, "g.bin"); elf.write_bytes(b"elf")
@@ -234,7 +277,7 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     table = {
         "params": cmd_params, "network-check": cmd_network_check, "header-image": cmd_header_image,
-        "check-images": cmd_check_images, "write-profile": cmd_write_profile,
+        "config-token": cmd_config_token, "check-images": cmd_check_images, "write-profile": cmd_write_profile,
     }
     if cmd == "self-test":
         return cmd_self_test()

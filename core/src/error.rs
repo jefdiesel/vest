@@ -67,6 +67,8 @@ pub enum VestingError {
         expected: u8,
         got: u8,
     },
+    NonCanonicalTokenProgram,
+    InvalidTokenDefinition,
 }
 
 impl VestingError {
@@ -96,6 +98,8 @@ impl VestingError {
             VestingError::SameBeneficiary => 21,
             VestingError::ArithmeticOverflow => 22,
             VestingError::VersionMismatch { .. } => 23,
+            VestingError::NonCanonicalTokenProgram => 24,
+            VestingError::InvalidTokenDefinition => 25,
         }
     }
 
@@ -197,6 +201,13 @@ impl VestingError {
                 "Unsupported schedule version {}; expected {}.",
                 got, expected
             ),
+            VestingError::NonCanonicalTokenProgram => {
+                "Vest only accepts tokens made with the network's token program.".into()
+            }
+            VestingError::InvalidTokenDefinition => {
+                "Invalid token definition: a token schedule needs a non-zero token definition address."
+                    .into()
+            }
         }
     }
 }

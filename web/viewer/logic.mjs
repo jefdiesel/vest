@@ -7,8 +7,20 @@ import { Reader, base58Decode, base58Encode, fromHex, pad32, sha256, utf8 } from
 import { isValidName, normalizeName } from './logos-sdk/lns.js';
 
 const SEED_TAG = utf8.encode('/RFP017/vesting/schedule/v1');
+const CONFIG_SEED_TAG = utf8.encode('/RFP017/vesting/config/v1');
 const PDA_PREFIX = pad32('/LEE/v0.2/AccountId/PDA/');
 const MAX_TRANCHES = 64;
+export const CONFIG_STATE_TAG = 0xC0;
+export const CONFIG_VERSION = 1;
+export const NON_CANONICAL_TOKEN_MSG = "Vest only accepts tokens made with the network's token program.";
+
+/** C = PDA(V, SHA256(CONFIG_SEED_TAG)) — program/src/lib.rs config_address. */
+export async function configAddress(program) {
+  const programBytes = base58Decode(program);
+  if (!programBytes || programBytes.length !== 32) throw new Error('bad program id');
+  const seed = await sha256(CONFIG_SEED_TAG);
+  return base58Encode(await sha256(PDA_PREFIX, programBytes, seed));
+}
 
 /** S = PDA(V, SHA256(SEED_TAG | creator | nonce)) — program/src/lib.rs schedule_address. */
 export async function scheduleAddress(program, creator, nonce) {
@@ -102,6 +114,49 @@ export function decodeScheduleState(bytes) {
   if (hasPending) skipPending(reader);
   reader.expectEnd();
   return { version, nonce, asset, schedule, float, perClaim };
+}
+
+/** Decode the write-once config state at (C, V): ConfigState from program/src/lib.rs. */
+export function decodeConfigState(bytes) {
+  const reader = new Reader(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes));
+  const tag = reader.u8();
+  const version = reader.u8();
+  const tokenProgram = reader.id();
+  reader.expectEnd();
+  if (tag !== CONFIG_STATE_TAG || version !== CONFIG_VERSION) {
+    throw new Error(`unexpected config state (tag=${tag}, version=${version})`);
+  }
+  return { tag, version, tokenProgram };
+}
+
+/** Fail-closed check of a schedule's asset against (C, V) and optional network profile pin. */
+export function checkScheduleAsset(asset, onChainConfig, profileTokenProgram = '') {
+  if (!asset || asset.kind === 'native') {
+    return { ok: true, reason: '', tokenProgram: '' };
+  }
+  if (!onChainConfig || !onChainConfig.tokenProgram) {
+    return {
+      ok: false,
+      reason: `${NON_CANONICAL_TOKEN_MSG} This vesting program's token config is not initialized yet.`,
+      tokenProgram: asset.program || '',
+    };
+  }
+  const canonical = onChainConfig.tokenProgram;
+  if (profileTokenProgram && profileTokenProgram !== canonical) {
+    return {
+      ok: false,
+      reason: `${NON_CANONICAL_TOKEN_MSG} On-chain config (${canonical}) does not match the network profile (${profileTokenProgram}).`,
+      tokenProgram: asset.program || '',
+    };
+  }
+  if (asset.program !== canonical) {
+    return {
+      ok: false,
+      reason: `${NON_CANONICAL_TOKEN_MSG} This schedule uses token program ${asset.program}, not ${canonical}.`,
+      tokenProgram: asset.program || '',
+    };
+  }
+  return { ok: true, reason: '', tokenProgram: canonical };
 }
 
 function decodeCoreEvent(reader) {

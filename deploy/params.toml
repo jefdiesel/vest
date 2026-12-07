@@ -26,3 +26,8 @@ expected_image_ids_file = "expected-image-ids.txt"
 # The vesting CLI built with --features lez (cargo build --release -p vesting-cli --features lez).
 vesting_cli = ""
 state_file = "state/deploy-state.env"
+
+[config]
+# Canonical token program id (base58 or hex) to pin once in the write-once config PDA (C, V).
+# Leave empty to pin the token program deployed by [artifacts].token_elf (when set).
+token_program = ""

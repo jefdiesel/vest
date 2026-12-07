@@ -15,8 +15,8 @@ use lee_core::{
 };
 use vesting_core::{Event, ScheduleKind};
 use vesting_program::{
-    clock, handle, schedule_address, selector, Asset, Instruction, Internal, NewSchedule, Op,
-    VestingEvent,
+    clock, config_address, handle, schedule_address, selector, Asset, Instruction, Internal,
+    NewSchedule, Op, VestingEvent,
 };
 
 const V: AccountId = AccountId::new([0xAA; 32]);
@@ -418,9 +418,18 @@ fn claim_as_of_private_token_forwards_holding_grant() {
         pre_state: ActorState::from(state),
         message: forwarded.sync_messages[0].message.clone(),
     });
-    assert_eq!(executed.sync_messages.len(), 2);
+    assert_eq!(executed.sync_messages.len(), 3);
     assert_eq!(
         executed.sync_messages[0],
+        lee_core::program::SyncMessage::new(
+            Actor::new(config_address(&V), V),
+            &Internal::AssertTokenProgram {
+                program: token_program,
+            },
+        )
+    );
+    assert_eq!(
+        executed.sync_messages[1],
         lee_core::program::SyncMessage::new(
             holding,
             &token_core::Message::InitializeHolding { definition },

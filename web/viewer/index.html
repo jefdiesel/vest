@@ -64,6 +64,7 @@
       await run({
         rpcUrl,
         program: programInput.value.trim(),
+        tokenProgram: sameRpc ? (profile?.programs?.token || '') : '',
         lnsProgram: profile?.programs?.registry || '',
         zoneId: sameRpc ? (profile?.zone_id || '') : '',
         channelId: sameRpc ? (profile?.channel_id || '') : '',

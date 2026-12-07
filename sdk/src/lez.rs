@@ -82,6 +82,73 @@ pub fn fetch_zone_id(rpc: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "getZoneId: expected 32-byte zone id".to_string())
 }
 
+/// The write-once config PDA address `C = config_address(&V)` for vesting program `program`.
+#[cfg(feature = "lez")]
+pub fn config_account(program: [u8; 32]) -> [u8; 32] {
+    vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value()
+}
+
+/// Read-only RPC query for the vesting program's write-once config PDA `(C, V)` without opening a
+/// wallet. Returns `Ok(None)` when `(C, V)` is uninitialized.
+#[cfg(all(feature = "lez", feature = "guard"))]
+pub fn fetch_on_chain_config(
+    rpc: &str,
+    program: [u8; 32],
+) -> Result<Option<vesting_program::ConfigState>, String> {
+    let program_id = lee_core::account::AccountId::new(program);
+    let cfg_id = vesting_program::config_address(&program_id);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountView",
+        "params": [cfg_id.to_string()]
+    });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getAccountView: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getAccountView: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getAccountView: {e}"))?;
+    if let Some(error) = answer.get("error") {
+        return Err(format!("getAccountView: {error}"));
+    }
+    let Some(result) = answer.get("result") else {
+        return Ok(None);
+    };
+    if result.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = result
+        .pointer(&format!("/data/actor_states/{program_id}"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let bytes: Vec<u8> = raw
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .and_then(|b| u8::try_from(b).ok())
+                .ok_or_else(|| "getAccountView: bad byte in config state".to_string())
+        })
+        .collect::<Result<Vec<u8>, String>>()?;
+    let cfg: vesting_program::ConfigState = borsh::from_slice(&bytes)
+        .map_err(|e| format!("could not decode on-chain config state: {e}"))?;
+    if cfg.tag != vesting_program::CONFIG_STATE_TAG || cfg.version != vesting_program::CONFIG_VERSION
+    {
+        return Err(format!(
+            "unexpected on-chain config state (tag={}, version={})",
+            cfg.tag, cfg.version
+        ));
+    }
+    Ok(Some(cfg))
+}
+
 /// For the RPC relay (`rpc_guard`): the hash of a `sendTransaction`'s transaction, as
 /// `getTransaction` takes it, so a refused write is looked up before it is ever resent.
 #[cfg(all(feature = "lez", feature = "guard"))]
@@ -132,7 +199,8 @@ mod backend_impl {
     use std::path::{Path, PathBuf};
     use vesting_core::{Event, Schedule, Timestamp};
     use vesting_program::{
-        clock, schedule_address, Asset, Instruction, NewSchedule, ScheduleState, Sponsor,
+        clock, config_address, schedule_address, Asset, ConfigState, Instruction, NewSchedule,
+        ScheduleState, Sponsor, CONFIG_STATE_TAG, CONFIG_VERSION,
     };
     use wallet::{
         config::{SequencerConnectionData, WalletConfigOverrides},
@@ -358,22 +426,215 @@ mod backend_impl {
             Ok(self.address_of(id)?.into_value())
         }
 
+        /// The vesting program account id.
+        pub fn program_id(&self) -> [u8; 32] {
+            self.program.into_value()
+        }
+
+        /// The write-once config PDA address `C = config_address(&V)`.
+        pub fn config_account(&self) -> [u8; 32] {
+            config_address(&self.program).into_value()
+        }
+
+        /// Read the on-chain config PDA `(C, V)`. Returns `Ok(None)` when uninitialized.
+        pub fn on_chain_config(&self) -> Result<Option<ConfigState>, BackendError> {
+            let wallet = self.wallet()?;
+            self.read_on_chain_config(&wallet)
+        }
+
+        fn read_on_chain_config(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+        ) -> Result<Option<ConfigState>, BackendError> {
+            let bytes = self.runtime.block_on(Self::public_state(
+                wallet,
+                config_address(&self.program),
+                self.program,
+            ))?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let cfg: ConfigState = borsh::from_slice(&bytes)
+                .map_err(|e| BackendError::Decode(format!("not a vesting config: {e}")))?;
+            if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
+                return Err(BackendError::Decode(format!(
+                    "unexpected vesting config (tag={}, version={})",
+                    cfg.tag, cfg.version
+                )));
+            }
+            Ok(Some(cfg))
+        }
+
+        fn verify_token_program(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+            token_program: AccountId,
+        ) -> Result<(), BackendError> {
+            let cfg = self.read_on_chain_config(wallet)?.ok_or_else(|| {
+                BackendError::Io(
+                    "Vest only accepts tokens made with the network's token program (on-chain config is not initialized yet; run `vesting init-config`)."
+                        .into(),
+                )
+            })?;
+            if cfg.token_program != token_program {
+                return Err(BackendError::Io(format!(
+                    "Vest only accepts tokens made with the network's token program (canonical program is {}, got {}).",
+                    cfg.token_program, token_program
+                )));
+            }
+            if let Some(configured) = self.token_program {
+                if configured != cfg.token_program {
+                    return Err(BackendError::Io(format!(
+                        "on-chain canonical token program {} does not match configured token program {}; refusing token operation.",
+                        cfg.token_program, configured
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        /// Initialize the write-once config PDA `(C, V)` with `token_program`.
+        ///
+        /// Normally signed by the vesting program's own header key `(V, V)`; `as_account` exists
+        /// so tests can prove that any other signer is rejected on-chain.
+        pub fn init_config(
+            &mut self,
+            token_program: [u8; 32],
+            payer: Option<[u8; 32]>,
+            as_account: Option<[u8; 32]>,
+        ) -> Result<[u8; 32], BackendError> {
+            let signer = as_account.map(AccountId::new).unwrap_or(self.program);
+            let cfg = config_address(&self.program);
+            let wallet = self.wallet()?;
+            let accounts = vec![
+                Self::identity(&wallet, signer).select_program_actor_state(self.program),
+                Self::nosign(cfg, self.program),
+            ];
+            drop(wallet);
+            let message = borsh::to_vec(&Instruction::InitConfig {
+                token_program: AccountId::new(token_program),
+            })
+            .expect("borsh");
+            self.runtime_send(accounts, message, vec![self.program], payer.map(AccountId::new))?;
+            Ok(cfg.into_value())
+        }
+
+        /// Load a schedule and its asset, failing closed if a token schedule's token program is not
+        /// the canonical one pinned in `(C, V)`.
+        pub fn inspect_schedule(&self, id: ScheduleId) -> Result<(Schedule, Asset), BackendError> {
+            let address = self.address_of(id)?;
+            let wallet = self.wallet()?;
+            let chain = self
+                .chain_state(&wallet, address)?
+                .ok_or(BackendError::NotFound(id))?;
+            if let Asset::Token { program, .. } = chain.asset {
+                self.verify_token_program(&wallet, program)?;
+            }
+            let schedule = chain
+                .schedule
+                .ok_or_else(|| BackendError::Decode("schedule is being created".into()))?;
+            Ok((schedule, chain.asset))
+        }
+
+        /// List known schedules, separating valid schedules from token schedules hidden because
+        /// their token program is not canonical or `(C, V)` is uninitialized.
+        pub fn list_checked(
+            &self,
+        ) -> (
+            Vec<(ScheduleId, Schedule, Asset)>,
+            Vec<(ScheduleId, [u8; 32], String)>,
+        ) {
+            let mut valid = Vec::new();
+            let mut hidden = Vec::new();
+            let Ok(wallet) = self.wallet() else {
+                return (valid, hidden);
+            };
+            let mut cached_cfg: Option<Result<Option<ConfigState>, String>> = None;
+            for (&id, _) in &self.map.ids {
+                let Ok(address) = self.address_of(id) else {
+                    continue;
+                };
+                let Ok(Some(chain)) = self.chain_state(&wallet, address) else {
+                    continue;
+                };
+                let Some(schedule) = chain.schedule else {
+                    continue;
+                };
+                if let Asset::Token { program, .. } = chain.asset {
+                    let cfg_res = cached_cfg.get_or_insert_with(|| {
+                        self.read_on_chain_config(&wallet)
+                            .map_err(|e| e.to_string())
+                    });
+                    match cfg_res {
+                        Err(err) => {
+                            hidden.push((
+                                id,
+                                address.into_value(),
+                                format!("could not verify canonical token program: {err}"),
+                            ));
+                            continue;
+                        }
+                        Ok(None) => {
+                            hidden.push((
+                                id,
+                                address.into_value(),
+                                "Vest only accepts tokens made with the network's token program (config not initialized).".into(),
+                            ));
+                            continue;
+                        }
+                        Ok(Some(cfg)) => {
+                            if cfg.token_program != program {
+                                hidden.push((
+                                    id,
+                                    address.into_value(),
+                                    format!(
+                                        "Vest only accepts tokens made with the network's token program (schedule uses {}, canonical is {}).",
+                                        program, cfg.token_program
+                                    ),
+                                ));
+                                continue;
+                            }
+                            if let Some(configured) = self.token_program {
+                                if configured != cfg.token_program {
+                                    hidden.push((
+                                        id,
+                                        address.into_value(),
+                                        format!(
+                                            "on-chain canonical token program {} does not match configured token program {}.",
+                                            cfg.token_program, configured
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                valid.push((id, schedule, chain.asset));
+            }
+            (valid, hidden)
+        }
+
         /// Record an existing schedule account under a local id (a beneficiary on another machine).
         /// An account already imported keeps its id; one that holds no schedule of this program
-        /// is refused before it gets one.
+        /// (or a token schedule from a non-canonical token program) is refused before it gets one.
         pub fn import(&mut self, account: [u8; 32]) -> Result<ScheduleId, BackendError> {
             if let Some(id) = self.id_of(&account) {
                 return Ok(id);
             }
             let wallet = self.wallet()?;
             let found = self.chain_state(&wallet, AccountId::new(account))?;
-            drop(wallet);
-            if !found.is_some_and(|chain| chain.schedule.is_some()) {
+            let Some(chain) = found.filter(|chain| chain.schedule.is_some()) else {
+                drop(wallet);
                 return Err(BackendError::Io(format!(
                     "{} is not a schedule of this vesting program",
                     hex::encode(account)
                 )));
+            };
+            if let Asset::Token { program, .. } = chain.asset {
+                self.verify_token_program(&wallet, program)?;
             }
+            drop(wallet);
             let id = self.next_id();
             self.map.ids.insert(id, hex::encode(account));
             self.persist()?;
@@ -716,6 +977,7 @@ mod backend_impl {
             let mut accounts =
                 vec![Self::identity(&wallet, creator).select_program_actor_state(self.program)];
             let mut seen_escrows = Vec::new();
+            let mut batch_token_program: Option<AccountId> = None;
             for (id, state) in items {
                 if AccountId::new(state.creator) != creator {
                     return Err(BackendError::Io("a batch has one creator".into()));
@@ -736,6 +998,28 @@ mod backend_impl {
                     "milestone_authority",
                 )?;
                 let n = self.new_schedule(*id, state)?;
+                if let Asset::Token {
+                    program,
+                    definition,
+                } = n.asset
+                {
+                    if definition == AccountId::default() {
+                        return Err(BackendError::Io(
+                            "Invalid token definition: a token schedule needs a non-zero token definition address."
+                                .into(),
+                        ));
+                    }
+                    match batch_token_program {
+                        None => batch_token_program = Some(program),
+                        Some(prev) if prev == program => {}
+                        Some(_) => {
+                            return Err(BackendError::Io(
+                                "Vest only accepts tokens made with the network's token program (cannot mix token programs in one batch)."
+                                    .into(),
+                            ))
+                        }
+                    }
+                }
                 let address = schedule_address(&self.program, &creator, &n.nonce);
                 let escrow = Self::escrow_program(n.asset);
                 if !seen_escrows.contains(&n.asset) {
@@ -762,6 +1046,10 @@ mod backend_impl {
                     accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                 }
                 schedules.push(n);
+            }
+            if let Some(program) = batch_token_program {
+                self.verify_token_program(&wallet, program)?;
+                accounts.push(Self::nosign(config_address(&self.program), self.program));
             }
             accounts.push(Self::nosign(
                 clock::CLOCK_PROGRAM_ACCOUNT_ID,
@@ -883,6 +1171,12 @@ mod backend_impl {
                 Self::nosign(address, self.program),
                 Self::nosign(address, escrow),
             ];
+            if matches!(event, Event::Claimed { .. } | Event::Cancelled { .. }) {
+                if let Asset::Token { program, .. } = asset {
+                    self.verify_token_program(&wallet, program)?;
+                    accounts.push(Self::nosign(config_address(&self.program), self.program));
+                }
+            }
             let clock_mention =
                 Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id());
             let fee_payer = None;
@@ -1335,6 +1629,9 @@ mod backend_impl {
             let chain = self
                 .chain_state(&wallet, address)?
                 .ok_or(BackendError::NotFound(id))?;
+            if let Asset::Token { program, .. } = chain.asset {
+                self.verify_token_program(&wallet, program)?;
+            }
             chain
                 .schedule
                 .ok_or_else(|| BackendError::Decode("schedule is being created".into()))

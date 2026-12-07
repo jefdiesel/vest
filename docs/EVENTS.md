@@ -115,6 +115,19 @@ Total size: 1 + 32 + 32 + 8 = **73 bytes**.
 
 Total size: 1 + 8 = **9 bytes**.
 
+### Program config event — `ConfigInitialized`
+
+Emitted once from `(C, V)` when `Instruction::InitConfig` initializes the write-once canonical token
+program config PDA:
+
+| Part | Value |
+|---|---|
+| emitter | the vesting program's id (`TransactionEvent.account_id`) |
+| `selector` | first 8 bytes of `SHA256("vesting::ConfigInitialized")` |
+| `data` | borsh `ConfigInitializedEvent { config: AccountId [32], token_program: AccountId [32] }` |
+
+Total size: 32 + 32 = **64 bytes**.
+
 ## State layout (for reference)
 
 `Schedule` in `core/src/types.rs` is borsh-serialised as:

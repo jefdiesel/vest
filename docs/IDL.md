@@ -6,8 +6,9 @@ reads the clock, keeps state and moves tokens. The SDK's LEZ backend (`sdk/src/l
 CLI use these types directly.
 
 The machine-readable IDL is **`idl/vesting.json`**, in SPEL's IDL v2 (the LEZ 0.4 actor-model
-format: messages with Borsh tags, state, events with selectors, types). It covers all seven
-messages, the schedule state and the six events, and `idl-check` verifies it byte for byte
+format: messages with Borsh tags, state, events with selectors, types). It covers all eight
+messages (including `InitConfig`), the schedule and config states (`ScheduleState`, `ConfigState`),
+and the seven events (including `ConfigInitialized`), and `idl-check` verifies it byte for byte
 against the program's own Borsh encoding (`cargo test -p idl-check`). What SPEL does and does not
 support for this program is in `docs/SPEL-GAP.md`.
 
@@ -36,6 +37,7 @@ accepts only from `clock_actor()`. All of this is one transaction; any error rev
 | Account | Actors used | Derivation |
 |---|---|---|
 | Schedule `S` | `(S, V)`: [`ScheduleState`](#state); `(S, native)`: native escrow, or the token fee float; `(S, T)`: token escrow holding | `S = AccountId::for_public_pda(V, SHA256("/RFP017/vesting/schedule/v1" ‖ creator ‖ nonce))`; `nonce` is 32 bytes chosen by the creator (the SDK uses a random 8-byte map tag + the local id) |
+| Config `C` | `(C, V)`: [`ConfigState`](#state) (write-once canonical token program id) | `C = AccountId::for_public_pda(V, SHA256("/RFP017/vesting/config/v1"))`; initialized once by `(V, V)` via `InitConfig`; read by every token `Create`, `Claim`, `ClaimAsOf`, and `Cancel` |
 | Caller `X` (creator, beneficiary, an authority) | `(X, V)` (no state), `(X, native)` or `(X, T)` when it pays | its own account; signs |
 | Destination | `(to, native)` or `(to, T)` | a public account, or a one-time alias `P.blinded(o)` of a private account `P`, whose opening `o` stays in the claimant's proof |
 | Clock | `(CLOCK_PROGRAM_ACCOUNT_ID, clock)` | LEZ builtin, `/LEZ/ClockProgramAccount/0000000` |
@@ -61,13 +63,14 @@ The root message is the borsh enum `Instruction`, sent to the caller's own actor
 
 | Tag | Instruction | Caller `X` | Accounts besides `(X, V)` | Clock |
 |---|---|---|---|---|
-| 0 | `Create { schedules: Vec<NewSchedule> }` | creator (pays) | per schedule `(S, V)`, `(S, native|T)` (+ `(S, native)` with a sponsor); `(X, native|T)`; `(D, T)` for tokens | yes |
-| 1 | `Claim { schedule, to, to_private: bool, granularity: u64 }` | beneficiary | `(S, V)`, `(S, escrow)`, destination | yes, rounded down to `granularity` ms (≥ 1); public claims only (`to_private = false`; private claims must use `ClaimAsOf`) |
+| 0 | `Create { schedules: Vec<NewSchedule> }` | creator (pays) | per schedule `(S, V)`, `(S, native|T)` (+ `(S, native)` with a sponsor); `(X, native|T)`; `(D, T)` and `(C, V)` for tokens | yes |
+| 1 | `Claim { schedule, to, to_private: bool, granularity: u64 }` | beneficiary | `(S, V)`, `(S, escrow)`, destination (+ `(C, V)` for tokens) | yes, rounded down to `granularity` ms (≥ 1); public claims only (`to_private = false`; private claims must use `ClaimAsOf`) |
 | 2 | `ClaimAsOf { schedule, to, to_private: bool, as_of: u64 }` | beneficiary | as `Claim` | no: pays what vested by `as_of`; the transaction is valid only in blocks with timestamp ≥ `as_of` |
-| 3 | `Cancel { schedule }` | cancel authority | `(S, V)`, `(S, escrow)`, creator's escrow actor (refund) | yes, 1 ms (fixed) |
+| 3 | `Cancel { schedule }` | cancel authority | `(S, V)`, `(S, escrow)`, creator's escrow actor (refund) (+ `(C, V)` for tokens) | yes, 1 ms (fixed) |
 | 4 | `MakeIrrevocable { schedule }` | cancel authority or creator | `(S, V)` | yes |
 | 5 | `SignalMilestone { schedule, index: u32 }` | milestone authority | `(S, V)` | yes |
 | 6 | `TransferBeneficiary { schedule, new_beneficiary }` | beneficiary (transferable schedules) | `(S, V)` | yes |
+| 7 | `InitConfig { token_program: AccountId }` | program header key `V` (`(V, V)` only, write-once) | `(C, V)` | no |
 
 Notes:
 - **Create** sends, per schedule, the seeded `Create` to `(S, V)` (which admits the new account `S`
@@ -96,6 +99,17 @@ float u128 · per_claim u128 · pending Option<Pending>`
 times, claimed, authorities, milestone bitmap and the cancel record (`at`, `vested_at_cancel`)
 survive a cancel. It is `None` only inside the creating transaction, between the `Create` and the
 clock's reply; `pending` is set and cleared within one transaction.
+
+`(C, V)` holds `ConfigState` (write-once, 34 bytes):
+
+`tag u8 (= 0xC0) · version u8 (= 1) · token_program AccountId [32]`
+
+The leading tag `0xC0` cannot collide with `ScheduleState.version` (`1`), and `load`/`load_config`
+also check the receiver address against `config_address(&V)` so `(C, V)` and `(S, V)` can never be
+confused. Native LEZ schedules and non-asset operations (`MakeIrrevocable`, `SignalMilestone`,
+`TransferBeneficiary`) never touch `(C, V)`. Every token `Create`, `Claim`, `ClaimAsOf`, and
+`Cancel` sends read-only `Internal::AssertTokenProgram` to `(C, V)`, failing closed with error code
+`24` if `(C, V)` is uninitialized or does not match.
 
 ## Errors
 
@@ -128,8 +142,11 @@ codes of `core/src/error.rs`:
 | 21 | `SameBeneficiary` | Choose a different beneficiary. |
 | 22 | `ArithmeticOverflow` | Check the amounts. |
 | 23 | `VersionMismatch` | Unsupported state version. |
+| 24 | `NonCanonicalTokenProgram` | Token program is not the canonical one pinned in `(C, V)` (or `(C, V)` is uninitialized). |
+| 25 | `InvalidTokenDefinition` | Token schedule requires a non-zero token definition address. |
 | 1000 | SDK `Backend` error | Backend/chain failure (client only). |
 | 1001 | SDK `TargetNotPrivate` | Private claim target is not a private account of the wallet (client only). |
+| 1002 | SDK `NonCanonicalTokenProgram` | Token schedule or operation uses a non-canonical token program (client only). |
 
 Program-level refusals without a core code: `vesting: <X> did not authorize this call` (an
 unsigned root call, e.g. a forged clock reply sent to a schedule), `vesting: schedule <S> exists`,

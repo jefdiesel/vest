@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vesting_core::{AccountId, Schedule, Timestamp};
-use vesting_program::{Asset, ScheduleState};
+use vesting_program::{
+    config_address, Asset, ConfigState, ScheduleState, CONFIG_STATE_TAG, CONFIG_VERSION,
+};
 use vesting_sdk::names::{base58, RpcClient};
 
 pub const STATE_FILE: &str = "vesting-discover.json";
@@ -47,6 +49,9 @@ pub struct Known {
     pub schedule: String,
     /// Native LEZ (the zero token), not a token schedule.
     pub native: bool,
+    /// Token program id (base58) for token schedules; `None` for native LEZ or older scans.
+    #[serde(default)]
+    pub token_program: Option<String>,
     /// The block whose transaction made the scan read it last.
     pub block: u64,
 }
@@ -55,6 +60,18 @@ impl Known {
     pub fn decoded(&self) -> Option<Schedule> {
         let bytes = hex::decode(&self.schedule).ok()?;
         borsh::from_slice(&bytes).ok()
+    }
+
+    /// True for native LEZ schedules, or token schedules whose token program equals `canonical`.
+    /// Fails closed for token schedules when `canonical` is `None` or `token_program` is missing.
+    pub fn is_canonical(&self, canonical: Option<&str>) -> bool {
+        if self.native {
+            return true;
+        }
+        match (&self.token_program, canonical) {
+            (Some(tp), Some(canon)) => tp == canon,
+            _ => false,
+        }
     }
 }
 
@@ -212,6 +229,31 @@ pub fn read_state(
     Ok(borsh::from_slice::<ScheduleState>(&bytes).ok())
 }
 
+/// Read the vesting program's write-once config PDA `(C, V)`, returning `Ok(None)` if empty.
+pub fn read_config(
+    client: &RpcClient,
+    program: &AccountId,
+) -> Result<Option<ConfigState>, String> {
+    let cfg_addr = config_address(&lee_core::account::AccountId::new(*program)).into_value();
+    let bytes = match client.get_actor_state(&base58(&cfg_addr), &base58(program)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.to_string().contains("no state for the program") => Vec::new(),
+        Err(error) => return Err(format!("getAccountView: {error}")),
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let cfg: ConfigState =
+        borsh::from_slice(&bytes).map_err(|e| format!("could not decode config state: {e}"))?;
+    if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
+        return Err(format!(
+            "unexpected config state (tag={}, version={})",
+            cfg.tag, cfg.version
+        ));
+    }
+    Ok(Some(cfg))
+}
+
 /// One RPC call at a time, at least `gap` after the previous one.
 pub struct Pacer {
     pub gap: Duration,
@@ -313,9 +355,14 @@ pub fn incoming_row_named(
 
 pub fn known_of(state: &ScheduleState, block: u64) -> Option<Known> {
     let schedule = state.schedule.as_ref()?;
+    let (native, token_program) = match state.asset {
+        Asset::Native => (true, None),
+        Asset::Token { program, .. } => (false, Some(base58(program.value()))),
+    };
     Some(Known {
         schedule: hex::encode(borsh::to_vec(schedule).ok()?),
-        native: matches!(state.asset, Asset::Native),
+        native,
+        token_program,
         block,
     })
 }

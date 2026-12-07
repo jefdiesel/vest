@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vesting_core::{AccountId, Event, Schedule, Timestamp};
 use vesting_program::{
-    clock, schedule_seed, Asset, Instruction, NewSchedule, ScheduleState, Sponsor,
+    clock, config_address, schedule_seed, Asset, ConfigState, Instruction, NewSchedule,
+    ScheduleState, Sponsor, CONFIG_STATE_TAG, CONFIG_VERSION,
 };
 use vesting_sdk::names::{base58, RpcClient};
 use vesting_sdk::{Backend, BackendError, ScheduleId};
@@ -36,6 +37,15 @@ pub const NOT_YET: &str = "With Names Wallet, Vest asks Names to sign each chang
 
 /// What Names Wallet can't do for a token schedule yet.
 const NO_TOKENS: &str = "Names Wallet can't sign for a token schedule yet: it reaches the token program's accounts, which Names Wallet's program calls don't carry. LEZ schedules work.";
+
+/// Exact plain-language message shown when a token or token schedule is not from the network's
+/// canonical token program (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
+pub const NON_CANONICAL_TOKEN_MSG: &str =
+    "Vest only accepts tokens made with the network's token program.";
+
+/// Message shown when `(C, V)` has not been initialized on chain yet (fail closed).
+pub const CONFIG_NOT_INITIALIZED_MSG: &str =
+    "Vest only accepts tokens made with the network's token program. Token schedules are disabled until this vesting program's config is initialized.";
 
 /// Upper bound on the fee a private claim may pay (native LEZ base units).
 /// Live testnet token private claim cost ~5.97M LEZ (docs/live/testnet-041-20261206.md).
@@ -178,6 +188,9 @@ pub struct NamesBackend {
     rpc: RpcClient,
     program: [u8; 32],
     token_program: Option<[u8; 32]>,
+    /// Cached canonical token program read once from the write-once config PDA `(C, V)`.
+    /// Only an initialized value is cached; uninitialized config always re-checks and fails closed.
+    canonical_token_cache: std::sync::Mutex<Option<[u8; 32]>>,
     map_path: PathBuf,
     map: IdMap,
     accounts: Vec<WalletAccount>,
@@ -210,6 +223,7 @@ impl NamesBackend {
             rpc,
             program,
             token_program,
+            canonical_token_cache: std::sync::Mutex::new(None),
             map_path: map_path.to_path_buf(),
             map,
             accounts,
@@ -218,6 +232,109 @@ impl NamesBackend {
 
     pub fn token_program(&self) -> Option<[u8; 32]> {
         self.token_program
+    }
+
+    /// Read the vesting program's write-once config PDA `(C, V)` from the network.
+    pub fn read_on_chain_config(&self) -> Result<Option<ConfigState>, String> {
+        let cfg_addr = config_address(&lee(self.program)).into_value();
+        let bytes = self
+            .actor_state(&cfg_addr, &self.program)
+            .map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let cfg: ConfigState = borsh::from_slice(&bytes)
+            .map_err(|e| format!("could not decode vesting config: {e}"))?;
+        if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
+            return Err(format!(
+                "unexpected vesting config (tag={}, version={})",
+                cfg.tag, cfg.version
+            ));
+        }
+        Ok(Some(cfg))
+    }
+
+    /// Return the canonical token program pinned in `(C, V)`, cross-checked against the network
+    /// profile's `token_program` when set. Fails closed when `(C, V)` is uninitialized or disagrees.
+    pub fn canonical_token_program(&self) -> Result<[u8; 32], String> {
+        if let Ok(guard) = self.canonical_token_cache.lock() {
+            if let Some(cached) = *guard {
+                if let Some(configured) = self.token_program {
+                    if configured != cached {
+                        return Err(format!(
+                            "{NON_CANONICAL_TOKEN_MSG} (on-chain config is {}, network profile is {})",
+                            base58(&cached),
+                            base58(&configured)
+                        ));
+                    }
+                }
+                return Ok(cached);
+            }
+        }
+        let cfg = self
+            .read_on_chain_config()?
+            .ok_or_else(|| CONFIG_NOT_INITIALIZED_MSG.to_string())?;
+        let on_chain = cfg.token_program.into_value();
+        if let Some(configured) = self.token_program {
+            if configured != on_chain {
+                return Err(format!(
+                    "{NON_CANONICAL_TOKEN_MSG} (on-chain config is {}, network profile is {})",
+                    base58(&on_chain),
+                    base58(&configured)
+                ));
+            }
+        }
+        if let Ok(mut guard) = self.canonical_token_cache.lock() {
+            *guard = Some(on_chain);
+        }
+        Ok(on_chain)
+    }
+
+    /// Fail closed if `asset` is a token schedule whose token program is not the canonical one.
+    /// Native LEZ schedules never touch `(C, V)`.
+    pub fn verify_asset(&self, asset: &Asset) -> Result<(), String> {
+        match asset {
+            Asset::Native => Ok(()),
+            Asset::Token { program, .. } => {
+                let canonical = self.canonical_token_program()?;
+                if *program.value() != canonical {
+                    return Err(NON_CANONICAL_TOKEN_MSG.into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// List known schedules, separating valid schedules from token schedules hidden because their
+    /// token program is not canonical or `(C, V)` is uninitialized (never a silent drop).
+    pub fn list_checked(&self) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+        let mut valid = Vec::new();
+        let mut hidden = Vec::new();
+        for (&id, _) in &self.map.ids {
+            let Ok(address) = self.address(id) else {
+                continue;
+            };
+            let Ok(Some(state)) = self.state_of(&address) else {
+                continue;
+            };
+            let Some(schedule) = state.schedule else {
+                continue;
+            };
+            if let Asset::Token { program, .. } = state.asset {
+                if let Err(reason) = self.verify_asset(&state.asset) {
+                    hidden.push(json!({
+                        "id": id,
+                        "address": hex::encode(address),
+                        "address_base58": base58(&address),
+                        "token_program": base58(program.value()),
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+            }
+            valid.push((id, schedule, Some(address)));
+        }
+        (valid, hidden)
     }
 
     pub fn set_accounts(&mut self, accounts: Vec<WalletAccount>) {
@@ -328,12 +445,14 @@ impl NamesBackend {
             .map_err(|e| format!("could not read native LEZ balance: {e}"))
     }
 
-    /// Token holdings of every shared public account under the network's token program, with each
-    /// token definition's name (when readable).
+    /// Token holdings of every shared public account under the network's canonical token program,
+    /// with each token definition's name (when readable). Fails closed if `(C, V)` is uninitialized
+    /// or disagrees with the network profile.
     pub fn token_holdings(&self) -> Result<Vec<AccountTokenHolding>, String> {
         if self.token_program.is_none() {
             return Ok(Vec::new());
         }
+        let _canonical = self.canonical_token_program()?;
         let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
         let mut out = Vec::new();
         for account in self.accounts.iter().filter(|a| !a.private) {
@@ -372,6 +491,7 @@ impl NamesBackend {
             .map_err(|e| e.to_string())?
             .ok_or("this schedule isn't on the network")?;
         if !matches!(state.asset, Asset::Native) {
+            self.verify_asset(&state.asset)?;
             return Err("Names Wallet can't claim a token schedule for Vest yet: the claim reaches the token program's accounts, which Names Wallet's program calls don't carry. LEZ schedules can be claimed.".into());
         }
         let schedule = state
@@ -421,6 +541,7 @@ impl NamesBackend {
             .state_of(&address)
             .map_err(|e| e.to_string())?
             .ok_or("this schedule isn't on the network")?;
+        self.verify_asset(&state.asset)?;
         let schedule = state
             .schedule
             .ok_or("this schedule is still being created; try again in a moment")?;
@@ -463,8 +584,11 @@ impl NamesBackend {
                 if tok_prog != prog {
                     programs.push(tok_prog.clone());
                 }
-                // Matches sdk/src/lez.rs:881-945: schedule holding, alias holding (authorizes
-                // InitializeHolding), token definition, alias native, schedule native float.
+                // Matches sdk/src/lez.rs::send_op: config PDA (C, V), schedule holding, alias
+                // holding (authorizes InitializeHolding), token definition, alias native, schedule
+                // native float.
+                let cfg_b58 = base58(&config_address(&lee(self.program)).into_value());
+                accounts.push(json!({ "account": cfg_b58, "program": prog }));
                 accounts.push(json!({ "account": s, "program": tok_prog }));
                 accounts.push(json!({
                     "actor": "account",
@@ -613,9 +737,13 @@ impl NamesBackend {
             }));
         }
 
-        let tok_prog = self.token_program.ok_or(
-            "this network names no token program: set one in Settings before creating a token schedule",
-        )?;
+        if self.token_program.is_none() {
+            return Err(
+                "this network names no token program: set one in Settings before creating a token schedule"
+                    .into(),
+            );
+        }
+        let tok_prog = self.canonical_token_program()?;
         if let Some(sp) = sponsor {
             if sp.deposit == 0 || sp.per_claim == 0 {
                 return Err(
@@ -642,6 +770,14 @@ impl NamesBackend {
                 ));
             }
         }
+        // Verify the token definition exists under the canonical token program before inspecting
+        // the creator's holding, so any custom token from another program gets the exact refusal.
+        let def = self
+            .token_definition_of(&params.token)?
+            .ok_or(NON_CANONICAL_TOKEN_MSG)?;
+        let token_name = known_token_name
+            .and_then(crate::display::clean_token_name)
+            .or_else(|| crate::display::clean_token_name(&def.name));
         let holding = self
             .token_holding_of(&params.creator)?
             .ok_or("the paying account holds no holding of this token")?;
@@ -655,8 +791,8 @@ impl NamesBackend {
         if holding.balance < params.total {
             return Err(format!(
                 "this schedule needs {}, and the paying account holds {}: lower the amount or add more tokens first",
-                crate::display::amount_of_named(params.total, &params.token, known_token_name),
-                crate::display::amount_of_named(holding.balance, &params.token, known_token_name),
+                crate::display::amount_of_named(params.total, &params.token, token_name.as_deref()),
+                crate::display::amount_of_named(holding.balance, &params.token, token_name.as_deref()),
             ));
         }
         let now = self.try_now().map_err(|e| e.to_string())?;
@@ -672,14 +808,6 @@ impl NamesBackend {
         {
             return Err("a schedule with this nonce exists already; ask again".into());
         }
-        let token_name = match known_token_name.and_then(crate::display::clean_token_name) {
-            Some(name) => Some(name),
-            None => self
-                .token_definition_of(&params.token)
-                .ok()
-                .flatten()
-                .and_then(|d| crate::display::clean_token_name(&d.name)),
-        };
         let schedule = NewSchedule {
             nonce,
             beneficiary: lee(params.beneficiary),
@@ -702,6 +830,7 @@ impl NamesBackend {
         let prog_b58 = base58(&self.program);
         let tok_prog_b58 = base58(&tok_prog);
         let def_b58 = base58(&params.token);
+        let cfg_b58 = base58(&config_address(&program).into_value());
         let (s, seed_hex) = (base58(&address), hex::encode(seed.as_ref()));
         let mut programs = vec![prog_b58.clone()];
         if tok_prog != self.program {
@@ -721,6 +850,7 @@ impl NamesBackend {
         if sponsor.is_some() {
             accounts.push(json!({ "account": s, "seed": seed_hex, "balance": true }));
         }
+        accounts.push(json!(cfg_b58));
         accounts.push(clock_entry());
         Ok(json!({
             "program": prog_b58,
@@ -757,6 +887,7 @@ impl NamesBackend {
             .map_err(|e| e.to_string())?
             .ok_or("this schedule isn't on the network")?;
         if !matches!(state.asset, Asset::Native) {
+            self.verify_asset(&state.asset)?;
             return Err(NO_TOKENS.into());
         }
         if state.pending.is_some() {
@@ -851,8 +982,11 @@ impl Backend for NamesBackend {
 
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
         let address = self.address(id)?;
-        self.state_of(&address)?
-            .ok_or(BackendError::NotFound(id))?
+        let state = self
+            .state_of(&address)?
+            .ok_or(BackendError::NotFound(id))?;
+        self.verify_asset(&state.asset).map_err(io)?;
+        state
             .schedule
             .ok_or_else(|| BackendError::Decode("schedule is being created".into()))
     }
@@ -898,7 +1032,9 @@ impl ModuleBackend for NamesBackend {
             return Ok(*id);
         }
         match self.state_of(&account).map_err(|e| e.to_string())? {
-            Some(state) if state.schedule.is_some() => {}
+            Some(state) if state.schedule.is_some() => {
+                self.verify_asset(&state.asset)?;
+            }
             _ => {
                 return Err(format!(
                     "{} is not a schedule of this Vest program",

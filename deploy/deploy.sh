@@ -6,7 +6,7 @@
 #
 #   deploy/deploy.sh --params FILE [--send] [STEP ...]
 #
-# STEP: accounts deploy-vesting deploy-token verify (default: all, in that order). Without --send
+# STEP: accounts deploy-vesting deploy-token init-config verify (default: all, in that order). Without --send
 # nothing is sent and no account is made: each step prints the command it would run (dry run).
 #
 # A send refuses unless: the chain answers with the pinned channel, zone and LEZ version; each ELF's
@@ -31,12 +31,12 @@ while [ $# -gt 0 ]; do
     --params) PARAMS=$2; shift 2 ;;
     --send) SEND=1; shift ;;
     -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    accounts|deploy-vesting|deploy-token|verify) STEPS+=("$1"); shift ;;
+    accounts|deploy-vesting|deploy-token|init-config|verify) STEPS+=("$1"); shift ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 [ -n "$PARAMS" ] || { echo "--params FILE is required" >&2; exit 2; }
-[ ${#STEPS[@]} -gt 0 ] || STEPS=(accounts deploy-vesting deploy-token verify)
+[ ${#STEPS[@]} -gt 0 ] || STEPS=(accounts deploy-vesting deploy-token init-config verify)
 
 say() { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
@@ -59,6 +59,7 @@ VESTING_ELF=${VESTING_ELF:-$(rel "$(p 'd.get("artifacts",{}).get("vesting_elf","
 TOKEN_ELF=${TOKEN_ELF:-$(rel "$(p 'd.get("artifacts",{}).get("token_elf","")')")}
 EXP=$(rel "$(p 'd.get("artifacts",{}).get("expected_image_ids_file","expected-image-ids.txt")')")
 STATE=$(rel "$(p 'd.get("tooling",{}).get("state_file","state/deploy-state.env")')")
+CFG_TOKEN_PROGRAM=${TOKEN_PROGRAM_ID:-$(p 'd.get("config",{}).get("token_program","")')}
 [ -n "$RPC" ] || die "[network].rpc_url is empty"
 [ -n "${LEE_WALLET_HOME_DIR:-}" ] || die "set LEE_WALLET_HOME_DIR to the deployer wallet folder"
 if [ -n "${LEE_WALLET_PASSWORD_FILE:-}" ]; then
@@ -165,10 +166,42 @@ step_deploy_token() {
   say "3. deploy the token program"; deploy_one token "$TOKEN_ELF" "${TOKEN_HEADER:-<token-header>}" TOKEN_SEG "$TOKEN_SEGS" "$TOKEN_IMAGE"
 }
 
+step_init_config() {
+  local want_tp=${CFG_TOKEN_PROGRAM:-${TOKEN_HEADER:-}}
+  if [ -z "$want_tp" ] && [ -n "$TOKEN_ELF" ]; then
+    want_tp="<token-header>"
+  fi
+  if [ -z "$want_tp" ]; then
+    say "4. init-config: skipped (neither [config].token_program nor [artifacts].token_elf is set)"
+    return 0
+  fi
+  say "4. initialize canonical token program config PDA (write-once)"
+  local want_b58=$want_tp
+  if [ "$want_tp" != "<token-header>" ]; then
+    want_b58=$($PY -c "import sys; sys.path.insert(0, '$HERE'); import lib; print(lib.b58encode(lib.account(sys.argv[1])))" "$want_tp") || die "bad token_program: $want_tp"
+  fi
+  local have=""
+  if [ -n "${VEST_HEADER:-}" ]; then
+    have=$($LIB config-token "$RPC" "$VEST_HEADER" 2>/dev/null || true)
+  fi
+  if [ -n "$have" ]; then
+    [ "$have" = "$want_b58" ] || die "config PDA already initialized to $have, not $want_b58"
+    info "config already initialized to $have"
+    save CANONICAL_TOKEN_PROGRAM "$have"
+    return 0
+  fi
+  run --program "${VEST_HEADER:-<vesting-header>}" --token-program "$want_b58" init-config --payer "$PAYER" || die "init-config failed"
+  [ $SEND = 1 ] || return 0
+  have=$($LIB config-token "$RPC" "$VEST_HEADER" 2>/dev/null || true)
+  [ "$have" = "$want_b58" ] || die "config PDA holds '$have' after init-config, expected $want_b58 (rerun: it resumes)"
+  save CANONICAL_TOKEN_PROGRAM "$have"
+  info "initialized config PDA: canonical token program $have"
+}
+
 step_verify() {
-  say "4. read back"
+  say "5. read back"
   [ $SEND = 1 ] || { info "(dry run: nothing to read back)"; return 0; }
-  local hv ht=""; hv=$($LIB header-image "$RPC" "$VEST_HEADER" || true)
+  local hv ht="" hc="" want_tp=${CFG_TOKEN_PROGRAM:-${TOKEN_HEADER:-}}; hv=$($LIB header-image "$RPC" "$VEST_HEADER" || true)
   info "vesting Public/$VEST_HEADER image $hv $([ "$hv" = "$VEST_IMAGE" ] && echo OK || echo MISMATCH)"
   [ "$hv" = "$VEST_IMAGE" ] || die "vesting image mismatch"
   if [ -n "$TOKEN_ELF" ]; then
@@ -176,20 +209,28 @@ step_verify() {
     info "token   Public/$TOKEN_HEADER image $ht $([ "$ht" = "$TOKEN_IMAGE" ] && echo OK || echo MISMATCH)"
     [ "$ht" = "$TOKEN_IMAGE" ] || die "token image mismatch"
   fi
+  if [ -n "$want_tp" ]; then
+    local want_b58
+    want_b58=$($PY -c "import sys; sys.path.insert(0, '$HERE'); import lib; print(lib.b58encode(lib.account(sys.argv[1])))" "$want_tp")
+    hc=$($LIB config-token "$RPC" "$VEST_HEADER" || true)
+    info "config  canonical token $hc $([ "$hc" = "$want_b58" ] && echo OK || echo MISMATCH)"
+    [ "$hc" = "$want_b58" ] || die "config PDA token_program mismatch (got '$hc', expected '$want_b58')"
+  fi
   local out="$WORK/deployed-ids.env"
   { echo "# $NET, written by deploy.sh $(date -u '+%F %T') UTC. Public ids only."
     echo "VEST_PROGRAM_ID=$VEST_HEADER"; echo "VEST_IMAGE_ID=$VEST_IMAGE"
     [ -z "$TOKEN_ELF" ] || { echo "TOKEN_PROGRAM_ID=$TOKEN_HEADER"; echo "TOKEN_IMAGE_ID=$TOKEN_IMAGE"; }
+    [ -z "$hc" ] || echo "CANONICAL_TOKEN_PROGRAM=$hc"
     echo "LEZ_RPC_URL=$RPC"; echo "LEZ_CHANNEL_ID=$CHAIN_CHANNEL"; echo "LEZ_ZONE_ID=$ZONE"
   } > "$out"
   chmod 644 "$out"; info "wrote $out"; sed 's/^/   /' "$out"
-  $LIB write-profile "$WORK/network.json" "$NET" "$RPC" "$CHAIN_VERSION" "$CHAIN_CHANNEL" "$ZONE" "$VEST_HEADER" "${TOKEN_HEADER:-}" >/dev/null
+  $LIB write-profile "$WORK/network.json" "$NET" "$RPC" "$CHAIN_VERSION" "$CHAIN_CHANNEL" "$ZONE" "$VEST_HEADER" "${hc:-${TOKEN_HEADER:-}}" >/dev/null
   chmod 644 "$WORK/network.json"; info "wrote $WORK/network.json (program ids for networks/*.json)"
 }
 
 for s in "${STEPS[@]}"; do
   case $s in
-    accounts) step_accounts ;; deploy-vesting) step_deploy_vesting ;; deploy-token) step_deploy_token ;; verify) step_verify ;;
+    accounts) step_accounts ;; deploy-vesting) step_deploy_vesting ;; deploy-token) step_deploy_token ;; init-config) step_init_config ;; verify) step_verify ;;
   esac
 done
 say "done ($([ $SEND = 1 ] && echo sent || echo 'dry run, nothing sent'))"

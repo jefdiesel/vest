@@ -43,7 +43,9 @@ time.
    - **Settings**.
    In a narrow window the menu is a row at the top. A schedule missing? Ask the person paying you
    for its **schedule code** and paste it under **Unvested**, **Add a schedule by code**. If you
-   paste something else, Vest says why in plain words.
+   paste something else, Vest says why in plain words. Any token schedule made with a token program
+   other than the network's canonical token program is hidden and never imported; Vest shows a plain
+   notice explaining why (never a silent drop).
 3. **See what you can claim now and when the rest unlocks**. Choose a schedule: Vest shows what you
    can claim now, what you have claimed, what is still locked, and when the rest unlocks. A
    cancelled schedule says when it
@@ -91,9 +93,11 @@ still to unlock to another account; Names Wallet 0.18 or later approves it for a
    *Cliff, then evenly*, pick today in the calendar for **Starts**, one year on for **Cliff** and
    four years on for **Fully unlocked**.
 
-   - **What to pay**: choose **LEZ**, one of the tokens the paying account holds (shown with its
-     name and balance), or **Another token by its definition address** to paste a token definition
-     address directly.
+   - **What to pay**: choose **LEZ**, one of the tokens the paying account holds from the network's
+     canonical token program (shown with its name and balance), or **Another token by its definition
+     address** to paste a token definition address directly. Only tokens made with the network's
+     canonical token program are accepted; pasting a token from another program is refused with
+     *"Vest only accepts tokens made with the network's token program."*
    - **How much**: enter the amount in LEZ, or in whole units of the chosen token.
    - **Pay the beneficiary's claim fees from a float you deposit** (token schedules only): tick
      this if you want to fund a LEZ float that pays part or all of the beneficiary's private claim
@@ -136,8 +140,9 @@ public claims, cancelling, making permanent, unlocking a milestone and transferr
 read the network's clock, another program's account, which Names Wallet's program calls carry
 since 0.18; Names says "Reads the network clock" when it asks you.) With Names Wallet SDK 1.1
 (`private_call_signer`), Names Wallet also approves **private claims** for both **LEZ and token
-schedules**. Vest 0.8.4 (module 0.7.4) also builds **token schedule creation** (including optional
-claim-fee sponsorship) through Names Wallet's program call review. Two things still aren't offered
+schedules**. Vest 0.9.0 (module 0.8.0) also builds **token schedule creation** (including optional
+claim-fee sponsorship) through Names Wallet's program call review and enforces the network's
+canonical token program. Two things still aren't offered
 in the app yet:
 
 - **Managing or publicly claiming token schedules**: cancelling, making permanent, unlocking a
@@ -175,6 +180,9 @@ Vest says what happened in one line under the page, and what to do. A few you ma
   Names Wallet."**: press **Open Names Wallet** and approve the one-time proving tool download;
   Vest carries on automatically once it is ready.
 
+- **"Vest only accepts tokens made with the network's token program."**: Vest only allows native LEZ
+  and tokens issued by the network's canonical token program (pinned once on chain). Custom tokens
+  from another token program, or schedules created against another token program, are refused.
 - **"That address isn't a Vest schedule. Ask the person paying you for the schedule code (Vest
   shows it after they create it) and paste that here."** An LNS name in **Add a schedule** gets a
   plainer version: it is a person's name, not a schedule. Share the schedule code instead.

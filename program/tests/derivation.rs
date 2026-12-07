@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use lee_core::account::AccountId;
 use vesting_core::ScheduleKind;
-use vesting_program::{schedule_address, schedule_seed, Asset, Instruction, NewSchedule};
+use vesting_program::{
+    config_address, config_seed, schedule_address, schedule_seed, Asset, Instruction, NewSchedule,
+};
 
 /// The SDK's nonce shape: a per-map tag, then the local id (little endian) in the last 8 bytes.
 fn nonce(tag: &str, index: usize) -> [u8; 32] {
@@ -104,4 +106,18 @@ fn hex_bytes(text: &str) -> [u8; 32] {
         *o = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
     }
     out
+}
+
+#[test]
+fn config_pda_is_deterministic_per_program_and_distinct_from_schedules() {
+    let p1 = AccountId::new([9u8; 32]);
+    let p2 = AccountId::new([8u8; 32]);
+    let seed = config_seed();
+    let c1 = config_address(&p1);
+    assert_eq!(c1, AccountId::for_public_pda(&p1, &seed));
+    assert_eq!(c1, config_address(&p1));
+    assert_ne!(c1, config_address(&p2));
+    assert_ne!(c1, p1);
+    assert_ne!(c1, schedule_address(&p1, &p1, &[0u8; 32]));
+    assert_ne!(c1, schedule_address(&p1, &AccountId::new([1u8; 32]), &[0u8; 32]));
 }

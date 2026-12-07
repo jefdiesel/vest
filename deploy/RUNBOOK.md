@@ -9,8 +9,13 @@ v0.4.1 chain, then a create + claim smoke) and `deploy/params.toml` (the templat
 
 - The program is **updatable**: its id is its header account, whose key (in the deployer wallet)
   can `program-loader update` it. Back the wallet folder up right after the deploy.
-- Nothing else is fixed at deploy: Vest has no configuration step, admin or fee. Schedules carry
-  their own rules.
+- **Canonical token program (write-once):** Vest pins exactly one canonical 0.4 token program in
+  the write-once config PDA `(C, V)`, initialized once by the program's own header key `(V, V)` via
+  `vesting init-config --token-program <id>`. There is **no admin key, no rotation, and no freeze
+  path**. Until `init-config` runs, native LEZ schedules work normally while all token schedule
+  operations (`Create`, `Claim`, `ClaimAsOf`, `Cancel`) fail closed with error code `24`.
+- Nothing else is fixed at deploy: Vest has no fee or mutable admin. Schedules carry their own
+  rules.
 - The image is the reproducible Docker build of this commit's `methods/vesting_guest`. Its id
   changes with every LEZ tag (the ELF embeds the LEZ checkout path and crate hashes), so it is
   re-pinned per LEZ version.
@@ -44,22 +49,52 @@ v0.4.1 chain, then a create + claim smoke) and `deploy/params.toml` (the templat
    password are the backup. Fund the payer it prints (an unseen account is paid with
    `--to-initial-key <its initial key>`).
 5. **Params:** copy `deploy/params.toml` next to the wallet, fill `[accounts].payer`,
-   `[artifacts]` (the Docker ELFs; `token_elf` too to deploy the token program) and
-   `[tooling].vesting_cli`.
+   `[artifacts]` (the Docker ELFs; `token_elf` too to deploy the token program),
+   `[config].token_program` (to pin an existing token program; leave empty to pin the one deployed
+   by `token_elf`), and `[tooling].vesting_cli`.
 6. **Dry run** (sends nothing, makes no account):
    ```
    LEE_WALLET_HOME_DIR=<dir>/wallet LEE_WALLET_PASSWORD_FILE=<dir>/wallet-password deploy/deploy.sh --params <dir>/params.toml
    ```
-7. **Deploy** (resumable: rerun the same command after any stop):
+7. **Deploy and initialize config** (resumable: runs `accounts`, `deploy-vesting`, `deploy-token`,
+   `init-config`, `verify`; rerun the same command after any stop):
    ```
    LEE_WALLET_HOME_DIR=<dir>/wallet LEE_WALLET_PASSWORD_FILE=<dir>/wallet-password deploy/deploy.sh --params <dir>/params.toml --send
    ```
    Output: `state/deployed-ids.env` and `state/network.json` next to the params.
 8. **Back up** the wallet folder (it holds the upgrade key): a mode-600 tar outside the folder.
-9. **Clients:** put the program id into `networks/lez-testnet.json`,
-   `miniapp/module/core/network/lez-testnet.json` and `web/viewer/network.json` (`programs.vesting`,
-   plus `floor_block`, the deploy's block, for the mini-app's discovery), and the deployment row
-   of `docs/IDL.md`.
+9. **Clients:** put the program id and canonical token program id into `networks/lez-testnet.json`,
+   `miniapp/module/core/network/lez-testnet.json` and `web/viewer/network.json` (`programs.vesting`
+   and `programs.token`, plus `floor_block`, the deploy's block, for the mini-app's discovery), and
+   the deployment row of `docs/IDL.md`.
+
+## Upgrading an existing deployment (0.8.x -> 0.9.0)
+
+When upgrading an existing updatable Vest deployment in place (keeping the same program id, e.g.
+`H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on the official LEZ v0.4.1 testnet):
+
+1. **Before upgrading**, verify whether any live token schedules exist under non-canonical token
+   programs (`docs/CANONICAL-TOKEN-DESIGN.md` §3(b) migration). Any existing token schedule created
+   with the canonical token program (`DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` on official
+   testnet) continues working seamlessly once `init-config` runs; any schedule created with a
+   different token program will be permanently rejected on `Claim` and `Cancel` after the upgrade
+   and should be settled or cancelled before upgrading.
+2. **Update the program ELF** using the deployer wallet that holds the program header key:
+   ```
+   vesting --profile lez-testnet --wallet <deployer-wallet> wallet program-loader update \
+     --elf <dir>/vesting_guest.bin --header Public/H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN \
+     --segments Public/<seg1> ... --payer Public/<payer>
+   ```
+3. **Initialize the write-once config PDA `(C, V)`** (signed by the program header key `(V, V)`):
+   ```
+   vesting --profile lez-testnet --wallet <deployer-wallet> init-config \
+     --token-program DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD --payer <payer>
+   ```
+4. **Verify read-back** (read-only; works without `--wallet`):
+   ```
+   vesting --profile lez-testnet show-config
+   ```
+   Confirm `status: initialized` and `token_program: DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD`.
 
 ## If something stops
 

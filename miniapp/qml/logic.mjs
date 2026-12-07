@@ -1642,3 +1642,30 @@ export function scanProblemLine(problem) {
         + (reason ? ": " + reason : "")
         + ". Vest tries again by itself in a minute; you can still pay out and claim meanwhile."
 }
+
+/// Exact refusal text when a token or schedule is not from the network's canonical token program.
+export const NON_CANONICAL_TOKEN = "Vest only accepts tokens made with the network's token program."
+
+/// Whether Settings locks the Token program field (pinned by the network profile or official testnet).
+export function tokenProgramLocked(info) {
+    return !!(info && info.network && info.network.token_program_pinned === true)
+}
+
+/// One plain line explaining why non-canonical token schedules were hidden or skipped (never a silent drop).
+export function hiddenSchedulesLine(hidden, skipped) {
+    var seen = {}
+    var count = 0
+    var listA = hidden || []
+    for (var i = 0; i < listA.length; i++) {
+        var row = listA[i] || {}
+        var key = String(row.address_base58 || row.address || row.id || i)
+        if (!seen[key]) { seen[key] = true; count += 1 }
+    }
+    var listB = skipped || []
+    for (var j = 0; j < listB.length; j++) {
+        var addr = String(listB[j] || "")
+        if (addr !== "" && !seen[addr]) { seen[addr] = true; count += 1 }
+    }
+    if (count === 0) return ""
+    return "Hid " + count + " schedule" + (count === 1 ? "" : "s") + ": " + NON_CANONICAL_TOKEN
+}

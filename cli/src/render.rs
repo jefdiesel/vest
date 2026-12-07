@@ -78,10 +78,25 @@ pub fn show(
     now: Timestamp,
     display: impl Fn(&AccountId) -> String,
 ) -> String {
+    show_with_token_program(id, state, now, None, display)
+}
+
+pub fn show_with_token_program(
+    id: u64,
+    state: &Schedule,
+    now: Timestamp,
+    token_program: Option<&AccountId>,
+    display: impl Fn(&AccountId) -> String,
+) -> String {
     let mut lines = vec![
         format!("schedule {}", id),
         schedule_kind_line(state),
         format!("token: {}", display(&state.token)),
+    ];
+    if let Some(tp) = token_program {
+        lines.push(format!("token program: {} (canonical)", display(tp)));
+    }
+    lines.extend([
         format!("creator: {}", display(&state.creator)),
         format!("beneficiary: {}", display(&state.beneficiary)),
         format!("total: {}", state.total),
@@ -100,7 +115,7 @@ pub fn show(
             "transferable: {}",
             if state.transferable { "yes" } else { "no" }
         ),
-    ];
+    ]);
     if let Some(record) = &state.cancelled {
         lines.push(format!(
             "cancelled at {}; vested at cancellation {}, refund {}",

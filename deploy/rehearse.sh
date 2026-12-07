@@ -108,5 +108,24 @@ BID=$(vc "$DIR/bene" "${PG[@]}" import "$ADDR" 2>/dev/null | grep -oE ' as [0-9]
 vc "$DIR/bene" "${PG[@]}" claim "${BID:-0}" --yes > "$DIR/claim.log" 2>&1 && grep -qE '^claimed [1-9]' "$DIR/claim.log" \
   && ok "smoke: the beneficiary claimed ($(grep -E '^claimed' "$DIR/claim.log" | head -1))" || { bad "smoke claim"; tail -10 "$DIR/claim.log"; }
 
+# 8. canonical token config read-back and rogue token refusal (when TOKEN_ELF was deployed)
+if [ -n "${TOKEN_ELF:-}" ]; then
+  vc "$DIR/deployer" "${PG[@]}" show-config > "$DIR/config.log" 2>&1 \
+    && grep -q 'status: initialized' "$DIR/config.log" \
+    && grep -q "$TOKEN_PROGRAM_ID" "$DIR/config.log" \
+    && ok "config: show-config reports initialized canonical token program ($TOKEN_PROGRAM_ID)" \
+    || { bad "show-config"; cat "$DIR/config.log"; }
+  ROGUE_TP=$(vc "$DIR/deployer" deploy --elf "$TOKEN_ELF" --payer "$PAYER" 2>&1 | sed -n 's/^program //p' | head -1)
+  ROGUE_DEF=$(vc "$DIR/deployer" --token-program "$ROGUE_TP" token-new --holder "$PAYER" --supply 1000000 2>&1 | sed -n 's/^definition //p' | head -1)
+  if [ -n "$ROGUE_TP" ] && [ -n "$ROGUE_DEF" ]; then
+    vc "$DIR/deployer" "${PG[@]}" --token-program "$ROGUE_TP" create --creator "$PAYER" --beneficiary "$BENE" --token "$ROGUE_DEF" \
+      --total 1000 --kind linear --start $((NOW - 60000)) --end $((NOW + 60000)) > "$DIR/rogue.log" 2>&1
+    rc=$?
+    [ $rc != 0 ] && ok "config: rogue token program schedule refused" || { bad "rogue token accepted"; cat "$DIR/rogue.log"; }
+  else
+    bad "config: could not deploy rogue token program"
+  fi
+fi
+
 echo "== $([ $fail = 0 ] && echo 'all passed' || echo 'FAILURES') in $(el); results $RES"
 exit $fail

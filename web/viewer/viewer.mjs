@@ -6,8 +6,8 @@ import { Client } from './logos-sdk/rpc.js';
 import { clock, lns } from './logos-sdk/index.js';
 import { toHex } from './logos-sdk/util.js';
 import {
-  amountText, classifyInput, decodeScheduleState, decodeVestingEvent, describeSchedule,
-  scheduleAddress,
+  amountText, checkScheduleAsset, classifyInput, configAddress, decodeConfigState,
+  decodeScheduleState, decodeVestingEvent, describeSchedule, scheduleAddress,
 } from './logic.mjs';
 
 /** Load the active network profile (`./network.json` by default). */
@@ -49,7 +49,14 @@ function actorState(value, program) {
 async function readState(client, program, account) {
   const value = await client.call('getAccountView', [{ account_id: account, program_account_id: program }]);
   const bytes = actorState(value, program);
-  return bytes ? decodeScheduleState(bytes) : null;
+  return bytes && bytes.length ? decodeScheduleState(bytes) : null;
+}
+
+async function readConfig(client, program) {
+  const cfg = await configAddress(program);
+  const value = await client.call('getAccountView', [{ account_id: cfg, program_account_id: program }]);
+  const bytes = actorState(value, program);
+  return bytes && bytes.length ? decodeConfigState(bytes) : null;
 }
 
 /** Event history is best effort: some LEZ RPCs do not serve getEvents at all. */
@@ -86,16 +93,20 @@ function table(rows) {
   return element;
 }
 
-function showSchedule(schedule, details, history, container, nativeDecimals) {
+function showSchedule(schedule, details, history, container, nativeDecimals, tokenProgram = '') {
   const card = document.createElement('section');
   card.className = 'card';
-  card.append(table([
+  const rows = [
     ['Kind', details.kind], ['Total', details.total], ['Unlocked now', details.vested],
     ['Claimed', details.claimed], ['Claimable', details.claimable], ['Locked', details.locked],
     ['Next unlock', details.nextUnlock], ['Cancelled', details.cancelled],
     ['Transferable', details.transferable], ['Creator', details.creator],
     ['Receives', details.beneficiary], ['Network time', details.lastTime],
-  ]));
+  ];
+  if (tokenProgram) {
+    rows.splice(1, 0, ['Token program', `${tokenProgram} (canonical)`]);
+  }
+  card.append(table(rows));
   const heading = document.createElement('h2');
   heading.textContent = 'Event history';
   card.append(heading);
@@ -118,7 +129,7 @@ function showSchedule(schedule, details, history, container, nativeDecimals) {
   container.append(card);
 }
 
-export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
+export async function run({ rpcUrl, program, tokenProgram = '', lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
   if (!rpcUrl) throw new Error('Enter a node RPC address (or load network.json).');
   if (!program) {
     throw new Error('No vesting program is configured for this network yet. Enter a deployed vesting program ID.');
@@ -151,11 +162,32 @@ export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, nati
   }
   if (!state.schedule) throw new Error('The schedule is still being created. Try again in a moment.');
 
+  let canonicalTokenProgram = '';
+  if (state.asset?.kind === 'token') {
+    status.textContent = 'Checking canonical token program…';
+    const onChainConfig = await readConfig(client, program);
+    const assetCheck = checkScheduleAsset(state.asset, onChainConfig, tokenProgram);
+    if (!assetCheck.ok) {
+      result.replaceChildren();
+      const card = document.createElement('section');
+      card.className = 'card';
+      const msg = document.createElement('p');
+      msg.className = 'err';
+      msg.textContent = assetCheck.reason;
+      card.append(msg);
+      result.append(card);
+      status.textContent = assetCheck.reason;
+      status.className = 'err';
+      return;
+    }
+    canonicalTokenProgram = assetCheck.tokenProgram;
+  }
+
   status.textContent = 'Reading clock and events…';
   let now = Date.now();
   try { now = (await clock.read(client)).timestamp; } catch { /* fall back to local time */ }
   const history = await readEvents(client, program, account);
   result.replaceChildren();
-  showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals);
+  showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals, canonicalTokenProgram);
   status.textContent = `Account ${account} · program ${program}`;
 }

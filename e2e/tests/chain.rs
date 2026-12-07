@@ -14,7 +14,7 @@
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 
 use sequencer_storage_actor::protocol::GetBlockEvents;
-use vesting_program::VestingEvent;
+use vesting_program::{ConfigInitializedEvent, VestingEvent};
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
@@ -122,6 +122,18 @@ async fn every_operation_on_a_standalone_sequencer() {
                 if e.account_id != program {
                     continue;
                 }
+                if e.event.selector == vesting_program::config_initialized_selector() {
+                    let decoded: ConfigInitializedEvent =
+                        borsh::from_slice(&e.event.data).expect("a ConfigInitialized event decodes");
+                    println!(
+                        "block {block_id} tx {} ConfigInitialized config {} token_program {}",
+                        hex::encode(group.tx_hash.0),
+                        decoded.config,
+                        decoded.token_program
+                    );
+                    *seen.entry("ConfigInitialized".to_string()).or_default() += 1;
+                    continue;
+                }
                 let decoded: VestingEvent =
                     borsh::from_slice(&e.event.data).expect("a vesting event decodes");
                 assert_eq!(
@@ -165,6 +177,7 @@ async fn every_operation_on_a_standalone_sequencer() {
             "MilestoneSignalled",
             "MadeIrrevocable",
             "BeneficiaryTransferred",
+            "ConfigInitialized",
         ] {
             assert!(seen.contains_key(name), "no {name} event was stored");
         }

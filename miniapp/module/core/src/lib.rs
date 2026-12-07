@@ -351,12 +351,28 @@ impl Module {
                 .ok_or_else(|| format!("{field}: '{text}' is not a 32-byte account"))
         };
         if !s.rpc.trim().is_empty() {
-            net.rpc = s.rpc.trim().to_string();
-            // Another RPC is another chain unless a chain id / zone id says otherwise.
-            net.chain_id = String::new();
-            net.zone_id = String::new();
-            // ... and the file's first Vest block is not known for it.
-            net.vesting_floor = None;
+            let new_rpc = s.rpc.trim().to_string();
+            let same_rpc = new_rpc
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(net.rpc.trim().trim_end_matches('/'));
+            net.rpc = new_rpc;
+            if !same_rpc {
+                // Another RPC is another chain unless a chain id / zone id says otherwise.
+                net.chain_id = String::new();
+                net.zone_id = String::new();
+                // ... and the file's first Vest block is not known for it.
+                net.vesting_floor = None;
+                if network::is_official_testnet(&net.rpc) {
+                    let official = network::built_in();
+                    net.token_program = official.token_program;
+                    net.token_program_pinned = official.token_program.is_some();
+                } else {
+                    net.token_program_pinned = false;
+                }
+            }
+        }
+        if network::is_official_testnet(&net.rpc) && net.token_program.is_some() {
+            net.token_program_pinned = true;
         }
         if !s.chain_id.trim().is_empty() {
             net.chain_id = s
@@ -381,7 +397,17 @@ impl Module {
             net.program = Some(program);
         }
         if let Some(program) = id(&s.token_program, "token_program")? {
-            net.token_program = Some(program);
+            if net.token_program_pinned {
+                if net.token_program != Some(program) {
+                    return Err(format!(
+                        "{} (cannot override token_program on a pinned network; expected {})",
+                        names_backend::NON_CANONICAL_TOKEN_MSG,
+                        net.token_program.map(|p| b58(&p)).unwrap_or_default()
+                    ));
+                }
+            } else {
+                net.token_program = Some(program);
+            }
         }
         if let Some(program) = id(&s.lns_registry, "lns_registry")? {
             net.lns_registry = Some(program);
@@ -759,6 +785,7 @@ impl Module {
                 "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
                 "program": net.program.map(|p| b58(&p)),
                 "token_program": net.token_program.map(|p| b58(&p)),
+                "token_program_pinned": net.token_program_pinned,
                 "lns_registry": net.lns_registry.map(|p| b58(&p)),
             }),
             Err(error) => json!({ "error": error }),
@@ -902,14 +929,45 @@ impl Module {
             if now == 0 && on_chain {
                 return Err("could not read the chain's clock".into());
             }
-            let schedules: Vec<(u64, Schedule, Option<AccountId>)> = client
-                .list()
-                .into_iter()
-                .map(|(id, state)| {
-                    let address = client.backend().schedule_address(id);
-                    (id, state, address)
-                })
-                .collect();
+            let (schedules, hidden): (Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>) =
+                match client.backend() {
+                    AppBackend::Names(backend) => backend.list_checked(),
+                    #[cfg(feature = "lez")]
+                    AppBackend::Wallet(backend) => {
+                        let (valid, skipped) = backend.list_checked();
+                        let valid = valid
+                            .into_iter()
+                            .map(|(id, state, _)| {
+                                let address = backend.schedule_address(id);
+                                (id, state, address)
+                            })
+                            .collect();
+                        let skipped = skipped
+                            .into_iter()
+                            .map(|(id, addr, reason)| {
+                                json!({
+                                    "id": id,
+                                    "address": hex::encode(addr),
+                                    "address_base58": b58(&addr),
+                                    "reason": reason,
+                                })
+                            })
+                            .collect();
+                        (valid, skipped)
+                    }
+                    #[cfg(not(feature = "lez"))]
+                    AppBackend::Wallet(_) => (
+                        client
+                            .list()
+                            .into_iter()
+                            .map(|(id, state)| {
+                                let address = client.backend().schedule_address(id);
+                                (id, state, address)
+                            })
+                            .collect(),
+                        Vec::new(),
+                    ),
+                };
             let mut labels = serde_json::Map::new();
             let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
             for (id, state, address) in &schedules {
@@ -935,9 +993,12 @@ impl Module {
                 });
                 rows.push(row);
             }
-            Ok(ok(
-                json!({ "time": now, "schedules": rows, "names": labels }),
-            ))
+            Ok(ok(json!({
+                "time": now,
+                "schedules": rows,
+                "hidden": hidden,
+                "names": labels,
+            })))
         })
     }
 
@@ -1967,19 +2028,50 @@ impl Module {
             }
 
             // Every known schedule against the accounts of now: one shared since, or one that
-            // moved to you, is imported even when no new block mentions it.
+            // moved to you, is imported even when no new block mentions it. Non-canonical token
+            // schedules are skipped (never imported or announced) and reported so the UI explains.
             let mut found = Vec::new();
             let mut new_rows = Vec::new();
+            let mut skipped_non_canonical = Vec::new();
             let mut incoming = 0;
             let mut imports = 0;
             let mut imports_left = false;
             if error.is_none() {
-                let candidates: Vec<(String, Schedule)> = state
+                let has_tokens = state.schedules.values().any(|k| !k.native);
+                let canonical_b58: Option<String> = if has_tokens {
+                    pace.wait();
+                    let cfg_read = discover::read_config(&client, &program);
+                    pace.mark();
+                    match cfg_read {
+                        Ok(Some(cfg)) => {
+                            let on_chain = cfg.token_program.into_value();
+                            if net.token_program.map_or(true, |p| p == on_chain) {
+                                Some(b58(&on_chain))
+                            } else {
+                                None
+                            }
+                        }
+                        // Fail closed when config is uninitialized or unreadable.
+                        Ok(None) | Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let candidates: Vec<(String, discover::Known, Schedule)> = state
                     .schedules
                     .iter()
-                    .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), s)))
+                    .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
                     .collect();
-                for (address, schedule) in candidates {
+                for (address, known, schedule) in candidates {
+                    if !known.is_canonical(canonical_b58.as_deref()) {
+                        if involves(&schedule, &mine) {
+                            skipped_non_canonical.push(json!(address));
+                        }
+                        if state.announced.remove(&address) {
+                            dirty = true;
+                        }
+                        continue;
+                    }
                     let pays_me = mine.contains(&schedule.beneficiary);
                     if pays_me {
                         incoming += 1;
@@ -2066,6 +2158,8 @@ impl Module {
                 return Ok(failed.to_string());
             }
             let to_block = state.last_block;
+            let skipped_reason = (!skipped_non_canonical.is_empty())
+                .then_some(names_backend::NON_CANONICAL_TOKEN_MSG);
             Ok(ok(json!({
                 "chain_id": served,
                 "from_block": from_block,
@@ -2079,6 +2173,8 @@ impl Module {
                 "known": state.schedules.len(),
                 "pending": state.pending.len(),
                 "floor": state.floor,
+                "skipped_non_canonical": skipped_non_canonical,
+                "skipped_reason": skipped_reason,
             })))
         })
     }
@@ -2116,7 +2212,9 @@ impl Module {
                     "to_block": Value::Null, "tip": Value::Null, "time": now, "schedules": [],
                 })));
             };
+            let canonical_b58 = net.token_program.map(|p| b58(&p));
             let mut schedules = Vec::new();
+            let mut skipped_non_canonical = Vec::new();
             for (address, known) in &state.schedules {
                 let (Some(account), Some(schedule)) =
                     (discover::parse_b58(address), known.decoded())
@@ -2124,6 +2222,10 @@ impl Module {
                     continue;
                 };
                 if wanted.contains(&schedule.beneficiary) {
+                    if !known.is_canonical(canonical_b58.as_deref()) {
+                        skipped_non_canonical.push(json!(address));
+                        continue;
+                    }
                     let cached_name = self.token_names.get(&schedule.token).map(String::as_str);
                     if let Some(row) =
                         discover::incoming_row_named(&account, known, now, cached_name)
@@ -2132,9 +2234,13 @@ impl Module {
                     }
                 }
             }
+            let skipped_reason = (!skipped_non_canonical.is_empty())
+                .then_some(names_backend::NON_CANONICAL_TOKEN_MSG);
             Ok(ok(json!({
                 "chain_id": state.chain_id, "to_block": state.last_block, "tip": state.tip,
                 "time": now, "schedules": schedules,
+                "skipped_non_canonical": skipped_non_canonical,
+                "skipped_reason": skipped_reason,
             })))
         })
     }

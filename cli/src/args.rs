@@ -265,6 +265,20 @@ pub enum Command {
     /// LEZ: give an existing on-chain schedule account a local id.
     Import { account: AccountArg },
 
+    /// LEZ: initialize the write-once canonical token program config PDA `(C, V)` (signed by the
+    /// program header key `(V, V)`; uses `--token-program` or `--profile`).
+    InitConfig {
+        /// Optional fee payer account (defaults to the program header key).
+        #[arg(long)]
+        payer: Option<AccountArg>,
+        /// Sign as this account instead of the program header key (negative tests).
+        #[arg(long)]
+        as_account: Option<AccountArg>,
+    },
+
+    /// LEZ: read and print the on-chain canonical token program config PDA `(C, V)`.
+    ShowConfig,
+
     /// List all schedules, optionally filtered by creator or beneficiary.
     List {
         #[arg(long)]

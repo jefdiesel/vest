@@ -832,6 +832,7 @@ fn incoming_sorts_schedules_into_unvested_claimable_and_closed() {
             discover::Known {
                 schedule: hex::encode(borsh::to_vec(s).unwrap()),
                 native: true,
+                token_program: None,
                 block: 1,
             },
         );
@@ -923,6 +924,7 @@ fn imports_are_a_few_per_call() {
             discover::Known {
                 schedule: hex::encode(borsh::to_vec(&schedule).unwrap()),
                 native: true,
+                token_program: None,
                 block: BLOCK_CREATE1,
             },
         );
@@ -1159,6 +1161,7 @@ fn imports_skip_after_scan_error_respect_budget_and_stop_on_first_error() {
             discover::Known {
                 schedule: hex::encode(borsh::to_vec(&schedule).unwrap()),
                 native: true,
+                token_program: None,
                 block: BLOCK_CREATE1,
             },
         );
@@ -1206,6 +1209,7 @@ fn tip_below_last_block_resets_scan_state() {
         discover::Known {
             schedule: String::new(),
             native: true,
+            token_program: None,
             block: 39_000,
         },
     );
@@ -1405,6 +1409,7 @@ fn near_u64_max_blocks_and_overflowing_milestone_do_not_panic() {
         discover::Known {
             schedule: hex::encode(borsh::to_vec(&bad).unwrap()),
             native: true,
+            token_program: None,
             block: 1,
         },
     );
@@ -1501,6 +1506,7 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
         discover::Known {
             schedule: hex::encode(borsh::to_vec(&schedule).unwrap()),
             native: true,
+            token_program: None,
             block: BLOCK_CREATE1,
         },
     );
@@ -1525,5 +1531,142 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
     assert_eq!(
         discover::ScanState::load(&module.dir).unwrap().zone_id,
         "bb".repeat(32)
+    );
+}
+
+#[test]
+fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    let canonical_tp = [0x88u8; 32];
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    assert_eq!(
+        parse(module.configure(
+            &json!({ "token_program": names::base58(&canonical_tp) }).to_string()
+        ))["ok"],
+        true
+    );
+    give(&mut module, &[d.payee.as_str()]);
+    let net = module.effective_network().unwrap();
+    let program = net.program.unwrap();
+    let rogue_tp = [0x91u8; 32];
+    let tok_def = [0x62u8; 32];
+
+    let native_sched = vesting_core::create(
+        vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), [0; 32], 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+    let tok_sched = vesting_core::create(
+        vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), tok_def, 2_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+    let addr_native = names::base58(&[0x70u8; 32]);
+    let addr_canon = names::base58(&[0x71u8; 32]);
+    let addr_rogue = names::base58(&[0x72u8; 32]);
+
+    let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
+    state.last_block = Some(BLOCK_CREATE1);
+    state.schedules.insert(
+        addr_native.clone(),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&native_sched).unwrap()),
+            native: true,
+            token_program: None,
+            block: BLOCK_CREATE1,
+        },
+    );
+    state.schedules.insert(
+        addr_canon.clone(),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&tok_sched).unwrap()),
+            native: false,
+            token_program: Some(names::base58(&canonical_tp)),
+            block: BLOCK_CREATE1,
+        },
+    );
+    state.schedules.insert(
+        addr_rogue.clone(),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&tok_sched).unwrap()),
+            native: false,
+            token_program: Some(names::base58(&rogue_tp)),
+            block: BLOCK_CREATE1,
+        },
+    );
+    state.save(&module.dir).unwrap();
+
+    let view_of = |s: &vesting_core::Schedule, asset: vesting_program::Asset| {
+        let full = vesting_program::ScheduleState {
+            version: 1,
+            nonce: [9; 32],
+            asset,
+            schedule: Some(s.clone()),
+            float: 0,
+            per_claim: 0,
+            pending: None,
+        };
+        json!({ "data": { "actor_states": { PROGRAM: borsh::to_vec(&full).unwrap() } } })
+    };
+    let cfg_view = {
+        let cfg = vesting_program::ConfigState {
+            tag: vesting_program::CONFIG_STATE_TAG,
+            version: vesting_program::CONFIG_VERSION,
+            token_program: lee_core::account::AccountId::new(canonical_tp),
+        };
+        json!({ "data": { "actor_states": { PROGRAM: borsh::to_vec(&cfg).unwrap() } } })
+    };
+
+    // 1. Before InitConfig: only native schedule is imported; both token schedules are skipped with reason.
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // uninit (C, V)
+    rpc.push_ok(
+        "getAccountView",
+        view_of(&native_sched, vesting_program::Asset::Native),
+    );
+    let before_init = parse(module.discover(""));
+    assert_eq!(before_init["ok"], true, "{before_init}");
+    assert_eq!(before_init["found"], json!([addr_native]));
+    assert_eq!(
+        before_init["skipped_non_canonical"].as_array().unwrap().len(),
+        2,
+        "{before_init}"
+    );
+    assert_eq!(
+        before_init["skipped_reason"],
+        "Vest only accepts tokens made with the network's token program."
+    );
+
+    // 2. After InitConfig: canonical token schedule is imported; rogue schedule is still skipped.
+    let canon_asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(canonical_tp),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getAccountView", cfg_view.clone()); // discover's (C, V) check
+    rpc.push_ok("getAccountView", view_of(&tok_sched, canon_asset)); // import schedule view
+    rpc.push_ok("getAccountView", cfg_view); // backend import's (C, V) check
+    let after_init = parse(module.discover(""));
+    assert_eq!(after_init["ok"], true, "{after_init}");
+    assert_eq!(after_init["found"], json!([addr_canon]));
+    assert_eq!(after_init["skipped_non_canonical"], json!([addr_rogue]));
+    assert_eq!(
+        after_init["skipped_reason"],
+        "Vest only accepts tokens made with the network's token program."
+    );
+
+    // 3. incoming() returns native + canonical token schedules and reports the rogue one as skipped.
+    let inc = parse(module.incoming(&json!([d.payee]).to_string()));
+    assert_eq!(inc["ok"], true, "{inc}");
+    assert_eq!(inc["schedules"].as_array().unwrap().len(), 2, "{inc}");
+    assert_eq!(inc["skipped_non_canonical"], json!([addr_rogue]));
+    assert_eq!(
+        inc["skipped_reason"],
+        "Vest only accepts tokens made with the network's token program."
     );
 }

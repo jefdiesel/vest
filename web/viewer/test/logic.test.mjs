@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { base58Encode, fromBase64 } from '../logos-sdk/util.js';
 import { forwardOf } from '../logos-sdk/lns.js';
 import {
-  amountText, claimableAt, classifyInput, decodeScheduleState, decodeVestingEvent,
-  describeSchedule, grouped, lockedAt, nextUnlock, scheduleAddress, vestedAt,
+  amountText, checkScheduleAsset, claimableAt, classifyInput, configAddress, CONFIG_STATE_TAG,
+  CONFIG_VERSION, decodeConfigState, decodeScheduleState, decodeVestingEvent, describeSchedule,
+  grouped, lockedAt, nextUnlock, NON_CANONICAL_TOKEN_MSG, scheduleAddress, vestedAt,
 } from '../logic.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/state.json', import.meta.url), 'utf8'));
@@ -152,4 +153,54 @@ test('viewer follows LNS forwards via resolveUsing', () => {
   assert.ok(!viewerSrc.includes('lns.resolveName('), 'viewer.mjs must not call lns.resolveName');
   assert.equal(forwardOf({ name: 'alice', texts: { forward: 'Bob.LEZ' } }), 'bob');
   assert.equal(forwardOf({ name: 'alice', texts: { forward: 'alice' } }), null);
+});
+
+test('configAddress, decodeConfigState, and fail-closed checkScheduleAsset', async () => {
+  const progA = 'H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN';
+  const progB = '2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2';
+  const canon = 'DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD';
+  const rogue = base58Encode(new Uint8Array(32).fill(0x91));
+
+  const cfgA = await configAddress(progA);
+  assert.equal(cfgA, await configAddress(progA));
+  assert.notEqual(cfgA, progA);
+  assert.notEqual(cfgA, await configAddress(progB));
+
+  const raw = new Uint8Array(34);
+  raw[0] = CONFIG_STATE_TAG;
+  raw[1] = CONFIG_VERSION;
+  raw.fill(0x55, 2);
+  const decoded = decodeConfigState(raw);
+  assert.equal(decoded.tag, CONFIG_STATE_TAG);
+  assert.equal(decoded.version, CONFIG_VERSION);
+  assert.equal(decoded.tokenProgram, base58Encode(new Uint8Array(32).fill(0x55)));
+
+  const badTag = new Uint8Array(raw);
+  badTag[0] = 1;
+  assert.throws(() => decodeConfigState(badTag), /unexpected config state/);
+
+  // Native schedule passes even before config is initialized.
+  assert.deepEqual(checkScheduleAsset({ kind: 'native' }, null, canon), {
+    ok: true, reason: '', tokenProgram: '',
+  });
+  // Token schedule fails closed when config is uninitialized.
+  const uninit = checkScheduleAsset({ kind: 'token', program: canon }, null, canon);
+  assert.equal(uninit.ok, false);
+  assert.ok(uninit.reason.startsWith(NON_CANONICAL_TOKEN_MSG));
+  // Token schedule fails when schedule's token program != canonical.
+  const bad = checkScheduleAsset({ kind: 'token', program: rogue }, { tokenProgram: canon }, canon);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.reason.startsWith(NON_CANONICAL_TOKEN_MSG));
+  // Token schedule fails when profile mismatches on-chain config.
+  const mismatch = checkScheduleAsset({ kind: 'token', program: canon }, { tokenProgram: canon }, rogue);
+  assert.equal(mismatch.ok, false);
+  assert.ok(mismatch.reason.startsWith(NON_CANONICAL_TOKEN_MSG));
+  // Canonical token schedule passes.
+  assert.deepEqual(checkScheduleAsset({ kind: 'token', program: canon }, { tokenProgram: canon }, canon), {
+    ok: true, reason: '', tokenProgram: canon,
+  });
+
+  const viewerSrc = readFileSync(new URL('../viewer.mjs', import.meta.url), 'utf8');
+  assert.ok(viewerSrc.includes('checkScheduleAsset('));
+  assert.ok(viewerSrc.includes('configAddress('));
 });

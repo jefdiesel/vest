@@ -9,6 +9,11 @@
 //! token program `T`. For a token schedule `(S, native)` holds the optional fee float. Only
 //! deliveries from `(S, V)` that carry the seed are authorized on S.
 //!
+//! Token schedules are restricted to one canonical token program pinned once in the write-once
+//! config PDA `C = PDA(V, SHA256(CONFIG_SEED_TAG))`, state `(C, V)` ([`ConfigState`]), set by the
+//! program's own header key `(V, V)` via [`Instruction::InitConfig`]. Native LEZ schedules never
+//! touch `(C, V)`.
+//!
 //! # Messages
 //!
 //! Every operation is a root call to the caller's own actor `(X, V)` ([`Instruction`]), which must
@@ -110,6 +115,10 @@ pub enum Instruction {
         schedule: AccountId,
         new_beneficiary: AccountId,
     },
+    /// Program header key `(V, V)` only, write-once: pin the canonical token program id in `(C, V)`.
+    InitConfig {
+        token_program: AccountId,
+    },
 }
 
 /// Operations forwarded from a caller's actor to the schedule actor.
@@ -136,6 +145,14 @@ pub enum Internal {
         to_private: bool,
         as_of: Timestamp,
     },
+    /// Write-once config initialization sent from `(V, V)` to `(C, V)`.
+    InitConfig {
+        token_program: AccountId,
+    },
+    /// Read-only assertion sent to `(C, V)` verifying that `program` is the canonical token program.
+    AssertTokenProgram {
+        program: AccountId,
+    },
 }
 
 /// A clock read in flight; set and cleared inside one transaction.
@@ -152,6 +169,26 @@ pub enum Pending {
 }
 
 pub const STATE_VERSION: u8 = 1;
+pub const CONFIG_STATE_TAG: u8 = 0xC0;
+pub const CONFIG_VERSION: u8 = 1;
+
+/// Write-once configuration stored at `(C, V)`, `C = config_address(&V)`.
+///
+/// The leading `tag` (`0xC0`) cannot collide with `ScheduleState.version` (`1`), preventing any
+/// state type confusion between `(C, V)` and `(S, V)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ConfigState {
+    pub tag: u8,
+    pub version: u8,
+    pub token_program: AccountId,
+}
+
+/// Emitted once when `(C, V)` is initialized by `Instruction::InitConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ConfigInitializedEvent {
+    pub config: AccountId,
+    pub token_program: AccountId,
+}
 
 /// The state at `(S, V)`: `vesting-core`'s schedule verbatim, plus what the chain needs.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -175,6 +212,8 @@ pub struct VestingEvent {
 }
 
 pub const SEED_TAG: &[u8] = b"/RFP017/vesting/schedule/v1";
+pub const CONFIG_SEED_TAG: &[u8] = b"/RFP017/vesting/config/v1";
+pub const CONFIG_INITIALIZED_EVENT_NAME: &str = "vesting::ConfigInitialized";
 /// Read granularity for every operation but a clock claim, fixed here: a coarse one would round
 /// "now" down, and a cancel would then take back tokens that had already vested.
 pub const FIXED_GRANULARITY: Timestamp = 1;
@@ -188,6 +227,16 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 #[must_use]
+pub fn config_seed() -> PdaSeed {
+    PdaSeed::new(sha256(&[CONFIG_SEED_TAG]))
+}
+
+#[must_use]
+pub fn config_address(program: &AccountId) -> AccountId {
+    AccountId::for_public_pda(program, &config_seed())
+}
+
+#[must_use]
 pub fn schedule_seed(creator: &AccountId, nonce: &[u8; 32]) -> PdaSeed {
     PdaSeed::new(sha256(&[SEED_TAG, creator.as_ref(), nonce]))
 }
@@ -195,6 +244,25 @@ pub fn schedule_seed(creator: &AccountId, nonce: &[u8; 32]) -> PdaSeed {
 #[must_use]
 pub fn schedule_address(program: &AccountId, creator: &AccountId, nonce: &[u8; 32]) -> AccountId {
     AccountId::for_public_pda(program, &schedule_seed(creator, nonce))
+}
+
+/// `vesting::ConfigInitialized`: the first 8 bytes of its SHA-256.
+#[must_use]
+pub fn config_initialized_selector() -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&sha256(&[CONFIG_INITIALIZED_EVENT_NAME.as_bytes()])[..8]);
+    out
+}
+
+fn config_initialized_event(config: AccountId, token_program: AccountId) -> ProgramEvent {
+    ProgramEvent {
+        selector: config_initialized_selector(),
+        data: borsh::to_vec(&ConfigInitializedEvent {
+            config,
+            token_program,
+        })
+        .expect("borsh"),
+    }
 }
 
 /// `vesting::<Variant>`: the first 8 bytes of its SHA-256.
@@ -228,6 +296,33 @@ fn fail(e: &core::VestingError) -> ! {
     panic!("vesting error {}: {e}", e.code())
 }
 
+fn assert_valid_token_program(program: AccountId, token_program: AccountId) {
+    assert_ne!(
+        token_program,
+        AccountId::default(),
+        "vesting: token program cannot be zero"
+    );
+    assert_ne!(
+        token_program,
+        native_token::NATIVE_TOKEN_PROGRAM_ID,
+        "vesting: token program cannot be the native token program"
+    );
+    assert_ne!(
+        token_program, program,
+        "vesting: token program cannot be the vesting program"
+    );
+    assert_ne!(
+        token_program,
+        clock::clock_account_id(),
+        "vesting: token program cannot be the clock program"
+    );
+    assert_ne!(
+        token_program,
+        clock::clock_actor().program_account_id,
+        "vesting: token program cannot be the clock program"
+    );
+}
+
 /// The guest entry point (`actor_entrypoint!(raw ..)`): dispatch on the sender before decoding.
 pub fn handle(input: &ReceiveInput) -> Response {
     if input.from == Some(clock::clock_actor()) {
@@ -259,7 +354,30 @@ fn on_instruction(input: &ReceiveInput) -> Response {
                 "vesting error 7: at most {} schedules per transaction",
                 core::MAX_BATCH
             );
+            let mut token_program: Option<AccountId> = None;
+            for n in &schedules {
+                if let Asset::Token {
+                    program: t,
+                    definition,
+                } = n.asset
+                {
+                    if definition == AccountId::default() {
+                        fail(&core::VestingError::InvalidTokenDefinition);
+                    }
+                    match token_program {
+                        None => token_program = Some(t),
+                        Some(prev) if prev == t => {}
+                        Some(_) => fail(&core::VestingError::NonCanonicalTokenProgram),
+                    }
+                }
+            }
             let mut r = Response::keep_state();
+            if let Some(t) = token_program {
+                r = r.send(to(
+                    config_address(&program),
+                    &Internal::AssertTokenProgram { program: t },
+                ));
+            }
             for n in schedules {
                 let seed = schedule_seed(&me, &n.nonce);
                 let s = AccountId::for_public_pda(&program, &seed);
@@ -370,10 +488,26 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             Op::TransferBeneficiary { new_beneficiary },
             FIXED_GRANULARITY,
         ),
+        Instruction::InitConfig { token_program } => {
+            assert_eq!(
+                me, program,
+                "vesting: InitConfig must be authorized by the vesting program header key"
+            );
+            assert_valid_token_program(program, token_program);
+            let seed = config_seed();
+            let cfg = AccountId::for_public_pda(&program, &seed);
+            Response::keep_state()
+                .send(to(cfg, &Internal::InitConfig { token_program }).with_pda_seeds([seed]))
+        }
     }
 }
 
 fn load(input: &ReceiveInput) -> ScheduleState {
+    assert_ne!(
+        input.receiver.account_id,
+        config_address(&input.receiver.program_account_id),
+        "vesting: config account is not a schedule"
+    );
     assert!(
         !input.pre_state.is_empty(),
         "vesting: {} is not a schedule",
@@ -382,6 +516,25 @@ fn load(input: &ReceiveInput) -> ScheduleState {
     let s: ScheduleState = borsh::from_slice(&input.pre_state).expect("vesting: schedule state");
     assert_eq!(s.version, STATE_VERSION, "vesting: state version");
     s
+}
+
+fn load_config(input: &ReceiveInput) -> ConfigState {
+    let program = input.receiver.program_account_id;
+    assert_eq!(
+        input.receiver.account_id,
+        config_address(&program),
+        "vesting: not the config account"
+    );
+    if input.pre_state.is_empty() {
+        panic!(
+            "vesting error {}: config is not initialized; token schedules are disabled until InitConfig runs",
+            core::VestingError::NonCanonicalTokenProgram.code()
+        );
+    }
+    let c: ConfigState = borsh::from_slice(&input.pre_state).expect("vesting: config state");
+    assert_eq!(c.tag, CONFIG_STATE_TAG, "vesting: config state tag");
+    assert_eq!(c.version, CONFIG_VERSION, "vesting: config version");
+    c
 }
 
 fn save(s: &ScheduleState) -> Response {
@@ -403,12 +556,23 @@ fn on_internal(input: &ReceiveInput) -> Response {
         .account_id;
     match borsh::from_slice::<Internal>(&input.message).expect("vesting: internal message") {
         Internal::Create(params) => {
+            let program = input.receiver.program_account_id;
+            assert_ne!(
+                me,
+                config_address(&program),
+                "vesting: config account is not a schedule"
+            );
             assert!(input.pre_state.is_empty(), "vesting: schedule {me} exists");
             assert_eq!(
                 me,
-                schedule_address(&input.receiver.program_account_id, &caller, &params.nonce),
+                schedule_address(&program, &caller, &params.nonce),
                 "vesting: address does not match creator and nonce"
             );
+            if let Asset::Token { definition, .. } = params.asset {
+                if definition == AccountId::default() {
+                    fail(&core::VestingError::InvalidTokenDefinition);
+                }
+            }
             let (float, per_claim) = params
                 .sponsor
                 .map_or((0, 0), |sp| (sp.deposit, sp.per_claim));
@@ -444,6 +608,7 @@ fn on_internal(input: &ReceiveInput) -> Response {
             assert!(s.pending.is_none(), "vesting: a clock read is pending");
             run_op(
                 me,
+                input.receiver.program_account_id,
                 s,
                 caller,
                 Op::Claim { to, to_private },
@@ -451,6 +616,39 @@ fn on_internal(input: &ReceiveInput) -> Response {
                 &grants_over(input, to),
             )
             .timestamp_window(as_of..)
+        }
+        Internal::InitConfig { token_program } => {
+            let program = input.receiver.program_account_id;
+            assert_eq!(
+                caller, program,
+                "vesting: InitConfig must be sent by the vesting program header key"
+            );
+            assert_eq!(
+                me,
+                config_address(&program),
+                "vesting: InitConfig target is not the config account"
+            );
+            assert!(
+                input.pre_state.is_empty(),
+                "vesting: config already initialized"
+            );
+            assert_valid_token_program(program, token_program);
+            let cfg = ConfigState {
+                tag: CONFIG_STATE_TAG,
+                version: CONFIG_VERSION,
+                token_program,
+            };
+            Response::set_state(borsh::to_vec(&cfg).expect("borsh"))
+                .event(config_initialized_event(me, token_program))
+        }
+        Internal::AssertTokenProgram {
+            program: token_program,
+        } => {
+            let cfg = load_config(input);
+            if cfg.token_program != token_program {
+                fail(&core::VestingError::NonCanonicalTokenProgram);
+            }
+            Response::keep_state()
         }
     }
 }
@@ -487,7 +685,9 @@ fn on_clock(input: &ReceiveInput) -> Response {
             s.schedule = Some(state);
             save(&s).event(event(me, e))
         }
-        Pending::Op { caller, op } => run_op(me, s, caller, op, now, &[]),
+        Pending::Op { caller, op } => {
+            run_op(me, input.receiver.program_account_id, s, caller, op, now, &[])
+        }
     }
 }
 
@@ -506,6 +706,7 @@ fn grants_over(input: &ReceiveInput, account: AccountId) -> Vec<Actor> {
 /// over the claim's destination (a private token claim's alias authorizes its new holding).
 fn run_op(
     me: AccountId,
+    own_program: AccountId,
     mut s: ScheduleState,
     caller: AccountId,
     op: Op,
@@ -526,6 +727,10 @@ fn run_op(
                     program,
                     definition,
                 } => {
+                    sends.push(SyncMessage::new(
+                        Actor::new(config_address(&own_program), own_program),
+                        &Internal::AssertTokenProgram { program },
+                    ));
                     if to_private {
                         // The alias's holding (a no-op when it exists): the transaction authorizes
                         // the private account, the definition answers through the alias.
@@ -557,6 +762,12 @@ fn run_op(
         Op::Cancel => {
             let (next, refund, e) =
                 core::cancel(&state, id(&caller), t).unwrap_or_else(|e| fail(&e));
+            if let Asset::Token { program, .. } = s.asset {
+                sends.push(SyncMessage::new(
+                    Actor::new(config_address(&own_program), own_program),
+                    &Internal::AssertTokenProgram { program },
+                ));
+            }
             if refund > 0 {
                 sends.push(pay(me, seed, s.asset, creator, refund));
             }

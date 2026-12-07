@@ -207,6 +207,50 @@ fn resolve_zone_id(
     Ok(None)
 }
 
+#[cfg_attr(not(feature = "lez"), allow(dead_code))]
+fn resolve_token_program_for_cli(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    rpc: Option<&str>,
+    ctx: &mut NamesCtx,
+) -> Result<Option<vesting_core::AccountId>, String> {
+    let explicit = match &cli.token_program {
+        Some(account) => Some(ctx.resolve(account)?),
+        None => None,
+    };
+    net_profile::resolve_token_program(explicit, profile, rpc, cli.network.is_some())
+}
+
+#[cfg(feature = "lez")]
+fn render_config_lines(
+    program: [u8; 32],
+    config: [u8; 32],
+    state: Option<vesting_sdk::lez::program::ConfigState>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("program: {} ({})", names::base58(&program), hex::encode(program)),
+        format!("config: {} ({})", names::base58(&config), hex::encode(config)),
+    ];
+    match state {
+        Some(cfg) => {
+            let tp = cfg.token_program.into_value();
+            lines.push("status: initialized".to_string());
+            lines.push(format!(
+                "token_program: {} ({})",
+                names::base58(&tp),
+                hex::encode(tp)
+            ));
+        }
+        None => {
+            lines.push(
+                "status: uninitialized (token schedules are disabled until init-config runs)"
+                    .to_string(),
+            );
+        }
+    }
+    lines
+}
+
 fn execute_with(
     cli: &Cli,
     profile: Option<&NetworkProfile>,
@@ -234,6 +278,27 @@ fn execute_with(
         .network
         .as_deref()
         .or_else(|| profile.map(|p| p.rpc.as_str()).filter(|s| !s.is_empty()));
+    if matches!(cli.command, Command::ShowConfig) && network_url.is_some() && cli.wallet.is_none() {
+        #[cfg(feature = "lez")]
+        {
+            let network = network_url.expect("checked is_some");
+            let program = match &cli.program {
+                Some(account) => ctx.resolve(account)?,
+                None => profile
+                    .and_then(|p| p.vesting)
+                    .ok_or("--program <account> is required with --network (not yet set in profile)")?,
+            };
+            let cfg_state = vesting_sdk::lez::fetch_on_chain_config(network, program)?;
+            let cfg_account = vesting_sdk::lez::config_account(program);
+            return Ok(render_config_lines(program, cfg_account, cfg_state));
+        }
+        #[cfg(not(feature = "lez"))]
+        {
+            return Err(
+                "this CLI was built without the `lez` feature: rebuild with --features lez".into(),
+            );
+        }
+    }
     if network_url.is_some() || cli.wallet.is_some() {
         let (Some(network), Some(wallet)) = (network_url, &cli.wallet) else {
             return Err("--network (or --profile) and --wallet must be given together".into());
@@ -284,10 +349,7 @@ fn execute_with(
             if let Some(zone_id) = zone_id {
                 backend.set_zone_id(zone_id);
             }
-            let token_program = match &cli.token_program {
-                Some(account) => Some(ctx.resolve(account)?),
-                None => profile.and_then(|p| p.token),
-            };
+            let token_program = resolve_token_program_for_cli(cli, profile, Some(network), ctx)?;
             if let Some(token_program) = token_program {
                 backend.set_token_program(token_program);
             }
@@ -361,6 +423,40 @@ fn execute_with(
                         .map_err(|error| error.to_string())?;
                     return Ok(vec![hex::encode(address)]);
                 }
+                Command::ShowConfig => {
+                    let cfg_state = backend
+                        .on_chain_config()
+                        .map_err(|error| error.to_string())?;
+                    return Ok(render_config_lines(
+                        backend.program_id(),
+                        backend.config_account(),
+                        cfg_state,
+                    ));
+                }
+                Command::InitConfig { payer, as_account } => {
+                    let tp = token_program.ok_or(
+                        "--token-program <id> (or a profile with programs.token) is required for init-config",
+                    )?;
+                    let payer = match payer {
+                        Some(account) => Some(ctx.resolve(account)?),
+                        None => None,
+                    };
+                    let as_account = match as_account {
+                        Some(account) => Some(ctx.resolve(account)?),
+                        None => None,
+                    };
+                    let cfg = backend
+                        .init_config(tp, payer, as_account)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(vec![
+                        format!("config {}", hex::encode(cfg)),
+                        format!("token_program {}", hex::encode(tp)),
+                        format!(
+                            "canonical token program initialized to {}",
+                            names::base58(&tp)
+                        ),
+                    ]);
+                }
                 _ => {}
             }
             if let Command::Import { account } = &cli.command {
@@ -378,6 +474,79 @@ fn execute_with(
                 .map_err(|error| format!("could not read the chain's clock: {error}"))?;
             if now == 0 {
                 return Err("could not read the chain's clock: try again".into());
+            }
+            match &cli.command {
+                Command::Show { schedule } => {
+                    let (state, asset) = backend
+                        .inspect_schedule(*schedule)
+                        .map_err(|error| error.to_string())?;
+                    let tp = match asset {
+                        vesting_sdk::lez::program::Asset::Token { program, .. } => {
+                            Some(program.into_value())
+                        }
+                        vesting_sdk::lez::program::Asset::Native => None,
+                    };
+                    return Ok(vec![render::show_with_token_program(
+                        *schedule,
+                        &state,
+                        now,
+                        tp.as_ref(),
+                        |id| ctx.display(id),
+                    )]);
+                }
+                Command::List {
+                    creator,
+                    beneficiary,
+                } => {
+                    let creator = match creator {
+                        Some(arg) => Some(ctx.resolve(arg)?),
+                        None => None,
+                    };
+                    let beneficiary = match beneficiary {
+                        Some(arg) => Some(ctx.resolve(arg)?),
+                        None => None,
+                    };
+                    let (valid, hidden) = backend.list_checked();
+                    let mut lines = Vec::new();
+                    for (id, state, asset) in valid {
+                        if let Some(wanted) = creator {
+                            if state.creator != wanted {
+                                continue;
+                            }
+                        }
+                        if let Some(wanted) = beneficiary {
+                            if state.beneficiary != wanted {
+                                continue;
+                            }
+                        }
+                        let tp = match asset {
+                            vesting_sdk::lez::program::Asset::Token { program, .. } => {
+                                Some(program.into_value())
+                            }
+                            vesting_sdk::lez::program::Asset::Native => None,
+                        };
+                        lines.push(render::show_with_token_program(
+                            id,
+                            &state,
+                            now,
+                            tp.as_ref(),
+                            |id| ctx.display(id),
+                        ));
+                    }
+                    for (id, addr, reason) in hidden {
+                        lines.push(format!(
+                            "note: hid schedule {} ({}): {}",
+                            id,
+                            names::base58(&addr),
+                            reason
+                        ));
+                    }
+                    if lines.is_empty() {
+                        lines.push("no schedules".to_string());
+                    }
+                    return Ok(lines);
+                }
+                _ => {}
             }
             run(&mut backend, cli, now, ctx)
         }
@@ -700,6 +869,8 @@ fn run<B: Backend>(
         }
 
         Command::Import { .. }
+        | Command::InitConfig { .. }
+        | Command::ShowConfig
         | Command::ImageId { .. }
         | Command::Deploy { .. }
         | Command::Wallet { .. }
@@ -907,5 +1078,66 @@ mod tests {
             "--yes",
         ]);
         assert!(execute(&ok_claim).is_ok());
+    }
+
+    #[test]
+    fn init_config_and_show_config_parse_and_respect_pinned_token_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let tp = names::base58(&[0x55u8; 32]);
+        let payer = names::base58(&[0x11u8; 32]);
+        let signer = names::base58(&[0x22u8; 32]);
+
+        // Global --token-program works cleanly with `init-config` without clap conflict.
+        let parsed = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "init-config",
+            "--token-program",
+            &tp,
+            "--payer",
+            &payer,
+            "--as-account",
+            &signer,
+        ]);
+        assert_eq!(parsed.token_program.as_ref().unwrap().text(), tp);
+        assert!(matches!(
+            parsed.command,
+            Command::InitConfig {
+                payer: Some(_),
+                as_account: Some(_)
+            }
+        ));
+
+        let show_parsed = Cli::parse_from(["vesting", "show-config"]);
+        assert!(matches!(show_parsed.command, Command::ShowConfig));
+
+        // Pin enforcement: overriding --token-program against the built-in profile is refused.
+        let profile = net_profile::default_profile();
+        let mut ctx = NamesCtx::from_cli(&parsed, Some(&profile)).unwrap();
+        let err = resolve_token_program_for_cli(&parsed, Some(&profile), Some(&profile.rpc), &mut ctx)
+            .unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+
+        // Overriding against a local loopback RPC succeeds.
+        let local_cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--network",
+            "http://127.0.0.1:18080",
+            "--token-program",
+            &tp,
+            "init-config",
+        ]);
+        let resolved = resolve_token_program_for_cli(
+            &local_cli,
+            None,
+            Some("http://127.0.0.1:18080"),
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(resolved, Some([0x55u8; 32]));
     }
 }

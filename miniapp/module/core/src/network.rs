@@ -28,6 +28,9 @@ pub struct Network {
     pub rpc: String,
     pub program: Option<AccountId>,
     pub token_program: Option<AccountId>,
+    /// True when the network profile (or official testnet RPC) pins `token_program` and refuses
+    /// client-side overrides (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
+    pub token_program_pinned: bool,
     pub lns_registry: Option<AccountId>,
     /// No Vest transaction before this block (`programs.vesting.floor_block`): where `discover`
     /// starts reading. Only for the file's own chain and program; `None` reads from block 0.
@@ -149,6 +152,7 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
             ))
         }
     };
+    let token_program = program(&file, "token")?;
     Ok(Network {
         name: text_field("name"),
         lez_version: resolved_version,
@@ -157,7 +161,8 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         zone_id,
         rpc: text_field("rpc"),
         program: program(&file, "vesting")?,
-        token_program: program(&file, "token")?,
+        token_program,
+        token_program_pinned: token_program.is_some(),
         lns_registry,
         vesting_floor: file
             .pointer("/programs/vesting/floor_block")
@@ -168,6 +173,13 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
 
 pub fn built_in() -> Network {
     parse(BUILT_IN, "built-in").expect("the built-in network profile parses")
+}
+
+/// True when `rpc` points to the official Logos LEZ v0.4.1 testnet RPC from the built-in profile.
+pub fn is_official_testnet(rpc: &str) -> bool {
+    let trimmed = rpc.trim().trim_end_matches('/');
+    let official = built_in().rpc;
+    !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(official.trim_end_matches('/'))
 }
 
 /// `http://127.0.0.1…` / `http://localhost…`: a local test chain, allowed without a chain id.

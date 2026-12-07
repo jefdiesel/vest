@@ -39,7 +39,7 @@ r() {
   local verdict=PASS; [ "$got" = "$want" ] || { verdict=FAIL; fail=1; }
   { echo "== $name ($verdict: want $want, got $got)"; echo "$out"; } >> "$W/log.txt"
   local tx; tx=$(echo "$out" | grep -oE 'lez: tx [0-9a-f]{64} applied in block [0-9]+' | tail -1 | awk '{print $3, "block", $7}')
-  local line; line=$(echo "$out" | grep -E '^(claimed [0-9]|refunded|created schedule|signalled|error:|schedule .* is now|beneficiary of|program |definition |estimated fee|fee check)' | head -2 | tr '\n' ' ')
+  local line; line=$(echo "$out" | grep -E '^(claimed [0-9]|refunded|created schedule|signalled|error:|schedule .* is now|beneficiary of|program |definition |config |status:|canonical token|estimated fee|fee check)' | head -2 | tr '\n' ' ')
   echo "$verdict $name ${tx:+tx $tx} :: $line" | tee -a "$RES"
   LAST_OUT=$out
 }
@@ -76,6 +76,11 @@ r token-new ok c "${common[@]}" token-new --holder "$C" --supply 1000000000000; 
 r token-init-B ok b "${common[@]}" token-init --definition "$DEF" --account "$BH"
 ZERO=0000000000000000000000000000000000000000000000000000000000000000
 id() { echo "$LAST_OUT" | grep -oE 'created schedule [0-9]+' | head -1 | awk '{print $3}'; }
+
+echo "== config before init: show-config reports uninitialized; token create fails closed; native still works"
+NOW=$(nowms)
+r show-config-uninit ok c "${common[@]}" show-config
+r create-token-before-config fail c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000))
 
 echo "== native linear: public claim, private claim into a fresh account"
 NOW=$(nowms)
@@ -132,6 +137,12 @@ print(json.dumps([
 PY
 r create-batch ok c "${common[@]}" create-batch "$W/batch.json"
 
+echo "== config init (write-once by header key) and canonical token enforcement"
+r init-config-non-header fail c "${common[@]}" init-config --payer "$C" --as-account "$C"
+r init-config ok c "${common[@]}" init-config --payer "$C"
+r init-config-again fail c "${common[@]}" init-config --payer "$C"
+r show-config ok c "${common[@]}" show-config
+
 echo "== token: escrow holding, public claim, private claim into a fresh account (sponsored), cancel"
 NOW=$(nowms)
 r create-token ok c "${common[@]}" --sponsor-deposit 30000000 --sponsor-per-claim 12000000 create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 600000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000)); T=$(id)
@@ -142,6 +153,12 @@ r balance-P2 ok b "${common[@]}" balance "$P2H"
 r cancel-token ok c "${common[@]}" cancel "$T" --as-account "$C"
 r claim-token-rest ok b "${common[@]}" claim "$T" --yes
 r balance-creator ok c "${common[@]}" balance "$C"
+
+echo "== rogue token program: second token program is refused"
+r deploy-token-rogue ok c deploy --elf "$TOKEN_ELF" --payer "$C"; TP2=$(echo "$LAST_OUT" | sed -n 's/^program //p')
+r token-new-rogue ok c --program "$VP" --token-program "$TP2" --lez-map "$MAP" token-new --holder "$C" --supply 1000000000000; DEF2=$(echo "$LAST_OUT" | sed -n 's/^definition //p')
+NOW=$(nowms)
+r create-token-rogue fail c --program "$VP" --token-program "$TP2" --lez-map "$MAP" ${clock[@]+"${clock[@]}"} create --creator "$C" --beneficiary "$BH" --token "$DEF2" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000))
 
 echo "== done (fail=$fail); log $W/log.txt"
 exit $fail

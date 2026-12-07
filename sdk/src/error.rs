@@ -11,6 +11,11 @@ pub enum SdkError {
     Backend(String),
     /// `claim_private` was given an account that is not private (RFP Privacy 3).
     TargetNotPrivate { account: AccountId },
+    /// A token schedule or operation referenced a token program other than the canonical one.
+    NonCanonicalTokenProgram {
+        program: AccountId,
+        expected: Option<AccountId>,
+    },
 }
 
 impl SdkError {
@@ -20,6 +25,7 @@ impl SdkError {
             SdkError::Core(error) => error.code(),
             SdkError::Backend(_) => 1000,
             SdkError::TargetNotPrivate { .. } => 1001,
+            SdkError::NonCanonicalTokenProgram { .. } => 1002,
         }
     }
 
@@ -31,6 +37,17 @@ impl SdkError {
                 "The claim target {} is a public account. Only a private (shielded) account can receive a private claim.",
                 hex::encode(account)
             ),
+            SdkError::NonCanonicalTokenProgram { program, expected } => match expected {
+                Some(exp) => format!(
+                    "Vest only accepts tokens made with the network's token program (expected {}, got {}).",
+                    hex::encode(exp),
+                    hex::encode(program)
+                ),
+                None => format!(
+                    "Vest only accepts tokens made with the network's token program (config is not initialized; got {}).",
+                    hex::encode(program)
+                ),
+            },
         }
     }
 }

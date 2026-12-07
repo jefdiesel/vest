@@ -1593,4 +1593,36 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     true
   ]);
+
+  // M3: canonical token program restriction UI helpers & Main.qml/Field.qml wiring.
+  const fieldQml = readFileSync(new URL("./qml/kit/Field.qml", import.meta.url), "utf8");
+  check("M3: NON_CANONICAL_TOKEN, tokenProgramLocked, hiddenSchedulesLine, and importProblem", [
+    L.NON_CANONICAL_TOKEN,
+    L.tokenProgramLocked({ network: { token_program_pinned: true } }),
+    L.tokenProgramLocked({ network: { token_program_pinned: false } }),
+    L.tokenProgramLocked(null),
+    L.hiddenSchedulesLine([], []),
+    L.hiddenSchedulesLine([{ address_base58: SADDR, reason: L.NON_CANONICAL_TOKEN }], []),
+    L.hiddenSchedulesLine([{ address_base58: SADDR }], [SADDR, "OtherScheduleAddr111111111111111111111111"]),
+    L.importProblem(SADDR, L.NON_CANONICAL_TOKEN),
+    fieldQml.includes("property bool readOnly: false") && fieldQml.includes("readOnly: field.readOnly"),
+    qml.includes('"vest.hiddenNonCanonical"'),
+    qml.includes('"vest.tokenProgramPinnedNote"'),
+    qml.includes('"vest.customTokenCanonicalNote"'),
+    qml.includes("readOnly: root.tokenProgramLocked")
+  ], [
+    "Vest only accepts tokens made with the network's token program.",
+    true,
+    false,
+    false,
+    "",
+    "Hid 1 schedule: Vest only accepts tokens made with the network's token program.",
+    "Hid 2 schedules: Vest only accepts tokens made with the network's token program.",
+    "Vest only accepts tokens made with the network's token program.",
+    true,
+    true,
+    true,
+    true,
+    true
+  ]);
 }
