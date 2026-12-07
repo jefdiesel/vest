@@ -123,8 +123,8 @@ async fn every_operation_on_a_standalone_sequencer() {
                     continue;
                 }
                 if e.event.selector == vesting_program::config_initialized_selector() {
-                    let decoded: ConfigInitializedEvent =
-                        borsh::from_slice(&e.event.data).expect("a ConfigInitialized event decodes");
+                    let decoded: ConfigInitializedEvent = borsh::from_slice(&e.event.data)
+                        .expect("a ConfigInitialized event decodes");
                     println!(
                         "block {block_id} tx {} ConfigInitialized config {} token_program {}",
                         hex::encode(group.tx_hash.0),

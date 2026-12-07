@@ -228,8 +228,16 @@ fn render_config_lines(
     state: Option<vesting_sdk::lez::program::ConfigState>,
 ) -> Vec<String> {
     let mut lines = vec![
-        format!("program: {} ({})", names::base58(&program), hex::encode(program)),
-        format!("config: {} ({})", names::base58(&config), hex::encode(config)),
+        format!(
+            "program: {} ({})",
+            names::base58(&program),
+            hex::encode(program)
+        ),
+        format!(
+            "config: {} ({})",
+            names::base58(&config),
+            hex::encode(config)
+        ),
     ];
     match state {
         Some(cfg) => {
@@ -284,9 +292,9 @@ fn execute_with(
             let network = network_url.expect("checked is_some");
             let program = match &cli.program {
                 Some(account) => ctx.resolve(account)?,
-                None => profile
-                    .and_then(|p| p.vesting)
-                    .ok_or("--program <account> is required with --network (not yet set in profile)")?,
+                None => profile.and_then(|p| p.vesting).ok_or(
+                    "--program <account> is required with --network (not yet set in profile)",
+                )?,
             };
             let cfg_state = vesting_sdk::lez::fetch_on_chain_config(network, program)?;
             let cfg_account = vesting_sdk::lez::config_account(program);
@@ -1116,8 +1124,9 @@ mod tests {
         // Pin enforcement: overriding --token-program against the built-in profile is refused.
         let profile = net_profile::default_profile();
         let mut ctx = NamesCtx::from_cli(&parsed, Some(&profile)).unwrap();
-        let err = resolve_token_program_for_cli(&parsed, Some(&profile), Some(&profile.rpc), &mut ctx)
-            .unwrap_err();
+        let err =
+            resolve_token_program_for_cli(&parsed, Some(&profile), Some(&profile.rpc), &mut ctx)
+                .unwrap_err();
         assert!(err.contains("cannot override --token-program"), "{err}");
 
         // Overriding against a local loopback RPC succeeds.

@@ -1543,9 +1543,9 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
     let canonical_tp = [0x88u8; 32];
     module.set_chain_client(RpcClient::new(rpc.clone()));
     assert_eq!(
-        parse(module.configure(
-            &json!({ "token_program": names::base58(&canonical_tp) }).to_string()
-        ))["ok"],
+        parse(
+            module.configure(&json!({ "token_program": names::base58(&canonical_tp) }).to_string())
+        )["ok"],
         true
     );
     give(&mut module, &[d.payee.as_str()]);
@@ -1633,7 +1633,10 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
     assert_eq!(before_init["ok"], true, "{before_init}");
     assert_eq!(before_init["found"], json!([addr_native]));
     assert_eq!(
-        before_init["skipped_non_canonical"].as_array().unwrap().len(),
+        before_init["skipped_non_canonical"]
+            .as_array()
+            .unwrap()
+            .len(),
         2,
         "{before_init}"
     );

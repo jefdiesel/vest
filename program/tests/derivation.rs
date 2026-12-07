@@ -119,5 +119,8 @@ fn config_pda_is_deterministic_per_program_and_distinct_from_schedules() {
     assert_ne!(c1, config_address(&p2));
     assert_ne!(c1, p1);
     assert_ne!(c1, schedule_address(&p1, &p1, &[0u8; 32]));
-    assert_ne!(c1, schedule_address(&p1, &AccountId::new([1u8; 32]), &[0u8; 32]));
+    assert_ne!(
+        c1,
+        schedule_address(&p1, &AccountId::new([1u8; 32]), &[0u8; 32])
+    );
 }

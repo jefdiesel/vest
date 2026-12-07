@@ -482,8 +482,7 @@ mod tests {
             .iter()
             .find(|e| e["name"] == "ConfigInitialized")
             .expect("no event ConfigInitialized");
-        let cfg_selector =
-            hex::encode(&sha2::Sha256::digest(b"vesting::ConfigInitialized")[..8]);
+        let cfg_selector = hex::encode(&sha2::Sha256::digest(b"vesting::ConfigInitialized")[..8]);
         assert_eq!(
             cfg_entry["selector"], cfg_selector,
             "ConfigInitialized selector"

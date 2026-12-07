@@ -2222,11 +2222,9 @@ fn non_canonical_token_and_uninitialized_config_fail_closed_everywhere() {
     let mut module = names_token_module(rpc.clone(), canonical_tp);
     let program = module.effective_network().unwrap().program.unwrap();
     let pub1 = format!("Public/{}", names::base58(&[1; 32]));
-    parse(
-        module.set_accounts(
-            &json!([{ "account": pub1, "account_kind": "public", "balance": "20000000" }]).to_string(),
-        ),
-    );
+    parse(module.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": "20000000" }]).to_string(),
+    ));
 
     let canonical_asset = vesting_program::Asset::Token {
         program: lee_core::account::AccountId::new(canonical_tp),

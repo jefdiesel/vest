@@ -230,10 +230,7 @@ pub fn read_state(
 }
 
 /// Read the vesting program's write-once config PDA `(C, V)`, returning `Ok(None)` if empty.
-pub fn read_config(
-    client: &RpcClient,
-    program: &AccountId,
-) -> Result<Option<ConfigState>, String> {
+pub fn read_config(client: &RpcClient, program: &AccountId) -> Result<Option<ConfigState>, String> {
     let cfg_addr = config_address(&lee_core::account::AccountId::new(*program)).into_value();
     let bytes = match client.get_actor_state(&base58(&cfg_addr), &base58(program)) {
         Ok(bytes) => bytes,

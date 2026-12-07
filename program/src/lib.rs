@@ -685,9 +685,15 @@ fn on_clock(input: &ReceiveInput) -> Response {
             s.schedule = Some(state);
             save(&s).event(event(me, e))
         }
-        Pending::Op { caller, op } => {
-            run_op(me, input.receiver.program_account_id, s, caller, op, now, &[])
-        }
+        Pending::Op { caller, op } => run_op(
+            me,
+            input.receiver.program_account_id,
+            s,
+            caller,
+            op,
+            now,
+            &[],
+        ),
     }
 }
 

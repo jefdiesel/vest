@@ -139,7 +139,8 @@ pub fn fetch_on_chain_config(
         .collect::<Result<Vec<u8>, String>>()?;
     let cfg: vesting_program::ConfigState = borsh::from_slice(&bytes)
         .map_err(|e| format!("could not decode on-chain config state: {e}"))?;
-    if cfg.tag != vesting_program::CONFIG_STATE_TAG || cfg.version != vesting_program::CONFIG_VERSION
+    if cfg.tag != vesting_program::CONFIG_STATE_TAG
+        || cfg.version != vesting_program::CONFIG_VERSION
     {
         return Err(format!(
             "unexpected on-chain config state (tag={}, version={})",
@@ -515,7 +516,12 @@ mod backend_impl {
                 token_program: AccountId::new(token_program),
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![self.program], payer.map(AccountId::new))?;
+            self.runtime_send(
+                accounts,
+                message,
+                vec![self.program],
+                payer.map(AccountId::new),
+            )?;
             Ok(cfg.into_value())
         }
 
