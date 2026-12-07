@@ -497,7 +497,6 @@ mod backend_impl {
         /// 412,520, so this leaves room.
         const INIT_CONFIG_MIN_FEE: u128 = 1_000_000;
 
-
         /// Initialize the write-once config PDA `(C, V)` with `token_program`.
         ///
         /// Normally signed by the vesting program's own header key `(V, V)`; `as_account` exists
