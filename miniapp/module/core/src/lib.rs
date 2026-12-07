@@ -196,8 +196,10 @@ pub struct Module {
     /// `discover`'s pacing between RPC calls and its wall-time budget per call.
     scan_gap: std::time::Duration,
     scan_budget: std::time::Duration,
-    /// Cached on-chain token definition names (token definition account -> name).
-    token_names: std::collections::HashMap<AccountId, String>,
+    /// Cached on-chain token definition names (`definition` -> cleaned name), learned from
+    /// `token_holdings`, `create_call`, and on-demand definition reads so `list()` and summaries
+    /// label token schedules with their name.
+    token_names: std::collections::BTreeMap<AccountId, String>,
 }
 
 fn ok(mut value: Value) -> String {
@@ -272,7 +274,7 @@ impl Module {
             scan_client: None,
             scan_gap: discover::GAP,
             scan_budget: discover::BUDGET,
-            token_names: std::collections::HashMap::new(),
+            token_names: std::collections::BTreeMap::new(),
         }
     }
 
@@ -488,6 +490,7 @@ impl Module {
             let backend = names_backend::NamesBackend::open(
                 reads,
                 program,
+                net.token_program,
                 &map_path,
                 self.names_accounts.clone(),
             )
@@ -831,6 +834,52 @@ impl Module {
         })
     }
 
+    /// The token holdings of the shared public accounts under the network's token program:
+    /// `{token_program, holdings: [{account, account_base58, definition, definition_hex, name,
+    /// symbol, balance, balance_display, total_supply}]}`. Also remembers each token's name for
+    /// schedule display in `list()`.
+    pub fn token_holdings(&mut self) -> String {
+        answer(|| {
+            if !self.names_mode() {
+                let net = self.effective_network()?;
+                return Ok(ok(json!({
+                    "token_program": net.token_program.map(|p| b58(&p)),
+                    "holdings": [],
+                })));
+            }
+            let backend = self.names_backend()?;
+            let token_program = backend.token_program();
+            let holdings = backend.token_holdings()?;
+            for h in &holdings {
+                if let Some(name) = &h.name {
+                    self.token_names.insert(h.definition, name.clone());
+                }
+            }
+            let rows: Vec<Value> = holdings
+                .iter()
+                .map(|h| {
+                    let shown =
+                        display::amount_of_named(h.balance, &h.definition, h.name.as_deref());
+                    json!({
+                        "account": hex::encode(h.account),
+                        "account_base58": b58(&h.account),
+                        "definition": b58(&h.definition),
+                        "definition_hex": hex::encode(h.definition),
+                        "name": h.name,
+                        "symbol": Value::Null,
+                        "balance": h.balance.to_string(),
+                        "balance_display": shown,
+                        "total_supply": h.total_supply.map(|s| s.to_string()),
+                    })
+                })
+                .collect();
+            Ok(ok(json!({
+                "token_program": token_program.map(|p| b58(&p)),
+                "holdings": rows,
+            })))
+        })
+    }
+
     /// `Client::list()`: every schedule this module knows, with which roles the wallet holds.
     pub fn list(&mut self) -> String {
         answer(|| {
@@ -864,8 +913,7 @@ impl Module {
                     }
                 }
                 let token_name = self.token_name(&state.token, None);
-                let mut row =
-                    wire::schedule_json_with_token(*id, state, now, token_name.as_deref());
+                let mut row = wire::schedule_json_named(*id, state, now, token_name.as_deref());
                 row["address"] = json!(address.map(hex::encode));
                 row["address_base58"] = json!(address.as_ref().map(b58));
                 row["mine"] = json!({
@@ -1001,10 +1049,12 @@ impl Module {
     }
 
     fn claimed(&self, next: &Schedule, amount: u128) -> String {
+        let token_name = self.token_names.get(&next.token).map(String::as_str);
         ok(json!({
-            "amount": amount.to_string(), "amount_display": display::amount(amount),
+            "amount": amount.to_string(),
+            "amount_display": display::amount_of_named(amount, &next.token, token_name),
             "claimed_total": next.claimed.to_string(),
-            "claimed_total_display": display::amount(next.claimed),
+            "claimed_total_display": display::amount_of_named(next.claimed, &next.token, token_name),
             "tx": self.tx(),
         }))
     }
@@ -1212,11 +1262,11 @@ impl Module {
             };
             let mut call = backend.claim_call(id, schedule.beneficiary)?;
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
-            call["amount_display"] = json!(display::amount(amount));
+            let token_name = self.token_names.get(&schedule.token).map(String::as_str);
+            let shown = display::amount_of_named(amount, &schedule.token, token_name);
+            call["amount_display"] = json!(shown);
             call["summary"] = json!(format!(
-                "Claim {} from Vest schedule {} to this account",
-                display::amount(amount),
-                id
+                "Claim {shown} from Vest schedule {id} to this account"
             ));
             Ok(ok(call))
         })
@@ -1501,12 +1551,14 @@ impl Module {
         }
     }
 
-    /// The Names Wallet `propose_call` arguments that create one native-LEZ schedule (the same
-    /// JSON object as `create`; accounts may be names): `{program, accounts_json,
-    /// instruction_hex, summary, amount, amount_display, caller, schedule_address,
-    /// schedule_address_hex, resolved}`. `caller` (the creator) is the account to choose in the
-    /// Names prompt. Once the request is `done`, `import_schedule(schedule_address)` gives the
-    /// schedule its local id. Needs Names Wallet 0.18 (it reads the network clock).
+    /// The Names Wallet `propose_call` arguments that create one native-LEZ or token schedule
+    /// (the same JSON object as `create`, plus optional `sponsor_deposit` and `sponsor_per_claim`
+    /// in LEZ base units for token schedules; accounts may be names): `{program, programs,
+    /// accounts_json, instruction_hex, summary, amount, amount_display, caller, schedule_address,
+    /// schedule_address_hex, is_token, token, token_base58, token_name, token_program,
+    /// sponsor_deposit, sponsor_deposit_display, sponsor_per_claim, sponsor_per_claim_display,
+    /// resolved}`. `caller` (the creator) is the account to choose in the Names prompt. Once the
+    /// request is `done`, `import_schedule(schedule_address)` gives the schedule its local id.
     pub fn create_call(&mut self, input: &str) -> String {
         self.forget_reads();
         answer(|| {
@@ -1521,21 +1573,39 @@ impl Module {
             let mut resolved = Vec::new();
             self.resolve_fields(&mut row, &mut resolved)?;
             let params = wire::create_params(&row)?;
+            let sponsor = wire::sponsor(&row)?;
             self.names_caller(&[params.creator], "creator")?;
-            let (total, beneficiary) = (params.total, params.beneficiary);
+            let (total, beneficiary, token) = (params.total, params.beneficiary, params.token);
             let nonce = names_backend::random_nonce()?;
-            let mut call = self.names_backend()?.create_call(params, nonce)?;
+            let cached_name = self.token_names.get(&token).cloned();
+            let backend = self.names_backend()?;
+            let mut call = backend.create_call(params, nonce, sponsor, cached_name.as_deref())?;
+            let token_name = call["token_name"].as_str().map(str::to_string);
+            if let Some(ref name) = token_name {
+                self.token_names.insert(token, name.clone());
+            }
+            let shown = display::amount_of_named(total, &token, token_name.as_deref());
             let to = resolved
                 .iter()
                 .find(|r| r["account"] == hex::encode(beneficiary))
                 .and_then(|r| r["name"].as_str().map(str::to_string))
                 .unwrap_or_else(|| b58(&beneficiary));
-            call["amount_display"] = json!(display::amount(total));
+            call["amount_display"] = json!(shown);
             call["beneficiary_base58"] = json!(b58(&beneficiary));
-            call["summary"] = json!(format!(
-                "Create a Vest schedule: {} from this account, vesting to {to}",
-                display::amount(total)
-            ));
+            call["sponsor_deposit_display"] = json!(sponsor.map(|sp| display::amount(sp.deposit)));
+            call["sponsor_per_claim_display"] =
+                json!(sponsor.map(|sp| display::amount(sp.per_claim)));
+            let summary = match sponsor {
+                Some(sp) => format!(
+                    "Create a Vest schedule: {shown} from this account, vesting to {to}, plus {} fee float ({} per claim)",
+                    display::amount(sp.deposit),
+                    display::amount(sp.per_claim),
+                ),
+                None => {
+                    format!("Create a Vest schedule: {shown} from this account, vesting to {to}")
+                }
+            };
+            call["summary"] = json!(summary);
             call["resolved"] = json!(resolved);
             Ok(ok(call))
         })
@@ -1560,7 +1630,8 @@ impl Module {
             let caller = self.names_caller(&candidates(&schedule), role)?;
             let mut call = self.names_backend()?.op_call(id, caller, &op)?;
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
-            let shown = display::amount(amount);
+            let token_name = self.token_names.get(&schedule.token).map(String::as_str);
+            let shown = display::amount_of_named(amount, &schedule.token, token_name);
             call["amount_display"] = json!(shown);
             call["summary"] = json!(summary(&shown));
             Ok(ok(call))

@@ -3,25 +3,29 @@
 //! `propose_private_call`, which the person approves in the Names app
 //! (docs/wallet/PROVIDER-SDK.md of the Names Wallet).
 //!
-//! What Names Wallet's `propose_call` can carry: one program, the chosen account's data for it,
-//! other accounts' data for it, its own accounts (PDAs), LEZ balances and, since Names 0.18, the
-//! network clock (another program's account, read only). A public claim of a native-LEZ schedule
-//! fits (`ClaimAsOf`), and so do creating, cancelling, making irrevocable, signalling and
-//! transferring a native-LEZ schedule, which read the clock (`create_call`, `op_call`).
+//! What Names Wallet's `propose_call` carries: the vesting program, the chosen account's data for
+//! it, other accounts' data, its own accounts (PDAs), LEZ balances, the network clock (since Names
+//! 0.18), and for token schedule creation (`create_call`) the token program as a second program
+//! with the creator's holding, the token definition, the schedule's holding and optional native
+//! LEZ fee float, matching the CLI's actor layout (`sdk/src/lez.rs`).
 //!
 //! Private claims (`private_claim_call`) go through `propose_private_call` with a public `signer`
 //! (`private_call_signer`, SDK 1.1): the beneficiary's public account signs and pays the fee,
 //! while a one-time blinded address of the person's shared private account receives the payout.
 //! That path carries both native-LEZ schedules (one program) and token schedules (the vesting
-//! program plus the token program). Public token writes still refuse with plain words.
+//! program plus the token program). Public token claims and management writes still refuse with
+//! plain words.
 
 use crate::backend::{ModuleBackend, WalletAccount};
+use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vesting_core::{AccountId, Event, Schedule, Timestamp};
-use vesting_program::{clock, schedule_seed, Asset, Instruction, NewSchedule, ScheduleState};
+use vesting_program::{
+    clock, schedule_seed, Asset, Instruction, NewSchedule, ScheduleState, Sponsor,
+};
 use vesting_sdk::names::{base58, RpcClient};
 use vesting_sdk::{Backend, BackendError, ScheduleId};
 
@@ -64,6 +68,105 @@ pub fn random_nonce() -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// Matches `token_core::TokenState` (`vendor/lez-programs-token/core/src/lib.rs`, append-only
+/// Borsh wire format): variant 0 = Definition, variant 1 = Holding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenState {
+    Definition(TokenDefinition),
+    Holding(TokenHolding),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenDefinition {
+    pub name: String,
+    pub total_supply: u128,
+    pub authority: Option<lee_core::account::AccountId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenHolding {
+    pub definition_id: lee_core::account::AccountId,
+    pub balance: u128,
+}
+
+impl BorshSerialize for TokenDefinition {
+    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
+        BorshSerialize::serialize(&self.name, writer)?;
+        BorshSerialize::serialize(&self.total_supply, writer)?;
+        BorshSerialize::serialize(&self.authority, writer)?;
+        Ok(())
+    }
+}
+
+impl BorshDeserialize for TokenDefinition {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(Self {
+            name: String::deserialize_reader(reader)?,
+            total_supply: u128::deserialize_reader(reader)?,
+            authority: Option::<lee_core::account::AccountId>::deserialize_reader(reader)?,
+        })
+    }
+}
+
+impl BorshSerialize for TokenHolding {
+    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
+        BorshSerialize::serialize(&self.definition_id, writer)?;
+        BorshSerialize::serialize(&self.balance, writer)?;
+        Ok(())
+    }
+}
+
+impl BorshDeserialize for TokenHolding {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(Self {
+            definition_id: lee_core::account::AccountId::deserialize_reader(reader)?,
+            balance: u128::deserialize_reader(reader)?,
+        })
+    }
+}
+
+impl BorshSerialize for TokenState {
+    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
+        match self {
+            TokenState::Definition(def) => {
+                BorshSerialize::serialize(&0u8, writer)?;
+                BorshSerialize::serialize(def, writer)
+            }
+            TokenState::Holding(holding) => {
+                BorshSerialize::serialize(&1u8, writer)?;
+                BorshSerialize::serialize(holding, writer)
+            }
+        }
+    }
+}
+
+impl BorshDeserialize for TokenState {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        match u8::deserialize_reader(reader)? {
+            0 => Ok(TokenState::Definition(TokenDefinition::deserialize_reader(
+                reader,
+            )?)),
+            1 => Ok(TokenState::Holding(TokenHolding::deserialize_reader(
+                reader,
+            )?)),
+            other => Err(borsh::io::Error::new(
+                borsh::io::ErrorKind::InvalidData,
+                format!("unknown TokenState variant {other}"),
+            )),
+        }
+    }
+}
+
+/// One token holding of a shared public account, with its definition's name when readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountTokenHolding {
+    pub account: AccountId,
+    pub definition: AccountId,
+    pub name: Option<String>,
+    pub balance: u128,
+    pub total_supply: Option<u128>,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct IdMap {
     next: ScheduleId,
@@ -74,6 +177,7 @@ struct IdMap {
 pub struct NamesBackend {
     rpc: RpcClient,
     program: [u8; 32],
+    token_program: Option<[u8; 32]>,
     map_path: PathBuf,
     map: IdMap,
     accounts: Vec<WalletAccount>,
@@ -91,6 +195,7 @@ impl NamesBackend {
     pub fn open(
         rpc: RpcClient,
         program: [u8; 32],
+        token_program: Option<[u8; 32]>,
         map_path: &Path,
         accounts: Vec<WalletAccount>,
     ) -> Result<Self, BackendError> {
@@ -104,10 +209,15 @@ impl NamesBackend {
         Ok(Self {
             rpc,
             program,
+            token_program,
             map_path: map_path.to_path_buf(),
             map,
             accounts,
         })
+    }
+
+    pub fn token_program(&self) -> Option<[u8; 32]> {
+        self.token_program
     }
 
     pub fn set_accounts(&mut self, accounts: Vec<WalletAccount>) {
@@ -135,23 +245,121 @@ impl NamesBackend {
             .ok_or_else(|| BackendError::Decode("schedule address is not 32 bytes".into()))
     }
 
+    fn actor_state(
+        &self,
+        account: &AccountId,
+        program: &AccountId,
+    ) -> Result<Vec<u8>, BackendError> {
+        match self.rpc.get_actor_state(&base58(account), &base58(program)) {
+            Ok(bytes) => Ok(bytes),
+            // An account with nothing for this program.
+            Err(error) if error.to_string().contains("no state for the program") => Ok(Vec::new()),
+            Err(error) => Err(io(error)),
+        }
+    }
+
     /// The schedule account's whole state (asset, float, schedule).
     pub fn state_of(&self, address: &AccountId) -> Result<Option<ScheduleState>, BackendError> {
-        let bytes = match self
-            .rpc
-            .get_actor_state(&base58(address), &base58(&self.program))
-        {
-            Ok(bytes) => bytes,
-            // An account with nothing for this program.
-            Err(error) if error.to_string().contains("no state for the program") => Vec::new(),
-            Err(error) => return Err(io(error)),
-        };
+        let bytes = self.actor_state(address, &self.program)?;
         if bytes.is_empty() {
             return Ok(None);
         }
         borsh::from_slice(&bytes)
             .map(Some)
             .map_err(|e| BackendError::Decode(format!("not a vesting schedule: {e}")))
+    }
+
+    /// The token program's state on `account` (a definition or a holding), or `None` when empty.
+    pub fn token_state_of(
+        &self,
+        account: &AccountId,
+        token_program: &AccountId,
+    ) -> Result<Option<TokenState>, BackendError> {
+        let bytes = self.actor_state(account, token_program)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        borsh::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| BackendError::Decode(format!("not a token state: {e}")))
+    }
+
+    /// The token holding of `account` under the network's token program, if any.
+    pub fn token_holding_of(&self, account: &AccountId) -> Result<Option<TokenHolding>, String> {
+        let Some(tp) = self.token_program else {
+            return Ok(None);
+        };
+        match self
+            .token_state_of(account, &tp)
+            .map_err(|e| e.to_string())?
+        {
+            Some(TokenState::Holding(holding)) => Ok(Some(holding)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The token definition at `definition` under the network's token program, if any.
+    pub fn token_definition_of(
+        &self,
+        definition: &AccountId,
+    ) -> Result<Option<TokenDefinition>, String> {
+        let Some(tp) = self.token_program else {
+            return Ok(None);
+        };
+        match self
+            .token_state_of(definition, &tp)
+            .map_err(|e| e.to_string())?
+        {
+            Some(TokenState::Definition(def)) => Ok(Some(def)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Native LEZ balance of `account`, read from the chain's native token actor.
+    pub fn native_balance_of(&self, account: &AccountId) -> Result<u128, String> {
+        let native_prog = lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value();
+        let bytes = self
+            .actor_state(account, &native_prog)
+            .map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        lee_core::native_token::decode_balance(&bytes)
+            .map_err(|e| format!("could not read native LEZ balance: {e}"))
+    }
+
+    /// Token holdings of every shared public account under the network's token program, with each
+    /// token definition's name (when readable).
+    pub fn token_holdings(&self) -> Result<Vec<AccountTokenHolding>, String> {
+        if self.token_program.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
+        let mut out = Vec::new();
+        for account in self.accounts.iter().filter(|a| !a.private) {
+            let Some(holding) = self.token_holding_of(&account.id)? else {
+                continue;
+            };
+            let definition = *holding.definition_id.value();
+            let def = if let Some(cached) = defs.get(&definition) {
+                cached.clone()
+            } else {
+                let fetched = self.token_definition_of(&definition).ok().flatten();
+                defs.insert(definition, fetched.clone());
+                fetched
+            };
+            let name = def
+                .as_ref()
+                .and_then(|d| crate::display::clean_token_name(&d.name));
+            out.push(AccountTokenHolding {
+                account: account.id,
+                definition,
+                name,
+                balance: holding.balance,
+                total_supply: def.as_ref().map(|d| d.total_supply),
+            });
+        }
+        Ok(out)
     }
 
     /// The `propose_call` that claims, publicly, what schedule `id` has vested for `caller` (its
@@ -324,17 +532,130 @@ impl NamesBackend {
 }
 
 impl NamesBackend {
-    /// The `propose_call` that creates one native-LEZ schedule from `params.creator` (the account
-    /// the person must choose): `Create` with the creator's LEZ (the total moves out of it), the
-    /// schedule's account (made, from its seed) and its LEZ, and the network clock. `nonce` picks
-    /// the schedule's address. Checked here first with the network's time, as the program will.
+    /// The `propose_call` that creates one native-LEZ or token schedule from `params.creator`
+    /// (the account the person must choose), matching the CLI's actor layout (`sdk/src/lez.rs`):
+    /// - Native LEZ: creator's LEZ, schedule state and LEZ (from its seed), and the network clock.
+    /// - Token: creator's token holding, token definition, (if sponsored) creator's LEZ, schedule
+    ///   state, schedule's token holding, (if sponsored) schedule's LEZ float, and the clock;
+    ///   with the token program as the second program.
+    ///
+    /// `nonce` picks the schedule's address. Checked here first with the network's time, holding
+    /// and sponsor LEZ balance, as the program will.
     pub fn create_call(
         &self,
         params: vesting_core::CreateParams,
         nonce: [u8; 32],
+        sponsor: Option<Sponsor>,
+        known_token_name: Option<&str>,
     ) -> Result<Value, String> {
-        if params.token != [0u8; 32] {
-            return Err(NO_TOKENS.into());
+        let is_token = params.token != [0u8; 32];
+        if !is_token {
+            if sponsor.is_some() {
+                return Err("a claim fee float (sponsor) is for token schedules only".into());
+            }
+            let now = self.try_now().map_err(|e| e.to_string())?;
+            vesting_core::create(params.clone(), now).map_err(|e| e.message())?;
+            let creator = lee(params.creator);
+            let program = lee(self.program);
+            let seed = schedule_seed(&creator, &nonce);
+            let pda = lee_core::account::AccountId::for_public_pda(&program, &seed);
+            let address = pda.into_value();
+            if self
+                .state_of(&address)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("a schedule with this nonce exists already; ask again".into());
+            }
+            let schedule = NewSchedule {
+                nonce,
+                beneficiary: lee(params.beneficiary),
+                asset: Asset::Native,
+                total: params.total,
+                kind: params.kind,
+                cancelable: params.cancelable,
+                transferable: params.transferable,
+                cancel_authority: params.cancel_authority.map(lee),
+                milestone_authority: params.milestone_authority.map(lee),
+                sponsor: None,
+            };
+            let message = borsh::to_vec(&Instruction::Create {
+                schedules: vec![schedule],
+            })
+            .map_err(|e| e.to_string())?;
+            let prog_b58 = base58(&self.program);
+            let (s, seed_hex) = (base58(&address), hex::encode(seed.as_ref()));
+            let accounts = json!([
+                { "account": "signer", "balance": true },
+                { "account": s, "seed": seed_hex },
+                { "account": s, "seed": seed_hex, "balance": true },
+                clock_entry(),
+            ]);
+            return Ok(json!({
+                "program": prog_b58,
+                "programs": [prog_b58],
+                "accounts_json": accounts.to_string(),
+                "instruction_hex": hex::encode(message),
+                "amount": params.total.to_string(),
+                "caller": format!("Public/{}", base58(&params.creator)),
+                "caller_hex": hex::encode(params.creator),
+                "schedule_address": s,
+                "schedule_address_hex": hex::encode(address),
+                "is_token": false,
+                "token": hex::encode(params.token),
+                "token_base58": Value::Null,
+                "token_name": Value::Null,
+                "token_program": Value::Null,
+                "sponsor_deposit": Value::Null,
+                "sponsor_per_claim": Value::Null,
+            }));
+        }
+
+        let tok_prog = self.token_program.ok_or(
+            "this network names no token program: set one in Settings before creating a token schedule",
+        )?;
+        if let Some(sp) = sponsor {
+            if sp.deposit == 0 || sp.per_claim == 0 {
+                return Err(
+                    "both sponsor deposit and per-claim amount must be greater than 0".into(),
+                );
+            }
+            if sp.per_claim > sp.deposit {
+                return Err("sponsor per-claim amount cannot exceed the sponsor deposit".into());
+            }
+            let known_lez = self
+                .accounts
+                .iter()
+                .find(|a| !a.private && a.id == params.creator)
+                .and_then(|a| a.balance);
+            let lez_balance = match known_lez {
+                Some(bal) => bal,
+                None => self.native_balance_of(&params.creator)?,
+            };
+            if lez_balance < sp.deposit {
+                return Err(format!(
+                    "sponsoring claim fees needs {}, and the paying account holds {}: add LEZ to the paying account first",
+                    crate::display::amount(sp.deposit),
+                    crate::display::amount(lez_balance),
+                ));
+            }
+        }
+        let holding = self
+            .token_holding_of(&params.creator)?
+            .ok_or("the paying account holds no holding of this token")?;
+        if *holding.definition_id.value() != params.token {
+            return Err(format!(
+                "the paying account holds a different token ({}), not {}",
+                base58(holding.definition_id.value()),
+                base58(&params.token),
+            ));
+        }
+        if holding.balance < params.total {
+            return Err(format!(
+                "this schedule needs {}, and the paying account holds {}: lower the amount or add more tokens first",
+                crate::display::amount_of_named(params.total, &params.token, known_token_name),
+                crate::display::amount_of_named(holding.balance, &params.token, known_token_name),
+            ));
         }
         let now = self.try_now().map_err(|e| e.to_string())?;
         vesting_core::create(params.clone(), now).map_err(|e| e.message())?;
@@ -349,38 +670,73 @@ impl NamesBackend {
         {
             return Err("a schedule with this nonce exists already; ask again".into());
         }
+        let token_name = match known_token_name.and_then(crate::display::clean_token_name) {
+            Some(name) => Some(name),
+            None => self
+                .token_definition_of(&params.token)
+                .ok()
+                .flatten()
+                .and_then(|d| crate::display::clean_token_name(&d.name)),
+        };
         let schedule = NewSchedule {
             nonce,
             beneficiary: lee(params.beneficiary),
-            asset: Asset::Native,
+            asset: Asset::Token {
+                program: lee(tok_prog),
+                definition: lee(params.token),
+            },
             total: params.total,
             kind: params.kind,
             cancelable: params.cancelable,
             transferable: params.transferable,
             cancel_authority: params.cancel_authority.map(lee),
             milestone_authority: params.milestone_authority.map(lee),
-            sponsor: None,
+            sponsor,
         };
         let message = borsh::to_vec(&Instruction::Create {
             schedules: vec![schedule],
         })
         .map_err(|e| e.to_string())?;
-        let (s, seed) = (base58(&address), hex::encode(seed.as_ref()));
-        let accounts = json!([
-            { "account": "signer", "balance": true },
-            { "account": s, "seed": seed },
-            { "account": s, "seed": seed, "balance": true },
-            clock_entry(),
-        ]);
+        let prog_b58 = base58(&self.program);
+        let tok_prog_b58 = base58(&tok_prog);
+        let def_b58 = base58(&params.token);
+        let (s, seed_hex) = (base58(&address), hex::encode(seed.as_ref()));
+        let mut programs = vec![prog_b58.clone()];
+        if tok_prog != self.program {
+            programs.push(tok_prog_b58.clone());
+        }
+        // Exact actor order of sdk/src/lez.rs::send_create (root actor (creator, vesting) is
+        // prepended by Names Wallet's propose_call).
+        let mut accounts = vec![
+            json!({ "account": "signer", "program": tok_prog_b58 }),
+            json!({ "account": def_b58, "program": tok_prog_b58 }),
+        ];
+        if sponsor.is_some() {
+            accounts.push(json!({ "account": "signer", "balance": true }));
+        }
+        accounts.push(json!({ "account": s, "seed": seed_hex }));
+        accounts.push(json!({ "account": s, "seed": seed_hex, "program": tok_prog_b58 }));
+        if sponsor.is_some() {
+            accounts.push(json!({ "account": s, "seed": seed_hex, "balance": true }));
+        }
+        accounts.push(clock_entry());
         Ok(json!({
-            "program": base58(&self.program),
-            "accounts_json": accounts.to_string(),
+            "program": prog_b58,
+            "programs": programs,
+            "accounts_json": Value::Array(accounts).to_string(),
             "instruction_hex": hex::encode(message),
             "amount": params.total.to_string(),
             "caller": format!("Public/{}", base58(&params.creator)),
             "caller_hex": hex::encode(params.creator),
             "schedule_address": s,
             "schedule_address_hex": hex::encode(address),
+            "is_token": true,
+            "token": hex::encode(params.token),
+            "token_base58": def_b58,
+            "token_name": token_name,
+            "token_program": tok_prog_b58,
+            "sponsor_deposit": sponsor.map(|sp| sp.deposit.to_string()),
+            "sponsor_per_claim": sponsor.map(|sp| sp.per_claim.to_string()),
         }))
     }
 

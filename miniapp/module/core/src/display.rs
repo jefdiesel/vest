@@ -59,6 +59,26 @@ pub fn amount(value: u128) -> String {
     amount_with_decimals(value, decimals())
 }
 
+/// Clean an external token name for display: strip control/bidi characters, trim, cap at 64 chars.
+pub fn clean_token_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(64).collect())
+    }
+}
+
 /// Decode a token's name from a `token_core::TokenState::Definition` borsh actor state:
 /// variant tag `0u8`, `name: String`, `total_supply: u128`, `authority: Option<[u8; 32]>`.
 /// Returns `None` for empty state, holdings (`1u8`), malformed bytes, or blank names.
@@ -78,36 +98,20 @@ pub fn decode_token_name(bytes: &[u8]) -> Option<String> {
     if !slice.is_empty() {
         return None;
     }
-    let clean: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(64).collect())
-    }
+    clean_token_name(&name)
 }
 
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
-/// base units grouped with its on-chain definition name when known (e.g. `"50,000,000 VESTTEST"`),
-/// falling back to `"units"`.
+/// base units grouped, using its name when known (never "LEZ") or "units" otherwise.
 pub fn amount_of_named(value: u128, token: &[u8; 32], token_name: Option<&str>) -> String {
     if *token == [0u8; 32] {
-        amount(value)
-    } else {
-        let label = token_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("units");
-        format!("{} {label}", group(&value.to_string()))
+        return amount(value);
+    }
+    match token_name.and_then(clean_token_name) {
+        Some(name) if !name.eq_ignore_ascii_case(SYMBOL) => {
+            format!("{} {name}", group(&value.to_string()))
+        }
+        _ => format!("{} units", group(&value.to_string())),
     }
 }
 
@@ -149,6 +153,16 @@ mod tests {
             amount_of_named(50_000_000, &[0u8; 32], Some("VESTTEST")),
             amount(50_000_000)
         );
+        assert_eq!(
+            amount_of_named(1_000_000, &[7u8; 32], Some("Acme")),
+            "1,000,000 Acme"
+        );
+        assert_eq!(
+            amount_of_named(1_000_000, &[7u8; 32], Some("LEZ")),
+            "1,000,000 units"
+        );
+        assert_eq!(clean_token_name("  \u{202e}Acme\x07 "), Some("Acme".into()));
+        assert_eq!(clean_token_name("   "), None);
     }
 
     #[test]
