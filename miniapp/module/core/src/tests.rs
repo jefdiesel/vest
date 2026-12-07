@@ -1134,7 +1134,7 @@ fn names_wallet_builds_a_token_private_claim_call() {
             .to_string(),
         ),
     );
-    // Unsponsored token schedule (float = 0).
+    // Unsponsored token schedule (float = 0), with no token definition state -> falls back to "units".
     for _ in 0..3 {
         rpc.push_ok(
             "getAccountView",
@@ -1142,6 +1142,7 @@ fn names_wallet_builds_a_token_private_claim_call() {
         );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
     assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
     let built = parse(module.private_claim_call(0, &priv_text));
     assert_eq!(built["ok"], true, "{built}");
@@ -1171,7 +1172,12 @@ fn names_wallet_builds_a_token_private_claim_call() {
         json!([{ "asset": format!("token:{}", hex::encode(tok_def)), "amount": "400" }])
     );
 
-    // Sponsored token schedule (float > 0, per_claim > 0): adds creator native refund actor and LEZ draw credit.
+    // Sponsored token schedule (float > 0, per_claim > 0) with a named token definition:
+    // adds creator native refund actor, LEZ draw credit, and names the token in amount_display/summary.
+    let mut def_bytes = vec![0u8];
+    def_bytes.extend_from_slice(&borsh::to_vec(&"VESTTEST".to_string()).unwrap());
+    def_bytes.extend_from_slice(&borsh::to_vec(&50_000_000u128).unwrap());
+    def_bytes.extend_from_slice(&borsh::to_vec(&Option::<[u8; 32]>::None).unwrap());
     for _ in 0..2 {
         rpc.push_ok(
             "getAccountView",
@@ -1179,8 +1185,18 @@ fn names_wallet_builds_a_token_private_claim_call() {
         );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        json!({ "data": { "actor_states": { tpb: def_bytes } } }),
+    );
     let sponsored = parse(module.private_claim_call(0, &priv_text));
     assert_eq!(sponsored["ok"], true, "{sponsored}");
+    assert_eq!(sponsored["token_name"], "VESTTEST");
+    assert_eq!(sponsored["amount_display"], "400 VESTTEST");
+    assert!(sponsored["summary"]
+        .as_str()
+        .unwrap()
+        .contains("400 VESTTEST"));
     assert_eq!(
         sponsored["call"]["accounts"]
             .as_array()
@@ -1435,4 +1451,72 @@ fn private_claim_check_reports_covered_short_reserve_and_reverts() {
     assert_eq!(chk["covered"], false);
     assert_eq!(chk["available"], "350000");
     assert_eq!(chk["short_by"], "75032");
+}
+
+#[test]
+fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let net = module.effective_network().unwrap();
+    let program = net.program.unwrap();
+    let tok_prog = net.token_program.unwrap();
+    let tok_def = [0x63u8; 32];
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params =
+        vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 50_000_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4eu8; 32];
+    let pub_text = format!("Public/{}", names::base58(&[2; 32]));
+    parse(
+        module
+            .set_accounts(&json!([{ "account": pub_text, "account_kind": "public" }]).to_string()),
+    );
+    // Import schedule.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+
+    // First list(): clock, schedule, then token definition read (VESTTEST).
+    let mut def_bytes = vec![0u8];
+    def_bytes.extend_from_slice(&borsh::to_vec(&"VESTTEST".to_string()).unwrap());
+    def_bytes.extend_from_slice(&borsh::to_vec(&50_000_000u128).unwrap());
+    def_bytes.extend_from_slice(&borsh::to_vec(&Option::<[u8; 32]>::None).unwrap());
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        json!({ "data": { "actor_states": { names::base58(&tok_prog): def_bytes } } }),
+    );
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let row = &listed["schedules"][0];
+    assert_eq!(row["token_name"], "VESTTEST");
+    assert_eq!(row["total_display"], "50,000,000 VESTTEST");
+    assert_eq!(row["claimable_display"], "25,000,000 VESTTEST");
+    assert_eq!(row["locked_display"], "25,000,000 VESTTEST");
+    assert_eq!(row["claimed_display"], "0 VESTTEST");
+
+    // Second list(): token name is cached, so only clock + schedule are read (no 3rd RPC call).
+    let views_before = rpc.call_count("getAccountView");
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    let again = parse(module.list());
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(
+        again["schedules"][0]["total_display"],
+        "50,000,000 VESTTEST"
+    );
+    assert_eq!(rpc.call_count("getAccountView"), views_before + 2);
 }

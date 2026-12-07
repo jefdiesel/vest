@@ -59,19 +59,75 @@ pub fn amount(value: u128) -> String {
     amount_with_decimals(value, decimals())
 }
 
+/// Decode a token's name from a `token_core::TokenState::Definition` borsh actor state:
+/// variant tag `0u8`, `name: String`, `total_supply: u128`, `authority: Option<[u8; 32]>`.
+/// Returns `None` for empty state, holdings (`1u8`), malformed bytes, or blank names.
+pub fn decode_token_name(bytes: &[u8]) -> Option<String> {
+    use borsh::BorshDeserialize;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut slice = bytes;
+    let tag = u8::deserialize(&mut slice).ok()?;
+    if tag != 0 {
+        return None;
+    }
+    let name = String::deserialize(&mut slice).ok()?;
+    let _total_supply = u128::deserialize(&mut slice).ok()?;
+    let _authority = Option::<[u8; 32]>::deserialize(&mut slice).ok()?;
+    if !slice.is_empty() {
+        return None;
+    }
+    let clean: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(64).collect())
+    }
+}
+
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
-/// base units grouped, as "1,000,000 units" (its decimals and symbol aren't known here).
-pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
+/// base units grouped with its on-chain definition name when known (e.g. `"50,000,000 VESTTEST"`),
+/// falling back to `"units"`.
+pub fn amount_of_named(value: u128, token: &[u8; 32], token_name: Option<&str>) -> String {
     if *token == [0u8; 32] {
         amount(value)
     } else {
-        format!("{} units", group(&value.to_string()))
+        let label = token_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("units");
+        format!("{} {label}", group(&value.to_string()))
     }
+}
+
+/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
+/// base units grouped, as "1,000,000 units" (when no token name was read).
+pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
+    amount_of_named(value, token, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_definition(name: &str, total_supply: u128, authority: Option<[u8; 32]>) -> Vec<u8> {
+        let mut bytes = vec![0u8];
+        bytes.extend_from_slice(&borsh::to_vec(&name.to_string()).unwrap());
+        bytes.extend_from_slice(&borsh::to_vec(&total_supply).unwrap());
+        bytes.extend_from_slice(&borsh::to_vec(&authority).unwrap());
+        bytes
+    }
 
     #[test]
     fn formats_whole_lez_decimals_and_tokens() {
@@ -81,5 +137,44 @@ mod tests {
         assert_eq!(amount_with_decimals(94_138_000, 9), "0.094138 LEZ");
         assert_eq!(amount_with_decimals(1_000_000_000, 9), "1 LEZ");
         assert_eq!(amount_of(1_000_000, &[7u8; 32]), "1,000,000 units");
+        assert_eq!(
+            amount_of_named(50_000_000, &[7u8; 32], Some("VESTTEST")),
+            "50,000,000 VESTTEST"
+        );
+        assert_eq!(
+            amount_of_named(50_000_000, &[7u8; 32], Some("   ")),
+            "50,000,000 units"
+        );
+        assert_eq!(
+            amount_of_named(50_000_000, &[0u8; 32], Some("VESTTEST")),
+            amount(50_000_000)
+        );
+    }
+
+    #[test]
+    fn decodes_token_definition_name_and_rejects_non_definitions() {
+        assert_eq!(
+            decode_token_name(&encode_definition("VESTTEST", 1_000_000, None)),
+            Some("VESTTEST".to_string())
+        );
+        assert_eq!(
+            decode_token_name(&encode_definition(
+                "  VEST\u{202e}TEST\x07 ",
+                50_000_000,
+                Some([3u8; 32])
+            )),
+            Some("VESTTEST".to_string())
+        );
+        assert_eq!(decode_token_name(&encode_definition("   ", 10, None)), None);
+        assert_eq!(decode_token_name(&[]), None);
+        // Holding variant (tag 1): not a definition.
+        let mut holding = vec![1u8];
+        holding.extend_from_slice(&[9u8; 32]);
+        holding.extend_from_slice(&100u128.to_le_bytes());
+        assert_eq!(decode_token_name(&holding), None);
+        // Trailing junk bytes are refused.
+        let mut trailing = encode_definition("VESTTEST", 10, None);
+        trailing.push(0x42);
+        assert_eq!(decode_token_name(&trailing), None);
     }
 }

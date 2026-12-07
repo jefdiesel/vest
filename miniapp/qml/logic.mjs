@@ -326,6 +326,13 @@ function nextMilestoneIndex(s) {
     return { index: i, total: n }
 }
 
+/// Whether a milestone schedule still has at least one un-signalled tranche.
+export function hasLockedMilestone(s) {
+    if (!s || s.kind !== "milestone") return false
+    var m = nextMilestoneIndex(s)
+    return m.index < m.total
+}
+
 /// Next unlock event: { at: epoch ms or 0, text: "… on 2026-11-23 — in 3 days." }.
 export function nextUnlock(s, now, iDecide) {
     s = s || {}
@@ -333,7 +340,7 @@ export function nextUnlock(s, now, iDecide) {
         var m = nextMilestoneIndex(s)
         if (m.index >= m.total) return { at: 0, text: "All milestones unlocked." }
         var mine = iDecide === undefined ? iDecideMilestone(s) : !!iDecide
-        if (mine) return { at: 0, text: "You say when milestone " + (m.index + 1) + " is reached: unlock it under Paying out." }
+        if (mine) return { at: 0, text: "You say when milestone " + (m.index + 1) + " is reached: press Unlock milestones below." }
         return { at: 0, text: "Next unlock: milestone " + (m.index + 1) + " — when the creator says it's reached." }
     }
     if (s.kind === "cliff-linear" && cmpDec(now, s.cliff) < 0)
@@ -385,7 +392,7 @@ export function fromModule(row) {
     out.tranches = k.tranches || []
     out.signalled = row.signalled || []
     out.mine = row.mine || {}
-    out.tokenLabel = isNative(row.token) ? TOKEN : short(row.token)
+    out.tokenLabel = isNative(row.token) ? TOKEN : (row.token_name ? clean(row.token_name) : short(row.token))
     return out
 }
 
@@ -501,17 +508,28 @@ export function resolvedLines(resolved) {
     return (resolved || []).map(function(r) { return r.name + " resolves to " + r.base58 + "." })
 }
 
-/// Validate every parameter of a new schedule: { ok, errors: [...] }.
+/// Plain warning when a linear or cliff-linear schedule's start date is already in the past, or "".
+export function pastStartWarning(kind, start, now) {
+    if (kind === "milestone") return ""
+    var st = num(start), nw = num(now)
+    if (st <= 0 || nw <= 0 || st >= nw) return ""
+    return "That start date is in the past: unlocking starts now instead, so part of the schedule will already be claimable as soon as it is created."
+}
+
+/// Validate every parameter of a new schedule: { ok, errors: [...], warnings: [...] }.
 /// `p.start`, `p.cliff`, `p.end` are epoch ms; `p.tranches` is an array of amount strings.
-export function validateCreate(p) {
+export function validateCreate(p, now) {
     p = p || {}
     var e = []
+    var w = []
     if (KINDS.indexOf(p.kind) < 0) e.push("Choose a schedule kind.")
     if (problemRole(p.beneficiary) !== "") e.push("Who receives it: " + problemRole(p.beneficiary))
     if (tokenProblem(p.token)) e.push(tokenProblem(p.token))
     if (p.kind !== "milestone") {
         if (!/^\d+$/.test(String(p.amount == null ? "" : p.amount)) || num(p.amount) <= 0) e.push("Amount must be more than 0 LEZ.")
         e = e.concat(dateProblems(p))
+        var pastWarn = pastStartWarning(p.kind, p.start, now)
+        if (pastWarn !== "") w.push(pastWarn)
     }
     if (p.kind === "milestone") {
         var tr = p.tranches || []
@@ -524,7 +542,7 @@ export function validateCreate(p) {
     }
     if (p.cancelAuthority && problemRole(p.cancelAuthority) !== "") e.push("Cancel authority: " + problemRole(p.cancelAuthority))
     if (p.milestoneAuthority && problemRole(p.milestoneAuthority) !== "") e.push("Milestone authority: " + problemRole(p.milestoneAuthority))
-    return { ok: e.length === 0, errors: e }
+    return { ok: e.length === 0, errors: e, warnings: w }
 }
 
 /// "LEZ" (native) or a token definition account; why not, or "".
@@ -575,9 +593,9 @@ export function privateClaimReady(features, accounts) {
     return privateClaimSupported(features) && privateAccounts(accounts).length > 0
 }
 
-/// Honest proving time in minutes on a recent Mac: about 5 for LEZ, about 8 for a token.
+/// Honest proving time in minutes on a recent Mac: about 5 for LEZ, about 10 for a token.
 export function privateProofMinutes(isToken) {
-    return isToken ? 8 : 5
+    return isToken ? 10 : 5
 }
 
 /// Plain-words explanation of a `quote.refusal` code from Names Wallet.
@@ -631,6 +649,7 @@ export function privateCanWithdraw(request) {
 /// Live status line for a private-claim request as Names Wallet checks, proves and sends it.
 export function privatePhaseLine(request, nowMs, isToken) {
     var r = request || {}
+    if (isSentWaiting(r)) return sentWaitingLine(r)
     var approx = privateProofMinutes(isToken)
     if (r.state === "pending") {
         if (r.check === "needs_prover") return "Names Wallet needs a one-time download to prove private claims on this computer; approve it in Names Wallet."
@@ -698,26 +717,26 @@ export function amountProblem(text, what, decimals) {
             var m0 = /^(\d*)\.(\d*)$/.exec(s0)
             if (m0 && (m0[1] !== "" || m0[2] !== "")) {
                 if (/^0*$/.test(m0[1]) && /^0*$/.test(m0[2])) return label + " must be more than 0 LEZ."
-                return "LEZ comes in whole numbers: 1000, not 0.5."
+                return label + ": LEZ comes in whole numbers (1000, not 0.5)."
             }
         }
-        if (/^\d+,\d{1,2}$/.test(raw)) return "LEZ comes in whole numbers: 1000, not 0.5."
+        if (/^\d+,\d{1,2}$/.test(raw)) return label + ": LEZ comes in whole numbers (1000, not 0.5)."
         if (point < 0 && commas0 && /^0+$/.test(raw.replace(/,/g, ""))) return label + " must be more than 0 LEZ."
-        return "Enter a whole number of LEZ, for example 1000."
+        return label + ": enter a whole number of LEZ, for example 1000."
     }
     if (/^\d+,\d{1,2}$/.test(raw) || (point >= 0 && raw.slice(point).indexOf(",") >= 0))
-        return "Use a dot for decimals: 1.5, not 1,5."
+        return label + ": use a dot for decimals (1.5, not 1,5)."
     var whole = point < 0 ? raw : raw.slice(0, point)
     var commasOk = whole.indexOf(",") < 0 || /^\d{1,3}(,\d{3})+$/.test(whole)
     if (commasOk) {
         var s = raw.replace(/,/g, "")
         var m = /^(\d*)(?:\.(\d*))?$/.exec(s)
         if (m && (m[1] !== "" || (m[2] || "") !== "")) {
-            if ((m[2] || "").length > d) return "LEZ has at most " + d + " decimals."
+            if ((m[2] || "").length > d) return label + ": LEZ has at most " + d + " decimals."
             return label + " must be more than 0 LEZ."
         }
     }
-    return "Enter a number of LEZ, for example 1000 or 0.5."
+    return label + ": enter a number of LEZ, for example 1000 or 0.5."
 }
 
 /// Fully claimed: everything was paid to the beneficiary.
@@ -756,11 +775,24 @@ export function rowState(s) {
     return (s.claimable_display || "0 LEZ") + " to claim"
 }
 
-/// The confirm sheet's words for a step that can't be undone.
-export function confirmText(kind, s) {
+/// Whether a schedule's vested and locked amounts change continuously with the clock.
+export function vestsOverTime(s) {
     s = s || {}
-    if (kind === "cancel")
-        return "Cancel schedule " + s.id + "? The locked amount " + (s.locked_display || "") + " goes back to you. This can't be undone."
+    if (s.cancelled) return false
+    if (s.kind !== "linear" && s.kind !== "cliff-linear") return false
+    if (s.locked !== undefined && s.locked !== null && !above(String(s.locked), "0")) return false
+    return true
+}
+
+/// The confirm sheet's words for a step that can't be undone.
+export function confirmText(kind, s, names) {
+    s = s || {}
+    if (kind === "cancel") {
+        var isCreator = !!(s.mine && s.mine.creator)
+        var target = isCreator ? "you" : (s.creator ? "its creator, " + labelled(s.creator, names) : "its creator")
+        var drift = vestsOverTime(s) ? " (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands)" : ""
+        return "Cancel schedule " + s.id + "? The locked amount " + (s.locked_display || "") + drift + " goes back to " + target + ". This can't be undone."
+    }
     if (kind === "irrevocable")
         return "Make schedule " + s.id + " irrevocable? Nobody can cancel it after this. This can't be undone."
     return ""
@@ -809,16 +841,82 @@ export function payeeLine(typed, r) {
 export const requestLine = SDK.requestLine
 export const requestOpen = SDK.requestOpen
 
+/// Transaction hash carried on a Names Wallet request reply, or "".
+export function requestTx(v) {
+    var r = v || {}
+    return String(r.tx || r.tx_hash || r.hash || "").trim()
+}
+
+/// Whether Names Wallet reports the transaction was already submitted and is waiting for its block
+/// (progress, never a red failure).
+export function isSentWaiting(v) {
+    var r = v || {}
+    if (r.state === "sent") return true
+    if (r.submitted === true && r.confirmed === false) return true
+    if (r.state === "failed" && /sent,?\s+waiting for (?:its|a) block/i.test(String(r.error || ""))) return true
+    return false
+}
+
+/// Progress line when a transaction was submitted and is waiting for a block.
+export function sentWaitingLine(v) {
+    var tx = requestTx(v)
+    return tx ? "Sent · transaction " + short(tx) + "; waiting for its block."
+              : "Sent; waiting for its block."
+}
+
+/// Whether a finished request reply should be shown as a red failure.
+export function isSendFailure(v) {
+    var r = v || {}
+    return r.state === "failed" && !isSentWaiting(r)
+}
+
+/// Snapshot of a schedule's mutable on-chain state before an action is sent, so a later refresh
+/// can tell whether the action actually landed.
+export function scheduleSnapshot(s) {
+    if (!s) return null
+    return {
+        id: String(s.id),
+        claimed: String(s.claimed || "0"),
+        cancelled: !!s.cancelled,
+        cancelable: !!s.cancelable,
+        beneficiary: String(s.beneficiary || ""),
+        signalled: (s.signalled || []).map(Boolean)
+    }
+}
+
+/// Whether `after` shows that an action on `before` (from `scheduleSnapshot`) has landed.
+export function scheduleActionLanded(before, after, kind) {
+    if (!before || !after) return false
+    if (String(before.id) !== String(after.id)) return false
+    var claimedChanged = cmpDec(after.claimed || "0", before.claimed || "0") > 0
+    var cancelledChanged = !before.cancelled && !!after.cancelled
+    var irrevocableChanged = before.cancelable && !after.cancelable
+    var beneficiaryChanged = String(after.beneficiary || "") !== String(before.beneficiary || "")
+    var sigBefore = before.signalled || []
+    var sigAfter = after.signalled || []
+    var signalledChanged = sigAfter.length !== sigBefore.length
+    for (var i = 0; !signalledChanged && i < sigAfter.length; i++) {
+        if (!!sigAfter[i] !== !!sigBefore[i]) signalledChanged = true
+    }
+    if (kind === "claim") return claimedChanged
+    if (kind === "cancel") return cancelledChanged
+    if (kind === "irrevocable") return irrevocableChanged
+    if (kind === "signal") return signalledChanged
+    if (kind === "transfer") return beneficiaryChanged
+    return claimedChanged || cancelledChanged || irrevocableChanged || signalledChanged || beneficiaryChanged
+}
+
 /// Whether Names Wallet hid the send failure reason on purpose ("the wallet couldn't send it")
 /// and showed it to the person inside Names Wallet instead.
 export function sendFailedInNames(v) {
     var r = v || {}
-    return r.state === "failed" && String(r.error || "").trim().replace(/\.$/, "") === "the wallet couldn't send it"
+    return r.state === "failed" && !isSentWaiting(r) && String(r.error || "").trim().replace(/\.$/, "") === "the wallet couldn't send it"
 }
 
-/// Plain result line for a finished request, pointing the person to Names Wallet when Names
-/// returned its generic "the wallet couldn't send it" refusal.
+/// Plain result line for a finished request: progress when already sent and waiting for its block,
+/// guidance to Names Wallet when Names returned its generic refusal, else the SDK's line.
 export function sendFailedLine(v, thing) {
+    if (isSentWaiting(v)) return sentWaitingLine(v)
     if (sendFailedInNames(v))
         return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
     return requestLine(v, thing)
@@ -1002,7 +1100,7 @@ export function guideSteps(role, at) {
         : ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
-           "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes about 5 minutes to prove for LEZ (about 8 for a token) on a recent Mac.",
+           "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes about 5 minutes to prove for LEZ (about 10 for a token) on a recent Mac.",
            "Names Wallet shows the claim and its fee. Approve it there; a public claim arrives in a few seconds, and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
@@ -1182,8 +1280,8 @@ export function untilLine(s, now, iDecide) {
         var mine = iDecide === undefined ? iDecideMilestone(s) : !!iDecide
         if (mine) {
             var m = nextMilestoneIndex(s)
-            if (m.index < m.total) return "You say when milestone " + (m.index + 1) + " is reached: unlock it under Paying out."
-            return "You say when the next milestone is reached: unlock it under Paying out."
+            if (m.index < m.total) return "You say when milestone " + (m.index + 1) + " is reached: press Unlock milestones below."
+            return "You say when the next milestone is reached: press Unlock milestones below."
         }
         return "Nothing to claim until the creator says the next milestone is reached."
     }

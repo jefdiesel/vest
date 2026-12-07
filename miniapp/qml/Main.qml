@@ -74,6 +74,7 @@ Item {
         if (resultAt === "claim" || resultAt === "transfer") {
             say("")
             resultAt = ""
+            resultFor = ""
         }
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
@@ -86,6 +87,12 @@ Item {
     property string nextLine: ""               // what happens next, after a result
     property bool resultBad: false
     property string resultAt: ""               // "" | "create" | "settings" | "claim" | "manage" | "import" | "transfer"
+    property string resultFor: ""              // schedule id the result belongs to, or ""
+    property string resultTx: ""               // full transaction hash for ResultLines Copy link
+    property string lastTx: ""                 // last confirmed/submitted tx hash (for Technical details)
+    property string lastTxFor: ""              // schedule id of lastTx
+    property var pendingAction: null           // sent tx waiting for its block
+    property var failedAction: null            // snapshot of last red failure, cleared on refresh if landed
     property bool resultOpenNames: false       // show "Open Names Wallet" beside a hidden send failure
     property string resultDetail: ""
     property string lastDetail: ""
@@ -298,6 +305,7 @@ Item {
         connecting = true
         connectError = ""
         resultAt = ""
+        resultFor = ""
         lastDetail = ""
         say("")
         wallet.connect("To show your schedules and claim what has unlocked for you", {}, {
@@ -356,6 +364,38 @@ Item {
             names = l.names || ({})
             learnNames()
             if (l.time) effectiveTime = l.time
+            if (sheet !== null) {
+                var freshSheet = findById(schedules, sheet.schedule.id)
+                if (freshSheet && !Logic.isClosed(freshSheet)) sheet = { kind: sheet.kind, schedule: freshSheet }
+                else sheet = null
+            }
+            if (pendingAction !== null && pendingAction.snapshot) {
+                var afterPending = findById(schedules, pendingAction.scheduleId)
+                if (Logic.scheduleActionLanded(pendingAction.snapshot, afterPending, pendingAction.kind)) {
+                    var pa = pendingAction
+                    pendingAction = null
+                    pendingPollTimer.stop()
+                    resultAt = pa.at
+                    resultFor = pa.scheduleId
+                    say("Confirmed on the chain" + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate }), false, pa.tx)
+                } else if (connected && pendingAction.tries < 36 && !pendingPollTimer.running) {
+                    pendingPollTimer.restart()
+                }
+            }
+            if (resultBad && failedAction !== null) {
+                var landed = false
+                if (failedAction.kind === "create" && failedAction.scheduleAddress) {
+                    landed = schedules.some(function(sc) { return Logic.base58Of(sc.address) === failedAction.scheduleAddress })
+                } else if (failedAction.snapshot) {
+                    landed = Logic.scheduleActionLanded(failedAction.snapshot, findById(schedules, failedAction.scheduleId), failedAction.kind)
+                }
+                if (landed) {
+                    failedAction = null
+                    say("")
+                    resultAt = ""
+                    resultFor = ""
+                }
+            }
             if (!findById(recipientSchedules, recipientId))
                 recipientId = recipientSchedules.length ? recipientSchedules[0].id : null
             if (!autoTabDone && recipientSchedules.length) {
@@ -385,9 +425,45 @@ Item {
         discoverOnce()
     }
 
+    function startPendingPoll(info) {
+        pendingPollTimer.stop()
+        pendingAction = Object.assign({ tries: 0 }, info)
+        failedAction = null
+        pendingPollTimer.restart()
+    }
+
+    function pollPendingAction() {
+        if (!pendingAction || !connected) { pendingPollTimer.stop(); return }
+        if (pendingAction.tries >= 36) { pendingPollTimer.stop(); return }
+        pendingAction.tries += 1
+        if (pendingAction.kind === "create" && pendingAction.scheduleAddress) {
+            var pa = pendingAction
+            call("import_schedule", [pa.scheduleAddress], function(imp) {
+                if (!pendingAction || pendingAction !== pa) return
+                if (imp.ok) {
+                    pendingAction = null
+                    pendingPollTimer.stop()
+                    resultAt = "create"
+                    resultFor = ""
+                    say("Created schedule " + imp.id + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id }), false, pa.tx)
+                    readChain()
+                } else if (connected && pa.tries < 36) {
+                    pendingPollTimer.restart()
+                }
+            }, 60000)
+            return
+        }
+        readChain()
+    }
+    Timer { id: pendingPollTimer; interval: 5000; repeat: false; onTriggered: root.pollPendingAction() }
+
     function onDisconnected() {
         stopBalanceRetry()
         resetScan()
+        pendingPollTimer.stop()
+        pendingAction = null
+        failedAction = null
+        sheet = null
         privateClaimGen += 1
         if (claimWatch) { claimWatch.stop(); claimWatch = null }
         claimRequest = null
@@ -470,21 +546,35 @@ Item {
     }
 
     /// The result line under the active section, and what happens next; red only for a problem.
-    function say(message, bad, next, openNames) {
+    function say(message, bad, next, openNames, tx) {
         var t = String(message || "").trim()
         resultLine = t === "" ? "" : t.charAt(0).toUpperCase() + t.substr(1) + (/[.?!…]$/.test(t) ? "" : ".")
         resultBad = !!bad
         nextLine = bad ? "" : (next || "")
         resultOpenNames = !!bad && !!openNames
         resultDetail = bad ? lastDetail : ""
+        resultTx = !bad && tx ? String(tx) : ""
+        if (!bad && resultTx !== "" && resultFor !== "") {
+            lastTx = resultTx
+            lastTxFor = resultFor
+        }
+        if (t === "") {
+            resultTx = ""
+            if (!bad) failedAction = null
+        }
         lastDetail = ""
     }
 
-    function copy(text, what) {
+    function copySilent(text) {
         clipboard.text = text
         clipboard.selectAll()
         clipboard.copy()
+    }
+
+    function copy(text, what) {
+        copySilent(text)
         resultAt = ""
+        resultFor = ""
         say(what + " copied.")
     }
 
@@ -505,6 +595,7 @@ Item {
 
     function saveNetwork() {
         resultAt = "settings"
+        resultFor = ""
         lastDetail = ""
         say("")
         busy = true
@@ -528,6 +619,7 @@ Item {
 
     function doImport() {
         resultAt = "import"
+        resultFor = ""
         lastDetail = ""
         var a = Logic.accountInput(importField.text)
         if (!a.ok) { say("Paste the schedule code the person paying you sent.", true); return }
@@ -555,9 +647,11 @@ Item {
     onTabChanged: {
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
         if (!claimRequest) confirm = null
+        if (tab !== "pay") sheet = null
         if (!autoTabSwitching) {
             say("")
             resultAt = ""
+            resultFor = ""
         }
     }
 
@@ -567,6 +661,7 @@ Item {
         busy = true
         workingOn = "sharePrivate"
         resultAt = ""
+        resultFor = ""
         lastDetail = ""
         say("")
         wallet.disconnect(function() {
@@ -615,10 +710,12 @@ Item {
         privateClaimGen += 1
         var gen = privateClaimGen
         if (saved.id !== undefined && saved.id !== "") root.recipientId = saved.id
+        var resumedSchedule = findById(schedules, saved.id)
         confirm = {
             id: String(saved.id || ""),
             isPrivate: true,
             isToken: !!saved.isToken,
+            vestsOverTime: Logic.vestsOverTime(resumedSchedule),
             amountDisplay: saved.amountDisplay || "",
             destAccount: saved.destAccount || "",
             signer: saved.signer || "",
@@ -632,10 +729,10 @@ Item {
             fee: { ok: false, message: "Checking your private claim in Names Wallet…" }
         }
         claimRequest = { request: saved.request, state: "pending" }
-        claimWatch = wallet.watch(saved.request, privateClaimHandlers(gen, saved.id, saved.amountDisplay, !!saved.isToken))
+        claimWatch = wallet.watch(saved.request, privateClaimHandlers(gen, saved.id, saved.amountDisplay, !!saved.isToken, Logic.scheduleSnapshot(resumedSchedule)))
     }
 
-    function privateClaimHandlers(gen, scheduleId, amountDisplay, isToken) {
+    function privateClaimHandlers(gen, scheduleId, amountDisplay, isToken, snapshot) {
         return {
             sent: function(v, watch) {
                 if (gen !== root.privateClaimGen) {
@@ -664,17 +761,31 @@ Item {
                 root.workingOn = ""
                 root.claimRequest = null
                 root.claimWatch = null
+                var sid = String(scheduleId || "")
+                var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.confirm = null
                     root.resultAt = "claim"
-                    root.say("Claimed " + (amountDisplay || "") + " privately" + (v.tx ? " · transaction " + Logic.short(v.tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true }))
+                    root.resultFor = sid
+                    root.failedAction = null
+                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true }), false, tx)
+                    root.refresh()
+                } else if (Logic.isSentWaiting(v)) {
+                    root.confirm = null
+                    root.resultAt = "claim"
+                    root.resultFor = sid
+                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
+                    root.startPendingPoll({ kind: "claim", isPrivate: true, scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)), at: "claim", tx: tx })
                     root.refresh()
                 } else if (root.confirm && root.confirm.isPrivate && root.confirm.checkResult && !root.confirm.fee.ok && v.state === "cancelled") {
                     // Withdrawn automatically after a fee check refusal; keep the sheet visible with the action.
                 } else {
                     root.confirm = null
                     root.resultAt = "claim"
-                    root.say(Logic.sendFailedLine(v, "the private claim"), v.state === "failed", "", Logic.sendFailedInNames(v))
+                    root.resultFor = sid
+                    var bad = Logic.isSendFailure(v)
+                    root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) } : null
+                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v))
                     root.refresh()
                 }
             },
@@ -686,7 +797,10 @@ Item {
                 root.claimRequest = null
                 root.claimWatch = null
                 root.confirm = null
+                var sid = String(scheduleId || "")
                 root.resultAt = "claim"
+                root.resultFor = sid
+                root.failedAction = { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) }
                 root.say(r.error || "Couldn't ask Names Wallet for a private claim.", true)
             }
         }
@@ -766,15 +880,18 @@ Item {
         var s = selected
         if (!s) return
         resultAt = "claim"
+        resultFor = String(s.id)
         lastDetail = ""
         say("")
         busy = true
         workingOn = "summary"
+        readChain()
         call("claim_call", [String(s.id)], function(r) {
             busy = false
             workingOn = ""
-            if (!r.ok) { resultAt = "claim"; say(r.error, true); return }
-            confirm = { id: String(s.id), isPrivate: false, names: r, amountDisplay: r.amount_display,
+            if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            confirm = { id: String(s.id), isPrivate: false, vestsOverTime: Logic.vestsOverTime(s),
+                        snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
                         destAccount: s.beneficiary, fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
         }, 120000)
     }
@@ -785,22 +902,26 @@ Item {
         var s = selected
         if (!s) return
         resultAt = "claim"
+        resultFor = String(s.id)
         lastDetail = ""
         say("")
         busy = true
         workingOn = "summary"
         privateClaimGen += 1
         var gen = privateClaimGen
+        var snap = Logic.scheduleSnapshot(s)
+        readChain()
         call("private_claim_call", [String(s.id), privateAccount], function(r) {
             busy = false
             workingOn = ""
             if (gen !== root.privateClaimGen) return
-            if (!r.ok) { resultAt = "claim"; say(r.error, true); return }
+            if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
             var isToken = r.is_token === true
             confirm = {
                 id: String(s.id),
                 isPrivate: true,
                 isToken: isToken,
+                vestsOverTime: Logic.vestsOverTime(s),
                 amountDisplay: r.amount_display,
                 destAccount: r.account,
                 signer: r.caller,
@@ -813,7 +934,7 @@ Item {
                 feeText: "Working out the fee…",
                 fee: { ok: false, message: "Names Wallet is working out the fee…" }
             }
-            wallet.proposePrivateCall(r.account, r.call, r.summary, privateClaimHandlers(gen, String(s.id), r.amount_display, isToken), { open: false })
+            wallet.proposePrivateCall(r.account, r.call, r.summary, privateClaimHandlers(gen, String(s.id), r.amount_display, isToken, snap), { open: false })
         }, 120000)
     }
 
@@ -825,7 +946,10 @@ Item {
     function confirmClaim() {
         if (!confirm || !confirm.fee.ok) return
         var c = confirm
+        var sid = String(c.id || "")
+        var snap = c.snapshot || Logic.scheduleSnapshot(findById(schedules, sid))
         resultAt = "claim"
+        resultFor = sid
         busy = true
         workingOn = "claim"
         var shown = function(v) { v.amountDisplay = c.amountDisplay; root.claimRequest = v }
@@ -840,42 +964,72 @@ Item {
                 root.claimWatch = null
                 root.confirm = null
                 root.resultAt = "claim"
-                if (v.state === "done") root.say("Claimed " + (v.amountDisplay || "") + (v.tx ? " · transaction " + Logic.short(v.tx) : "") + ".", false, Logic.nextLine("claim"))
-                else root.say(Logic.sendFailedLine(v, "the claim"), v.state === "failed", "", Logic.sendFailedInNames(v))
+                root.resultFor = sid
+                var tx = Logic.requestTx(v)
+                if (v.state === "done") {
+                    root.failedAction = null
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim"), false, tx)
+                } else if (Logic.isSentWaiting(v)) {
+                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
+                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
+                } else {
+                    var bad = Logic.isSendFailure(v)
+                    root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
+                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v))
+                }
                 root.refresh()
             },
-            failed: function(r) { root.claimRequest = null; root.claimWatch = null; busy = false; workingOn = ""; resultAt = "claim"; say(r.error, true) }
+            failed: function(r) {
+                root.claimRequest = null
+                root.claimWatch = null
+                busy = false
+                workingOn = ""
+                resultAt = "claim"
+                resultFor = sid
+                failedAction = { kind: "claim", scheduleId: sid, snapshot: snap }
+                say(r.error, true)
+            }
         })
     }
 
     function cancelClaim() {
+        var hadRequest = false
+        var scheduleId = confirm ? String(confirm.id || "") : (selected ? String(selected.id) : "")
         if (confirm && confirm.isPrivate) {
             privateClaimGen += 1
             if (claimWatch) { claimWatch.stop(); claimWatch = null }
-            if (claimRequest && claimRequest.request)
+            if (claimRequest && claimRequest.request) {
+                hadRequest = true
                 wallet.withdraw(claimRequest.request, function() {}, function() {})
+            }
             clearPendingPrivateClaim()
             claimRequest = null
             busy = false
             workingOn = ""
         }
         confirm = null
+        resultAt = "claim"
+        resultFor = scheduleId
+        say(hadRequest ? "Nothing was sent. The request in Names Wallet was withdrawn." : "Nothing was sent.")
     }
 
     function withdrawClaim() {
-        if (claimRequest) wallet.withdraw(claimRequest.request, function() {}, function(r) { resultAt = "claim"; say(r.error, true) })
+        var scheduleId = confirm ? String(confirm.id || "") : (selected ? String(selected.id) : "")
+        if (claimRequest) wallet.withdraw(claimRequest.request, function() {}, function(r) { resultAt = "claim"; resultFor = scheduleId; say(r.error, true) })
     }
 
     function doTransfer(id, target) {
         resultAt = "transfer"
+        resultFor = String(id)
         lastDetail = ""
         var typed = Logic.accountInput(target)
         if (!typed.ok) { say("Enter the address or LNS name of the person receiving.", true); return }
         if (Logic.problemRole(typed.account) !== "") { say(Logic.problemRole(typed.account), true); return }
-        namesWrite("transfer", "transfer_call", [String(id), typed.account], function() {
+        namesWrite("transfer", "transfer_call", [String(id), typed.account], function(built, v) {
+            var tx = Logic.requestTx(v)
             transferField.text = ""
-            say("Schedule " + id + " now goes to " + typed.account + ".", false, Logic.nextLine("transfer"))
-        })
+            say("Schedule " + id + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
+        }, null, selected)
     }
 
     // ── Paying out ──────────────────────────────────────────────────────────────────
@@ -898,29 +1052,55 @@ Item {
     /// A change signed through Names Wallet: the module builds the call (`<method>` → {program,
     /// accounts_json, instruction_hex, summary, caller}), Names shows it and the person approves,
     /// choosing `caller`. `done(built, status)` runs once Names says it was sent.
-    function namesWrite(what, method, args, done, summaryFor) {
+    function namesWrite(what, method, args, done, summaryFor, targetSchedule) {
+        var targetAt = root.resultAt
+        var targetFor = root.resultFor
+        var actionKind = String(what || "").split(":")[0]
+        var snap = Logic.scheduleSnapshot(targetSchedule)
         say("")
         busy = true
         workingOn = what
         call(method, args, function(r) {
-            if (!r.ok) { busy = false; workingOn = ""; say(r.error, true); return }
+            if (!r.ok) { busy = false; workingOn = ""; root.resultAt = targetAt; root.resultFor = targetFor; say(r.error, true); return }
             var thing = Logic.writeWhat(what)
             // The summary Names shows is Vest's own words: say the LNS name the person typed, not only an address.
             var summary = summaryFor ? summaryFor(r) : r.summary
             wallet.proposeCall(r.program, r.accounts_json, r.instruction_hex, summary, {
                 sent: function(v) {
                     root.writeRequest = { request: v.request, built: r, done: done, what: thing }
+                    root.resultAt = targetAt
+                    root.resultFor = targetFor
                     root.say("In Names Wallet, choose " + Logic.labelled(r.caller_hex || r.caller, root.names) + " and approve. You come back here after.")
                 },
                 done: function(v) {
                     root.writeRequest = null
                     root.busy = false
                     root.workingOn = ""
-                    if (v.state === "done") done(r, v)
-                    else root.say(Logic.sendFailedLine(v, thing), v.state === "failed", "", Logic.sendFailedInNames(v))
+                    root.resultAt = targetAt
+                    root.resultFor = targetFor
+                    var tx = Logic.requestTx(v)
+                    if (v.state === "done") {
+                        root.failedAction = null
+                        done(r, v)
+                    } else if (Logic.isSentWaiting(v)) {
+                        root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx)
+                        root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx })
+                    } else {
+                        var bad = Logic.isSendFailure(v)
+                        root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
+                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v))
+                    }
                     root.refresh()
                 },
-                failed: function(e) { root.writeRequest = null; root.busy = false; root.workingOn = ""; root.say(e.error, true) }
+                failed: function(e) {
+                    root.writeRequest = null
+                    root.busy = false
+                    root.workingOn = ""
+                    root.resultAt = targetAt
+                    root.resultFor = targetFor
+                    root.failedAction = { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" }
+                    root.say(e.error, true)
+                }
             })
         }, 120000)
     }
@@ -956,6 +1136,7 @@ Item {
 
     function doCreate() {
         resultAt = "create"
+        resultFor = ""
         lastDetail = ""
         if (cCreator === "") { say("Choose which of your accounts pays.", true); return }
         if (root.payee && !root.payee.ok && !root.payee.checking) { say(root.payee.text, true); return }
@@ -977,7 +1158,7 @@ Item {
         }
         p.amount = amountOf(amountField.text)
         p.tranches = cKind === "milestone" ? cTranches.map(amountOf) : []
-        var v = Logic.validateCreate(p)
+        var v = Logic.validateCreate(p, root.viewTime())
         if (!v.ok) { say(v.errors[0], true); return }
         // Enough LEZ in the paying account? Say so here, before Names Wallet is asked.
         var payer = findById(publicAccounts, cCreator)
@@ -990,6 +1171,14 @@ Item {
         var sentPayee = root.payee
         namesWrite("create", "create_call", [JSON.stringify(Logic.toCreateRow(p, creatorId))], function(built, v) {
             justCreated = true
+            beneficiaryField.text = ""
+            payee = null
+            amountField.text = ""
+            cTranches = [""]
+            trancheCount = 0
+            trancheCount = 1
+            trancheEdits += 1
+            var tx = Logic.requestTx(v)
             call("import_schedule", [built.schedule_address], function(imp) {
                 var id = imp.ok ? imp.id : ""
                 var payerAcct = payer
@@ -1001,11 +1190,12 @@ Item {
                             cancelable: p.cancelable, transferable: p.transferable,
                             fromAddr: payerAcct ? payerAcct.base58 : "", fromName: nm,
                             toAddr: toAddr, toName: Logic.accountKind(typed) === "name" ? typed : (sentPayee && sentPayee.name ? sentPayee.name : ""),
-                            tx: v.tx || "", code: built.schedule_address || ""
+                            tx: tx, code: built.schedule_address || ""
                         }
-                        say(Logic.resolvedLines(looked.concat(built.resolved || [])).concat(["Created " + (id !== "" ? "schedule " + id : "the schedule") + " · " + built.amount_display + (v.tx ? " · transaction " + Logic.short(v.tx) : "") + "."]).join(" "),
-
-                            false, Logic.nextLine("create", { id: id, name: nm }))
+                        resultAt = "create"
+                        resultFor = ""
+                        say(Logic.resolvedLines(looked.concat(built.resolved || [])).concat(["Created " + (id !== "" ? "schedule " + id : "the schedule") + " · " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
+                            false, Logic.nextLine("create", { id: id, name: nm }), false, tx)
                     }
                     if (payerAcct && payerAcct.base58) wallet.reverse(payerAcct.base58, function(rv) { shown(rv && rv.ok && rv.name ? rv.name : "") })
                     else shown("")
@@ -1014,29 +1204,37 @@ Item {
         }, function(built) { return Logic.createSummary(built, typed) })
     }
 
-    function askGrave(kind, s) { sheet = { kind: kind, schedule: s } }
+    function askGrave(kind, s) {
+        sheet = { kind: kind, schedule: s }
+        if (kind === "cancel") readChain()
+    }
 
     function doGrave() {
-        resultAt = "manage"
-        lastDetail = ""
         var k = sheet.kind, s = sheet.schedule
+        resultAt = "manage"
+        resultFor = String(s.id)
+        lastDetail = ""
         sheet = null
         if (k === "cancel")
-            namesWrite("cancel:" + s.id, "cancel_call", [String(s.id)], function(built) {
-                say("Cancelled schedule " + s.id + ". " + built.amount_display + " went back to the creator.", false, Logic.nextLine("cancel"))
-            })
+            namesWrite("cancel:" + s.id, "cancel_call", [String(s.id)], function(built, v) {
+                var tx = Logic.requestTx(v)
+                say("Cancelled schedule " + s.id + ". " + built.amount_display + " went back to the creator" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("cancel"), false, tx)
+            }, null, s)
         else
-            namesWrite("irrevocable:" + s.id, "irrevocable_call", [String(s.id)], function() {
-                say("Schedule " + s.id + " is now permanent.", false, Logic.nextLine("irrevocable"))
-            })
+            namesWrite("irrevocable:" + s.id, "irrevocable_call", [String(s.id)], function(built, v) {
+                var tx = Logic.requestTx(v)
+                say("Schedule " + s.id + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
+            }, null, s)
     }
 
     function doSignal(s, index) {
         resultAt = "manage"
+        resultFor = String(s.id)
         lastDetail = ""
-        namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built) {
-            say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + ": " + built.amount_display + ".", false, Logic.nextLine("signal"))
-        })
+        namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built, v) {
+            var tx = Logic.requestTx(v)
+            say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
+        }, null, s)
     }
 
     // ── Screen ──────────────────────────────────────────────────────────────────────
@@ -1245,6 +1443,7 @@ Item {
                         text: "Read the full guide (opens your browser)"
                         onPressed: {
                             root.resultAt = ""
+                            root.resultFor = ""
                             if (Qt.openUrlExternally(Logic.GUIDE_URL)) root.say("The guide opened in your browser.")
                             else root.say("Couldn't open your browser. The guide is at " + Logic.GUIDE_URL, true)
                         }
@@ -1421,7 +1620,7 @@ Item {
                 }
                 Action {
                     objectName: "vest.unlockMilestonesButton"
-                    visible: !!root.selected && root.selected.kind === "milestone" && !!root.selected.mine.milestone_authority && !Logic.isClosed(root.selected)
+                    visible: !!root.selected && root.selected.kind === "milestone" && !!root.selected.mine.milestone_authority && !Logic.isClosed(root.selected) && Logic.hasLockedMilestone(root.selected)
                     look: root.look
                     label: "Unlock milestones"
                     onPressed: root.tab = "pay"
@@ -1469,7 +1668,7 @@ Item {
                         objectName: "vest.sharePrivateButton"
                         visible: !root.privateReady && root.privateSupported
                         look: root.look; changes: true; busy: root.busy
-                        label: "Share a private account with Vest"
+                        label: "Share a private account"
                         busyLabel: "Working…"; working: root.sharingPrivate
                         onPressed: root.sharePrivateAccount()
                     }
@@ -1488,6 +1687,11 @@ Item {
                 Sheet {
                     visible: root.confirm !== null
                     Heading { text: root.confirm ? (root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
+                    Body {
+                        objectName: "vest.claimDriftNote"
+                        visible: !!(root.confirm && root.confirm.vestsOverTime)
+                        text: "As of now; it grows every minute, so the card, this check and Names Wallet can show slightly different amounts."
+                    }
                     FactRow {
                         look: root.look; key: "Receives"
                         value: root.confirm
@@ -1553,7 +1757,7 @@ Item {
                             objectName: "vest.confirmClaimButton"
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
-                            label: root.confirm && root.confirm.isPrivate ? "Claim privately in Names Wallet" : "Claim in Names Wallet"
+                            label: root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"
                             busyLabel: root.confirm && root.confirm.isPrivate ? (root.claimRequest && root.claimRequest.state === "running" ? "Proving in Names…" : "Working…") : "Waiting for Names…"
                             working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && root.claimRequest.state === "running")))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
@@ -1581,27 +1785,29 @@ Item {
                         }
                     }
                 }
-                ResultLines { objectName: "vest.claimResult"; active: root.resultAt === "claim" && root.receiving && root.selected !== null }
+                ResultLines { objectName: "vest.claimResult"; active: root.resultAt === "claim" && root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
             }
 
             Card {
                 visible: root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)
                 Heading { text: "Hand this schedule to someone else" }
                 Body { text: "This schedule was made transferable: what is still locked can go to another account." }
-                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Who receives it: address or LNS name" }
+                Label { text: "Who receives it" }
+                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
                 Action {
                     objectName: "vest.transferButton"
                     look: root.look; changes: true; busy: root.busy
                     label: "Transfer schedule"; busyLabel: "Transferring…"; working: root.workingOn === "transfer"
                     onPressed: root.doTransfer(root.selected.id, transferField.text)
                 }
-                ResultLines { objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) }
+                ResultLines { objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
             }
 
             Card {
                 visible: root.tab === "unvested" && root.connected
                 Heading { text: "Add a schedule by code" }
                 Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
+                Label { text: "Schedule code" }
                 ImportRow {}
                 ResultLines { objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.connected }
             }
@@ -1613,27 +1819,13 @@ Item {
                 FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? Logic.base58Of(root.selected.address) : ""; monospace: true }
                 FactRow { look: root.look; key: "Receives"; value: root.selected ? root.selected.beneficiary : ""; monospace: true }
                 FactRow { look: root.look; key: "Creator"; value: root.selected ? root.selected.creator : ""; monospace: true }
-                FactRow { look: root.look; key: "Token"; value: root.selected ? root.selected.token : ""; monospace: true }
+                FactRow { look: root.look; key: "Token"; value: root.selected ? (root.selected.token_name ? Logic.clean(root.selected.token_name) + " · " + root.selected.token : root.selected.token) : ""; monospace: true }
                 FactRow { look: root.look; key: "Amounts (base units)"; value: root.selected ? "total " + root.selected.total + " · claimed " + root.selected.claimed + " · claimable " + root.selected.claimable : ""; monospace: true }
+                FactRow { look: root.look; visible: !!(root.selected && root.lastTx !== "" && root.lastTxFor === String(root.selected.id)); key: "Last transaction"; value: root.lastTx; monospace: true }
                 FactRow { look: root.look; key: "Network time"; value: Logic.dateText(root.viewTime()) + " (" + root.viewTime() + " ms)" }
             }
 
             // ── Pay out ─────────────────────────────────────────────────────────────
-            Sheet {
-                visible: root.tab === "pay" && root.sheet !== null
-                Heading { text: root.sheet ? Logic.confirmText(root.sheet.kind, root.sheet.schedule) : "" }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    Action {
-                        objectName: "vest.confirmGraveButton"
-                        look: root.look; strong: true; grave: true; changes: true; busy: root.busy
-                        label: root.sheet && root.sheet.kind === "cancel" ? "Cancel schedule" : "Make it permanent"
-                        onPressed: root.doGrave()
-                    }
-                    Action { objectName: "vest.keepScheduleButton"; look: root.look; label: "Keep it as it is"; onPressed: root.sheet = null }
-                }
-            }
 
             Card {
                 visible: root.tab === "pay" && !root.canWrite && root.connected
@@ -1756,11 +1948,17 @@ Item {
                     visible: root.cKind !== "milestone"
                     text: "Times are your time (" + Logic.timeZoneName(new Date()) + ")."
                 }
+                Body {
+                    objectName: "vest.pastStartWarning"
+                    visible: root.cKind !== "milestone" && Logic.pastStartWarning(root.cKind, startField.ms, root.viewTime()) !== ""
+                    text: Logic.pastStartWarning(root.cKind, startField.ms, root.viewTime())
+                    color: look.ink
+                }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     Label { text: "Who receives it" }
-                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Their address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart() } }
+                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart() } }
                     Text {
                         objectName: "vest.payeeLine"
                         textFormat: Text.PlainText
@@ -1789,11 +1987,11 @@ Item {
                                     objectName: "vest.milestoneField-" + index
                                     look: root.look
                                     Layout.fillWidth: true
-                                    hint: "LEZ, e.g. 500"
+                                    hint: "e.g. 500"
                                     text: root.cTranches[index]
                                     onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1 }
                                 }
-                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove milestone"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
+                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
                             }
                         }
                     }
@@ -1922,9 +2120,34 @@ Item {
                                 }
                             }
                         }
+                        Sheet {
+                            visible: root.sheet !== null && String(root.sheet.schedule.id) === String(managed.modelData.id)
+                            Layout.fillWidth: true
+                            Layout.topMargin: 4
+                            Heading { text: root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? Logic.confirmText(root.sheet.kind, root.sheet.schedule, root.names) : "" }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Action {
+                                    objectName: root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? "vest.confirmGraveButton" : ""
+                                    look: root.look; strong: true; grave: true; changes: true; busy: root.busy
+                                    label: root.sheet && root.sheet.kind === "cancel" ? "Cancel schedule" : "Make it permanent"
+                                    onPressed: root.doGrave()
+                                }
+                                Action {
+                                    objectName: root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? "vest.keepScheduleButton" : ""
+                                    look: root.look
+                                    label: "Keep it as it is"
+                                    onPressed: root.sheet = null
+                                }
+                            }
+                        }
+                        ResultLines {
+                            objectName: root.resultAt === "manage" && root.tab === "pay" && String(managed.modelData.id) === root.resultFor ? "vest.manageResult" : ""
+                            active: root.resultAt === "manage" && root.tab === "pay" && String(managed.modelData.id) === root.resultFor
+                        }
                     }
                 }
-                ResultLines { objectName: "vest.manageResult"; active: root.resultAt === "manage" && root.tab === "pay" && root.mySchedules.length > 0 }
             }
 
             // ── Settings ────────────────────────────────────────────────────────────
@@ -1977,9 +2200,9 @@ Item {
             ResultLines {
                 objectName: "vest.pageResult"
                 active: root.resultAt === ""
-                    || (root.resultAt === "claim" && !(root.receiving && root.selected !== null))
-                    || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)))
-                    || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.length > 0))
+                    || (root.resultAt === "claim" && !(root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
+                    || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
+                    || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.some(function(s) { return String(s.id) === root.resultFor })))
             }
         }
     }
@@ -1989,6 +2212,11 @@ Item {
     component ResultLines: ColumnLayout {
         id: rl
         property bool active: false
+        property bool copiedTx: false
+        Connections {
+            target: root
+            function onResultTxChanged() { rl.copiedTx = false }
+        }
         visible: active && (root.resultLine !== "" || root.nextLine !== "" || (root.resultBad && root.resultDetail !== ""))
         Layout.fillWidth: true
         spacing: 6
@@ -2003,6 +2231,17 @@ Item {
             font.pixelSize: root.look.px(16)
             font.weight: Font.Medium
             wrapMode: Text.Wrap
+        }
+        Flow {
+            visible: !root.resultBad && root.resultTx !== ""
+            Layout.fillWidth: true
+            spacing: 12
+            Link {
+                objectName: rl.active ? "vest.resultCopyTxLink" : ""
+                look: root.look
+                text: rl.copiedTx ? "Transaction hash copied" : "Copy transaction hash"
+                onPressed: { root.copySilent(root.resultTx); rl.copiedTx = true }
+            }
         }
         Text {
             objectName: rl.active ? "vest.nextLine" : ""
@@ -2084,7 +2323,7 @@ Item {
         id: line
         property string kind: "linear"
         Layout.fillWidth: true
-        implicitHeight: 74
+        implicitHeight: art.height + 4 + caption.implicitHeight
         onKindChanged: art.requestPaint()
         onWidthChanged: art.requestPaint()
         Canvas {
@@ -2115,29 +2354,33 @@ Item {
             }
         }
         RowLayout {
-            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            id: caption
+            anchors { left: parent.left; right: parent.right; top: art.bottom; topMargin: 4 }
             spacing: 8
             Text {
                 textFormat: Text.PlainText
                 text: line.kind === "milestone" ? "locked" : line.kind === "cliff-linear" ? "locked until the cliff" : "start"
                 color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
-                Layout.maximumWidth: line.width / 2
-                elide: Text.ElideRight
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignTop
+                wrapMode: Text.Wrap
             }
-            Item { Layout.fillWidth: true }
             Text {
                 visible: line.width >= 360
                 textFormat: Text.PlainText
                 text: line.kind === "milestone" ? "each milestone unlocks a part" : "unlocking"
                 color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
+                horizontalAlignment: Text.AlignHCenter
+                Layout.alignment: Qt.AlignTop
             }
-            Item { visible: line.width >= 360; Layout.fillWidth: true }
             Text {
                 textFormat: Text.PlainText
                 text: "fully unlocked"
                 color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
-                Layout.maximumWidth: line.width / 2
-                elide: Text.ElideRight
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignTop
+                horizontalAlignment: Text.AlignRight
+                wrapMode: Text.Wrap
             }
         }
     }
@@ -2148,7 +2391,7 @@ Item {
         columns: importRow.width >= 420 ? 2 : 1
         columnSpacing: 8
         rowSpacing: 8
-        Field { id: importInput; objectName: "vest.importField"; look: root.look; Layout.fillWidth: true; hint: "Schedule code (the person paying you has it)"; onTextChanged: importField.text = text }
+        Field { id: importInput; objectName: "vest.importField"; look: root.look; Layout.fillWidth: true; hint: "Schedule code"; onTextChanged: importField.text = text }
         Action {
             objectName: "vest.importButton"
             look: root.look; changes: true; busy: root.busy

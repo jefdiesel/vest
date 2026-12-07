@@ -279,6 +279,16 @@ pub fn status(schedule: &Schedule, now: Timestamp) -> &'static str {
 
 /// One schedule as `incoming()` answers it (the same field meanings as `list()`).
 pub fn incoming_row(address: &AccountId, known: &Known, now: Timestamp) -> Option<Value> {
+    incoming_row_named(address, known, now, None)
+}
+
+/// One schedule as `incoming()` answers it, naming non-native tokens when cached.
+pub fn incoming_row_named(
+    address: &AccountId,
+    known: &Known,
+    now: Timestamp,
+    token_name: Option<&str>,
+) -> Option<Value> {
     let s = known.decoded()?;
     let claimable = s.claimable_at(now);
     Some(json!({
@@ -289,12 +299,13 @@ pub fn incoming_row(address: &AccountId, known: &Known, now: Timestamp) -> Optio
         "beneficiary": hex::encode(s.beneficiary),
         "beneficiary_base58": base58(&s.beneficiary),
         "native": known.native,
+        "token_name": if s.token == [0u8; 32] { None } else { token_name },
         "total": s.total.to_string(),
-        "total_display": crate::display::amount_of(s.total, &s.token),
+        "total_display": crate::display::amount_of_named(s.total, &s.token, token_name),
         "claimed": s.claimed.to_string(),
-        "claimed_display": crate::display::amount_of(s.claimed, &s.token),
+        "claimed_display": crate::display::amount_of_named(s.claimed, &s.token, token_name),
         "claimable": claimable.to_string(),
-        "claimable_display": crate::display::amount_of(claimable, &s.token),
+        "claimable_display": crate::display::amount_of_named(claimable, &s.token, token_name),
         "next_unlock_ms": s.next_unlock_after(now),
         "status": status(&s, now),
     }))

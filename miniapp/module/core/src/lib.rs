@@ -196,6 +196,8 @@ pub struct Module {
     /// `discover`'s pacing between RPC calls and its wall-time budget per call.
     scan_gap: std::time::Duration,
     scan_budget: std::time::Duration,
+    /// Cached on-chain token definition names (token definition account -> name).
+    token_names: std::collections::HashMap<AccountId, String>,
 }
 
 fn ok(mut value: Value) -> String {
@@ -270,6 +272,7 @@ impl Module {
             scan_client: None,
             scan_gap: discover::GAP,
             scan_budget: discover::BUDGET,
+            token_names: std::collections::HashMap::new(),
         }
     }
 
@@ -686,6 +689,45 @@ impl Module {
         self.client()?.show(id).map_err(|e| e.message())
     }
 
+    /// Read and cache a non-native token definition's on-chain name (`TokenState::Definition`),
+    /// returning `None` for native LEZ or when the definition can't be read (falls back to "units").
+    fn token_name(
+        &mut self,
+        token: &AccountId,
+        token_program: Option<AccountId>,
+    ) -> Option<String> {
+        if *token == [0u8; 32] {
+            return None;
+        }
+        if let Some(name) = self.token_names.get(token) {
+            return Some(name.clone());
+        }
+        let program = token_program
+            .or_else(|| self.network.as_ref().and_then(|n| n.token_program))
+            .or_else(|| self.effective_network().ok().and_then(|n| n.token_program))?;
+        let bytes =
+            if let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) {
+                backend
+                    .rpc()
+                    .get_actor_state(&b58(token), &b58(&program))
+                    .ok()?
+            } else if cfg!(feature = "lez") {
+                let rpc = match &self.network {
+                    Some(net) => net.rpc.clone(),
+                    None => self.effective_network().ok()?.rpc,
+                };
+                let via = self.rpc_url(&rpc).ok()?;
+                names::http_client(&via)
+                    .get_actor_state(&b58(token), &b58(&program))
+                    .ok()?
+            } else {
+                return None;
+            };
+        let name = display::decode_token_name(&bytes)?;
+        self.token_names.insert(*token, name.clone());
+        Some(name)
+    }
+
     // ── Calls ───────────────────────────────────────────────────────────────────────────
 
     /// The settings (password left out), the network in use and whether it is open.
@@ -753,6 +795,7 @@ impl Module {
         }
         self.client = None;
         self.network = None;
+        self.token_names.clear();
         match self.open() {
             Ok(()) => self.settings(),
             Err(error) => {
@@ -807,31 +850,31 @@ impl Module {
                 })
                 .collect();
             let mut labels = serde_json::Map::new();
-            let rows: Vec<Value> = schedules
-                .iter()
-                .map(|(id, state, address)| {
-                    for account in [
-                        state.creator,
-                        state.beneficiary,
-                        state.cancel_authority,
-                        state.milestone_authority,
-                    ] {
-                        if let Some(name) = self.book.label(&account) {
-                            labels.insert(hex::encode(account), json!(name));
-                        }
+            let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
+            for (id, state, address) in &schedules {
+                for account in [
+                    state.creator,
+                    state.beneficiary,
+                    state.cancel_authority,
+                    state.milestone_authority,
+                ] {
+                    if let Some(name) = self.book.label(&account) {
+                        labels.insert(hex::encode(account), json!(name));
                     }
-                    let mut row = wire::schedule_json(*id, state, now);
-                    row["address"] = json!(address.map(hex::encode));
-                    row["address_base58"] = json!(address.as_ref().map(b58));
-                    row["mine"] = json!({
-                        "beneficiary": mine.contains(&state.beneficiary),
-                        "creator": mine.contains(&state.creator),
-                        "cancel_authority": mine.contains(&state.cancel_authority),
-                        "milestone_authority": mine.contains(&state.milestone_authority),
-                    });
-                    row
-                })
-                .collect();
+                }
+                let token_name = self.token_name(&state.token, None);
+                let mut row =
+                    wire::schedule_json_with_token(*id, state, now, token_name.as_deref());
+                row["address"] = json!(address.map(hex::encode));
+                row["address_base58"] = json!(address.as_ref().map(b58));
+                row["mine"] = json!({
+                    "beneficiary": mine.contains(&state.beneficiary),
+                    "creator": mine.contains(&state.creator),
+                    "cancel_authority": mine.contains(&state.cancel_authority),
+                    "milestone_authority": mine.contains(&state.milestone_authority),
+                });
+                rows.push(row);
+            }
             Ok(ok(
                 json!({ "time": now, "schedules": rows, "names": labels }),
             ))
@@ -1216,23 +1259,32 @@ impl Module {
                 }
                 return Err("that private account hasn't been shared with Vest: share a private account in Names Wallet".into());
             }
-            let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) else {
-                return Err("not connected".into());
+            let mut call = {
+                let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend())
+                else {
+                    return Err("not connected".into());
+                };
+                backend.private_claim_call(id, schedule.beneficiary, private_id)?
             };
-            let mut call = backend.private_claim_call(id, schedule.beneficiary, private_id)?;
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
             let token_id: AccountId = call["token"]
                 .as_str()
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| b.try_into().ok())
                 .unwrap_or(schedule.token);
-            let shown = display::amount_of(amount, &token_id);
+            let token_program: Option<AccountId> = call["token_program"]
+                .as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| b.try_into().ok());
+            let token_name = self.token_name(&token_id, token_program);
+            let shown = display::amount_of_named(amount, &token_id, token_name.as_deref());
             let beneficiary_shown = self.book.display(&schedule.beneficiary);
             let private_shown = call["account"]
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Private/{}", b58(&private_id)));
             call["amount_display"] = json!(shown);
+            call["token_name"] = json!(token_name);
             call["summary"] = json!(format!(
                 "Claim {shown} from Vest schedule {id} to a private account"
             ));
@@ -1381,10 +1433,10 @@ impl Module {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    optional_amount("amount")
-                        .ok()
-                        .flatten()
-                        .map(|a| display::amount_of(a, &schedule.token))
+                    optional_amount("amount").ok().flatten().map(|a| {
+                        let token_name = self.token_name(&schedule.token, None);
+                        display::amount_of_named(a, &schedule.token, token_name.as_deref())
+                    })
                 })
                 .unwrap_or_else(|| "the vested amount".to_string());
             let destination = quote
@@ -1983,7 +2035,10 @@ impl Module {
                     continue;
                 };
                 if wanted.contains(&schedule.beneficiary) {
-                    if let Some(row) = discover::incoming_row(&account, known, now) {
+                    let cached_name = self.token_names.get(&schedule.token).map(String::as_str);
+                    if let Some(row) =
+                        discover::incoming_row_named(&account, known, now, cached_name)
+                    {
                         schedules.push(row);
                     }
                 }
