@@ -471,9 +471,7 @@ fn run<B: Backend>(
                     None => None,
                 },
                 milestone_authority: match milestone_authority {
-                    Some(account) => {
-                        Some(ctx.resolve_public_role(account, "milestone_authority")?)
-                    }
+                    Some(account) => Some(ctx.resolve_public_role(account, "milestone_authority")?),
                     None => None,
                 },
             };
@@ -690,10 +688,9 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
-            let new_beneficiary =
-                ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
-            let (next, event) = transfer_beneficiary(&state, caller, new_beneficiary, now)
-                .map_err(core_error)?;
+            let new_beneficiary = ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
+            let (next, event) =
+                transfer_beneficiary(&state, caller, new_beneficiary, now).map_err(core_error)?;
             save_result(backend, caller, *schedule, &next, &event)?;
             Ok(vec![format!(
                 "beneficiary of schedule {} is now {}",
@@ -773,22 +770,12 @@ mod tests {
             vesting_floor: None,
             source: "custom.json".into(),
         };
-        let cli = Cli::parse_from([
-            "vesting",
-            "--network",
-            "https://rpc.example",
-            "list",
-        ]);
+        let cli = Cli::parse_from(["vesting", "--network", "https://rpc.example", "list"]);
         let got = resolve_zone_id(&cli, Some(&profile), "https://rpc.example").unwrap();
         assert_eq!(got, Some([0xabu8; 32]));
 
         // Overriding --network to a genuinely different endpoint still drops the profile zone pin.
-        let other = Cli::parse_from([
-            "vesting",
-            "--network",
-            "https://other.example",
-            "list",
-        ]);
+        let other = Cli::parse_from(["vesting", "--network", "https://other.example", "list"]);
         let dropped = resolve_zone_id(&other, Some(&profile), "https://other.example").unwrap();
         assert_eq!(dropped, None);
     }

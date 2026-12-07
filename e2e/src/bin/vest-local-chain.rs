@@ -16,9 +16,8 @@ async fn main() {
     let port: u16 = port.parse().expect("port");
     let home = PathBuf::from(dir).join("seq");
     vesting_e2e::setup_home(&home, &PathBuf::from(local));
-    let config =
-        sequencer_service::SequencerConfig::from_path(&home.join("sequencer_config.json"))
-            .expect("config");
+    let config = sequencer_service::SequencerConfig::from_path(&home.join("sequencer_config.json"))
+        .expect("config");
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let handle = sequencer_service::run(config, addr)
         .await

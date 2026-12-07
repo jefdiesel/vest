@@ -217,6 +217,10 @@ mod tests {
             "{}",
             lines[0]
         );
-        assert!(!lines[0].contains("what the claim brings it"), "{}", lines[0]);
+        assert!(
+            !lines[0].contains("what the claim brings it"),
+            "{}",
+            lines[0]
+        );
     }
 }

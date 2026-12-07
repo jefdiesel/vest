@@ -217,11 +217,9 @@ pub fn resolve(
         }
         None => (name.clone(), profile),
     };
-    let account = resolved_profile
-        .account
-        .ok_or_else(|| NameError::NoOwner {
-            name: resolved_name,
-        })?;
+    let account = resolved_profile.account.ok_or_else(|| NameError::NoOwner {
+        name: resolved_name,
+    })?;
     book.remember(&account, &name);
     Ok((account, Some(name)))
 }

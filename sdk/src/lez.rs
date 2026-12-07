@@ -720,7 +720,11 @@ mod backend_impl {
                 if AccountId::new(state.creator) != creator {
                     return Err(BackendError::Io("a batch has one creator".into()));
                 }
-                Self::ensure_public_role(&wallet, AccountId::new(state.beneficiary), "beneficiary")?;
+                Self::ensure_public_role(
+                    &wallet,
+                    AccountId::new(state.beneficiary),
+                    "beneficiary",
+                )?;
                 Self::ensure_public_role(
                     &wallet,
                     AccountId::new(state.cancel_authority),

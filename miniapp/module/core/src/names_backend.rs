@@ -342,7 +342,9 @@ impl Backend for NamesBackend {
             BackendError::Decode(format!("could not read the network's clock: {e}"))
         })?;
         if timestamp == 0 {
-            return Err(BackendError::Io("could not read the network's clock".into()));
+            return Err(BackendError::Io(
+                "could not read the network's clock".into(),
+            ));
         }
         Ok(timestamp)
     }

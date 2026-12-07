@@ -902,14 +902,8 @@ fn imports_are_a_few_per_call() {
     // Seven known schedules paying `payee`, already scanned up to the tip.
     let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
     state.last_block = Some(BLOCK_CREATE1);
-    let p = vesting_core::CreateParams::linear(
-        id(&d.creator),
-        id(&d.payee),
-        [0; 32],
-        1_000,
-        0,
-        1_000,
-    );
+    let p =
+        vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), [0; 32], 1_000, 0, 1_000);
     let schedule = vesting_core::create(p, 0).unwrap().0;
     let answer = {
         let full = vesting_program::ScheduleState {
@@ -1063,14 +1057,8 @@ fn imports_skip_after_scan_error_respect_budget_and_stop_on_first_error() {
     let program = id(PROGRAM);
     let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
     state.last_block = Some(BLOCK_CREATE1);
-    let p = vesting_core::CreateParams::linear(
-        id(&d.creator),
-        id(&d.payee),
-        [0; 32],
-        1_000,
-        0,
-        1_000,
-    );
+    let p =
+        vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), [0; 32], 1_000, 0, 1_000);
     let schedule = vesting_core::create(p, 0).unwrap().0;
     for i in 0..3u8 {
         state.schedules.insert(
@@ -1398,9 +1386,8 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
     assert_eq!(parse(module.discover(""))["found"], json!([d.s1]));
 
     module.set_chain_client(RpcClient::new(rpc.clone()));
-    let switched = parse(
-        module.configure(&json!({ "program": names::base58(&prog_b) }).to_string()),
-    );
+    let switched =
+        parse(module.configure(&json!({ "program": names::base58(&prog_b) }).to_string()));
     assert_eq!(switched["ok"], true, "{switched}");
     let views_before = calls(&rpc, "getAccountView").len();
     rpc.push_ok("getAccountView", clock(1796268400000));
@@ -1411,14 +1398,8 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
     assert_eq!(calls(&rpc, "getAccountView").len(), views_before + 1);
 
     // 2. ScanState keys on zone_id as well as (chain_id, program).
-    let p = vesting_core::CreateParams::linear(
-        id(&d.creator),
-        id(&d.payee),
-        [0; 32],
-        1_000,
-        0,
-        1_000,
-    );
+    let p =
+        vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), [0; 32], 1_000, 0, 1_000);
     let schedule = vesting_core::create(p, 0).unwrap().0;
     let mut saved = discover::ScanState::fresh_in_zone(CHAIN, ZONE, &prog_a, BLOCK_CREATE1);
     saved.last_block = Some(BLOCK_CREATE1);
@@ -1443,10 +1424,7 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
     rpc.push_ok("getChannelId", chain_id());
     rpc.push_ok("getZoneId", json!("bb".repeat(32)));
     rpc.push_ok("getLastBlockId", json!(BLOCK_CREATE1));
-    rpc.push_ok(
-        "getBlockRange",
-        empty_range(BLOCK_CREATE1, BLOCK_CREATE1),
-    );
+    rpc.push_ok("getBlockRange", empty_range(BLOCK_CREATE1, BLOCK_CREATE1));
     let reset = parse(module.discover(""));
     assert_eq!(reset["ok"], true, "{reset}");
     assert_eq!(reset["known"], 0);
