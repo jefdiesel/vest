@@ -614,9 +614,57 @@ export function privateClaimReady(features, accounts) {
     return privateClaimSupported(features) && privateAccounts(accounts).length > 0
 }
 
-/// Honest proving time in minutes on a recent Mac: about 5 for LEZ, about 10 for a token.
+/// Honest proving time on a recent Mac (shared with Names Wallet).
+export const PRIVATE_PROOF_TIME = "about 5 to 10 minutes on a recent Mac"
+
+/// Honest proving time range in minutes on a recent Mac, for both LEZ and token claims.
 export function privateProofMinutes(isToken) {
-    return isToken ? 10 : 5
+    return "5 to 10"
+}
+
+/// Measured public native claim fee on the official LEZ v0.4.1 testnet
+/// (docs/live/testnet-041-20261206.md: 466,192 LEZ linear, 457,832 LEZ milestone — about 500,000).
+export const MEASURED_PUBLIC_CLAIM_FEE = "500000"
+
+/// Extra explanation lines under Network fee on the private-claim sheet: why the fee is fixed per
+/// proof, what will be left in the paying account, and a warning when a public claim is cheaper.
+/// `opts`: `{ isToken, claimAmount, payer, names, decimals }`.
+/// Returns `{ explain, leaves, smaller }` (empty strings when not applicable).
+export function privateFeeNotes(check, opts) {
+    if (!check || check.reverts || !check.fee_about || !above(String(check.fee_about), "0"))
+        return { explain: "", leaves: "", smaller: "" }
+    var o = opts || {}
+    var isTok = !!o.isToken
+    var dec = o.decimals
+    var feeAbout = String(check.fee_about)
+    var explain = "A private claim costs about this much whatever the amount: it pays for the proof."
+        + (isTok ? "" : " Claiming publicly costs about " + lezText(MEASURED_PUBLIC_CLAIM_FEE, dec) + ".")
+    var leaves = ""
+    var avail = check.available !== null && check.available !== undefined ? String(check.available).trim() : ""
+    if (check.covered === true && avail !== "" && atLeast(avail, feeAbout)) {
+        var rem = decSub(avail, feeAbout)
+        var who = o.payer ? labelled(o.payer, o.names) : (check.payer ? labelled(check.payer, o.names) : "")
+        leaves = "Leaves about " + lezText(rem, dec) + " in " + (who || "the paying account") + "."
+    }
+    var smaller = ""
+    var claimAmt = o.claimAmount !== null && o.claimAmount !== undefined ? String(o.claimAmount).trim() : ""
+    if (!isTok && /^\d+$/.test(claimAmt) && above(claimAmt, "0") && above(feeAbout, claimAmt)) {
+        smaller = "For a claim this small, claiming publicly is cheaper."
+    }
+    return { explain: explain, leaves: leaves, smaller: smaller }
+}
+
+/// Busy label for the private-claim action button while Names Wallet checks, proves, sends or confirms.
+export function privateBusyLabel(request) {
+    var r = request || {}
+    if (isSentWaiting(r)) return "Waiting for its block…"
+    if (r.state === "running") {
+        var phase = String(r.phase || "")
+        if (phase === "submit") return "Sending…"
+        if (phase === "confirm") return "Waiting for its block…"
+        return "Proving in Names…"
+    }
+    return "Working…"
 }
 
 /// Plain-words explanation of a `quote.refusal` code from Names Wallet.
@@ -687,7 +735,7 @@ export function privatePhaseLine(request, nowMs, isToken) {
             var now = num(nowMs)
             var elapsed = started > 0 && now > started ? Math.floor((now - started) / 60000) : 0
             var soFar = elapsed < 1 ? "less than 1 min so far" : elapsed + " min so far"
-            return "Names Wallet is proving the claim on this computer: " + soFar + ", usually about " + approx + " on a recent Mac. You can keep using Basecamp."
+            return "Names Wallet is proving the claim on this computer: " + soFar + ", usually about " + approx + " minutes on a recent Mac. You can keep using Basecamp."
         }
         if (phase === "submit" || phase === "confirm") return "Sent; waiting for a block…"
         return "Names Wallet is working on the claim…"
@@ -806,17 +854,38 @@ export function vestsOverTime(s) {
     return true
 }
 
+/// Short base58 schedule code for a schedule row or raw address/code, or "" when absent.
+export function scheduleCodeShort(sOrAddr) {
+    if (!sOrAddr) return ""
+    var raw = typeof sOrAddr === "object"
+        ? (sOrAddr.address_base58 || sOrAddr.code || sOrAddr.address || "")
+        : String(sOrAddr)
+    raw = String(raw || "").trim()
+    if (raw === "") return ""
+    return short(base58Of(raw))
+}
+
+/// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5".
+export function scheduleHeading(s) {
+    s = s || {}
+    var code = scheduleCodeShort(s)
+    var numPart = s.id !== undefined && s.id !== null && s.id !== "" ? "Schedule " + s.id : "Schedule"
+    return code ? numPart + " · " + code : numPart
+}
+
 /// The confirm sheet's words for a step that can't be undone.
 export function confirmText(kind, s, names) {
     s = s || {}
+    var code = scheduleCodeShort(s)
+    var ref = code ? s.id + " (" + code + ")" : String(s.id)
     if (kind === "cancel") {
         var isCreator = !!(s.mine && s.mine.creator)
         var target = isCreator ? "you" : (s.creator ? "its creator, " + labelled(s.creator, names) : "its creator")
         var drift = vestsOverTime(s) ? " (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands)" : ""
-        return "Cancel schedule " + s.id + "? The locked amount " + (s.locked_display || "") + drift + " goes back to " + target + ". This can't be undone."
+        return "Cancel schedule " + ref + "? The locked amount " + (s.locked_display || "") + drift + " goes back to " + target + ". This can't be undone."
     }
     if (kind === "irrevocable")
-        return "Make schedule " + s.id + " irrevocable? Nobody can cancel it after this. This can't be undone."
+        return "Make schedule " + ref + " irrevocable? Nobody can cancel it after this. This can't be undone."
     return ""
 }
 
@@ -829,11 +898,11 @@ function scheduleAmountLabel(s) {
     return b58 ? amt + " (" + short(b58) + ")" : amt
 }
 
-/// "Schedule 3 · evenly · 1.5 LEZ" (or token amount + token label for non-native schedules).
+/// "Schedule 3 · VuETD2…V8Ji · evenly · 1.5 LEZ" (or without code when offline).
 export function scheduleTitle(s) {
     s = s || {}
     var kinds = { "linear": "evenly", "cliff-linear": "cliff, then evenly", "milestone": "milestones" }
-    return "Schedule " + s.id + " · " + (kinds[s.kind] || s.kind) + " · " + scheduleAmountLabel(s)
+    return scheduleHeading(s) + " · " + (kinds[s.kind] || s.kind) + " · " + scheduleAmountLabel(s)
 }
 
 /// Text from outside (a network's name, a reason) made safe to show: no control or bidi
@@ -895,10 +964,24 @@ export function sentWaitingLine(v) {
               : "Sent; waiting for its block."
 }
 
+/// Plain message when Names Wallet refuses a public call with reason code `fee_reserve`.
+export const FEE_RESERVE_LINE = "The paying account can't cover the network fee Names Wallet holds while it sends. Add LEZ to it and try again."
+
+/// Whether Names Wallet refused a call with reason code `fee_reserve` (paying account can't cover
+/// the amount plus the fee reserve Names Wallet holds while it runs).
+export function isFeeReserveFailure(v) {
+    var r = v || {}
+    if (r.state !== "failed" && r.state !== "rejected") return false
+    if (isSentWaiting(r)) return false
+    var code = String(r.reason_code || r.reason || r.code || r.error_code || r.refusal || "").trim()
+    if (code === "fee_reserve") return true
+    return String(r.error || "").trim() === "fee_reserve"
+}
+
 /// Whether a finished request reply should be shown as a red failure.
 export function isSendFailure(v) {
     var r = v || {}
-    return r.state === "failed" && !isSentWaiting(r)
+    return (r.state === "failed" && !isSentWaiting(r)) || isFeeReserveFailure(r)
 }
 
 /// Snapshot of a schedule's mutable on-chain state before an action is sent, so a later refresh
@@ -945,9 +1028,11 @@ export function sendFailedInNames(v) {
 }
 
 /// Plain result line for a finished request: progress when already sent and waiting for its block,
-/// guidance to Names Wallet when Names returned its generic refusal, else the SDK's line.
+/// plain fee-reserve guidance when Names returned `fee_reserve`, guidance to Names Wallet when
+/// Names returned its generic refusal, else the SDK's line.
 export function sendFailedLine(v, thing) {
     if (isSentWaiting(v)) return sentWaitingLine(v)
+    if (isFeeReserveFailure(v)) return FEE_RESERVE_LINE
     if (sendFailedInNames(v))
         return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
     return requestLine(v, thing)
@@ -1131,7 +1216,7 @@ export function guideSteps(role, at) {
         : ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
-           "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes about 5 minutes to prove for LEZ (about 10 for a token) on a recent Mac.",
+           "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes " + PRIVATE_PROOF_TIME + " to prove.",
            "Names Wallet shows the claim and its fee. Approve it there; a public claim arrives in a few seconds, and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
@@ -1176,7 +1261,11 @@ export function timeline(kind) {
 /// What happens next, after each action: one line for the Result line.
 export function nextLine(action, info) {
     info = info || {}
-    if (action === "create") return "Schedule " + info.id + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below)."
+    if (action === "create") {
+        var code = scheduleCodeShort(info.code || info.address)
+        var who = code ? "Schedule " + code : (info.id !== undefined && info.id !== "" ? "Schedule " + info.id : "The schedule")
+        return who + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below)."
+    }
     if (action === "batch") return "The schedules are live. Send each person their schedule code, or your LNS name."
     if (action === "claim") return (info.isPrivate ? "The tokens are in your private account." : "The tokens are in your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
     if (action === "cancel") return "Nothing more unlocks. What had already unlocked stays theirs to claim."
@@ -1368,15 +1457,18 @@ export function shortOfSponsorFunds(lezBalance, depositBase, decimals) {
     return "Sponsoring claim fees needs " + lezText(need, decimals) + ", and the paying account holds " + lezText(String(lezBalance), decimals) + ". Lower the float deposit, or add LEZ to the paying account first."
 }
 
-/// The words Names Wallet shows for a create: the LNS name the person typed, with the address.
+/// The words Names Wallet shows for a create: the LNS name the person typed, with the address
+/// and the short schedule code when known.
 export function createSummary(built, typed) {
     var name = String(typed == null ? "" : typed).trim()
     var base = String((built && built.summary) || "")
     if (name === "" || accountKind(name) !== "name") return base
+    var code = scheduleCodeShort(built && built.schedule_address)
+    var codePart = code ? " (" + code + ")" : ""
     var floatPart = built && built.sponsor_deposit_display
         ? ", plus " + built.sponsor_deposit_display + " fee float"
         : ""
-    return "Create a Vest schedule: " + ((built && built.amount_display) || "") + " from this account, to " + clean(name) + (built && built.beneficiary_base58 ? " (" + short(built.beneficiary_base58) + ")" : "") + floatPart
+    return "Create a Vest schedule" + codePart + ": " + ((built && built.amount_display) || "") + " from this account, to " + clean(name) + (built && built.beneficiary_base58 ? " (" + short(built.beneficiary_base58) + ")" : "") + floatPart
 }
 
 /// What to say when Add schedule was given something that isn't a schedule.
@@ -1504,12 +1596,12 @@ export function fromName(s, names) {
     return nameOf(s.creator, names) || short(base58Of(s.creator || ""))
 }
 
-/// An Unvested row: "Schedule 3 · 1,000 LEZ from alice" and "until 2026-12-01".
+/// An Unvested row: "Schedule 3 · VuETD2…V8Ji · 1,000 LEZ from alice" and "until 2026-12-01".
 export function unvestedRow(s, names, now) {
     s = s || {}
     var at = nextClaimAt(s, now)
     return {
-        label: "Schedule " + s.id + " · " + scheduleAmountLabel(s) + " from " + fromName(s, names),
+        label: scheduleHeading(s) + " · " + scheduleAmountLabel(s) + " from " + fromName(s, names),
         detail: s.kind === "milestone" ? "at the next milestone" : at > 0 ? "until " + dateText(at) : "soon"
     }
 }

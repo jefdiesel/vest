@@ -103,6 +103,15 @@ Item {
     property bool justCreated: false
     property bool fromFull: false             // the From row shows the whole address
     property var receipt: null                 // the last create's receipt (Logic.receiptOf input)
+    onReceiptChanged: {
+        if (receipt !== null) Qt.callLater(function() {
+            if (!receiptCard.visible) return
+            var top = column.y + receiptCard.y
+            var bottom = top + receiptCard.height + 24
+            if (bottom > page.contentY + page.height || top < page.contentY)
+                page.contentY = Math.max(0, Math.min(top - 24, Math.max(0, page.contentHeight - page.height)))
+        })
+    }
     property var shownAddr: ({})               // which receipt rows show their full address
     property bool autoTabDone: false           // the first read picked Unvested when nothing is claimable
     property bool autoTabSwitching: false      // true while readChain performs the initial tab switch
@@ -130,10 +139,15 @@ Item {
     property string tokenHoldingsError: ""
     property bool tokenHoldingsLoaded: false
     property string cCreator: ""
+    onCCreatorChanged: clearCreateError()
     property string cAssetMode: "lez"          // "lez" | "holding" | "custom"
+    onCAssetModeChanged: clearCreateError()
     property string cTokenDef: ""              // definition base58 when cAssetMode === "holding"
+    onCTokenDefChanged: clearCreateError()
     property bool cSponsorOn: false            // pay beneficiary's claim fees from a LEZ float
+    onCSponsorOnChanged: clearCreateError()
     property string cKind: "linear"
+    onCKindChanged: clearCreateError()
     property bool cCancelable: true
     property bool cTransferable: false
     property var cTranches: [""]
@@ -490,7 +504,8 @@ Item {
                     pendingPollTimer.stop()
                     resultAt = "create"
                     resultFor = ""
-                    say("Created schedule " + imp.id + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id }), false, pa.tx)
+                    var createdCode = Logic.scheduleCodeShort(pa.scheduleAddress)
+                    say("Created schedule " + imp.id + (createdCode ? " · " + createdCode : "") + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id, code: pa.scheduleAddress }), false, pa.tx)
                     readChain()
                 } else if (connected && pa.tries < 36) {
                     pendingPollTimer.restart()
@@ -684,7 +699,8 @@ Item {
             if (!r.ok) { say(Logic.importProblem(importField.text, r.error), true); return }
             importField.text = ""
             recipientId = r.id
-            say("Added schedule " + r.id + ".", false, Logic.nextLine("import"))
+            var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
+            say("Added schedule " + r.id + (importCode ? " · " + importCode : "") + ".", false, Logic.nextLine("import"))
             refresh()
         }, 60000)
     }
@@ -735,6 +751,7 @@ Item {
         var kept = JSON.stringify({
             request: req.request,
             id: c.id,
+            amount: c.amount || "",
             amountDisplay: c.amountDisplay,
             destAccount: c.destAccount,
             signer: c.signer,
@@ -768,6 +785,7 @@ Item {
             isPrivate: true,
             isToken: !!saved.isToken,
             vestsOverTime: Logic.vestsOverTime(resumedSchedule),
+            amount: saved.amount || "",
             amountDisplay: saved.amountDisplay || "",
             destAccount: saved.destAccount || "",
             signer: saved.signer || "",
@@ -837,7 +855,7 @@ Item {
                     root.resultFor = sid
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) } : null
-                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v))
+                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
                     root.refresh()
                 }
             },
@@ -974,6 +992,7 @@ Item {
                 isPrivate: true,
                 isToken: isToken,
                 vestsOverTime: Logic.vestsOverTime(s),
+                amount: r.amount || "",
                 amountDisplay: r.amount_display,
                 destAccount: r.account,
                 signer: r.caller,
@@ -1027,7 +1046,7 @@ Item {
                 } else {
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
-                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v))
+                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
                 }
                 root.refresh()
             },
@@ -1079,12 +1098,17 @@ Item {
         if (Logic.problemRole(typed.account) !== "") { say(Logic.problemRole(typed.account), true); return }
         namesWrite("transfer", "transfer_call", [String(id), typed.account], function(built, v) {
             var tx = Logic.requestTx(v)
+            var transferCode = Logic.scheduleCodeShort(built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
             transferField.text = ""
-            say("Schedule " + id + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
+            say("Schedule " + id + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
         }, null, selected)
     }
 
     // ── Paying out ──────────────────────────────────────────────────────────────────
+
+    function clearCreateError() {
+        if (resultAt === "create" && resultBad) say("")
+    }
 
     function amountOf(text) {
         return Logic.toBase(text, root.isTokenCreate ? 0 : root.nativeDecimals)
@@ -1142,7 +1166,7 @@ Item {
                     } else {
                         var bad = Logic.isSendFailure(v)
                         root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
-                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v))
+                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
                     }
                     root.refresh()
                 },
@@ -1254,6 +1278,12 @@ Item {
             beneficiaryField.text = ""
             payee = null
             amountField.text = ""
+            startField.ms = -1
+            cliffField.ms = -1
+            endField.ms = -1
+            startField.close()
+            cliffField.close()
+            endField.close()
             cTranches = [""]
             trancheCount = 0
             trancheCount = 1
@@ -1277,8 +1307,12 @@ Item {
                         }
                         resultAt = "create"
                         resultFor = ""
-                        say(Logic.resolvedLines(looked.concat(built.resolved || [])).concat(["Created " + (id !== "" ? "schedule " + id : "the schedule") + " · " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
-                            false, Logic.nextLine("create", { id: id, name: nm }), false, tx)
+                        var createdCode = Logic.scheduleCodeShort(built.schedule_address)
+                        var createdLabel = id !== ""
+                            ? "schedule " + id + (createdCode ? " · " + createdCode : "")
+                            : (createdCode ? "schedule " + createdCode : "the schedule")
+                        say(Logic.resolvedLines(looked.concat(built.resolved || [])).concat(["Created " + createdLabel + " · " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
+                            false, Logic.nextLine("create", { id: id, code: built.schedule_address || "", name: nm }), false, tx)
                     }
                     if (payerAcct && payerAcct.base58) wallet.reverse(payerAcct.base58, function(rv) { shown(rv && rv.ok && rv.name ? rv.name : "") })
                     else shown("")
@@ -1301,12 +1335,14 @@ Item {
         if (k === "cancel")
             namesWrite("cancel:" + s.id, "cancel_call", [String(s.id)], function(built, v) {
                 var tx = Logic.requestTx(v)
-                say("Cancelled schedule " + s.id + ". " + built.amount_display + " went back to the creator" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("cancel"), false, tx)
+                var cancelCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
+                say("Cancelled schedule " + s.id + (cancelCode ? " · " + cancelCode : "") + ". " + built.amount_display + " went back to the creator" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("cancel"), false, tx)
             }, null, s)
         else
             namesWrite("irrevocable:" + s.id, "irrevocable_call", [String(s.id)], function(built, v) {
                 var tx = Logic.requestTx(v)
-                say("Schedule " + s.id + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
+                var permCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
+                say("Schedule " + s.id + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
             }, null, s)
     }
 
@@ -1316,7 +1352,8 @@ Item {
         lastDetail = ""
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built, v) {
             var tx = Logic.requestTx(v)
-            say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
+            var sigCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
+            say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
         }, null, s)
     }
 
@@ -1656,7 +1693,7 @@ Item {
 
             Card {
                 visible: root.receiving && root.selected !== null
-                Heading { text: root.selected ? "Schedule " + root.selected.id : "" }
+                Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : "" }
                 Body { visible: !!root.selected && Logic.isClosed(root.selected); text: root.selected ? Logic.statusLine(root.selected) : ""; color: look.ink }
                 Body {
                     visible: !!root.selected && Logic.receiveCategory(root.selected) === "unvested"
@@ -1774,7 +1811,17 @@ Item {
                 }
 
                 Sheet {
+                    id: claimSheet
                     visible: root.confirm !== null
+                    readonly property var feeNotes: root.confirm && root.confirm.isPrivate && root.confirm.checkResult
+                        ? Logic.privateFeeNotes(root.confirm.checkResult, {
+                            isToken: root.confirm.isToken,
+                            claimAmount: root.confirm.amount,
+                            payer: root.confirm.signerHex || root.confirm.signer,
+                            names: root.names,
+                            decimals: root.nativeDecimals
+                          })
+                        : null
                     Heading { text: root.confirm ? (root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
                     Body {
                         objectName: "vest.claimDriftNote"
@@ -1803,6 +1850,23 @@ Item {
                     Body {
                         text: root.confirm ? root.confirm.fee.message : ""
                         color: root.confirm && !root.confirm.fee.ok && !root.confirm.checkingFee ? look.alarm : look.dim
+                    }
+                    Body {
+                        objectName: "vest.privateFeeLeaves"
+                        visible: !!(claimSheet.feeNotes && claimSheet.feeNotes.leaves !== "")
+                        text: claimSheet.feeNotes ? claimSheet.feeNotes.leaves : ""
+                    }
+                    Body {
+                        objectName: "vest.privateFeeExplain"
+                        visible: !!(claimSheet.feeNotes && claimSheet.feeNotes.explain !== "")
+                        text: claimSheet.feeNotes ? claimSheet.feeNotes.explain : ""
+                    }
+                    Body {
+                        objectName: "vest.privateFeeCheaperPublic"
+                        visible: !!(claimSheet.feeNotes && claimSheet.feeNotes.smaller !== "")
+                        text: claimSheet.feeNotes ? claimSheet.feeNotes.smaller : ""
+                        color: look.ink
+                        font.weight: Font.Medium
                     }
                     Body {
                         objectName: "vest.privacyDisclosure"
@@ -1847,8 +1911,8 @@ Item {
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
                             label: root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"
-                            busyLabel: root.confirm && root.confirm.isPrivate ? (root.claimRequest && root.claimRequest.state === "running" ? "Proving in Names…" : "Working…") : "Waiting for Names…"
-                            working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && root.claimRequest.state === "running")))
+                            busyLabel: root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : "Waiting for Names…"
+                            working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
                         }
                         Action {
@@ -1862,7 +1926,7 @@ Item {
                             objectName: "vest.cancelClaimButton"
                             look: root.look
                             label: "Don't claim"
-                            visible: root.workingOn !== "claim" && !(root.claimRequest !== null && root.claimRequest.state === "running")
+                            visible: root.workingOn !== "claim" && !(root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))
                             onPressed: root.cancelClaim()
                         }
                         Link {
@@ -1930,51 +1994,6 @@ Item {
                 visible: root.tab === "pay" && !root.canWrite && root.connected
                 Heading { text: "Paying out with Names Wallet: not yet" }
                 Body { text: Logic.NAMES_CANT_PAY }
-            }
-
-            // The receipt of the last create: what was made, between whom, and the proof.
-            Sheet {
-                id: receiptCard
-                visible: root.tab === "pay" && root.receipt !== null
-                readonly property var rc: root.receipt ? Logic.receiptOf(root.receipt) : null
-                Heading { text: receiptCard.rc ? receiptCard.rc.title : "" }
-                Repeater {
-                    model: receiptCard.rc ? receiptCard.rc.rows : []
-                    delegate: ColumnLayout {
-                        required property var modelData
-                        required property int index
-                        Layout.fillWidth: true
-                        spacing: 4
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 12
-                            Text { textFormat: Text.PlainText; text: modelData.key; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: column.width >= 520 ? look.px(120) : -1; Layout.alignment: Qt.AlignTop }
-                            Text {
-                                textFormat: Text.PlainText
-                                Layout.fillWidth: true
-                                text: root.shownAddr[index] && modelData.addr ? modelData.addr : modelData.value
-                                color: look.ink
-                                font.family: root.shownAddr[index] ? look.mono : look.sans
-                                font.pixelSize: look.px(root.shownAddr[index] ? 13 : 15)
-                                wrapMode: root.shownAddr[index] ? Text.WrapAnywhere : Text.Wrap
-                            }
-                        }
-                        Flow {
-                            visible: !!modelData.addr
-                            Layout.fillWidth: true
-                            spacing: 12
-                            Link { look: root.look; text: root.shownAddr[index] ? "Hide" : "Show"; onPressed: { var m = Object.assign({}, root.shownAddr); m[index] = !m[index]; root.shownAddr = m } }
-                            Link { look: root.look; text: "Copy"; onPressed: root.copy(modelData.addr, modelData.key) }
-                        }
-                    }
-                }
-                Body { color: look.ink; text: receiptCard.rc ? receiptCard.rc.share : "" }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 20
-                    Action { objectName: "vest.receiptDoneButton"; look: root.look; label: "Done"; onPressed: root.receipt = null }
-                    Link { objectName: "vest.receiptCopyCodeLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !!(root.receipt && root.receipt.code); text: "Copy schedule code"; onPressed: root.copy(root.receipt.code, "Schedule code") }
-                }
             }
 
             Card {
@@ -2063,6 +2082,7 @@ Item {
                         Layout.fillWidth: true
                         code: true
                         hint: "Paste the token's definition address"
+                        onTextChanged: root.clearCreateError()
                     }
                     Text {
                         objectName: "vest.customTokenHint"
@@ -2098,7 +2118,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Starts" }
-                        DateTimeField { id: startField; objectName: "vest.startField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                        DateTimeField { id: startField; objectName: "vest.startField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                     ColumnLayout {
                         visible: root.cKind === "cliff-linear"
@@ -2107,7 +2127,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Cliff" }
-                        DateTimeField { id: cliffField; objectName: "vest.cliffField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                        DateTimeField { id: cliffField; objectName: "vest.cliffField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -2115,7 +2135,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Fully unlocked" }
-                        DateTimeField { id: endField; objectName: "vest.endField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                        DateTimeField { id: endField; objectName: "vest.endField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                 }
                 Body {
@@ -2132,7 +2152,7 @@ Item {
                     Layout.fillWidth: true
                     spacing: 6
                     Label { text: "Who receives it" }
-                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart() } }
+                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart(); root.clearCreateError() } }
                     Text {
                         objectName: "vest.payeeLine"
                         textFormat: Text.PlainText
@@ -2146,7 +2166,7 @@ Item {
                         wrapMode: Text.Wrap
                     }
                     Label { visible: root.cKind !== "milestone"; text: root.isTokenCreate ? "How much (" + root.activeTokenUnit + ")" : "How much" }
-                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: root.isTokenCreate ? root.activeTokenUnit + ", e.g. 1000" : "LEZ, e.g. 1000" }
+                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: root.isTokenCreate ? root.activeTokenUnit + ", e.g. 1000" : "LEZ, e.g. 1000"; onTextChanged: root.clearCreateError() }
                     Repeater {
                         model: root.cKind === "milestone" ? root.trancheCount : 0
                         delegate: ColumnLayout {
@@ -2163,9 +2183,9 @@ Item {
                                     Layout.fillWidth: true
                                     hint: "e.g. 500"
                                     text: root.cTranches[index]
-                                    onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1 }
+                                    onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1; root.clearCreateError() }
                                 }
-                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
+                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1; root.clearCreateError() } }
                             }
                         }
                     }
@@ -2177,7 +2197,7 @@ Item {
                             ? Logic.tokenAmountText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, 0) }).filter(function(v) { return v !== "" }).concat(["0"])), root.activeTokenUnit)
                             : Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.nativeDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.nativeDecimals)))
                     }
-                    Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
+                    Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1; root.clearCreateError() } }
                 }
                 ColumnLayout {
                     visible: root.isTokenCreate
@@ -2205,6 +2225,7 @@ Item {
                             look: root.look
                             Layout.fillWidth: true
                             hint: "LEZ, e.g. 12000000"
+                            onTextChanged: root.clearCreateError()
                         }
                         Label { text: "Paid per private claim (LEZ)" }
                         Field {
@@ -2213,6 +2234,7 @@ Item {
                             look: root.look
                             Layout.fillWidth: true
                             hint: "LEZ, e.g. 6000000"
+                            onTextChanged: root.clearCreateError()
                         }
                     }
                 }
@@ -2231,7 +2253,7 @@ Item {
                     summary: column.width >= 420 ? "Someone else who may cancel or unlock milestones" : ""
                     Body { text: "By default you decide: you can cancel, and you say when a milestone is reached. Name someone else here to give them that job instead, for example a board or a lawyer." }
                     Label { visible: root.cCancelable; text: "Who may cancel (empty: you)" }
-                    Field { id: cancelAuthField; objectName: "vest.cancelAuthField"; visible: root.cCancelable; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                    Field { id: cancelAuthField; objectName: "vest.cancelAuthField"; visible: root.cCancelable; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: root.clearCreateError() }
                     Text {
                         objectName: "vest.cancelAuthError"
                         textFormat: Text.PlainText
@@ -2244,7 +2266,7 @@ Item {
                         font.pixelSize: look.px(14)
                     }
                     Label { visible: root.cKind === "milestone"; text: "Who says a milestone is reached (empty: you)" }
-                    Field { id: milestoneAuthField; objectName: "vest.milestoneAuthField"; visible: root.cKind === "milestone"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                    Field { id: milestoneAuthField; objectName: "vest.milestoneAuthField"; visible: root.cKind === "milestone"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: root.clearCreateError() }
                     Text {
                         objectName: "vest.milestoneAuthError"
                         textFormat: Text.PlainText
@@ -2275,6 +2297,51 @@ Item {
                     onPressed: root.doCreate()
                 }
                 ResultLines { objectName: "vest.createResult"; active: root.resultAt === "create" }
+            }
+
+            // The receipt of the last create: what was made, between whom, and the proof.
+            Sheet {
+                id: receiptCard
+                visible: root.tab === "pay" && root.receipt !== null
+                readonly property var rc: root.receipt ? Logic.receiptOf(root.receipt) : null
+                Heading { text: receiptCard.rc ? receiptCard.rc.title : "" }
+                Repeater {
+                    model: receiptCard.rc ? receiptCard.rc.rows : []
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        required property int index
+                        Layout.fillWidth: true
+                        spacing: 4
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Text { textFormat: Text.PlainText; text: modelData.key; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: column.width >= 520 ? look.px(120) : -1; Layout.alignment: Qt.AlignTop }
+                            Text {
+                                textFormat: Text.PlainText
+                                Layout.fillWidth: true
+                                text: root.shownAddr[index] && modelData.addr ? modelData.addr : modelData.value
+                                color: look.ink
+                                font.family: root.shownAddr[index] ? look.mono : look.sans
+                                font.pixelSize: look.px(root.shownAddr[index] ? 13 : 15)
+                                wrapMode: root.shownAddr[index] ? Text.WrapAnywhere : Text.Wrap
+                            }
+                        }
+                        Flow {
+                            visible: !!modelData.addr
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Link { look: root.look; text: root.shownAddr[index] ? "Hide" : "Show"; onPressed: { var m = Object.assign({}, root.shownAddr); m[index] = !m[index]; root.shownAddr = m } }
+                            Link { look: root.look; text: "Copy"; onPressed: root.copy(modelData.addr, modelData.key) }
+                        }
+                    }
+                }
+                Body { color: look.ink; text: receiptCard.rc ? receiptCard.rc.share : "" }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 20
+                    Action { objectName: "vest.receiptDoneButton"; look: root.look; label: "Done"; onPressed: root.receipt = null }
+                    Link { objectName: "vest.receiptCopyCodeLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !!(root.receipt && root.receipt.code); text: "Copy schedule code"; onPressed: root.copy(root.receipt.code, "Schedule code") }
+                }
             }
 
             Card {

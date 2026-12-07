@@ -851,11 +851,14 @@ fn signal_call_summary_uses_one_based_milestone_number() {
         rpc.push_ok("getAccountView", state());
     }
     rpc.push_ok("getAccountView", clock_answer(400));
+    let code = short_code(&names::base58(&s));
     let first = parse(module.signal_call(0, 0));
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(
         first["summary"],
-        "Unlock milestone 1 of Vest schedule 0: 40 LEZ becomes claimable by its beneficiary"
+        format!(
+            "Unlock milestone 1 of Vest schedule {code}: 40 LEZ becomes claimable by its beneficiary"
+        )
     );
     for _ in 0..2 {
         rpc.push_ok("getAccountView", state());
@@ -865,7 +868,9 @@ fn signal_call_summary_uses_one_based_milestone_number() {
     assert_eq!(second["ok"], true, "{second}");
     assert_eq!(
         second["summary"],
-        "Unlock milestone 2 of Vest schedule 0: 60 LEZ becomes claimable by its beneficiary"
+        format!(
+            "Unlock milestone 2 of Vest schedule {code}: 60 LEZ becomes claimable by its beneficiary"
+        )
     );
 }
 
@@ -1989,5 +1994,101 @@ fn names_wallet_token_create_call_refusals() {
     assert!(
         r["error"].as_str().unwrap().contains("no token program"),
         "{r}"
+    );
+}
+
+#[test]
+fn names_call_summaries_use_short_schedule_code_not_local_id() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let mut params = vesting_core::CreateParams::linear([1; 32], [2; 32], [0; 32], 1_000, 0, 1_000);
+    params.cancelable = Some(true);
+    params.transferable = Some(true);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4fu8; 32];
+    let sb = names::base58(&s);
+    let code = short_code(&sb);
+    let priv_id = [0x58u8; 32];
+    let priv_text = format!("Private/{}", names::base58(&priv_id));
+    let state = || schedule_answer(&program, &schedule, vesting_program::Asset::Native);
+
+    rpc.push_ok("getAccountView", state());
+    let imported = parse(module.import_schedule(&hex::encode(s)));
+    assert_eq!(imported["ok"], true, "{imported}");
+    assert_eq!(imported["address_base58"], sb);
+
+    parse(
+        module.set_accounts(
+            &json!([
+                { "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public", "balance": "5000" },
+                { "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public", "balance": "5000" },
+                { "account": priv_text, "account_kind": "private" },
+            ])
+            .to_string(),
+        ),
+    );
+
+    let queue_op = || {
+        rpc.push_ok("getAccountView", state());
+        rpc.push_ok("getAccountView", state());
+        rpc.push_ok("getAccountView", clock_answer(400));
+    };
+
+    queue_op();
+    let claim = parse(module.claim_call(0));
+    assert_eq!(claim["ok"], true, "{claim}");
+    assert_eq!(claim["schedule_address_base58"], sb);
+    assert_eq!(
+        claim["summary"],
+        format!("Claim 400 LEZ from Vest schedule {code} to this account")
+    );
+
+    queue_op();
+    let priv_claim = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(priv_claim["ok"], true, "{priv_claim}");
+    assert_eq!(priv_claim["schedule_address_base58"], sb);
+    assert_eq!(
+        priv_claim["summary"],
+        format!("Claim 400 LEZ from Vest schedule {code} to a private account")
+    );
+
+    queue_op();
+    let cancel = parse(module.cancel_call(0));
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    assert_eq!(
+        cancel["summary"],
+        format!("Cancel Vest schedule {code}: 600 LEZ not yet vested goes back to its creator")
+    );
+
+    queue_op();
+    let irrev = parse(module.irrevocable_call(0));
+    assert_eq!(irrev["ok"], true, "{irrev}");
+    assert_eq!(
+        irrev["summary"],
+        format!("Make Vest schedule {code} irrevocable: it can never be cancelled after this")
+    );
+
+    queue_op();
+    let xfer = parse(module.transfer_call(0, &hex_id(4)));
+    assert_eq!(xfer["ok"], true, "{xfer}");
+    let to_b58 = names::base58(&[4; 32]);
+    assert_eq!(
+        xfer["summary"],
+        format!("Move Vest schedule {code} to a new beneficiary, {to_b58}")
+    );
+
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let created = parse(module.create_call(&create_row("1000", linear(500, 1_500))));
+    assert_eq!(created["ok"], true, "{created}");
+    let created_code = short_code(created["schedule_address"].as_str().unwrap());
+    assert!(
+        created["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Create a Vest schedule ({created_code}):")),
+        "{created}"
     );
 }

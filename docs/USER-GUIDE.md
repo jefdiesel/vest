@@ -67,8 +67,8 @@ time.
    Wallet**); Vest opens Names, which shows what will be signed and the network fee. Approve it
    there; Names brings you back to Vest.
    - For a **public claim**, it lands in a few seconds.
-   - For a **private claim**, Names Wallet proves the claim on this computer first: about **5
-     minutes** for LEZ, or about **10 minutes** for a token, on a recent Mac. Vest shows how long
+   - For a **private claim**, Names Wallet proves the claim on this computer first: about **5 to 10
+     minutes** on a recent Mac. Vest shows how long
      proving has run and you can keep using Basecamp while it works. On the first private claim on
      a computer, Names Wallet may ask to approve a one-time ~100 MB download for its proving tool;
      Vest shows a line and an **Open Names Wallet** button until that finishes.
@@ -136,7 +136,7 @@ public claims, cancelling, making permanent, unlocking a milestone and transferr
 read the network's clock, another program's account, which Names Wallet's program calls carry
 since 0.18; Names says "Reads the network clock" when it asks you.) With Names Wallet SDK 1.1
 (`private_call_signer`), Names Wallet also approves **private claims** for both **LEZ and token
-schedules**. Vest 0.8.3 (module 0.7.3) also builds **token schedule creation** (including optional
+schedules**. Vest 0.8.4 (module 0.7.4) also builds **token schedule creation** (including optional
 claim-fee sponsorship) through Names Wallet's program call review. Two things still aren't offered
 in the app yet:
 

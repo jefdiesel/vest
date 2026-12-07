@@ -34,8 +34,9 @@ Rectangle {
                 width: parent.width
                 spacing: 10
                 Text { textFormat: Text.PlainText; text: tech.open ? "▾" : "▸"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(16) }
-                Text { textFormat: Text.PlainText; text: tech.title; color: look.ink; font.family: look.sans; font.pixelSize: look.px(17); font.weight: Font.DemiBold }
+                Text { textFormat: Text.PlainText; Layout.fillWidth: !summaryText.visible; text: tech.title; color: look.ink; font.family: look.sans; font.pixelSize: look.px(17); font.weight: Font.DemiBold }
                 Text {
+                    id: summaryText
                     textFormat: Text.PlainText
                     visible: !tech.open && tech.summary !== "" && tech.width >= 420
                     Layout.fillWidth: true

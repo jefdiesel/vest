@@ -229,6 +229,18 @@ fn b58(account: &AccountId) -> String {
     names::base58(account)
 }
 
+/// `abcdef…wxyz` for a schedule code or base58 address, matching `logic.mjs` `short()`.
+fn short_code(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 14 {
+        text.to_string()
+    } else {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}…{tail}")
+    }
+}
+
 /// A schedule id or tranche index as the module's interface takes it: decimal text (Basecamp's
 /// call checker refuses a QML number for an integer parameter, so every id travels as a string).
 pub fn parse_index(field: &str, text: &str) -> Result<u64, String> {
@@ -1199,7 +1211,7 @@ impl Module {
         answer(|| {
             let (account, _) = self.resolve(account.trim())?;
             let id = self.client()?.backend_mut().import_account(account)?;
-            Ok(ok(json!({ "id": id })))
+            Ok(ok(json!({ "id": id, "address_base58": b58(&account) })))
         })
     }
 
@@ -1264,9 +1276,10 @@ impl Module {
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
             let token_name = self.token_names.get(&schedule.token).map(String::as_str);
             let shown = display::amount_of_named(amount, &schedule.token, token_name);
+            let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
             call["amount_display"] = json!(shown);
             call["summary"] = json!(format!(
-                "Claim {shown} from Vest schedule {id} to this account"
+                "Claim {shown} from Vest schedule {code} to this account"
             ));
             Ok(ok(call))
         })
@@ -1334,10 +1347,11 @@ impl Module {
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Private/{}", b58(&private_id)));
+            let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
             call["amount_display"] = json!(shown);
             call["token_name"] = json!(token_name);
             call["summary"] = json!(format!(
-                "Claim {shown} from Vest schedule {id} to a private account"
+                "Claim {shown} from Vest schedule {code} to a private account"
             ));
             call["disclosure"] = json!(vesting_sdk::words::privacy_disclosure(
                 &shown,
@@ -1590,6 +1604,7 @@ impl Module {
                 .find(|r| r["account"] == hex::encode(beneficiary))
                 .and_then(|r| r["name"].as_str().map(str::to_string))
                 .unwrap_or_else(|| b58(&beneficiary));
+            let code = short_code(call["schedule_address"].as_str().unwrap_or(""));
             call["amount_display"] = json!(shown);
             call["beneficiary_base58"] = json!(b58(&beneficiary));
             call["sponsor_deposit_display"] = json!(sponsor.map(|sp| display::amount(sp.deposit)));
@@ -1597,13 +1612,13 @@ impl Module {
                 json!(sponsor.map(|sp| display::amount(sp.per_claim)));
             let summary = match sponsor {
                 Some(sp) => format!(
-                    "Create a Vest schedule: {shown} from this account, vesting to {to}, plus {} fee float ({} per claim)",
+                    "Create a Vest schedule ({code}): {shown} from this account, vesting to {to}, plus {} fee float ({} per claim)",
                     display::amount(sp.deposit),
                     display::amount(sp.per_claim),
                 ),
-                None => {
-                    format!("Create a Vest schedule: {shown} from this account, vesting to {to}")
-                }
+                None => format!(
+                    "Create a Vest schedule ({code}): {shown} from this account, vesting to {to}"
+                ),
             };
             call["summary"] = json!(summary);
             call["resolved"] = json!(resolved);
@@ -1617,7 +1632,7 @@ impl Module {
         op: names_backend::NamesOp,
         candidates: impl FnOnce(&Schedule) -> Vec<AccountId>,
         role: &str,
-        summary: impl FnOnce(&str) -> String,
+        summary: impl FnOnce(&str, &str) -> String,
     ) -> String {
         self.forget_reads();
         answer(|| {
@@ -1632,8 +1647,9 @@ impl Module {
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
             let token_name = self.token_names.get(&schedule.token).map(String::as_str);
             let shown = display::amount_of_named(amount, &schedule.token, token_name);
+            let code = short_code(call["schedule_address"].as_str().unwrap_or(""));
             call["amount_display"] = json!(shown);
-            call["summary"] = json!(summary(&shown));
+            call["summary"] = json!(summary(&shown, &code));
             Ok(ok(call))
         })
     }
@@ -1647,9 +1663,9 @@ impl Module {
             names_backend::NamesOp::Cancel,
             |s| vec![s.cancel_authority],
             "cancel authority",
-            |amount| {
+            |amount, code| {
                 format!(
-                    "Cancel Vest schedule {id}: {amount} not yet vested goes back to its creator"
+                    "Cancel Vest schedule {code}: {amount} not yet vested goes back to its creator"
                 )
             },
         )
@@ -1663,8 +1679,10 @@ impl Module {
             names_backend::NamesOp::MakeIrrevocable,
             |s| vec![s.cancel_authority, s.creator],
             "cancel authority or creator",
-            |_| {
-                format!("Make Vest schedule {id} irrevocable: it can never be cancelled after this")
+            |_, code| {
+                format!(
+                    "Make Vest schedule {code} irrevocable: it can never be cancelled after this"
+                )
             },
         )
     }
@@ -1681,9 +1699,9 @@ impl Module {
             names_backend::NamesOp::SignalMilestone(tranche),
             |s| vec![s.milestone_authority],
             "milestone authority",
-            |amount| {
+            |amount, code| {
                 format!(
-                    "Unlock milestone {one_based} of Vest schedule {id}: {amount} becomes claimable by its beneficiary"
+                    "Unlock milestone {one_based} of Vest schedule {code}: {amount} becomes claimable by its beneficiary"
                 )
             },
         )
@@ -1705,7 +1723,7 @@ impl Module {
             names_backend::NamesOp::TransferBeneficiary(to),
             |s| vec![s.beneficiary],
             "beneficiary",
-            |_| format!("Move Vest schedule {id} to a new beneficiary, {shown}"),
+            |_, code| format!("Move Vest schedule {code} to a new beneficiary, {shown}"),
         )
     }
 

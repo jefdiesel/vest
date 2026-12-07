@@ -401,6 +401,7 @@ impl NamesBackend {
             "caller": format!("Public/{}", base58(&caller)),
             "caller_hex": hex::encode(caller),
             "schedule_address": hex::encode(address),
+            "schedule_address_base58": s,
             "as_of": now,
         }))
     }
@@ -523,6 +524,7 @@ impl NamesBackend {
             "caller": signer,
             "caller_hex": hex::encode(caller),
             "schedule_address": hex::encode(address),
+            "schedule_address_base58": s,
             "as_of": now,
             "token": hex::encode(token_id),
             "token_program": token_program.map(hex::encode),

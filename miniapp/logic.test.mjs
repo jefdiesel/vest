@@ -763,14 +763,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.validateCreate(valid("milestone", { tranches: ["0"] })).errors[0]
   ], ["Amount must be more than 0 LEZ.", "Milestone 1 must be more than 0 LEZ."]);
 
-  // V6 (updated for M4): receive guide step 4 covers both public and private claims honestly.
+  // V6 (updated for M4 + P10): receive guide step 4 covers both public and private claims honestly.
   const step4 = L.guideSteps("receive", 0)[3];
   check("receive guide step 4 covers public and private claims with honest proving times", [
     step4.text,
-    /about 5 minutes/i.test(step4.detail),
-    /about 10/i.test(step4.detail),
+    /about 5 to 10 minutes on a recent Mac/i.test(step4.detail),
     /public for now/i.test(step4.detail)
-  ], ["Claim to your public or private account", true, true, false]);
+  ], ["Claim to your public or private account", true, false]);
 
   // V7: walletDisplayName avoids 'Names (names)'; menu stays hidden before connecting.
   check("walletDisplayName: Names Wallet vs other wallet vs null", [
@@ -823,10 +822,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.privateClaimReady([], [])
   ], [true, false, false, false]);
 
-  check("privateProofMinutes: about 5 for LEZ, about 10 for a token", [
+  check("privateProofMinutes: unified 5 to 10 minutes on a recent Mac for LEZ and token", [
     L.privateProofMinutes(false),
-    L.privateProofMinutes(true)
-  ], [5, 10]);
+    L.privateProofMinutes(true),
+    L.PRIVATE_PROOF_TIME
+  ], ["5 to 10", "5 to 10", "about 5 to 10 minutes on a recent Mac"]);
 
   check("privateFeeText: pending, covered, short, reverts, refused", [
     L.privateFeeText(null).fee,
@@ -869,9 +869,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Approve it in Names Wallet.",
     "Checking again…",
     "Checking again…",
-    "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
-    "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
-    "Names Wallet is proving the claim on this computer: 4 min so far, usually about 10 on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: 4 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
     "Sent; waiting for a block…",
     "Sent; waiting for a block…",
     "You declined the private claim in Names Wallet. Nothing was sent."
@@ -1434,4 +1434,163 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
       "vest.detailToken"
     ].every(name => qml.includes('"' + name + '"'))
   ], [true, true, false, true]);
+}
+
+// ── 0.8.4 fixes (Round 4: fee_reserve, P10, P15, N3–N8) ──────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const techQml = readFileSync(new URL("./qml/kit/TechDetails.qml", import.meta.url), "utf8");
+  const wantFeeReserve = "The paying account can't cover the network fee Names Wallet holds while it sends. Add LEZ to it and try again.";
+
+  // Shared: fee_reserve reason code from Names Wallet.
+  check("fee_reserve: isFeeReserveFailure, isSendFailure, and sendFailedLine", [
+    L.isFeeReserveFailure({ state: "failed", reason: "fee_reserve", error: "the wallet couldn't send it" }),
+    L.isFeeReserveFailure({ state: "failed", reason_code: "fee_reserve" }),
+    L.isFeeReserveFailure({ state: "failed", code: "fee_reserve" }),
+    L.isFeeReserveFailure({ state: "rejected", reason: "fee_reserve" }),
+    L.isFeeReserveFailure({ state: "failed", error: "fee_reserve" }),
+    L.isFeeReserveFailure({ state: "sent", reason: "fee_reserve" }),
+    L.isFeeReserveFailure({ state: "failed", error: "the wallet couldn't send it" }),
+    L.isSendFailure({ state: "rejected", reason: "fee_reserve" }),
+    L.sendFailedLine({ state: "failed", error: "the wallet couldn't send it", reason: "fee_reserve" }, "the new schedule"),
+    L.sendFailedLine({ state: "failed", code: "fee_reserve" }, "the cancel"),
+    L.sendFailedLine({ state: "failed", error: "the wallet couldn't send it" }, "the cancel")
+  ], [
+    true, true, true, true, true, false, false, true,
+    wantFeeReserve,
+    wantFeeReserve,
+    "Names Wallet couldn't send the cancel. It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
+  ]);
+  check("fee_reserve: Main.qml wires isFeeReserveFailure in send failure branches",
+    qml.includes("Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v)"), true);
+
+  // P15: doCreate resets startField.ms, cliffField.ms and endField.ms on success.
+  const doCreateBlock = qml.slice(qml.indexOf("function doCreate()"), qml.indexOf("function askGrave("));
+  check("P15: doCreate resets startField, cliffField and endField to -1 on success", [
+    doCreateBlock.includes("startField.ms = -1"),
+    doCreateBlock.includes("cliffField.ms = -1"),
+    doCreateBlock.includes("endField.ms = -1")
+  ], [true, true, true]);
+
+  // N3: privateFeeNotes explains fixed proof cost, public cost, remaining balance, and small-claim warning.
+  const smallLezNotes = L.privateFeeNotes(
+    { fee_about: "5559904", available: "7567612", covered: true },
+    { isToken: false, claimAmount: "178276", payer: HEXID, names: NAMES, decimals: 0 }
+  );
+  const largeLezNotes = L.privateFeeNotes(
+    { fee_about: "5820200", available: "7567612", covered: true },
+    { isToken: false, claimAmount: "10000000", payer: HEXID, names: NAMES, decimals: 0 }
+  );
+  const tokNotes = L.privateFeeNotes(
+    { fee_about: "5967500", available: "7567612", covered: true },
+    { isToken: true, claimAmount: "100", payer: HEXID, names: NAMES, decimals: 0 }
+  );
+  const shortNotes = L.privateFeeNotes(
+    { fee_about: "5559904", available: "2000000", covered: false },
+    { isToken: false, claimAmount: "178276", payer: HEXID, names: NAMES, decimals: 0 }
+  );
+  const revNotes = L.privateFeeNotes(
+    { fee_about: "5559904", reverts: true },
+    { isToken: false, claimAmount: "178276", decimals: 0 }
+  );
+  check("N3: privateFeeNotes for small LEZ, large LEZ, token, short, and reverting claims", [
+    smallLezNotes,
+    largeLezNotes.leaves,
+    largeLezNotes.smaller,
+    tokNotes.explain,
+    tokNotes.leaves,
+    tokNotes.smaller,
+    shortNotes.leaves,
+    shortNotes.smaller,
+    revNotes
+  ], [
+    {
+      explain: "A private claim costs about this much whatever the amount: it pays for the proof. Claiming publicly costs about 500,000 LEZ.",
+      leaves: "Leaves about 2,007,708 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
+      smaller: "For a claim this small, claiming publicly is cheaper."
+    },
+    "Leaves about 1,747,412 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
+    "",
+    "A private claim costs about this much whatever the amount: it pays for the proof.",
+    "Leaves about 1,600,112 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
+    "",
+    "",
+    "For a claim this small, claiming publicly is cheaper.",
+    { explain: "", leaves: "", smaller: "" }
+  ]);
+  check("N3: Main.qml renders privateFeeNotes under Network fee", [
+    qml.includes('"vest.privateFeeLeaves"'),
+    qml.includes('"vest.privateFeeExplain"'),
+    qml.includes('"vest.privateFeeCheaperPublic"'),
+    qml.includes("Logic.privateFeeNotes(")
+  ], [true, true, true, true]);
+
+  // N4: privateBusyLabel reflects submit and confirm phases instead of staying on Proving in Names….
+  check("N4: privateBusyLabel maps plan/prove vs submit vs confirm/sent", [
+    L.privateBusyLabel({ state: "pending" }),
+    L.privateBusyLabel({ state: "running", phase: "plan" }),
+    L.privateBusyLabel({ state: "running", phase: "simulate" }),
+    L.privateBusyLabel({ state: "running", phase: "prove" }),
+    L.privateBusyLabel({ state: "running", phase: "submit" }),
+    L.privateBusyLabel({ state: "running", phase: "confirm" }),
+    L.privateBusyLabel({ state: "sent" }),
+    qml.includes("Logic.privateBusyLabel(root.claimRequest)")
+  ], [
+    "Working…",
+    "Proving in Names…",
+    "Proving in Names…",
+    "Proving in Names…",
+    "Sending…",
+    "Waiting for its block…",
+    "Waiting for its block…",
+    true
+  ]);
+
+  // N5: Switching schedule kind or editing create inputs clears a bad create error.
+  check("N5: Main.qml clears bad create error on kind change and create field edits", [
+    /function clearCreateError\(\)\s*\{\s*if \(resultAt === "create" && resultBad\) say\(""\)\s*\}/.test(qml),
+    qml.includes("onCKindChanged: clearCreateError()"),
+    /id: beneficiaryField;[^\n]*root\.clearCreateError\(\)/.test(qml),
+    /id: amountField;[^\n]*onTextChanged: root\.clearCreateError\(\)/.test(qml)
+  ], [true, true, true, true]);
+
+  // N6: TechDetails title fills width when summary is hidden so open/narrow headers stay left-aligned.
+  check("N6: TechDetails.qml gives title Layout.fillWidth: !summaryText.visible", [
+    techQml.includes("id: summaryText"),
+    techQml.includes("Layout.fillWidth: !summaryText.visible")
+  ], [true, true]);
+
+  // N7: Create receipt Sheet renders directly after the create Card's ResultLines, not above the form.
+  check("N7: receiptCard sits after vest.createResult and scrolls into view on receipt change", [
+    qml.indexOf("id: receiptCard") > qml.indexOf('objectName: "vest.createResult"'),
+    qml.includes("onReceiptChanged:")
+  ], [true, true]);
+
+  // N8: Short schedule code alongside local number in titles/rows/confirm, and code instead of number in nextLine & createSummary.
+  const SADDR = "VuETD21111111111111111111111111111111111V8Ji";
+  const SSHORT = L.short(SADDR);
+  const sWithCode = { id: 5, kind: "linear", total_display: "1,000 LEZ", locked_display: "500 LEZ", address_base58: SADDR, creator: HEXID, mine: { creator: true } };
+  check("N8: scheduleHeading, scheduleTitle, unvestedRow, confirmText, nextLine, and createSummary use the short schedule code", [
+    L.scheduleCodeShort(SADDR),
+    L.scheduleHeading(sWithCode),
+    L.scheduleTitle(sWithCode),
+    L.unvestedRow(sWithCode, NAMES, NOW).label,
+    L.confirmText("cancel", sWithCode, NAMES),
+    L.confirmText("irrevocable", sWithCode, NAMES),
+    L.nextLine("create", { id: 5, code: SADDR }),
+    L.createSummary({ summary: "S", amount_display: "1,000 LEZ", beneficiary_base58: ID, schedule_address: SADDR }, "alice"),
+    qml.includes("Logic.scheduleHeading(root.selected)"),
+    qml.includes('Logic.nextLine("create", { id: id, code: built.schedule_address || "", name: nm })')
+  ], [
+    SSHORT,
+    "Schedule 5 · " + SSHORT,
+    "Schedule 5 · " + SSHORT + " · evenly · 1,000 LEZ",
+    "Schedule 5 · " + SSHORT + " · 1,000 LEZ from alice",
+    "Cancel schedule 5 (" + SSHORT + ")? The locked amount 500 LEZ (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands) goes back to you. This can't be undone.",
+    "Make schedule 5 (" + SSHORT + ") irrevocable? Nobody can cancel it after this. This can't be undone.",
+    "Schedule " + SSHORT + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below).",
+    "Create a Vest schedule (" + SSHORT + "): 1,000 LEZ from this account, to alice (" + L.short(ID) + ")",
+    true,
+    true
+  ]);
 }
