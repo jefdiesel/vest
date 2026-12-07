@@ -190,7 +190,10 @@ step_init_config() {
     save CANONICAL_TOKEN_PROGRAM "$have"
     return 0
   fi
-  run --program "${VEST_HEADER:-<vesting-header>}" --token-program "$want_b58" init-config --payer "$PAYER" || die "init-config failed"
+  # LEZ v0.4.1 charges a public transaction's fee to its signer: InitConfig is signed by the program
+  # account itself, so fund it first (about 1M LEZ; the fee reserve seen was 412,520).
+  run wallet auth-transfer send --from "Public/${PAYER#Public/}" --to "Public/${VEST_HEADER:-<vesting-header>}" --amount 1000000 || die "funding the program account failed"
+  run --program "${VEST_HEADER:-<vesting-header>}" --token-program "$want_b58" init-config || die "init-config failed"
   [ $SEND = 1 ] || return 0
   have=$($LIB config-token "$RPC" "$VEST_HEADER" 2>/dev/null || true)
   [ "$have" = "$want_b58" ] || die "config PDA holds '$have' after init-config, expected $want_b58 (rerun: it resumes)"

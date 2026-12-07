@@ -493,6 +493,10 @@ mod backend_impl {
             }
             Ok(())
         }
+        /// What InitConfig's signer should hold before it is sent: the fee reserve seen on LEZ v0.4.1 was
+        /// 412,520, so this leaves room.
+        const INIT_CONFIG_MIN_FEE: u128 = 1_000_000;
+
 
         /// Initialize the write-once config PDA `(C, V)` with `token_program`.
         ///
@@ -507,11 +511,28 @@ mod backend_impl {
             let signer = as_account.map(AccountId::new).unwrap_or(self.program);
             let cfg = config_address(&self.program);
             let wallet = self.wallet()?;
+            let identity = Self::identity(&wallet, signer);
+            let public_signer = !identity.is_private();
             let accounts = vec![
-                Self::identity(&wallet, signer).select_program_actor_state(self.program),
+                identity.select_program_actor_state(self.program),
                 Self::nosign(cfg, self.program),
             ];
             drop(wallet);
+            // LEZ v0.4.1 charges a public transaction's fee to its signer, and InitConfig is signed by
+            // the program account itself: `payer` only applies to a private signer. Say so before
+            // the sequencer refuses a signer that holds nothing.
+            if public_signer && !self.dry_run {
+                let (held, _) = self.balances(signer.into_value(), None)?;
+                if held < Self::INIT_CONFIG_MIN_FEE {
+                    let who = signer.to_string();
+                    return Err(BackendError::Io(format!(
+                        "the program account {who} pays this transaction's fee and holds {held} LEZ. \
+                         Send it about {min} LEZ first, for example: \
+                         vesting wallet auth-transfer send --from Public/<your account> --to Public/{who} --amount {min}",
+                        min = Self::INIT_CONFIG_MIN_FEE
+                    )));
+                }
+            }
             let message = borsh::to_vec(&Instruction::InitConfig {
                 token_program: AccountId::new(token_program),
             })

@@ -85,10 +85,15 @@ When upgrading an existing updatable Vest deployment in place (keeping the same 
      --elf <dir>/vesting_guest.bin --header Public/H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN \
      --segments Public/<seg1> ... --payer Public/<payer>
    ```
-3. **Initialize the write-once config PDA `(C, V)`** (signed by the program header key `(V, V)`):
+3. **Initialize the write-once config PDA `(C, V)`** (signed by the program header key `(V, V)`).
+   On LEZ v0.4.1 a public transaction's fee is paid by its signer, here the program account itself,
+   so send it about 1M LEZ first (the fee reserve seen was 412,520); `init-config` refuses with the
+   exact command if it holds too little:
    ```
+   vesting --profile lez-testnet --wallet <deployer-wallet> wallet auth-transfer send \
+     --from Public/<payer> --to Public/<vesting-header> --amount 1000000
    vesting --profile lez-testnet --wallet <deployer-wallet> init-config \
-     --token-program DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD --payer <payer>
+     --token-program DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD
    ```
 4. **Verify read-back** (read-only; works without `--wallet`):
    ```

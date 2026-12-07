@@ -67,7 +67,7 @@ for ik in $BIK $B2IK; do c wallet auth-transfer send --from "Public/$CREATOR" --
 C=$(hex "$CREATOR"); BH=$(hex "$B"); B2H=$(hex "$B2"); P1H=$(hex "$P1"); P2H=$(hex "$P2")
 echo "creator $CREATOR beneficiary $B new beneficiary $B2 private $P1 $P2" | tee -a "$RES"
 
-r deploy-vesting ok c deploy --elf "$VESTING_ELF" --payer "$C"; VP=$(echo "$LAST_OUT" | sed -n 's/^program //p')
+r deploy-vesting ok c deploy --elf "$VESTING_ELF" --payer "$C"; VP=$(echo "$LAST_OUT" | sed -n 's/^program //p'); VPB=$(echo "$LAST_OUT" | grep -oE ' at [1-9A-HJ-NP-Za-km-z]{32,44}' | head -1 | cut -c5-)
 r deploy-token ok c deploy --elf "$TOKEN_ELF" --payer "$C"; TP=$(echo "$LAST_OUT" | sed -n 's/^program //p')
 [ -n "$VP" ] && [ -n "$TP" ] || { echo "deploy failed"; exit 1; }
 echo "$VP" > "$W/program.hex"; echo "$TP" > "$W/token-program.hex"
@@ -139,8 +139,11 @@ r create-batch ok c "${common[@]}" create-batch "$W/batch.json"
 
 echo "== config init (write-once by header key) and canonical token enforcement"
 r init-config-non-header fail c "${common[@]}" init-config --payer "$C" --as-account "$C"
-r init-config ok c "${common[@]}" init-config --payer "$C"
-r init-config-again fail c "${common[@]}" init-config --payer "$C"
+r init-config-unfunded fail c "${common[@]}" init-config
+# LEZ v0.4.1 charges a public transaction's fee to its signer: InitConfig is signed by the program account itself.
+r fund-program ok c wallet auth-transfer send --from "Public/$CREATOR" --to "Public/$VPB" --amount 2000000
+r init-config ok c "${common[@]}" init-config
+r init-config-again fail c "${common[@]}" init-config
 r show-config ok c "${common[@]}" show-config
 
 echo "== token: escrow holding, public claim, private claim into a fresh account (sponsored), cancel"
