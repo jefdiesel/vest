@@ -6,21 +6,29 @@
     extra-trusted-public-keys = [ "public:l4HrXgL4nw246+LBh2SOJyhz64BoGegOYLheT/iIAPU=" ];
   };
 
-  # Build from a STAGED copy (miniapp/module/stage.sh): the builder compiles only rust-lib/, so
-  # the repository crates it uses (sdk, core, program, vendor, miniapp/module/core) are copied
-  # into rust-lib/vest/ first.
+  # Builds directly from a git checkout (including as a catalog submodule): the builder compiles
+  # only rust-lib/, so vestSourcesHook populates rust-lib/vest/ from the vest-repo input during
+  # unpack. Also still works from a staged copy (miniapp/module/stage.sh), where rust-lib/vest/
+  # is already present.
   inputs = {
     # The builder revision Basecamp 0.3.x locks (as the Names and LEZ Bridge modules use).
     logos-module-builder.url = "github:logos-co/logos-module-builder/de169fd45d7bdf6e28ce1f151b4c34880523ace9";
     # A newer rust-overlay than the builder pins, for the rustc LEZ rc3 needs (1.98.1; the
-    # builder's own overlay stops at 1.94.1). It only picks the crate's compiler; the builder,
-    # the protocol and Qt stay at the revision Basecamp locks.
-    rust-overlay.url = "github:oxalica/rust-overlay";
+    # builder's own overlay stops at 1.94.1). Pinned to the same revision as flake.lock so a
+    # fresh lock keeps the exact compiler; the builder, protocol and Qt stay at Basecamp's pin.
+    rust-overlay.url = "github:oxalica/rust-overlay/a5c999945da3991d7aa3cc2a6075cfd22bd387e9";
     rust-overlay.inputs.nixpkgs.follows = "logos-module-builder/nixpkgs";
     logos-module-builder.inputs.rust-overlay.follows = "rust-overlay";
+    # Repository root (non-flake relative input) supplying core, sdk, program, vendor, networks
+    # and miniapp/module/core to rust-lib/vest/ at build time. When building from a non-git copy,
+    # pass --override-input vest-repo path:/abs/path/to/vest (or use stage.sh).
+    vest-repo = {
+      url = "path:../..";
+      flake = false;
+    };
   };
 
-  outputs = inputs@{ logos-module-builder, ... }:
+  outputs = inputs@{ logos-module-builder, vest-repo, ... }:
     let
       inherit (logos-module-builder.inputs.nixpkgs) lib;
       # LEZ crates embed their guest ELFs from an `artifacts/` folder above the crate
@@ -92,6 +100,32 @@
               chmod -R u+w "$NIX_BUILD_TOP/artifacts"
             fi
           '');
+          # When built directly from the git checkout (no stage.sh), populate rust-lib/vest/
+          # from the vest-repo input before cargo runs. If already staged (stage.sh), leave it.
+          vestSourcesHook = pkgs.makeSetupHook { name = "vest-repo-sources"; } (pkgs.writeText "vest-repo-sources.sh" ''
+            vestStageSources() {
+              local candidate target=""
+              for candidate in "." "rust-lib" "''${NIX_BUILD_TOP:-}/source" "''${NIX_BUILD_TOP:-}/source/rust-lib" "''${NIX_BUILD_TOP:-}/rust-lib"; do
+                if [ -f "$candidate/Cargo.toml" ] && grep -q '^name = "vesting_module"' "$candidate/Cargo.toml" 2>/dev/null; then
+                  target="$candidate"
+                  break
+                fi
+              done
+              if [ -n "$target" ] && [ ! -e "$target/vest/miniapp/module/core/Cargo.toml" ]; then
+                chmod u+w "$target" 2>/dev/null || true
+                mkdir -p "$target/vest/miniapp/module"
+                for d in core sdk program vendor networks; do
+                  cp -r "${vest-repo}/$d" "$target/vest/$d"
+                done
+                cp -r "${vest-repo}/miniapp/module/core" "$target/vest/miniapp/module/core"
+                chmod -R u+w "$target/vest"
+              fi
+            }
+            postUnpackHooks+=(vestStageSources)
+            prePatchHooks+=(vestStageSources)
+            preConfigureHooks+=(vestStageSources)
+            preBuildHooks+=(vestStageSources)
+          '');
           # risc0 (the in-process prover of private claims) compiles its Apple GPU kernels with the
           # system's Metal compiler (`xcrun metal`, from Xcode), which a nix build doesn't see: this
           # xcrun hands the call to macOS's own.
@@ -106,7 +140,7 @@
           '';
           perOs =
             if pkgs.stdenv.isDarwin then {
-              rustExtraNativeBuildInputs = [ systemXcrun lezArtifactsHook ];
+              rustExtraNativeBuildInputs = [ systemXcrun lezArtifactsHook vestSourcesHook ];
               # risc0's kernel build keeps a cache under $HOME, which a nix build has read-only.
               rustEnv = {
                 HOME = "/private/tmp/vest-module-build-home";
@@ -117,7 +151,7 @@
               # Linux: risc0 proves on the CPU (its C++ kernels; no Metal, and no CUDA feature).
               # librocksdb-sys (in the LEZ wallet's dependencies) runs bindgen, which needs libclang;
               # pcsc-sys (Keycard support) takes PC/SC from PCSC_LIB_DIR.
-              rustExtraNativeBuildInputs = [ lezArtifactsHook pkgs.rustPlatform.bindgenHook ];
+              rustExtraNativeBuildInputs = [ lezArtifactsHook vestSourcesHook pkgs.rustPlatform.bindgenHook ];
               rustEnv = {
                 RAPIDSNARK_LIB_DIR = "${rapidsnark}";
                 PCSC_LIB_DIR = "${pcsc}/lib";

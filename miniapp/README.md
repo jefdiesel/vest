@@ -71,8 +71,18 @@ cargo test -p vesting-module-core                  # every module call on the JS
 cargo build -p vesting-module-core --features lez  # the chain build of the module's core
 ```
 
-The Basecamp packages build with nix (the Mac mini; not on this laptop): stage the two folders,
-then build each with the pinned builder:
+The Basecamp packages build with nix (directly from a git checkout, as the catalog builds them):
+
+```sh
+(cd miniapp/module && nix build .#lgx-portable)
+(cd miniapp && nix build .#lgx-portable)
+```
+
+`miniapp/module/flake.nix` pulls the repository crates (`core`, `sdk`, `program`, `vendor`,
+`networks`, `miniapp/module/core`) into `rust-lib/vest/` during the build via its `vest-repo`
+input (`path:../..`), and `miniapp/flake.nix` takes `vesting` from `path:./module`. To build from
+a copy synced to a machine without git, `miniapp/module/stage.sh <dir>` still produces standalone
+`<dir>/module` and `<dir>/app` folders:
 
 ```sh
 miniapp/module/stage.sh /tmp/vest-stage
@@ -80,9 +90,8 @@ miniapp/module/stage.sh /tmp/vest-stage
 (cd /tmp/vest-stage/app && nix build .#lgx-portable --override-input vesting path:/tmp/vest-stage/module)
 ```
 
-`stage.sh` copies the repository crates the module needs into `module/rust-lib/vest/` (the
-builder compiles only `rust-lib/`); `module/rust-lib/Cargo.lock` is the workspace's lock plus the
-module's own two crates. Loading and clicking through: [`docs/BASECAMP-TEST.md`](../docs/BASECAMP-TEST.md).
+`module/rust-lib/Cargo.lock` is the workspace's lock plus the module's own two crates. Loading and
+clicking through: [`docs/BASECAMP-TEST.md`](../docs/BASECAMP-TEST.md).
 
 `tools/loadcheck.py <plugin.dylib> <Basecamp Frameworks dir>` checks a built module plugin
 loads: it lists every undefined symbol nothing provides (the plugin links with

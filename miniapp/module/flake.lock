@@ -16574,7 +16574,8 @@
     "root": {
       "inputs": {
         "logos-module-builder": "logos-module-builder",
-        "rust-overlay": "rust-overlay_4"
+        "rust-overlay": "rust-overlay_4",
+        "vest-repo": "vest-repo"
       }
     },
     "rust-overlay": {
@@ -16674,8 +16675,21 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "rev": "a5c999945da3991d7aa3cc2a6075cfd22bd387e9",
         "type": "github"
       }
+    },
+    "vest-repo": {
+      "flake": false,
+      "locked": {
+        "path": "../..",
+        "type": "path"
+      },
+      "original": {
+        "path": "../..",
+        "type": "path"
+      },
+      "parent": []
     }
   },
   "root": "root",
