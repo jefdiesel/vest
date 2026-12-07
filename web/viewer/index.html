@@ -67,6 +67,7 @@
         lnsProgram: profile?.programs?.registry || '',
         zoneId: sameRpc ? (profile?.zone_id || '') : '',
         channelId: sameRpc ? (profile?.channel_id || '') : '',
+        nativeDecimals: profile?.native_decimals ?? 0,
         input: document.querySelector('#input').value.trim(),
         nonce: document.querySelector('#nonce').value.trim(),
         status: document.querySelector('#status'),

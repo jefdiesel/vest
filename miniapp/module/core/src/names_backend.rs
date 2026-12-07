@@ -1,15 +1,19 @@
 //! Names Wallet as Vest's signer: the module reads schedules from the network itself (public
-//! state, no wallet needed) and hands each write to the Names Wallet as a `propose_call`, which
-//! the person approves in the Names app (docs/wallet/PROVIDER-SDK.md of the Names Wallet).
+//! state, no wallet needed) and hands each write to Names Wallet as a `propose_call` or
+//! `propose_private_call`, which the person approves in the Names app
+//! (docs/wallet/PROVIDER-SDK.md of the Names Wallet).
 //!
 //! What Names Wallet's `propose_call` can carry: one program, the chosen account's data for it,
 //! other accounts' data for it, its own accounts (PDAs), LEZ balances and, since Names 0.18, the
 //! network clock (another program's account, read only). A public claim of a native-LEZ schedule
 //! fits (`ClaimAsOf`), and so do creating, cancelling, making irrevocable, signalling and
-//! transferring a native-LEZ schedule, which read the clock (`create_call`, `op_call`). Token
-//! schedules need the token program's accounts, and a private claim needs a public signer with a
-//! private destination in one transaction: `propose_call` can't carry those, so this backend
-//! refuses them with plain words.
+//! transferring a native-LEZ schedule, which read the clock (`create_call`, `op_call`).
+//!
+//! Private claims (`private_claim_call`) go through `propose_private_call` with a public `signer`
+//! (`private_call_signer`, SDK 1.1): the beneficiary's public account signs and pays the fee,
+//! while a one-time blinded address of the person's shared private account receives the payout.
+//! That path carries both native-LEZ schedules (one program) and token schedules (the vesting
+//! program plus the token program). Public token writes still refuse with plain words.
 
 use crate::backend::{ModuleBackend, WalletAccount};
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,10 @@ pub const NOT_YET: &str = "With Names Wallet, Vest asks Names to sign each chang
 
 /// What Names Wallet can't do for a token schedule yet.
 const NO_TOKENS: &str = "Names Wallet can't sign for a token schedule yet: it reaches the token program's accounts, which Names Wallet's program calls don't carry. LEZ schedules work.";
+
+/// Upper bound on the fee a private claim may pay (native LEZ base units).
+/// Live testnet token private claim cost ~5.97M LEZ (docs/live/testnet-041-20261206.md).
+pub const PRIVATE_CLAIM_MAX_FEE: u128 = 20_000_000;
 
 /// An operation on an existing schedule that reads the clock, as Names Wallet signs it.
 pub enum NamesOp {
@@ -182,6 +190,130 @@ impl NamesBackend {
             "caller_hex": hex::encode(caller),
             "schedule_address": hex::encode(address),
             "as_of": now,
+        }))
+    }
+
+    /// The `propose_private_call` arguments that claim schedule `id` privately for `caller` (its
+    /// beneficiary, signing and paying the fee in public) into a one-time blinded address of
+    /// `private` (a shared private account of the wallet). Supports both native-LEZ schedules and
+    /// token schedules, matching the Vest CLI's actor layout (`sdk/src/lez.rs`).
+    pub fn private_claim_call(
+        &self,
+        id: ScheduleId,
+        caller: AccountId,
+        private: AccountId,
+    ) -> Result<Value, String> {
+        let address = self.address(id).map_err(|e| e.to_string())?;
+        let state = self
+            .state_of(&address)
+            .map_err(|e| e.to_string())?
+            .ok_or("this schedule isn't on the network")?;
+        let schedule = state
+            .schedule
+            .ok_or("this schedule is still being created; try again in a moment")?;
+        let now = self.try_now().map_err(|e| e.to_string())?;
+        let (_, amount, _event) =
+            vesting_core::claim(&schedule, caller, now, true).map_err(|e| e.message())?;
+        let opening = random_nonce()?;
+        let alias = lee(private).blinded(&opening);
+        // Pass raw chain clock `now` so `.timestamp_window(now..)` stays valid even if canonical
+        // time steps backwards below `schedule.last_time`.
+        let instruction = Instruction::ClaimAsOf {
+            schedule: lee(address),
+            to: alias,
+            to_private: true,
+            as_of: now,
+        };
+        let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
+        let s = base58(&address);
+        let prog = base58(&self.program);
+        let mut programs = vec![prog.clone()];
+        let mut accounts = vec![json!({ "account": s, "program": prog })];
+        let mut credits = Vec::new();
+        let (is_token, token_id) = match state.asset {
+            Asset::Native => {
+                accounts.push(json!({ "account": s, "program": "native" }));
+                accounts.push(json!({
+                    "actor": "account",
+                    "program": "native",
+                    "openings": true,
+                    "authorizes": false,
+                }));
+                credits.push(json!({ "asset": "LEZ", "amount": amount.to_string() }));
+                (false, [0u8; 32])
+            }
+            Asset::Token {
+                program,
+                definition,
+            } => {
+                let tok_prog = base58(program.value());
+                if tok_prog != prog {
+                    programs.push(tok_prog.clone());
+                }
+                // Matches sdk/src/lez.rs:881-945: schedule holding, alias holding (authorizes
+                // InitializeHolding), token definition, alias native, schedule native float.
+                accounts.push(json!({ "account": s, "program": tok_prog }));
+                accounts.push(json!({
+                    "actor": "account",
+                    "program": tok_prog,
+                    "openings": true,
+                }));
+                accounts.push(json!({
+                    "account": base58(definition.value()),
+                    "program": tok_prog,
+                }));
+                accounts.push(json!({
+                    "actor": "account",
+                    "program": "native",
+                    "openings": true,
+                }));
+                accounts.push(json!({ "account": s, "program": "native" }));
+                credits.push(json!({
+                    "asset": format!("token:{}", hex::encode(definition.value())),
+                    "amount": amount.to_string(),
+                }));
+                let draw = state.per_claim.min(state.float);
+                if draw > 0 {
+                    credits.push(json!({ "asset": "LEZ", "amount": draw.to_string() }));
+                }
+                (true, definition.into_value())
+            }
+        };
+        // Public beneficiary signs and pays the fee from its native LEZ actor.
+        accounts.push(json!({ "actor": "signer", "program": "native" }));
+        // A claim that empties a sponsored schedule returns any unused float to the creator.
+        if state.float > 0 && schedule.creator != caller {
+            accounts.push(json!({
+                "account": base58(&schedule.creator),
+                "program": "native",
+            }));
+        }
+        let signer = format!("Public/{}", base58(&caller));
+        let account = format!("Private/{}", base58(&private));
+        let call = json!({
+            "signer": signer,
+            "programs": programs,
+            "accounts": accounts,
+            "message": hex::encode(message),
+            "openings": [hex::encode(opening)],
+            "fee_payer": "signer",
+            "declared": {
+                "credits": credits,
+                "signer_debits": [],
+                "max_fee": PRIVATE_CLAIM_MAX_FEE.to_string(),
+            },
+            "reveal_account": false,
+        });
+        Ok(json!({
+            "account": account,
+            "call": call,
+            "amount": amount.to_string(),
+            "caller": signer,
+            "caller_hex": hex::encode(caller),
+            "schedule_address": hex::encode(address),
+            "as_of": now,
+            "token": hex::encode(token_id),
+            "is_token": is_token,
         }))
     }
 }

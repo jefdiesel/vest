@@ -21,6 +21,8 @@ const WIRES: &[&str] = &["0.4.1"];
 pub struct Network {
     pub name: String,
     pub lez_version: String,
+    /// Decimal places for native LEZ (`native_decimals` in the network profile; default 0 = whole units).
+    pub native_decimals: u8,
     pub chain_id: String,
     pub zone_id: String,
     pub rpc: String,
@@ -134,9 +136,23 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         .or_else(|| file.pointer("/lez_release/wire").and_then(Value::as_str))
         .unwrap_or("0.4.1")
         .to_string();
+    let native_decimals = match file.get("native_decimals") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v <= 18)
+            .ok_or_else(|| format!("network file {source}: native_decimals must be 0..=18"))?,
+        Some(_) => {
+            return Err(format!(
+                "network file {source}: native_decimals must be an integer"
+            ))
+        }
+    };
     Ok(Network {
         name: text_field("name"),
         lez_version: resolved_version,
+        native_decimals,
         chain_id,
         zone_id,
         rpc: text_field("rpc"),
@@ -243,6 +259,7 @@ mod tests {
         let net = built_in();
         assert_eq!(net.name, "lez-testnet");
         assert_eq!(net.lez_version, "0.4.1");
+        assert_eq!(net.native_decimals, 0);
         assert_eq!(net.rpc, "https://testnet.lez.logos.co");
         assert_eq!(
             net.chain_id,
@@ -277,6 +294,15 @@ mod tests {
         assert!(net.lns_registry.is_some());
         assert_eq!(net.program, None);
         assert_eq!(net.vesting_floor, None);
+        assert_eq!(net.native_decimals, 0);
+        let with_dec =
+            r#"{"name":"custom","lez_version":"0.4.1","native_decimals":6,"rpc":"https://x/"}"#;
+        assert_eq!(parse(with_dec, "dec.json").unwrap().native_decimals, 6);
+        let bad_dec =
+            r#"{"name":"custom","lez_version":"0.4.1","native_decimals":19,"rpc":"https://x/"}"#;
+        assert!(parse(bad_dec, "bad.json")
+            .unwrap_err()
+            .contains("native_decimals"));
         let other_line = r#"{"format":"names-network/2","lez":"0.5"}"#;
         assert!(parse(other_line, "x").unwrap_err().contains("0.4 only"));
         let other_wire = r#"{"format":"names-network/1","lez":"0.4","lez_release":{"wire":"rc3"}}"#;

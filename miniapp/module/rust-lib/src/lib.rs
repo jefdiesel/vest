@@ -50,6 +50,11 @@ pub trait VestingModule: Send + 'static {
     fn set_accounts(&mut self, accounts: String) -> String;
     /// The Names Wallet `propose_call` arguments that claim schedule `id` publicly.
     fn claim_call(&mut self, id: String) -> String;
+    /// The Names Wallet `propose_private_call` arguments that claim schedule `id` privately into
+    /// `private_account` (native LEZ or token).
+    fn private_claim_call(&mut self, id: String, private_account: String) -> String;
+    /// Check the fee quote Names Wallet returned for schedule `id`'s private claim.
+    fn private_claim_check(&mut self, id: String, quote: String) -> String;
     /// The `propose_call` arguments that create one native-LEZ schedule (the same JSON object as
     /// `create`); after the request is done, `import_schedule(schedule_address)`.
     fn create_call(&mut self, params: String) -> String;
@@ -175,6 +180,18 @@ impl VestingModule for Vesting {
     fn claim_call(&mut self, id: String) -> String {
         match parse_index("id", &id) {
             Ok(id) => self.m().claim_call(id),
+            Err(error) => bad_input(error),
+        }
+    }
+    fn private_claim_call(&mut self, id: String, private_account: String) -> String {
+        match parse_index("id", &id) {
+            Ok(id) => self.m().private_claim_call(id, &private_account),
+            Err(error) => bad_input(error),
+        }
+    }
+    fn private_claim_check(&mut self, id: String, quote: String) -> String {
+        match parse_index("id", &id) {
+            Ok(id) => self.m().private_claim_check(id, &quote),
             Err(error) => bad_input(error),
         }
     }

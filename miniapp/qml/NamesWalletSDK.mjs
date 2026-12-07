@@ -18,11 +18,11 @@
 // an app's own wording stays in the app. Every argument it sends is text: Basecamp's call
 // checker refuses a QML number for an integer parameter.
 
-export const VERSION = "1.0.1"
+export const VERSION = "1.1.0"
 /// The SDK's calls and reply shapes, as a wallet declares it implements them
 /// (`get_config().wallet_sdk.version`). A wallet speaking the same major version works.
 export const SDK_NAME = "names-wallet"
-export const SDK_VERSION = "1.0"
+export const SDK_VERSION = "1.1"
 /// The wallet used by default when the host supplies no candidate list (`host.wallets`).
 /// Names 0.18 predates the declaration.
 export const DEFAULT_WALLET = { module: "names", app: "names_ui", display_name: "Names" }
@@ -480,6 +480,11 @@ export function create(host) {
     wallet.proposeCall = function(program, accountsJson, instructionHex, summary, handlers, options) {
         var accounts = typeof accountsJson === "string" ? accountsJson : JSON.stringify(accountsJson || [])
         wallet.propose("propose_call", [program, accounts, instructionHex, summary], handlers, options)
+    }
+
+    /// A privacy-preserving program call (`propose_private_call`), built, proven and sent by the wallet.
+    wallet.proposePrivateCall = function(account, call, summary, handlers, options) {
+        wallet.propose("propose_private_call", [account, typeof call === "string" ? call : JSON.stringify(call), summary], handlers, options)
     }
 
     /// A payment (`propose_transfer`): `asset` "LEZ" (or a token definition), `amount` in base

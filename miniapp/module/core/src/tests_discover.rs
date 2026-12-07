@@ -954,13 +954,15 @@ fn get_block_range_halves_on_error_down_to_one() {
     let mut module = scan_module(&rpc, BLOCK_CREATE1);
     give(&mut module, &[d.payee.as_str()]);
     // Four blocks [2776, 2779]: errors halve 4 -> 2 -> 1 before succeeding on [2776, 2776].
+    // After succeeding at span 1, span doubles to 2 ([2777, 2778]) then 4 ([2779, 2779]).
     start(&rpc, 2779);
     rpc.push_ok("getBlockRange", json!({})); // [2776, 2779] fails
     rpc.push_ok("getBlockRange", json!({})); // [2776, 2777] fails
     rpc.push_ok("getBlockRange", block_2776()); // [2776, 2776] succeeds
     rpc.push_ok("getAccountView", view_s1());
     rpc.push_ok("getAccountView", view_creator());
-    rpc.push_ok("getBlockRange", empty_range(2777, 2779));
+    rpc.push_ok("getBlockRange", empty_range(2777, 2778));
+    rpc.push_ok("getBlockRange", empty_range(2779, 2779));
     rpc.push_ok("getAccountView", view_s1()); // import
     let res = parse(module.discover(""));
     assert_eq!(res["ok"], true, "{res}");
@@ -973,7 +975,8 @@ fn get_block_range_halves_on_error_down_to_one() {
             json!([2776, 2779]),
             json!([2776, 2777]),
             json!([2776, 2776]),
-            json!([2777, 2779]),
+            json!([2777, 2778]),
+            json!([2779, 2779]),
         ]
     );
     // At a 1-block range, an error gives up without looping and keeps pacing between calls.
@@ -990,9 +993,99 @@ fn get_block_range_halves_on_error_down_to_one() {
         "expected paced calls across halving"
     );
     assert_eq!(
-        calls(&rpc, "getBlockRange")[4..],
+        calls(&rpc, "getBlockRange")[5..],
         [json!([2780, 2781]), json!([2780, 2780])]
     );
+}
+
+#[test]
+fn discover_persists_halved_span_across_budget_exceeded_calls_and_advances() {
+    let _serial = lock();
+    let d = derived();
+
+    struct SpanLimitRpc {
+        tip: u64,
+        max_span: u64,
+        fail_delay: Duration,
+        ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl vesting_sdk::names::Transport for SpanLimitRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(self.tip)),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    self.ranges.lock().unwrap().push((from, to));
+                    let span = to.saturating_sub(from) + 1;
+                    if span > self.max_span {
+                        std::thread::sleep(self.fail_delay);
+                        return Err(vesting_sdk::names::RpcError::Server {
+                            code: vesting_sdk::rpc_guard::GUARD_ERROR_CODE,
+                            message: vesting_sdk::rpc_guard::TOO_LARGE.into(),
+                        });
+                    }
+                    Ok(empty_range(from, to))
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+    }
+
+    let floor = 3800;
+    let tip = 3900;
+    let fake = Arc::new(SpanLimitRpc {
+        tip,
+        max_span: 12,
+        fail_delay: Duration::from_millis(60),
+        ranges: std::sync::Mutex::new(Vec::new()),
+    });
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, floor);
+    module.set_scan_client(RpcClient::new(fake.clone()));
+    // Each oversized failure exceeds the 40 ms budget, matching the real-world 10 s budget wedge.
+    module.set_scan_pacing(Duration::ZERO, Duration::from_millis(40));
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Calls 1..=3 fail at spans 100 -> 50 -> 25, saving the halved span each time.
+    for expected_saved_span in [50u64, 25, 12] {
+        let res = parse(module.discover(""));
+        assert_eq!(res["ok"], false, "{res}");
+        let saved = discover::ScanState::load(&module.dir).unwrap();
+        assert_eq!(saved.span, Some(expected_saved_span), "{saved:?}");
+        assert_eq!(saved.last_block, None);
+    }
+
+    // Call 4 starts at span 12 (<= max_span), succeeds, and advances last_block to 3811.
+    let fourth = parse(module.discover(""));
+    assert_eq!(fourth["to_block"], 3811, "{fourth}");
+
+    // Subsequent calls keep advancing last_block until tip is reached.
+    let mut last_seen = 3811u64;
+    let mut reached_tip = false;
+    for _ in 0..40 {
+        let res = parse(module.discover(""));
+        if let Some(to_block) = res["to_block"].as_u64() {
+            assert!(to_block >= last_seen);
+            last_seen = to_block;
+        }
+        if res["ok"] == true && res["done"] == true {
+            reached_tip = true;
+            break;
+        }
+    }
+    assert!(reached_tip, "scan did not reach tip; stuck at {last_seen}");
+    assert_eq!(last_seen, tip);
+    let seen_ranges = fake.ranges.lock().unwrap().clone();
+    assert_eq!(seen_ranges[0], (3800, 3899));
+    assert_eq!(seen_ranges[1], (3800, 3849));
+    assert_eq!(seen_ranges[2], (3800, 3824));
+    assert_eq!(seen_ranges[3], (3800, 3811));
 }
 
 #[test]

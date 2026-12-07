@@ -1,12 +1,13 @@
 //! Ready-to-show amount strings, computed in the module so QML only displays them.
 //!
 //! Amounts stay exact u128 integers on the wire (`"claimable": "94138000"`) and are also
-//! returned formatted with the token's decimals (`"claimable_display": "0.094138 LEZ"`).
-//! The token is LEZ (9 decimals) by default; the `decimals` setting overrides it.
+//! returned formatted with the token's decimals (`"claimable_display": "94,138,000 LEZ"`).
+//! Native LEZ is whole units (0 decimals) by default; the network profile's `native_decimals`
+//! or the `decimals` setting overrides it.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-static DECIMALS: AtomicU8 = AtomicU8::new(9);
+static DECIMALS: AtomicU8 = AtomicU8::new(0);
 const SYMBOL: &str = "LEZ";
 
 pub fn set_decimals(value: u8) {
@@ -28,9 +29,10 @@ fn group(digits: &str) -> String {
     out
 }
 
-/// "94138000" (9 decimals) -> "0.094138 LEZ"; "1000000000" -> "1 LEZ".
-pub fn amount(value: u128) -> String {
-    let decimals = decimals() as usize;
+/// Format a native LEZ base-unit amount with `decimals` fractional places.
+/// "1000" (0 decimals) -> "1,000 LEZ"; "94138000" (9 decimals) -> "0.094138 LEZ".
+pub fn amount_with_decimals(value: u128, decimals: u8) -> String {
+    let decimals = decimals.min(18) as usize;
     if decimals == 0 {
         return format!("{} {SYMBOL}", group(&value.to_string()));
     }
@@ -52,6 +54,11 @@ pub fn amount(value: u128) -> String {
     out
 }
 
+/// Format a native LEZ amount using the active display decimals (0 by default).
+pub fn amount(value: u128) -> String {
+    amount_with_decimals(value, decimals())
+}
+
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
 /// base units grouped, as "1,000,000 units" (its decimals and symbol aren't known here).
 pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
@@ -59,5 +66,20 @@ pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
         amount(value)
     } else {
         format!("{} units", group(&value.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_whole_lez_decimals_and_tokens() {
+        assert_eq!(amount_with_decimals(0, 0), "0 LEZ");
+        assert_eq!(amount_with_decimals(1_600_675, 0), "1,600,675 LEZ");
+        assert_eq!(amount_with_decimals(1_000, 2), "10 LEZ");
+        assert_eq!(amount_with_decimals(94_138_000, 9), "0.094138 LEZ");
+        assert_eq!(amount_with_decimals(1_000_000_000, 9), "1 LEZ");
+        assert_eq!(amount_of(1_000_000, &[7u8; 32]), "1,000,000 units");
     }
 }

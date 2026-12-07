@@ -2,8 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use vesting_core::{
-    next_unlock, AccountId, Amount, Schedule, ScheduleKind, Timestamp, VestingError, WaitingFor,
+    next_unlock, AccountId, Schedule, ScheduleKind, Timestamp, VestingError, WaitingFor,
 };
+
+pub use vesting_sdk::words::{fee_lines, privacy_disclosure};
 
 /// A UTC timestamp such as `2027-01-01 00:00 UTC`.
 pub fn utc(milliseconds: Timestamp) -> String {
@@ -27,42 +29,6 @@ pub fn human_duration(from: Timestamp, to: Timestamp) -> String {
         return format!("{} hours", hours);
     }
     format!("{} days", hours / 24)
-}
-
-/// The fee lines of a pre-claim summary (RFP Usability 4).
-pub fn fee_lines(summary: &vesting_sdk::PreClaimSummary) -> Vec<String> {
-    use vesting_sdk::FeePayer;
-    let Some(estimate) = &summary.fee else {
-        return vec![if summary.claimable == 0 {
-            "estimated fee: none (nothing to claim now)".to_string()
-        } else {
-            "estimated fee: 0 (local ledger: no fees)".to_string()
-        }];
-    };
-    let payer = match estimate.payer {
-        FeePayer::Caller => "the claiming public account",
-        FeePayer::ClaimTarget => "a pre-funded private account in the wallet",
-    };
-    let mut lines = vec![format!(
-        "estimated fee: {} native LEZ, paid by {} (reserve {})",
-        estimate.fee, payer, estimate.reserve
-    )];
-    if let Some(have) = estimate.available {
-        let need = estimate.needed();
-        lines.push(if have >= need {
-            format!("fee check: ok (the payer will have {})", have)
-        } else {
-            format!(
-                "fee check: NOT ENOUGH: the payer will have {}, {} short",
-                have,
-                need - have
-            )
-        });
-    }
-    if let Some(reason) = &estimate.revert_reason {
-        lines.push(format!("the simulated claim REVERTS: {}", reason));
-    }
-    lines
 }
 
 /// One line describing the next unlock, using the words from the RFP.
@@ -162,65 +128,5 @@ pub fn waiting_reason(reason: &WaitingFor) -> String {
         WaitingFor::CancelledAndFullyClaimed => {
             "cancelled and everything vested at cancellation has been claimed".to_string()
         }
-    }
-}
-
-/// The RFP Privacy disclosure, printed before every private claim.
-pub fn privacy_disclosure(amount: Amount, beneficiary: &str, id: u64, destination: &str) -> String {
-    format!(
-        "Privacy disclosure — claim to a private account\n\
-         Claiming {} from schedule {}.\n\
-         Visible on-chain: the claim amount ({}), the beneficiary address ({}), and the vesting schedule address.\n\
-         Not traceable: the destination private account ({}) and any subsequent movements of the claimed tokens.",
-        amount, id, amount, beneficiary, destination
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use vesting_sdk::{AccountKind, FeeEstimate, FeePayer, PreClaimSummary};
-
-    fn summary(fee: Amount, reserve: Amount, have: Amount, payer: FeePayer) -> PreClaimSummary {
-        PreClaimSummary {
-            schedule: 0,
-            claimable: 5,
-            estimated_fee: fee,
-            fee: Some(FeeEstimate {
-                fee,
-                reserve,
-                payer,
-                available: Some(have),
-                revert_reason: None,
-            }),
-            fee_covered: None,
-            next_unlock: None,
-            destination_kind: AccountKind::Public,
-        }
-    }
-
-    #[test]
-    fn the_fee_check_asks_a_public_payer_for_the_reserve() {
-        // Between the fee and the reserve: the sequencer would refuse it.
-        let lines = fee_lines(&summary(341_088, 425_032, 350_000, FeePayer::Caller));
-        assert_eq!(
-            lines[1],
-            "fee check: NOT ENOUGH: the payer will have 350000, 75032 short"
-        );
-        let lines = fee_lines(&summary(341_088, 425_032, 425_032, FeePayer::Caller));
-        assert!(lines[1].starts_with("fee check: ok"), "{lines:?}");
-        // A private payer's reserve is clamped to its balance: the fee decides.
-        let lines = fee_lines(&summary(341_088, 425_032, 350_000, FeePayer::ClaimTarget));
-        assert!(lines[1].starts_with("fee check: ok"), "{lines:?}");
-        assert!(
-            lines[0].contains("pre-funded private account"),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            !lines[0].contains("what the claim brings it"),
-            "{}",
-            lines[0]
-        );
     }
 }

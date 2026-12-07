@@ -86,7 +86,7 @@ function table(rows) {
   return element;
 }
 
-function showSchedule(schedule, details, history, container) {
+function showSchedule(schedule, details, history, container, nativeDecimals) {
   const card = document.createElement('section');
   card.className = 'card';
   card.append(table([
@@ -110,7 +110,7 @@ function showSchedule(schedule, details, history, container) {
     const list = document.createElement('ul');
     for (const event of history.events) {
       const item = document.createElement('li');
-      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount, schedule.token)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
+      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount, schedule.token, nativeDecimals)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
       list.append(item);
     }
     card.append(list);
@@ -118,7 +118,7 @@ function showSchedule(schedule, details, history, container) {
   container.append(card);
 }
 
-export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, input, nonce, status, result }) {
+export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
   if (!rpcUrl) throw new Error('Enter a node RPC address (or load network.json).');
   if (!program) {
     throw new Error('No vesting program is configured for this network yet. Enter a deployed vesting program ID.');
@@ -156,6 +156,6 @@ export async function run({ rpcUrl, program, lnsProgram, zoneId, channelId, inpu
   try { now = (await clock.read(client)).timestamp; } catch { /* fall back to local time */ }
   const history = await readEvents(client, program, account);
   result.replaceChildren();
-  showSchedule(state.schedule, describeSchedule(state.schedule, now), history, result);
+  showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals);
   status.textContent = `Account ${account} · program ${program}`;
 }

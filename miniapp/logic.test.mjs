@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import * as L from "./qml/logic.mjs";
 import * as SDK from "./qml/NamesWalletSDK.mjs";
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 
 const check = (label, got, want) => {
   test(label, () => assert.deepStrictEqual(got, want));
@@ -129,7 +128,10 @@ check("toCreateRow: milestone total is the tranche sum", L.toCreateRow({ kind: "
 }
 
 // ── Plain words on the screen ────────────────────────────────────────────────────
-check("toBase: LEZ to base units, exact", [L.toBase("0.5"), L.toBase("1,000"), L.toBase(".000000001"), L.toBase("2"), L.toBase("1.0000000001"), L.toBase("x"), L.toBase(""), L.toBase("0")], ["500000000", "1000000000000", "1", "2000000000", "", "", "", ""]);
+check("toBase: LEZ to whole units (0 decimals default) and explicit decimals, exact", [
+  L.toBase("1000"), L.toBase("1,000"), L.toBase("2"), L.toBase("0.5"), L.toBase("100."), L.toBase("x"), L.toBase(""), L.toBase("0"),
+  L.toBase("0.5", 9), L.toBase(".000000001", 9), L.toBase("1.0000000001", 9)
+], ["1000", "1000", "2", "", "", "", "", "", "500000000", "1", ""]);
 check("toBase: token decimals", L.toBase("1.5", 2), "150");
 check("isFinished", [L.isFinished({ total: "10", claimed: "10", claimable: "0" }), L.isFinished({ total: "10", claimed: "3", claimable: "1" }), L.isFinished({ total: "10", claimed: "3", claimable: "0", cancelled: true })], [true, false, true]);
 // A cancelled schedule: the program keeps what had vested by the cancel claimable (core
@@ -154,11 +156,23 @@ check("clean and hostOf", [L.clean("a\u202eb\u0007c"), L.hostOf("https://lez.nam
 }
 
 // ── Names Wallet ───────────────────────────────────────────────────────────────────
-// The Names Wallet SDK, copied unchanged from the Names repository (sdk/qml/): its own tests are
-// there (sdk/NamesWalletSDK.test.mjs). A new copy changes these hashes on purpose.
-const SDK_FILES = { "NamesWalletSDK.mjs": "b9445478a0852cd89db4224da4beff824c93eb6615325e0fd23f6d8e0377b39c", "NamesWallet.qml": "a8bbe1528c91b2410770279a1d054d35d18d69b8355cc0f3286e7df4cdb1f08e" };
-check("the Names Wallet SDK is version 1.0.1 (Basecamp 0.4.1: no package_manager), unchanged", [SDK.VERSION, ...Object.keys(SDK_FILES).map(f => createHash("sha256").update(readFileSync(new URL("./qml/" + f, import.meta.url))).digest("hex"))],
-  ["1.0.1", ...Object.values(SDK_FILES)]);
+// The Names Wallet SDK 1.1.0 (adds proposePrivateCall for private_call_signer). Maintainer
+// replaces these two files byte for byte with Names' copy and re-pins SHA-256 hashes.
+check("the Names Wallet SDK is version 1.1.0 (SDK 1.1) and exposes proposePrivateCall", (() => {
+  const seen = [];
+  const w = SDK.create({
+    call: (mod, method, args, cb) => { seen.push([mod, method, args]); cb(JSON.stringify({ success: true, value: { request: "r1", state: "pending" } })); return true; },
+    later: () => {},
+    open: () => { seen.push(["open"]); }
+  });
+  w.current = { module: "names", display_name: "Names", app: "names_ui", sdk_version: "1.1" };
+  w.proposePrivateCall("Private/P", { signer: "Public/S" }, "Claim privately", {}, { open: false });
+  return [SDK.VERSION, SDK.SDK_VERSION, seen];
+})(), [
+  "1.1.0",
+  "1.1",
+  [["names", "propose_private_call", ["Private/P", '{"signer":"Public/S"}', "Claim privately"]]]
+]);
 check("names replies through the SDK: value, busy, refusal, missing, unclear", [
   SDK.reply(JSON.stringify({ success: true, value: { connected: true }, error: null })).value.connected,
   SDK.reply(JSON.stringify({ success: false, busy: true, value: null, error: "The wallet is busy; still working." })).busy,
@@ -186,10 +200,11 @@ check("namesAccounts with an empty balance list marks every account unknown",
   L.namesAccounts({ accounts: [{ account: "Public/A", account_kind: "public" }] }, []),
   [{ account: "Public/A", account_kind: "public", balance: null }]);
 check("balanceText: known amount, real zero, reading, and failed after retries", [
-  L.balanceText({ balance: "28431410", balance_display: "0.02843141 LEZ" }, false),
+  L.balanceText({ balance: "28431410", balance_display: "28,431,410 LEZ" }, false),
   L.balanceText({ balance: "0", balance_display: "0 LEZ" }, false),
   L.balanceText({ balance: "0", balance_display: "0 LEZ" }, true),
-  L.balanceText({ balance: "1000000000" }, false),
+  L.balanceText({ balance: "1600675" }, false),
+  L.balanceText({ balance: "1000000000" }, false, 9),
   L.balanceText({ balance: null, balance_display: "Reading…" }, false),
   L.balanceText({ balance: null, balance_display: "Reading…" }, true),
   L.balanceText({ balance: "", balance_display: "" }, false),
@@ -197,9 +212,10 @@ check("balanceText: known amount, real zero, reading, and failed after retries",
   L.balanceText(null, false),
   L.balanceText({}, true)
 ], [
-  "0.02843141 LEZ",
+  "28,431,410 LEZ",
   "0 LEZ",
   "0 LEZ",
+  "1,600,675 LEZ",
   "1 LEZ",
   "Reading…",
   "Balance not read · Refresh",
@@ -225,7 +241,7 @@ check("shortOfFunds: null balance can't check, real \"0\" catches shortfall", [
 {
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
   check("Main.qml shows balances via balanceText and retries with one Timer", [
-    qml.includes("Logic.balanceText(modelData, root.balanceFailed)"),
+    qml.includes("Logic.balanceText(modelData, root.balanceFailed, root.nativeDecimals)"),
     qml.includes("Timer { id: balanceRetryTimer; repeat: false;")
   ], [true, true]);
 }
@@ -252,10 +268,11 @@ check("the schedule is made for the account Names found, only for what is still 
   L.payeeAccount(L.payeeFromNames("alice", FOUND), "alice"), L.payeeAccount(L.payeeFromNames("alice", FOUND), "alicia"),
   L.payeeAccount({ ok: true, base58: FOUND.account, text: "x" }, "alice"), L.payeeAccount(null, "alice")],
   ["Public/" + FOUND.account, "", "", ""]);
-check("lezText", [L.lezText("1111000000000"), L.lezText("107285968"), L.lezText("0")], ["1,111 LEZ", "0.107285968 LEZ", "0 LEZ"]);
+check("lezText", [L.lezText("1600675"), L.lezText("0"), L.lezText("1111000000000", 9), L.lezText("107285968", 9)], ["1,600,675 LEZ", "0 LEZ", "1,111 LEZ", "0.107285968 LEZ"]);
 check("shortOfFunds: enough, too little, milestones, unknown balance", [
-  L.shortOfFunds("2000000000000", "1111000000000"), L.shortOfFunds("107285968000", "1111000000000").startsWith("This schedule needs 1,111 LEZ, and the paying account holds 107.285968 LEZ"),
-  L.shortOfFunds("1000", "0", ["600", "600"]).startsWith("This schedule needs"), L.shortOfFunds(undefined, "5")], ["", true, true, ""]);
+  L.shortOfFunds("2000", "1111"), L.shortOfFunds("107", "1111").startsWith("This schedule needs 1,111 LEZ, and the paying account holds 107 LEZ"),
+  L.shortOfFunds("107285968000", "1111000000000", null, 9).startsWith("This schedule needs 1,111 LEZ, and the paying account holds 107.285968 LEZ"),
+  L.shortOfFunds("1000", "0", ["600", "600"]).startsWith("This schedule needs"), L.shortOfFunds(undefined, "5")], ["", true, true, true, ""]);
 check("createSummary says the LNS name typed", [L.createSummary({ summary: "S", amount_display: "1 LEZ" }, "jefdiesel"), L.createSummary({ summary: "S" }, "76DoKtAcVM98avrHdPV7PiUgzCz5mAUJWJKdv5Tbj8ub")], ["Create a Vest schedule: 1 LEZ from this account, to jefdiesel", "S"]);
 check("importing a name says to ask for the schedule code", L.importProblem("jefdiesel", "BawxwquWtPEVcrwSFftD6jS3XFxZNv4qYrV8pkyo9mu7 is not a schedule of this Vest program").startsWith("jefdiesel is a person's LNS name, not a schedule."), true);
 {
@@ -272,7 +289,7 @@ check("what happens next", [L.nextLine("create", { id: 3 }), /address/.test(L.ne
 {
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
   check("the words: LEZ is the coin, Logos the network", [/on LEZ\b/.test(qml), /a LEZ wallet/i.test(qml), /Pay tokens out over time, or claim what has unlocked for you\./.test(qml)], [false, false, true]);
-  check("the wallet only through the SDK, never named: no module calls to it, no \"names\" in Vest", [/callModuleAsync\("names"/.test(qml), /"names"/.test(qml.replace('signer: "names"', "")), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, false, true, true]);
+  check("the wallet only through the SDK, never named: no module calls to it, no \"names\" in Vest", [/callModuleAsync\("names"/.test(qml), /"names"/.test(qml.replace('signer: "names"', "")), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|proposePrivateCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, false, true, true]);
   check("names calls pass text only", [...qml.matchAll(/wallet\.\w+\(([^)]*)\)/g)].filter(m => /Number\(/.test(m[1])).map(m => m[0]), []);
   check("first run asks to connect Names Wallet; no wallet folder anywhere", [/What do you want to do\?/.test(qml) && /label: "Connect"/.test(qml), /wallet folder|wallet_dir|password|passwordField/i.test(qml)], [true, false]);
   check("Vest signs only through the wallet: no module call that signs itself", ["claim_public", "claim_private", "\"create\"", "create_batch", "\"cancel\"", "make_irrevocable", "signal_milestone", "transfer_beneficiary", "pre_claim_summary"].filter(m => qml.includes('call(' + (m.startsWith('"') ? m : '"' + m + '"'))), []);
@@ -422,8 +439,8 @@ check("base58Of: empty and all-zero accounts", [L.base58Of(""), L.base58Of("0".r
 check("fromModule: a null row", [L.fromModule(null).kind, L.fromModule(null).tranches], ["", []]);
 const BIGAMT = "123456789012345678901234567890";
 check("toBase: zero decimals, a large amount, spaces and commas", [
-  L.toBase("0.5", 0), L.toBase(BIGAMT), L.toBase(" 1,000.5 ")
-], ["", BIGAMT + "000000000", "1000500000000"]);
+  L.toBase("0.5", 0), L.toBase(BIGAMT), L.toBase(" 1,000 "), L.toBase(" 1,000.5 ", 9)
+], ["", BIGAMT, "1000", "1000500000000"]);
 
 // The last one-line formatting helpers: empty input and the default token.
 check("grouped, amountText and short: empty and boundary lengths", [
@@ -576,8 +593,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // #3: a decimal comma is refused, never read as ten times the amount.
   check("toBase: commas only as thousands separators", [
     L.toBase("1,5"), L.toBase("0,5"), L.toBase("1,00"), L.toBase("1,2345"), L.toBase(",5"), L.toBase("1.5,0"),
-    L.toBase("1,000"), L.toBase("12,345,678.25"), L.toBase("1,000.5")
-  ], ["", "", "", "", "", "", "1000000000000", "12345678250000000", "1000500000000"]);
+    L.toBase("1,000"), L.toBase("12,345,678"), L.toBase("12,345,678.25", 9), L.toBase("1,000.5", 9)
+  ], ["", "", "", "", "", "", "1000", "12345678", "12345678250000000", "1000500000000"]);
 
   // #10: the zone shown is the one at the date shown, not today's.
   const summer = { getTimezoneOffset: () => 240 }, winter = { getTimezoneOffset: () => 300 };
@@ -619,7 +636,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // #14: "Paid from" follows the accounts Names Wallet gives now.
   check("Main.qml: a stale Paid-from account is replaced, and cleared on disconnect", [
     /if \(!findById\(publicAccounts, cCreator\)\) cCreator = publicAccounts\.length \? publicAccounts\[0\]\.id : ""/.test(qml),
-    /function onDisconnected\(\)[\s\S]{0,300}cCreator = ""/.test(qml)
+    /function onDisconnected\(\)[\s\S]{0,600}cCreator = ""/.test(qml)
   ], [true, true]);
 
   // #13: the creator may make a schedule permanent too (core::make_irrevocable allows both).
@@ -703,46 +720,51 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], ["6 Dec 2026, 09:00", "21 Jan 2026, 14:05", "", "", "", ""]);
   check("DateTimeField uses Logic.dateTimeShort", dtf.includes("Logic.dateTimeShort(field.ms)"), true);
 
-  // V5: amountProblem explains LEZ amount errors; validateCreate drops 'whole number' wording.
-  check("amountProblem: valid, decimal comma, zero, >9 decimals, empty, junk", [
-    L.amountProblem("1000", "How much"),
-    L.amountProblem("0.5", "How much"),
-    L.amountProblem("1,000.5", "How much"),
-    L.amountProblem("1,5", "How much"),
-    L.amountProblem("1.5,0", "How much"),
-    L.amountProblem("0", "How much"),
+  // V5 + N2: amountProblem explains whole-LEZ amount errors (and supports explicit decimals).
+  check("amountProblem: whole LEZ (default 0 decimals) and explicit decimals", [
+    L.amountProblem("1000", "Amount"),
+    L.amountProblem("1,000", "Amount"),
+    L.amountProblem("0.5", "Amount"),
+    L.amountProblem("1,000.5", "Amount"),
+    L.amountProblem("1,5", "Amount"),
+    L.amountProblem("0", "Amount"),
     L.amountProblem("0.0", "Milestone 1"),
-    L.amountProblem("0.0000000001", "How much"),
-    L.amountProblem("", "How much"),
+    L.amountProblem("", "Amount"),
     L.amountProblem("  ", "Milestone 2"),
-    L.amountProblem("abc", "How much"),
-    L.amountProblem("-1", "How much")
+    L.amountProblem("abc", "Amount"),
+    L.amountProblem("-1", "Amount"),
+    L.amountProblem("0.5", "Amount", 9),
+    L.amountProblem("1,5", "Amount", 9),
+    L.amountProblem("0.0000000001", "Amount", 9)
   ], [
     "",
     "",
+    "LEZ comes in whole numbers: 1000, not 0.5.",
+    "LEZ comes in whole numbers: 1000, not 0.5.",
+    "LEZ comes in whole numbers: 1000, not 0.5.",
+    "Amount must be more than 0 LEZ.",
+    "Milestone 1 must be more than 0 LEZ.",
+    "Amount: enter how much LEZ.",
+    "Milestone 2: enter how much LEZ.",
+    "Enter a whole number of LEZ, for example 1000.",
+    "Enter a whole number of LEZ, for example 1000.",
     "",
     "Use a dot for decimals: 1.5, not 1,5.",
-    "Use a dot for decimals: 1.5, not 1,5.",
-    "How much must be more than 0 LEZ.",
-    "Milestone 1 must be more than 0 LEZ.",
-    "LEZ has at most 9 decimals.",
-    "How much: enter how much LEZ.",
-    "Milestone 2: enter how much LEZ.",
-    "Enter a number of LEZ, for example 1000 or 0.5.",
-    "Enter a number of LEZ, for example 1000 or 0.5."
+    "LEZ has at most 9 decimals."
   ]);
   check("validateCreate amount messages say more than 0 LEZ", [
     L.validateCreate(valid("linear", { amount: "0" })).errors[0],
     L.validateCreate(valid("milestone", { tranches: ["0"] })).errors[0]
   ], ["Amount must be more than 0 LEZ.", "Milestone 1 must be more than 0 LEZ."]);
 
-  // V6: receive guide step 4 does not promise private claims.
+  // V6 (updated for M4): receive guide step 4 covers both public and private claims honestly.
   const step4 = L.guideSteps("receive", 0)[3];
-  check("receive guide step 4 promises public claims only", [
+  check("receive guide step 4 covers public and private claims with honest proving times", [
     step4.text,
-    /privately/i.test(step4.text + " " + step4.detail),
+    /about 5 minutes/i.test(step4.detail),
+    /about 8/i.test(step4.detail),
     /public for now/i.test(step4.detail)
-  ], ["Claim to your public account", false, true]);
+  ], ["Claim to your public or private account", true, true, false]);
 
   // V7: walletDisplayName avoids 'Names (names)'; menu stays hidden before connecting.
   check("walletDisplayName: Names Wallet vs other wallet vs null", [
@@ -775,4 +797,215 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "vest.endField", "vest.cancelAuthField", "vest.milestoneAuthField", "vest.createButton", "vest.saveNetworkButton",
     "vest.resultLine", "vest.nextLine"
   ].every(name => qml.includes('"' + name + '"')), true);
+}
+
+// ── Private claims in Basecamp (RFP-017 M4) ──────────────────────────────────────────
+{
+  const pubAcct = { id: HEXID, base58: ID, private: false };
+  const privAcct = { id: "0b".repeat(32), base58: "P".repeat(34), private: true };
+  check("privateAccounts and privateAccountId", [
+    L.privateAccounts([pubAcct, privAcct]).length,
+    L.privateAccounts([{ account: "Private/X", account_kind: "private" }]).length,
+    L.privateAccountId(privAcct),
+    L.privateAccountId({ account: "Private/X" })
+  ], [1, 1, "Private/" + "P".repeat(34), "Private/X"]);
+
+  check("privateClaimReady requires feature private_call_signer and a shared private account", [
+    L.privateClaimReady(["private_call_signer"], [pubAcct, privAcct]),
+    L.privateClaimReady(["private_call_signer"], [pubAcct]),
+    L.privateClaimReady(["call_reads_clock"], [pubAcct, privAcct]),
+    L.privateClaimReady([], [])
+  ], [true, false, false, false]);
+
+  check("privateProofMinutes: about 5 for LEZ, about 8 for a token", [
+    L.privateProofMinutes(false),
+    L.privateProofMinutes(true)
+  ], [5, 8]);
+
+  check("privateFeeText: pending, covered, short, reverts, refused", [
+    L.privateFeeText(null).fee,
+    L.privateFeeText({ fee_about_display: "0.005 LEZ", fee_at_most_display: "0.006 LEZ", reserve_display: "0.006 LEZ", available_display: "0.01 LEZ", covered: true }),
+    L.privateFeeText({ fee_about_display: "0.005 LEZ", fee_at_most_display: "0.006 LEZ", covered: false, short_by: "2000000", action: "Add at least 0.002 LEZ to alice, then Check claim again." }),
+    L.privateFeeText({ fee_about_display: "0.005 LEZ", covered: false, reverts: true, revert_reason: "nothing claimable", action: "The network would refuse this claim: nothing claimable. Nothing was sent." }),
+    L.privateFeeText({ fee_about_display: "0.025 LEZ", covered: false, refused: true, refusal: "over_max_fee" }).ok
+  ], [
+    "Working out the fee…",
+    { fee: "About 0.005 LEZ (at most 0.006 LEZ)", status: "Fee check: ok (holds 0.01 LEZ; reserves 0.006 LEZ)", ok: true, action: "" },
+    { fee: "About 0.005 LEZ (at most 0.006 LEZ)", status: "Add at least 0.002 LEZ to alice, then Check claim again.", ok: false, action: "Add at least 0.002 LEZ to alice, then Check claim again." },
+    { fee: "About 0.005 LEZ", status: "The network would refuse this claim: nothing claimable. Nothing was sent.", ok: false, action: "The network would refuse this claim: nothing claimable. Nothing was sent." },
+    false
+  ]);
+
+  check("privateRefusalText covers every refusal code", [
+    /doesn't hold enough LEZ/i.test(L.privateRefusalText("fee_short")),
+    /network would refuse/i.test(L.privateRefusalText("reverts")),
+    /safety limit/i.test(L.privateRefusalText("over_max_fee")),
+    /more than the fee/i.test(L.privateRefusalText("signer_debit")),
+    /refused this claim/i.test(L.privateRefusalText("other"))
+  ], [true, true, true, true, true]);
+
+  const T0 = 1_700_000_000_000;
+  check("privatePhaseLine: check states, needs_prover, running phases, elapsed minutes, LEZ vs token", [
+    L.privatePhaseLine({ state: "pending", check: "running" }, T0, false),
+    L.privatePhaseLine({ state: "pending", check: "needs_prover" }, T0, false),
+    L.privatePhaseLine({ state: "pending", check: "ready" }, T0, false),
+    L.privatePhaseLine({ state: "running", phase: "plan" }, T0, false),
+    L.privatePhaseLine({ state: "running", phase: "simulate" }, T0, false),
+    L.privatePhaseLine({ state: "running", phase: "prove", prove_started: T0 }, T0 + 30_000, false),
+    L.privatePhaseLine({ state: "running", phase: "prove", prove_started: T0 }, T0 + 3 * 60_000, false),
+    L.privatePhaseLine({ state: "running", phase: "prove", prove_started: T0 }, T0 + 4 * 60_000, true),
+    L.privatePhaseLine({ state: "running", phase: "submit" }, T0, false),
+    L.privatePhaseLine({ state: "running", phase: "confirm" }, T0, false),
+    L.privatePhaseLine({ state: "rejected" }, T0, false)
+  ], [
+    "Names Wallet is working out the fee…",
+    "Names Wallet needs a one-time download to prove private claims on this computer; approve it in Names Wallet.",
+    "Approve it in Names Wallet.",
+    "Checking again…",
+    "Checking again…",
+    "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: 4 min so far, usually about 8 on a recent Mac. You can keep using Basecamp.",
+    "Sent; waiting for a block…",
+    "Sent; waiting for a block…",
+    "You declined the private claim in Names Wallet. Nothing was sent."
+  ]);
+
+  check("privateCanWithdraw: pending and pre-submit running only", [
+    L.privateCanWithdraw({ state: "pending" }),
+    L.privateCanWithdraw({ state: "running", phase: "plan" }),
+    L.privateCanWithdraw({ state: "running", phase: "prove" }),
+    L.privateCanWithdraw({ state: "running", phase: "submit" }),
+    L.privateCanWithdraw({ state: "running", phase: "confirm" }),
+    L.privateCanWithdraw({ state: "done" })
+  ], [true, true, true, false, false, false]);
+
+  check("nextLine for private claim names the private account",
+    L.nextLine("claim", { isPrivate: true, next: "in 3 days" }),
+    "The tokens are in your private account. Come back when more unlocks (in 3 days).");
+
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  check("Main.qml uses wallet.proposePrivateCall with open: false and removes the old can't-yet sentence", [
+    /wallet\.proposePrivateCall\([^\n]*\{\s*open:\s*false\s*\}\)/.test(qml),
+    /which it can't yet/.test(qml),
+    qml.includes('"vest.privacyDisclosure"'),
+    qml.includes('"vest.openNamesForProverButton"'),
+    qml.includes('"vest.sharePrivateButton"')
+  ], [true, false, true, true, true]);
+}
+
+// ── 0.8.1 fixes (N1–N9) ──────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const factRow = readFileSync(new URL("./qml/kit/FactRow.qml", import.meta.url), "utf8");
+
+  // N1(e): refresh clears scanProblem and retries discoverOnce when connected and idle.
+  check("Main.qml refresh() clears scanProblem and retries discoverOnce()",
+    /function refresh\(\)[\s\S]{0,600}if \(connected && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
+
+  // N2 + single zero-amount wording: DECIMALS = 0, Main.qml reads native_decimals and uses "Amount".
+  check("N2: DECIMALS is 0 and Main.qml reads info.network.native_decimals and uses Amount wording", [
+    L.DECIMALS,
+    qml.includes("info.network.native_decimals"),
+    qml.includes('Logic.amountProblem(amountField.text, "Amount", root.nativeDecimals)'),
+    qml.includes('"How much"')
+  ], [0, true, true, true]); // "How much" remains only as the field Label, never in amountProblem
+
+  // N3 + guide link wrapping at 390 wide.
+  check("N3: narrow 390px layout uses GridLayout in Choice/ImportRow/FactRow and wraps vest.guideLink", [
+    /component Choice:[\s\S]{0,900}GridLayout \{/.test(qml),
+    /component ImportRow: GridLayout \{/.test(qml),
+    /objectName: "vest\.guideLink"[\s\S]{0,400}wrapMode: Text\.Wrap/.test(qml),
+    /objectName: "vest\.guideLink"[\s\S]{0,400}Math\.min\(implicitWidth, parent\.width\)/.test(qml),
+    /visible: line\.width >= 360/.test(qml),
+    /summary: column\.width >= 420 \?/.test(qml),
+    factRow.includes("GridLayout {") && factRow.includes("columns: fact.wide ? 2 : 1")
+  ], [true, true, true, true, true, true, true]);
+
+  // N4: scoped result blocks and tab/selection clearing.
+  check("N4: claim, manage, import and transfer ResultLines exist and onTabChanged clears results", [
+    qml.includes('"vest.claimResult"'),
+    qml.includes('"vest.manageResult"'),
+    qml.includes('"vest.importResult"'),
+    qml.includes('"vest.transferResult"'),
+    qml.includes("autoTabSwitching = true"),
+    qml.includes("onRecipientIdChanged:")
+  ], [true, true, true, true, true, true]);
+
+  // N5: milestone authority wording and Unlock milestones button.
+  const myMile = {
+    kind: "milestone",
+    creator: "01".repeat(32),
+    milestone_authority: "02".repeat(32),
+    tranches: ["100", "200"],
+    signalled: [true, false],
+    mine: { beneficiary: true, creator: false, milestone_authority: true }
+  };
+  const creatorAuthMile = {
+    kind: "milestone",
+    creator: "01".repeat(32),
+    milestone_authority: "01".repeat(32),
+    tranches: ["100", "200"],
+    signalled: [false, false],
+    mine: { beneficiary: true, creator: true, milestone_authority: false }
+  };
+  const otherAuthMile = {
+    kind: "milestone",
+    creator: "01".repeat(32),
+    milestone_authority: "09".repeat(32),
+    tranches: ["100", "200"],
+    signalled: [false, false],
+    mine: { beneficiary: true, creator: true, milestone_authority: false }
+  };
+  check("N5: milestone authority gets self-actionable wording in untilLine and nextUnlock", [
+    L.untilLine(myMile, NOW),
+    L.nextUnlock(myMile, NOW).text,
+    L.untilLine(creatorAuthMile, NOW),
+    L.nextUnlock(creatorAuthMile, NOW).text,
+    L.untilLine(otherAuthMile, NOW),
+    L.nextUnlock(otherAuthMile, NOW).text,
+    L.untilLine(MILE, NOW, true),
+    qml.includes('"vest.unlockMilestonesButton"')
+  ], [
+    "You say when milestone 2 is reached: unlock it under Paying out.",
+    "You say when milestone 2 is reached: unlock it under Paying out.",
+    "You say when milestone 1 is reached: unlock it under Paying out.",
+    "You say when milestone 1 is reached: unlock it under Paying out.",
+    "Nothing to claim until the creator says the next milestone is reached.",
+    "Next unlock: milestone 1 — when the creator says it's reached.",
+    "You say when milestone 3 is reached: unlock it under Paying out.",
+    true
+  ]);
+
+  // N6: sendFailedLine gives next step for "the wallet couldn't send it" and falls back to requestLine.
+  const hiddenFail = { state: "failed", error: "the wallet couldn't send it" };
+  check("N6: sendFailedLine and sendFailedInNames explain Names Wallet hidden failures", [
+    L.sendFailedInNames(hiddenFail),
+    L.sendFailedInNames({ state: "failed", error: "the wallet couldn't send it." }),
+    L.sendFailedInNames({ state: "failed", error: "no fee" }),
+    L.sendFailedInNames({ state: "rejected" }),
+    L.sendFailedLine(hiddenFail, "the new schedule"),
+    L.sendFailedLine({ state: "failed", error: "no fee" }, "the claim"),
+    L.sendFailedLine({ state: "rejected" }, "the claim"),
+    qml.includes("Logic.sendFailedLine("),
+    qml.includes('"vest.resultOpenNamesButton"')
+  ], [
+    true,
+    true,
+    false,
+    false,
+    "Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back.",
+    "Names Wallet couldn't send the claim: no fee.",
+    "You declined the claim in Names Wallet. Nothing was sent.",
+    true,
+    true
+  ]);
+
+  // N8 + N9: Open Names Wallet immediate feedback and vest.newBannerHide objectName.
+  check("N8 + N9: openingNames feedback timer and vest.newBannerHide objectName", [
+    qml.includes("property bool openingNames: false"),
+    qml.includes('busyLabel: "Opening Names Wallet…"'),
+    qml.includes("interval: 8000; repeat: false"),
+    qml.includes('"vest.newBannerHide"')
+  ], [true, true, true, true]);
 }

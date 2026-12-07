@@ -311,14 +311,30 @@ export function locked(s, t) {
     return cmpDec(total, v) <= 0 ? "0" : decSub(total, v)
 }
 
+function iDecideMilestone(s) {
+    var m = (s && s.mine) || {}
+    if (m.milestone_authority) return true
+    if (m.creator && (!s.milestone_authority || s.milestone_authority === s.creator)) return true
+    return false
+}
+
+function nextMilestoneIndex(s) {
+    var sg = (s && s.signalled) || []
+    var n = Math.max(((s && s.tranches) || []).length, sg.length)
+    var i = 0
+    while (i < n && sg[i]) i++
+    return { index: i, total: n }
+}
+
 /// Next unlock event: { at: epoch ms or 0, text: "… on 2026-11-23 — in 3 days." }.
-export function nextUnlock(s, now) {
+export function nextUnlock(s, now, iDecide) {
     s = s || {}
     if (s.kind === "milestone") {
-        var sg = s.signalled || [], n = Math.max((s.tranches || []).length, sg.length), i = 0
-        while (i < n && sg[i]) i++
-        if (i >= n) return { at: 0, text: "All milestones unlocked." }
-        return { at: 0, text: "Next unlock: milestone " + (i + 1) + " — when the creator says it's reached." }
+        var m = nextMilestoneIndex(s)
+        if (m.index >= m.total) return { at: 0, text: "All milestones unlocked." }
+        var mine = iDecide === undefined ? iDecideMilestone(s) : !!iDecide
+        if (mine) return { at: 0, text: "You say when milestone " + (m.index + 1) + " is reached: unlock it under Paying out." }
+        return { at: 0, text: "Next unlock: milestone " + (m.index + 1) + " — when the creator says it's reached." }
     }
     if (s.kind === "cliff-linear" && cmpDec(now, s.cliff) < 0)
         return { at: num(s.cliff), text: "Cliff on " + dateText(s.cliff) + " — " + inText(num(s.cliff) - now, now) + "." }
@@ -530,19 +546,129 @@ function dateProblems(p) {
 
 // ── Pre-claim confirmation: fee, privacy, result lines ──────────────────────────────
 
+/// Shared private accounts from the module's `accounts` rows (or wallet granted rows).
+export function privateAccounts(accounts) {
+    return (accounts || []).filter(function(a) {
+        if (!a) return false
+        return a["private"] === true
+            || a.account_kind === "private"
+            || String(a.account || "").indexOf("Private/") === 0
+    })
+}
+
+/// Canonical "Private/<base58>" identifier for a private account row.
+export function privateAccountId(a) {
+    if (!a) return ""
+    if (a.account) return String(a.account)
+    if (a.base58) return "Private/" + String(a.base58)
+    if (a.id) return "Private/" + base58Of(a.id)
+    return ""
+}
+
+/// Whether the connected wallet advertises `private_call_signer` (SDK 1.1).
+export function privateClaimSupported(features) {
+    return (features || []).indexOf("private_call_signer") >= 0
+}
+
+/// Whether private claims can be offered right now: feature present and a private account shared.
+export function privateClaimReady(features, accounts) {
+    return privateClaimSupported(features) && privateAccounts(accounts).length > 0
+}
+
+/// Honest proving time in minutes on a recent Mac: about 5 for LEZ, about 8 for a token.
+export function privateProofMinutes(isToken) {
+    return isToken ? 8 : 5
+}
+
+/// Plain-words explanation of a `quote.refusal` code from Names Wallet.
+export function privateRefusalText(code) {
+    var c = String(code || "")
+    if (c === "fee_short") return "Your public account doesn't hold enough LEZ for the fee. Add LEZ to it, then Check claim again."
+    if (c === "reverts") return "The network would refuse this claim. Nothing was sent."
+    if (c === "over_max_fee") return "The network fee is above Vest's safety limit. Try again later when fees are lower. Nothing was sent."
+    if (c === "signer_debit") return "This claim would take more than the fee from your public account, so Names Wallet refused it. Nothing was sent."
+    return "Names Wallet refused this claim. Nothing was sent."
+}
+
+/// Format `private_claim_check`'s reply for the confirmation sheet: `{fee, status, ok, action}`.
+export function privateFeeText(check, decimals) {
+    if (!check) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
+    var about = check.fee_about_display || (check.fee_about ? lezText(check.fee_about, decimals) : "")
+    var atMost = check.fee_at_most_display || (check.fee_at_most ? lezText(check.fee_at_most, decimals) : "")
+    var feeLine = about
+        ? "About " + about + (atMost && atMost !== about ? " (at most " + atMost + ")" : "")
+        : "Working out the fee…"
+    if (check.reverts) {
+        var rev = check.action || ("The network would refuse this claim" + (check.revert_reason ? ": " + clean(check.revert_reason) : "") + ". Nothing was sent.")
+        return { fee: feeLine, status: rev, ok: false, action: rev }
+    }
+    if (check.covered === true) {
+        var have = check.available_display || (check.available ? lezText(check.available, decimals) : "")
+        var res = check.reserve_display || (check.reserve ? lezText(check.reserve, decimals) : "")
+        var okLine = "Fee check: ok" + (have ? " (holds " + have + (res ? "; reserves " + res : "") + ")" : "")
+        return { fee: feeLine, status: okLine, ok: true, action: "" }
+    }
+    if (check.refused && check.refusal && check.refusal !== "fee_short") {
+        var why = check.action || privateRefusalText(check.refusal)
+        return { fee: feeLine, status: why, ok: false, action: why }
+    }
+    var shortDisp = check.short_by_display || (check.short_by && above(check.short_by, "0") ? lezText(check.short_by, decimals) : "")
+    var shortMsg = check.action || (shortDisp ? "Not enough LEZ for the fee: add at least " + shortDisp + ", then Check claim again." : privateRefusalText(check.refusal || "fee_short"))
+    return { fee: feeLine, status: shortMsg, ok: false, action: shortMsg }
+}
+
+/// Whether an open private-claim request can still be withdrawn (pending, or running before submit).
+export function privateCanWithdraw(request) {
+    var r = request || {}
+    if (r.state === "pending") return true
+    if (r.state === "running") {
+        var p = String(r.phase || "")
+        return p !== "submit" && p !== "confirm"
+    }
+    return false
+}
+
+/// Live status line for a private-claim request as Names Wallet checks, proves and sends it.
+export function privatePhaseLine(request, nowMs, isToken) {
+    var r = request || {}
+    var approx = privateProofMinutes(isToken)
+    if (r.state === "pending") {
+        if (r.check === "needs_prover") return "Names Wallet needs a one-time download to prove private claims on this computer; approve it in Names Wallet."
+        if (r.check === "ready") return "Approve it in Names Wallet."
+        if (r.check === "failed") return r.error ? "Names Wallet couldn't check the claim: " + clean(r.error) : "Names Wallet couldn't check the claim. Nothing was sent."
+        return "Names Wallet is working out the fee…"
+    }
+    if (r.state === "running") {
+        var phase = String(r.phase || "")
+        if (phase === "plan" || phase === "simulate") return "Checking again…"
+        if (phase === "prove") {
+            var started = num(r.prove_started || r.started || r.decided || r.created)
+            if (started > 0 && started < 1e12) started = started * 1000
+            var now = num(nowMs)
+            var elapsed = started > 0 && now > started ? Math.floor((now - started) / 60000) : 0
+            var soFar = elapsed < 1 ? "less than 1 min so far" : elapsed + " min so far"
+            return "Names Wallet is proving the claim on this computer: " + soFar + ", usually about " + approx + " on a recent Mac. You can keep using Basecamp."
+        }
+        if (phase === "submit" || phase === "confirm") return "Sent; waiting for a block…"
+        return "Names Wallet is working on the claim…"
+    }
+    return SDK.requestLine(r, "the private claim")
+}
+
 // ── Plain words for the screen ────────────────────────────────────────────────────────
 
-/// Native LEZ has 9 decimals.
-export const DECIMALS = 9
+/// Native LEZ uses whole units (0 decimals) unless the network profile says otherwise.
+export const DECIMALS = 0
 
-/// "0.5" LEZ → "500000000" (base units), or "" when it isn't a positive amount with at most
-/// `decimals` decimals. Exact: works on the digits, never on floats.
+/// "1,000" LEZ (0 decimals) → "1000", or "1.5" (2 decimals) → "150", or "" when it isn't a
+/// positive amount with at most `decimals` decimals. Exact: works on the digits, never on floats.
 export function toBase(text, decimals) {
-    var d = decimals === undefined ? DECIMALS : decimals
+    var d = (decimals === undefined || decimals === null) ? DECIMALS : Number(decimals)
     var raw = String(text == null ? "" : text).trim()
-    // Commas only as thousands separators of the whole part ("1,000.5"): a decimal comma
+    // Commas only as thousands separators of the whole part ("1,000" / "1,000.5"): a decimal comma
     // ("1,5") or a stray one is refused, never read as a 10x larger amount.
     var point = raw.indexOf(".")
+    if (d <= 0 && point >= 0) return ""
     var whole = point < 0 ? raw : raw.slice(0, point)
     if (whole.indexOf(",") >= 0 && !/^\d{1,3}(,\d{3})+$/.test(whole)) return ""
     if (point >= 0 && raw.slice(point).indexOf(",") >= 0) return ""
@@ -557,12 +683,28 @@ export function toBase(text, decimals) {
 }
 
 /// Why `text` isn't a valid positive LEZ amount, or "" when it is. `what` names the field.
-export function amountProblem(text, what) {
-    if (toBase(text) !== "") return ""
+export function amountProblem(text, what, decimals) {
+    var d = (decimals === undefined || decimals === null) ? DECIMALS : Number(decimals)
+    if (toBase(text, d) !== "") return ""
     var label = what || "Amount"
     var raw = String(text == null ? "" : text).trim()
     if (raw === "") return label + ": enter how much LEZ."
     var point = raw.indexOf(".")
+    if (d <= 0) {
+        var whole0 = point < 0 ? raw : raw.slice(0, point)
+        var commas0 = whole0.indexOf(",") < 0 || /^\d{1,3}(,\d{3})+$/.test(whole0)
+        if (point >= 0 && commas0 && raw.slice(point).indexOf(",") < 0) {
+            var s0 = raw.replace(/,/g, "")
+            var m0 = /^(\d*)\.(\d*)$/.exec(s0)
+            if (m0 && (m0[1] !== "" || m0[2] !== "")) {
+                if (/^0*$/.test(m0[1]) && /^0*$/.test(m0[2])) return label + " must be more than 0 LEZ."
+                return "LEZ comes in whole numbers: 1000, not 0.5."
+            }
+        }
+        if (/^\d+,\d{1,2}$/.test(raw)) return "LEZ comes in whole numbers: 1000, not 0.5."
+        if (point < 0 && commas0 && /^0+$/.test(raw.replace(/,/g, ""))) return label + " must be more than 0 LEZ."
+        return "Enter a whole number of LEZ, for example 1000."
+    }
     if (/^\d+,\d{1,2}$/.test(raw) || (point >= 0 && raw.slice(point).indexOf(",") >= 0))
         return "Use a dot for decimals: 1.5, not 1,5."
     var whole = point < 0 ? raw : raw.slice(0, point)
@@ -571,7 +713,7 @@ export function amountProblem(text, what) {
         var s = raw.replace(/,/g, "")
         var m = /^(\d*)(?:\.(\d*))?$/.exec(s)
         if (m && (m[1] !== "" || (m[2] || "") !== "")) {
-            if ((m[2] || "").length > DECIMALS) return "LEZ has at most " + DECIMALS + " decimals."
+            if ((m[2] || "").length > d) return "LEZ has at most " + d + " decimals."
             return label + " must be more than 0 LEZ."
         }
     }
@@ -666,6 +808,21 @@ export function payeeLine(typed, r) {
 
 export const requestLine = SDK.requestLine
 export const requestOpen = SDK.requestOpen
+
+/// Whether Names Wallet hid the send failure reason on purpose ("the wallet couldn't send it")
+/// and showed it to the person inside Names Wallet instead.
+export function sendFailedInNames(v) {
+    var r = v || {}
+    return r.state === "failed" && String(r.error || "").trim().replace(/\.$/, "") === "the wallet couldn't send it"
+}
+
+/// Plain result line for a finished request, pointing the person to Names Wallet when Names
+/// returned its generic "the wallet couldn't send it" refusal.
+export function sendFailedLine(v, thing) {
+    if (sendFailedInNames(v))
+        return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
+    return requestLine(v, thing)
+}
 
 /// Plain guidance when connecting to Names Wallet fails (`{noWallet, text}`).
 export function connectProblem(error) {
@@ -813,10 +970,10 @@ export function balancesKnown(rows) {
 
 /// How an account's balance reads on screen: the formatted amount when known (including "0 LEZ"
 /// for a real zero), "Balance not read · Refresh" after all retries fail, or "Reading…".
-export function balanceText(account, failed) {
+export function balanceText(account, failed, decimals) {
     var a = account || {}
     var known = a.balance !== null && a.balance !== undefined && String(a.balance).trim() !== ""
-    if (known) return a.balance_display || lezText(a.balance)
+    if (known) return a.balance_display || lezText(a.balance, decimals)
     return failed ? "Balance not read · Refresh" : "Reading…"
 }
 
@@ -834,7 +991,7 @@ export function guideSteps(role, at) {
         : ["Connect Names Wallet",
            "Your schedules appear here by themselves",
            "See what you can claim now and when the rest unlocks",
-           "Claim to your public account",
+           "Claim to your public or private account",
            "Approve it in Names Wallet"]
     var details = role === "pay"
         ? ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
@@ -845,8 +1002,8 @@ export function guideSteps(role, at) {
         : ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
-           "Press Check claim. Vest shows the amount and where it goes before anything is sent. Claims are public for now: anyone can see the amount and the account.",
-           "Names Wallet shows the claim and its fee. Approve it there; the tokens arrive in a few seconds."]
+           "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes about 5 minutes to prove for LEZ (about 8 for a token) on a recent Mac.",
+           "Names Wallet shows the claim and its fee. Approve it there; a public claim arrives in a few seconds, and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
     })
@@ -892,7 +1049,7 @@ export function nextLine(action, info) {
     info = info || {}
     if (action === "create") return "Schedule " + info.id + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below)."
     if (action === "batch") return "The schedules are live. Send each person their schedule code, or your LNS name."
-    if (action === "claim") return "The tokens are in your account. Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
+    if (action === "claim") return (info.isPrivate ? "The tokens are in your private account." : "The tokens are in your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
     if (action === "cancel") return "Nothing more unlocks. What had already unlocked stays theirs to claim."
     if (action === "irrevocable") return "Nobody can cancel it any more; it runs to the end."
     if (action === "signal") return "They can claim that part now."
@@ -904,19 +1061,21 @@ export function nextLine(action, info) {
 
 /// "" when the paying account holds enough for the schedule, else what to say. `balance` is the
 /// account's LEZ in base units (text), `amount` the total in base units, `tranches` milestone parts.
-/// Base units (9 decimals) as "1,111.5 LEZ".
-export function lezText(base) {
+/// Base units as "1,111 LEZ" (0 decimals) or "1,111.5 LEZ" when `decimals` > 0.
+export function lezText(base, decimals) {
+    var dec = (decimals === undefined || decimals === null) ? DECIMALS : Number(decimals)
     var d = norm(base)
-    while (d.length < 10) d = "0" + d
-    var whole = d.slice(0, d.length - 9), frac = d.slice(d.length - 9).replace(/0+$/, "")
+    if (dec <= 0) return grouped(d) + " LEZ"
+    while (d.length <= dec) d = "0" + d
+    var whole = d.slice(0, d.length - dec), frac = d.slice(d.length - dec).replace(/0+$/, "")
     return grouped(whole) + (frac ? "." + frac : "") + " LEZ"
 }
 
-export function shortOfFunds(balance, amount, tranches) {
+export function shortOfFunds(balance, amount, tranches, decimals) {
     if (balance === null || balance === undefined || balance === "") return ""
     var need = tranches && tranches.length ? sumAmounts(tranches.map(function(t) { return String(t || "0") })) : String(amount || "0")
     if (!above(need, String(balance))) return ""
-    return "This schedule needs " + lezText(need) + ", and the paying account holds " + lezText(String(balance)) + ". Lower the amount, or add LEZ to the account first."
+    return "This schedule needs " + lezText(need, decimals) + ", and the paying account holds " + lezText(String(balance), decimals) + ". Lower the amount, or add LEZ to the account first."
 }
 
 /// The words Names Wallet shows for a create: the LNS name the person typed, with the address.
@@ -1017,9 +1176,17 @@ export function nextClaimAt(s, now) {
 }
 
 /// "Nothing to claim until Tue 1 Dec 2026 · 09:00 (your time)." for a schedule with nothing claimable yet.
-export function untilLine(s, now) {
+export function untilLine(s, now, iDecide) {
     s = s || {}
-    if (s.kind === "milestone") return "Nothing to claim until the creator says the next milestone is reached."
+    if (s.kind === "milestone") {
+        var mine = iDecide === undefined ? iDecideMilestone(s) : !!iDecide
+        if (mine) {
+            var m = nextMilestoneIndex(s)
+            if (m.index < m.total) return "You say when milestone " + (m.index + 1) + " is reached: unlock it under Paying out."
+            return "You say when the next milestone is reached: unlock it under Paying out."
+        }
+        return "Nothing to claim until the creator says the next milestone is reached."
+    }
     var at = nextClaimAt(s, now)
     return at > 0 ? "Nothing to claim until " + dateTimeText(at) + "." : "Nothing to claim yet."
 }

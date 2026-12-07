@@ -152,6 +152,8 @@ pub struct Settings {
     /// The accounts (Names Wallet's `Public/<id>`) whose person has finished the first-run
     /// guide: the app folds its guides away for them.
     pub guide_done: Vec<String>,
+    /// An open private-claim request kept across a reopen (JSON string, empty when none).
+    pub pending_private_claim: String,
     /// Tests only (the JSON backend): ledger file, fixed clock and the "wallet" accounts.
     pub state_path: String,
     pub now: Option<u64>,
@@ -469,9 +471,7 @@ impl Module {
     /// Open the backend from the settings (the chain check first).
     fn open(&mut self) -> Result<(), String> {
         let net = self.effective_network()?;
-        if let Some(decimals) = self.settings.decimals {
-            display::set_decimals(decimals);
-        }
+        display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
         if self.names_mode() {
             self.check_chain(&net)?;
             let program = net
@@ -698,6 +698,7 @@ impl Module {
         let net = match network {
             Ok(net) => json!({
                 "name": net.name, "source": net.source, "lez_version": net.lez_version,
+                "native_decimals": net.native_decimals,
                 "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
                 "program": net.program.map(|p| b58(&p)),
                 "token_program": net.token_program.map(|p| b58(&p)),
@@ -1177,6 +1178,255 @@ impl Module {
         })
     }
 
+    /// The Names Wallet `propose_private_call` arguments that claim schedule `id` privately into
+    /// `private_account` (a shared private account of the wallet): `{account, call, summary,
+    /// amount, amount_display, caller, caller_hex, schedule_address, as_of, token, is_token,
+    /// disclosure}`. Supports both native-LEZ and token schedules.
+    pub fn private_claim_call(&mut self, id: u64, private_account: &str) -> String {
+        answer(|| {
+            if !self.names_mode() {
+                return Err(
+                    "private_claim_call is for Names Wallet; this module signs with a wallet folder"
+                        .into(),
+                );
+            }
+            let private_text = private_account.trim();
+            if private_text.is_empty() {
+                return Err("choose a private account to receive this claim".into());
+            }
+            if private_text.starts_with("Public/") {
+                return Err("a private claim needs a private account, not a public one".into());
+            }
+            let private_id = names::parse_address(private_text)
+                .ok_or_else(|| format!("'{private_text}' is not a private account"))?;
+            let schedule = self.schedule(id)?;
+            let mine = self.wallet_accounts()?;
+            if !mine
+                .iter()
+                .any(|a| !a.private && a.id == schedule.beneficiary)
+            {
+                return Err("this schedule pays an account Names Wallet hasn't shared with Vest: connect that account in Names Wallet".into());
+            }
+            if !mine.iter().any(|a| a.private && a.id == private_id) {
+                if mine.iter().any(|a| !a.private && a.id == private_id) {
+                    return Err(
+                        "that account is public; choose a private account shared by Names Wallet"
+                            .into(),
+                    );
+                }
+                return Err("that private account hasn't been shared with Vest: share a private account in Names Wallet".into());
+            }
+            let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) else {
+                return Err("not connected".into());
+            };
+            let mut call = backend.private_claim_call(id, schedule.beneficiary, private_id)?;
+            let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
+            let token_id: AccountId = call["token"]
+                .as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or(schedule.token);
+            let shown = display::amount_of(amount, &token_id);
+            let beneficiary_shown = self.book.display(&schedule.beneficiary);
+            let private_shown = call["account"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Private/{}", b58(&private_id)));
+            call["amount_display"] = json!(shown);
+            call["summary"] = json!(format!(
+                "Claim {shown} from Vest schedule {id} to a private account"
+            ));
+            call["disclosure"] = json!(vesting_sdk::words::privacy_disclosure(
+                &shown,
+                &beneficiary_shown,
+                id,
+                &private_shown,
+            ));
+            Ok(ok(call))
+        })
+    }
+
+    /// Check the fee `quote` block Names Wallet returned for schedule `id`'s private claim:
+    /// `{lines, covered, short_by, action, disclosure, ...}`. Uses `FeeEstimate::needed()` /
+    /// `covered()` with `FeePayer::Caller` and the shared `vesting_sdk::words` phrasing.
+    pub fn private_claim_check(&mut self, id: u64, quote_json: &str) -> String {
+        answer(|| {
+            let quote: Value =
+                serde_json::from_str(quote_json).map_err(|e| format!("invalid quote JSON: {e}"))?;
+            if !quote.is_object() {
+                return Err("quote must be a JSON object".into());
+            }
+            let optional_amount = |field: &str| -> Result<Option<u128>, String> {
+                match quote.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+                    other => wire::amount(other, field).map(Some),
+                }
+            };
+            let fee_about = optional_amount("fee_about")?.unwrap_or(0);
+            let reserve = optional_amount("reserve")?.unwrap_or(fee_about);
+            let fee_at_most =
+                optional_amount("fee_at_most")?.unwrap_or_else(|| reserve.max(fee_about));
+            let quote_balance = optional_amount("payer_balance")?;
+
+            let schedule = self.schedule(id)?;
+            let shared_balance = self
+                .wallet_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| !a.private && a.id == schedule.beneficiary)
+                .and_then(|a| a.balance);
+            let available = quote_balance.or(shared_balance);
+
+            let reverts_flag = quote.get("reverts").and_then(Value::as_bool) == Some(true)
+                || quote.get("refusal").and_then(Value::as_str) == Some("reverts");
+            let revert_reason = quote
+                .get("revert_reason")
+                .and_then(Value::as_str)
+                .or_else(|| quote.get("reason").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| reverts_flag.then(|| "the claim reverted".to_string()));
+            let reverts = reverts_flag || revert_reason.is_some();
+
+            let estimate = vesting_sdk::FeeEstimate {
+                fee: fee_about,
+                reserve,
+                payer: FeePayer::Caller,
+                available,
+                revert_reason: revert_reason.clone(),
+            };
+            let need = estimate.needed();
+            let (fee_ok, short_by) = match available {
+                Some(have) => (have >= need, need.saturating_sub(have)),
+                None => {
+                    let q_short = optional_amount("short_by")?.unwrap_or(0);
+                    let q_cov = quote
+                        .get("covered")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(q_short == 0);
+                    (q_cov && q_short == 0, q_short)
+                }
+            };
+            let refusal = quote
+                .get("refusal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let refused =
+                quote.get("refused").and_then(Value::as_bool) == Some(true) || refusal.is_some();
+            let covered = fee_ok && !reverts && !refused;
+
+            let beneficiary_label = self.book.display(&schedule.beneficiary);
+            let payer = quote
+                .get("payer")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Public/{}", b58(&schedule.beneficiary)));
+
+            let action = if reverts {
+                format!(
+                    "The network would refuse this claim: {}. Nothing was sent.",
+                    revert_reason.as_deref().unwrap_or("the claim reverted")
+                )
+            } else if !fee_ok || refusal.as_deref() == Some("fee_short") {
+                match (available, short_by > 0) {
+                    (Some(have), true) => format!(
+                        "Add at least {} to {} (it holds {}; the fee reserves {}), then Check claim again.",
+                        display::amount(short_by),
+                        beneficiary_label,
+                        display::amount(have),
+                        display::amount(need),
+                    ),
+                    (None, true) => format!(
+                        "Add at least {} to {}, then Check claim again.",
+                        display::amount(short_by),
+                        beneficiary_label,
+                    ),
+                    _ => format!("Add LEZ to {}, then Check claim again.", beneficiary_label),
+                }
+            } else if refused {
+                match refusal.as_deref() {
+                    Some("over_max_fee") => {
+                        "The network fee is above Vest's safety limit. Try again later when fees are lower. Nothing was sent.".to_string()
+                    }
+                    Some("signer_debit") => {
+                        "This claim would take more than the fee from your public account, so Names Wallet refused it. Nothing was sent.".to_string()
+                    }
+                    _ => "Names Wallet refused this claim. Nothing was sent.".to_string(),
+                }
+            } else {
+                String::new()
+            };
+
+            let summary = PreClaimSummary {
+                schedule: id,
+                claimable: 0,
+                estimated_fee: estimate.fee,
+                fee: Some(estimate.clone()),
+                fee_covered: estimate.covered(),
+                next_unlock: None,
+                destination_kind: AccountKind::Private,
+            };
+            let lines = vesting_sdk::words::fee_lines(&summary);
+
+            let amount_shown = quote
+                .get("amount_display")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    optional_amount("amount")
+                        .ok()
+                        .flatten()
+                        .map(|a| display::amount_of(a, &schedule.token))
+                })
+                .unwrap_or_else(|| "the vested amount".to_string());
+            let destination = quote
+                .get("account")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("your private account");
+            let disclosure = vesting_sdk::words::privacy_disclosure(
+                &amount_shown,
+                &beneficiary_label,
+                id,
+                destination,
+            );
+
+            Ok(ok(json!({
+                "lines": lines,
+                "fee_about": fee_about.to_string(),
+                "fee_about_display": display::amount(fee_about),
+                "fee_at_most": fee_at_most.to_string(),
+                "fee_at_most_display": display::amount(fee_at_most),
+                "reserve": reserve.to_string(),
+                "reserve_display": display::amount(reserve),
+                "needed": need.to_string(),
+                "needed_display": display::amount(need),
+                "available": available.map(|v| v.to_string()),
+                "available_display": available.map(display::amount),
+                "payer": payer,
+                "covered": covered,
+                "fee_covered": estimate.covered(),
+                "short_by": short_by.to_string(),
+                "short_by_display": display::amount(short_by),
+                "reverts": reverts,
+                "revert_reason": revert_reason,
+                "refused": refused,
+                "refusal": refusal,
+                "action": action,
+                "disclosure": disclosure,
+            })))
+        })
+    }
+
     /// Names Wallet only: the first of `candidates` that is a public account Names Wallet shared
     /// with Vest (the account the person must then choose in the Names prompt).
     fn names_caller(&mut self, candidates: &[AccountId], role: &str) -> Result<AccountId, String> {
@@ -1301,9 +1551,18 @@ impl Module {
         let Ok(tranche) = u32::try_from(index) else {
             return fail("index: too large");
         };
-        self.op_call(id, names_backend::NamesOp::SignalMilestone(tranche), |s| vec![s.milestone_authority], "milestone authority", |amount| {
-            format!("Signal milestone {index} of Vest schedule {id}: unlocks {amount} for its beneficiary")
-        })
+        let one_based = u64::from(tranche) + 1;
+        self.op_call(
+            id,
+            names_backend::NamesOp::SignalMilestone(tranche),
+            |s| vec![s.milestone_authority],
+            "milestone authority",
+            |amount| {
+                format!(
+                    "Unlock milestone {one_based} of Vest schedule {id}: {amount} becomes claimable by its beneficiary"
+                )
+            },
+        )
     }
 
     /// `propose_call` arguments that move schedule `id` to another beneficiary (hex, base58 or a
@@ -1500,24 +1759,28 @@ impl Module {
                 if next > tip || read >= max || out_of_time(&started) {
                     break;
                 }
+                let req_span = state.span.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
                 let mut end = next
-                    .saturating_add(RANGE_LEN - 1)
+                    .saturating_add(req_span - 1)
                     .min(tip)
                     .min(next.saturating_add(max - read - 1));
                 let blocks = loop {
+                    let attempt_span = end - next + 1;
                     match pace
                         .call(&client, "getBlockRange", json!([next, end]))
                         .and_then(|answer| discover::decode_blocks(&answer))
                     {
                         Ok(blocks) => break blocks,
-                        Err(_) if end > next && !out_of_time(&started) => {
-                            let span = end - next + 1;
-                            let half = (span / 2).max(1);
-                            end = next + half - 1;
-                        }
                         Err(e) => {
-                            error = Some(e);
-                            break 'scan;
+                            let half = (attempt_span / 2).max(1);
+                            state.span = Some(half);
+                            dirty = true;
+                            if end > next && !out_of_time(&started) {
+                                end = next + half - 1;
+                            } else {
+                                error = Some(e);
+                                break 'scan;
+                            }
                         }
                     }
                 };
@@ -1550,6 +1813,10 @@ impl Module {
                 }
                 read = read.saturating_add(hi - next + 1);
                 state.last_block = Some(hi);
+                if let Some(current) = state.span {
+                    let next_span = current.saturating_mul(2).min(RANGE_LEN);
+                    state.span = (next_span < RANGE_LEN).then_some(next_span);
+                }
                 state.save(&self.dir)?;
                 dirty = false;
             }
@@ -1697,6 +1964,7 @@ impl Module {
                 .unwrap_or_default()
                 .as_millis() as u64;
             let net = self.effective_network()?;
+            display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
             let state = discover::ScanState::load(&self.dir).filter(|s| {
                 net.program.map(|p| b58(&p)) == Some(s.program.clone())
                     && (net.chain_id.is_empty() || net.chain_id == s.chain_id)

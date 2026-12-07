@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 pub const BUSY_RETRYING: &str = "The network is busy. Trying again in a few seconds.";
 pub const STILL_BUSY: &str = "Still busy. Try again in a minute.";
 pub const UNREACHABLE: &str = "Can't reach the network right now.";
+pub const TOO_LARGE: &str = "The network's answer was too large.";
+/// Default upstream response size cap (64 MiB): well above heavy `getBlockRange` answers,
+/// while still bounded so a runaway body can't exhaust memory.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// The detail of the last problem any relay in this process met, for an error whose wrapper
 /// dropped the JSON-RPC error's data (see `plain_error`).
 static LAST_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
@@ -55,6 +59,8 @@ pub struct Policy {
     pub first_wait: Duration,
     /// Never wait longer than this for one retry.
     pub max_wait: Duration,
+    /// Maximum upstream response body read before returning [`TOO_LARGE`].
+    pub max_response_bytes: usize,
 }
 
 impl Default for Policy {
@@ -64,6 +70,7 @@ impl Default for Policy {
             tries: 4,
             first_wait: Duration::from_secs(2),
             max_wait: Duration::from_secs(15),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }
@@ -290,6 +297,7 @@ enum Upstream {
         status: u16,
         detail: String,
     },
+    TooLarge(String),
     Unreachable(String),
 }
 
@@ -306,18 +314,25 @@ fn send_upstream(inner: &Inner, body: &[u8], request: &Value) -> Upstream {
         .post(&inner.upstream)
         .set("Content-Type", "application/json")
         .send_bytes(body);
-    let read = |response: ureq::Response| -> Vec<u8> {
+    let cap = inner.policy.max_response_bytes.max(1);
+    let read = |response: ureq::Response| -> (Vec<u8>, bool) {
         let mut bytes = Vec::new();
         let _ = response
             .into_reader()
-            .take(4 * 1024 * 1024)
+            .take((cap as u64).saturating_add(1))
             .read_to_end(&mut bytes);
-        bytes
+        let too_large = bytes.len() > cap;
+        if too_large {
+            bytes.truncate(cap);
+        }
+        (bytes, too_large)
     };
     match answer {
         Ok(response) => {
-            let bytes = read(response);
-            if serde_json::from_slice::<Value>(&bytes).is_ok() {
+            let (bytes, too_large) = read(response);
+            if too_large {
+                Upstream::TooLarge(format!("HTTP 200: response exceeded {cap} bytes"))
+            } else if serde_json::from_slice::<Value>(&bytes).is_ok() {
                 Upstream::Answer(bytes)
             } else {
                 Upstream::Failed {
@@ -331,7 +346,8 @@ fn send_upstream(inner: &Inner, body: &[u8], request: &Value) -> Upstream {
                 .header("Retry-After")
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs);
-            let text = String::from_utf8_lossy(&read(response)).to_string();
+            let (bytes, _) = read(response);
+            let text = String::from_utf8_lossy(&bytes).to_string();
             inner.state.lock().expect("guard state").refused += 1;
             Upstream::Busy {
                 wait,
@@ -339,9 +355,11 @@ fn send_upstream(inner: &Inner, body: &[u8], request: &Value) -> Upstream {
             }
         }
         Err(ureq::Error::Status(code, response)) => {
-            let bytes = read(response);
-            // A JSON-RPC error with a non-200 status is still the server's own answer.
-            if serde_json::from_slice::<Value>(&bytes).is_ok() {
+            let (bytes, too_large) = read(response);
+            if too_large {
+                Upstream::TooLarge(format!("HTTP {code}: response exceeded {cap} bytes"))
+            } else if serde_json::from_slice::<Value>(&bytes).is_ok() {
+                // A JSON-RPC error with a non-200 status is still the server's own answer.
                 Upstream::Answer(bytes)
             } else {
                 Upstream::Failed {
@@ -430,6 +448,10 @@ fn relay(inner: &Inner, body: &[u8]) -> Vec<u8> {
                     &detail,
                 );
             }
+            Upstream::TooLarge(detail) => {
+                note_problem(inner, detail.clone());
+                return error_body(&request, TOO_LARGE, &detail);
+            }
             Upstream::Unreachable(detail) => {
                 note_problem(inner, detail.clone());
                 return error_body(&request, UNREACHABLE, &detail);
@@ -457,7 +479,7 @@ fn error_body(request: &Value, message: &str, detail: &str) -> Vec<u8> {
 /// messages are recognised wherever they are quoted; anything else keeps its own text, with
 /// tags removed and cut to 300 characters.
 pub fn plain_error(text: &str) -> (String, Option<String>) {
-    for words in [STILL_BUSY, UNREACHABLE, BUSY_RETRYING] {
+    for words in [STILL_BUSY, UNREACHABLE, BUSY_RETRYING, TOO_LARGE] {
         if text.contains(words) {
             let detail = text
                 .split("detail")
@@ -535,6 +557,7 @@ mod tests {
             tries: 4,
             first_wait: Duration::from_millis(20),
             max_wait: Duration::from_millis(50),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -705,5 +728,41 @@ mod tests {
             plain_error("no wallet at /x"),
             ("no wallet at /x".to_string(), None)
         );
+    }
+
+    #[test]
+    fn oversized_answer_returns_distinct_too_large_error_and_default_cap_handles_heavy_blocks() {
+        assert_eq!(Policy::default().max_response_bytes, 64 * 1024 * 1024);
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"{}"}}"#,
+            "a".repeat(2048)
+        );
+        let (up, _) = fake(vec![(200, "", payload.clone())]);
+        let small = Policy {
+            max_response_bytes: 512,
+            ..quick()
+        };
+        let guard = RpcGuard::start(&up, small, None).unwrap();
+        let answer = post(
+            guard.url(),
+            &json!({"jsonrpc":"2.0","id":1,"method":"getBlockRange","params":[1,100]}),
+        );
+        assert_eq!(answer["error"]["message"], TOO_LARGE);
+        let d = answer["error"]["data"]["detail"].as_str().unwrap();
+        assert!(d.contains("exceeded 512 bytes"), "{d}");
+        let (words, plain_detail) = plain_error(&answer.to_string());
+        assert_eq!(words, TOO_LARGE);
+        assert!(plain_detail.unwrap().contains("exceeded 512 bytes"));
+
+        // Under the default 64 MiB cap, an answer above the old 4 MiB limit passes through intact.
+        let big_str = "b".repeat(5 * 1024 * 1024);
+        let big_body = format!(r#"{{"jsonrpc":"2.0","id":2,"result":"{big_str}"}}"#);
+        let (up_big, _) = fake(vec![(200, "", big_body)]);
+        let guard_big = RpcGuard::start(&up_big, quick(), None).unwrap();
+        let ok = post(
+            guard_big.url(),
+            &json!({"jsonrpc":"2.0","id":2,"method":"getBlockRange","params":[3890,3939]}),
+        );
+        assert_eq!(ok["result"].as_str().unwrap().len(), 5 * 1024 * 1024);
     }
 }

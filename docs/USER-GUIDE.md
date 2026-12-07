@@ -51,17 +51,27 @@ unlocked** and pick the day, hour and minute in your local time.
    **From** shows who made the schedule. **Show** reveals the full address, **Copy** copies it, and
    **Open in Names** opens that name or address in Names Wallet when it is connected. The
    **Schedule code** row has **Copy schedule code**.
-4. **Claim to your public account**. Press **Check claim**. Vest shows the amount and
-   where it goes. A public claim pays your own account, in the open: anyone can see the amount and
-   where it went.
-5. **Approve it in Names Wallet**. Press **Claim in Names Wallet**; Vest opens Names, which shows
-   exactly what will be signed, with the network fee. Approve it there; Names brings you back to
-   Vest once the claim is sent. Vest shows "Waiting for you to
-   approve the claim in Names Wallet." until you do, then the transaction, and what happens next.
-   You can withdraw the request while it waits.
-
-**Private claims.** Claims go to your public account for now: Names Wallet can't sign a private
-claim for Vest yet (see *What Names Wallet can't do yet* below), so Vest doesn't offer one.
+4. **Claim to your public or private account**. Choose where the claim goes, then press **Check
+   claim**. Vest shows the amount and where it goes before anything is sent.
+   - **My public account**: pays your own public account in the open. Anyone can see the amount and
+     where it went; it lands in a few seconds.
+   - **A private account** (for both LEZ and token schedules): pays a one-time address that only
+     your wallet can link to your private account. Your public beneficiary account still signs the
+     claim and pays the network fee. Before you approve, Vest asks Names Wallet to check the exact
+     transaction and shows the estimated network fee, whether your public account holds enough LEZ
+     to cover it (and the exact amount to add if it is short), and the privacy disclosure.
+     If you have not shared a private account with Vest yet, press **Share a private account with
+     Vest** to tick one in Names Wallet.
+5. **Approve it in Names Wallet**. Press **Claim in Names Wallet** (or **Claim privately in Names
+   Wallet**); Vest opens Names, which shows what will be signed and the network fee. Approve it
+   there; Names brings you back to Vest.
+   - For a **public claim**, it lands in a few seconds.
+   - For a **private claim**, Names Wallet proves the claim on this computer first: about **5
+     minutes** for LEZ, or about **8 minutes** for a token, on a recent Mac. Vest shows how long
+     proving has run and you can keep using Basecamp while it works. On the first private claim on
+     a computer, Names Wallet may ask to approve a one-time ~100 MB download for its proving tool;
+     Vest shows a line and an **Open Names Wallet** button until that finishes.
+   You can withdraw a pending request (and a private claim until it is being sent).
 
 **They can hand it to someone else.** If the schedule was made transferable, you can hand what is
 still to unlock to another account; Names Wallet 0.18 or later approves it for a LEZ schedule.
@@ -112,17 +122,17 @@ button and **Copy schedule code**.
 With Names Wallet 0.18 or later, Names Wallet approves every step of a **LEZ schedule**: creating,
 public claims, cancelling, making permanent, unlocking a milestone and transferring. (Those steps
 read the network's clock, another program's account, which Names Wallet's program calls carry
-since 0.18; Names says "Reads the network clock" when it asks you.) Three things it can't
-approve yet, so Vest doesn't offer them:
+since 0.18; Names says "Reads the network clock" when it asks you.) With Names Wallet SDK 1.1
+(`private_call_signer`), Names Wallet also approves **private claims** for both **LEZ and token
+schedules**. Two things it still can't approve yet, so Vest doesn't offer them:
 
-- **Token schedules** (paying out, or claiming, a token other than LEZ): the claim moves the
-  token through the token program's accounts, which `propose_call` can't name.
-- **A private claim**: it needs your public account to sign while a private account of yours
-  receives, in one transaction; Names Wallet's private calls sign nothing public.
-- **Several schedules in one transaction (batch create)**: Names Wallet 0.18 does not approve
-  batch creates yet. Make one schedule per person.
+- **Creating, managing, or publicly claiming token schedules**: those writes reach the token
+  program's accounts, which `propose_call` doesn't carry yet. Private claims of existing token
+  schedules do work.
+- **Several schedules in one transaction (batch create)**: Names Wallet does not approve batch
+  creates yet. Make one schedule per person.
 
-The command line (`vesting`, below) still signs with its own wallet and does all three.
+The command line (`vesting`, below) still signs with its own wallet and does all of them.
 
 ## When something goes wrong
 
@@ -143,6 +153,12 @@ Vest says what happened in one line under the page, and what to do. A few you ma
 - **"Nothing claimable yet"**: the line says when the next part unlocks.
 - **"You declined the claim in Names Wallet. Nothing was sent."**: the request was rejected (or
   expired after 10 minutes); press **Check claim** again when you're ready.
+- **"Add at least X LEZ to <account> (it holds Y; the fee reserves Z), then Check claim again."**:
+  your public beneficiary account doesn't hold enough LEZ to cover a private claim's fee reserve.
+  Add at least that much LEZ to it in Names Wallet, then press **Check claim again**.
+- **"Names Wallet needs a one-time download to prove private claims on this computer; approve it in
+  Names Wallet."**: press **Open Names Wallet** and approve the one-time proving tool download;
+  Vest carries on automatically once it is ready.
 
 - **"That address isn't a Vest schedule. Ask the person paying you for the schedule code (Vest
   shows it after they create it) and paste that here."** An LNS name in **Add a schedule** gets a

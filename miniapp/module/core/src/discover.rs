@@ -74,6 +74,10 @@ pub struct ScanState {
     pub last_block: Option<u64>,
     /// The chain's tip at the last call.
     pub tip: u64,
+    /// Current `getBlockRange` span (blocks per request); halved on failure and doubled on
+    /// success up to [`RANGE`]. `None` uses [`RANGE`].
+    #[serde(default)]
+    pub span: Option<u64>,
     /// Every account the Vest program touched (base58) -> `[block, transaction hash]`.
     pub touched: BTreeMap<String, Vec<(u64, String)>>,
     /// Accounts touched in blocks already read whose view is still to read (a call that ran out

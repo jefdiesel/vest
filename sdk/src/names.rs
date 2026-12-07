@@ -106,7 +106,7 @@ pub fn http_client(url: &str) -> Client {
 
 pub use logos_rpc::Client as RpcClient;
 #[doc(hidden)]
-pub use logos_rpc::MockRpc;
+pub use logos_rpc::{MockRpc, RpcError, Transport};
 
 pub fn base58(account: &AccountId) -> String {
     bs58::encode(account).into_string()

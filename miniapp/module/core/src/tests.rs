@@ -68,6 +68,7 @@ fn settings_persist_and_name_the_built_in_network() {
     assert_eq!(settings["network"]["source"], "built-in");
     assert_eq!(settings["network"]["name"], "lez-testnet");
     assert_eq!(settings["network"]["lez_version"], "0.4.1");
+    assert_eq!(settings["network"]["native_decimals"], 0);
     assert_eq!(settings["network"]["rpc"], "https://testnet.lez.logos.co");
     assert_eq!(
         settings["network"]["chain_id"],
@@ -311,6 +312,31 @@ fn bad_input_is_a_plain_error() {
 #[test]
 fn amounts_arrive_ready_formatted() {
     let _serial = lock();
+    // Built-in network defaults to 0 decimals (whole LEZ).
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("vesting-whole-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut whole = Module::new(&dir);
+    let cfg = parse(
+        whole.configure(
+            &json!({
+                "now": 500,
+                "accounts": [{ "id": hex_id(1) }, { "id": hex_id(2) }]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cfg["ok"], true, "{cfg}");
+    assert_eq!(display::decimals(), 0);
+    whole.create(&create_row("1000", linear(0, 1000)));
+    let row = &parse(whole.list())["schedules"][0];
+    assert_eq!(row["total_display"], "1,000 LEZ");
+    assert_eq!(row["claimable_display"], "500 LEZ");
+
+    // Explicit `decimals` setting overrides the network's default.
     let mut module = fresh(500, 2); // 2 decimals: 1000 -> 10 LEZ
     module.create(&create_row("1000", linear(0, 1000)));
     let row = &parse(module.list())["schedules"][0];
@@ -320,7 +346,7 @@ fn amounts_arrive_ready_formatted() {
     assert_eq!(summary["summary"]["estimated_fee_display"], "0 LEZ");
     let claim = parse(module.claim_public(0));
     assert_eq!(claim["claimed_total_display"], "5 LEZ");
-    display::set_decimals(9);
+    display::set_decimals(0);
 }
 
 #[test]
@@ -387,6 +413,7 @@ fn a_rate_limited_network_is_plain_words_never_html() {
         tries: 3,
         first_wait: std::time::Duration::from_millis(10),
         max_wait: std::time::Duration::from_millis(20),
+        ..Default::default()
     });
     let rpc = rate_limited_rpc();
     parse(
@@ -446,7 +473,7 @@ fn clock_answer(timestamp: u64) -> Value {
 
 /// A module that signs with Names Wallet, reading a scripted chain; schedule account S pays B.
 fn names_module(rpc: Arc<MockRpc>) -> Module {
-    let mut module = fresh(0, 9);
+    let mut module = fresh(0, 0);
     module.set_chain_client(RpcClient::new(rpc));
     let answer = parse(
         module.configure(
@@ -778,7 +805,59 @@ fn set_accounts_keeps_unknown_balance_distinct_from_zero() {
     assert_eq!(rows[2]["balance"], "0");
     assert_eq!(rows[2]["balance_display"], "0 LEZ");
     assert_eq!(rows[3]["balance"], "1500000000");
-    assert_eq!(rows[3]["balance_display"], "1.5 LEZ");
+    assert_eq!(rows[3]["balance_display"], "1,500,000,000 LEZ");
+}
+
+#[test]
+fn signal_call_summary_uses_one_based_milestone_number() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let params = vesting_core::CreateParams {
+        creator: [1; 32],
+        beneficiary: [2; 32],
+        token: [0; 32],
+        total: 100,
+        kind: vesting_core::ScheduleKind::Milestone {
+            tranches: vec![40, 60],
+        },
+        cancelable: None,
+        transferable: None,
+        cancel_authority: None,
+        milestone_authority: None,
+    };
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4du8; 32];
+    let state = || schedule_answer(&program, &schedule, vesting_program::Asset::Native);
+    rpc.push_ok("getAccountView", state());
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    parse(
+        module.set_accounts(
+            &json!([{ "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" }])
+                .to_string(),
+        ),
+    );
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", state());
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let first = parse(module.signal_call(0, 0));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(
+        first["summary"],
+        "Unlock milestone 1 of Vest schedule 0: 40 LEZ becomes claimable by its beneficiary"
+    );
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", state());
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let second = parse(module.signal_call(0, 1));
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(
+        second["summary"],
+        "Unlock milestone 2 of Vest schedule 0: 60 LEZ becomes claimable by its beneficiary"
+    );
 }
 
 // ── Deep-review fixes (module 0.5.3; see .ref/VERIFIED.md) ───────────────────────────
@@ -865,16 +944,16 @@ fn the_creator_makes_a_schedule_permanent_when_the_cancel_authority_is_someone_e
 #[test]
 fn a_token_schedule_is_not_shown_as_lez() {
     let _serial = lock();
-    let mut module = fresh(500, 9);
+    let mut module = fresh(500, 0);
     let mut row: Value = serde_json::from_str(&create_row("1000000", linear(0, 1000))).unwrap();
     row["token"] = json!(hex_id(7));
     assert_eq!(parse(module.create(&row.to_string()))["ok"], true);
-    module.create(&create_row("1000000000", linear(0, 1000)));
+    module.create(&create_row("1000000", linear(0, 1000)));
     let listed = parse(module.list());
     let token = &listed["schedules"][0];
     assert_eq!(token["total_display"], "1,000,000 units");
     assert_eq!(token["claimable_display"], "500,000 units");
-    assert_eq!(listed["schedules"][1]["total_display"], "1 LEZ");
+    assert_eq!(listed["schedules"][1]["total_display"], "1,000,000 LEZ");
 }
 
 #[test]
@@ -912,4 +991,448 @@ fn names_wallet_claim_call_uses_raw_clock_when_clock_steps_backwards() {
         as_of: 550,
     };
     assert_eq!(bytes, borsh::to_vec(&expected).unwrap());
+}
+
+// ── Private claims through Names Wallet (RFP-017 M4) ────────────────────────────────
+
+fn schedule_answer_sponsored(
+    program: &[u8; 32],
+    schedule: &vesting_core::Schedule,
+    asset: vesting_program::Asset,
+    float: u128,
+    per_claim: u128,
+) -> Value {
+    let state = vesting_program::ScheduleState {
+        version: 1,
+        nonce: [9; 32],
+        asset,
+        schedule: Some(schedule.clone()),
+        float,
+        per_claim,
+        pending: None,
+    };
+    let bytes = borsh::to_vec(&state).unwrap();
+    json!({ "data": { "actor_states": { names::base58(program): bytes } } })
+}
+
+#[test]
+fn names_wallet_builds_a_private_claim_call() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s = [0x48u8; 32];
+    let priv_id = [0x55u8; 32];
+    let priv_text = format!("Private/{}", names::base58(&priv_id));
+    let pub_text = format!("Public/{}", names::base58(&[2; 32]));
+    // Import (1), private_claim_call -> schedule(id) (1) + backend state_of (1) + clock (1).
+    for _ in 0..3 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    parse(
+        module.set_accounts(
+            &json!([
+                { "account": pub_text, "account_kind": "public", "balance": "10000000" },
+                { "account": priv_text, "account_kind": "private", "balance": Value::Null },
+            ])
+            .to_string(),
+        ),
+    );
+    let built = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(built["account"], priv_text);
+    assert_eq!(built["amount"], "400");
+    assert_eq!(built["caller"], pub_text);
+    assert_eq!(built["caller_hex"], hex_id(2));
+    assert_eq!(built["schedule_address"], hex::encode(s));
+    assert_eq!(built["as_of"], 400);
+    assert_eq!(built["is_token"], false);
+    assert!(built["disclosure"]
+        .as_str()
+        .unwrap()
+        .contains("The fee is paid in public from"));
+    assert!(built["disclosure"]
+        .as_str()
+        .unwrap()
+        .contains("A one-time address receives it"));
+
+    let call = &built["call"];
+    assert_eq!(call["signer"], pub_text);
+    assert_eq!(call["programs"], json!([names::base58(&program)]));
+    assert_eq!(call["fee_payer"], "signer");
+    assert_eq!(call["reveal_account"], false);
+    let openings = call["openings"].as_array().unwrap();
+    assert_eq!(openings.len(), 1);
+    let opening: [u8; 32] = hex::decode(openings[0].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let expected_alias = lee_core::account::AccountId::new(priv_id).blinded(&opening);
+    let msg_bytes = hex::decode(call["message"].as_str().unwrap()).unwrap();
+    let decoded: vesting_program::Instruction = borsh::from_slice(&msg_bytes).unwrap();
+    assert_eq!(
+        decoded,
+        vesting_program::Instruction::ClaimAsOf {
+            schedule: lee_core::account::AccountId::new(s),
+            to: expected_alias,
+            to_private: true,
+            as_of: 400,
+        }
+    );
+    // Exact actor order matching sdk/src/lez.rs:881-945 (root is signer on programs[0]).
+    let sb = names::base58(&s);
+    let pb = names::base58(&program);
+    assert_eq!(
+        call["accounts"],
+        json!([
+            { "account": sb, "program": pb },
+            { "account": sb, "program": "native" },
+            { "actor": "account", "program": "native", "openings": true, "authorizes": false },
+            { "actor": "signer", "program": "native" },
+        ])
+    );
+    assert_eq!(
+        call["declared"],
+        json!({
+            "credits": [{ "asset": "LEZ", "amount": "400" }],
+            "signer_debits": [],
+            "max_fee": names_backend::PRIVATE_CLAIM_MAX_FEE.to_string(),
+        })
+    );
+}
+
+#[test]
+fn names_wallet_builds_a_token_private_claim_call() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let tok_prog = [0x61u8; 32];
+    let tok_def = [0x62u8; 32];
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params = vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 1_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x49u8; 32];
+    let priv_id = [0x56u8; 32];
+    let priv_text = format!("Private/{}", names::base58(&priv_id));
+    let pub_text = format!("Public/{}", names::base58(&[2; 32]));
+    parse(
+        module.set_accounts(
+            &json!([
+                { "account": pub_text, "account_kind": "public", "balance": "10000000" },
+                { "account": priv_text, "account_kind": "private" },
+            ])
+            .to_string(),
+        ),
+    );
+    // Unsponsored token schedule (float = 0).
+    for _ in 0..3 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    let built = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(built["is_token"], true);
+    assert_eq!(built["amount_display"], "400 units");
+    let call = &built["call"];
+    let sb = names::base58(&s);
+    let pb = names::base58(&program);
+    let tpb = names::base58(&tok_prog);
+    let tdb = names::base58(&tok_def);
+    assert_eq!(call["programs"], json!([pb, tpb]));
+    assert_eq!(call["fee_payer"], "signer");
+    assert_eq!(
+        call["accounts"],
+        json!([
+            { "account": sb, "program": pb },
+            { "account": sb, "program": tpb },
+            { "actor": "account", "program": tpb, "openings": true },
+            { "account": tdb, "program": tpb },
+            { "actor": "account", "program": "native", "openings": true },
+            { "account": sb, "program": "native" },
+            { "actor": "signer", "program": "native" },
+        ])
+    );
+    assert_eq!(
+        call["declared"]["credits"],
+        json!([{ "asset": format!("token:{}", hex::encode(tok_def)), "amount": "400" }])
+    );
+
+    // Sponsored token schedule (float > 0, per_claim > 0): adds creator native refund actor and LEZ draw credit.
+    for _ in 0..2 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer_sponsored(&program, &schedule, asset, 10_000_000, 3_000_000),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let sponsored = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(sponsored["ok"], true, "{sponsored}");
+    assert_eq!(
+        sponsored["call"]["accounts"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        &json!({ "account": names::base58(&[1; 32]), "program": "native" })
+    );
+    assert_eq!(
+        sponsored["call"]["declared"]["credits"],
+        json!([
+            { "asset": format!("token:{}", hex::encode(tok_def)), "amount": "400" },
+            { "asset": "LEZ", "amount": "3000000" },
+        ])
+    );
+}
+
+#[test]
+fn names_wallet_private_claim_call_refusals() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s = [0x4au8; 32];
+    let priv_id = [0x57u8; 32];
+    let priv_text = format!("Private/{}", names::base58(&priv_id));
+    let pub_text = format!("Public/{}", names::base58(&[2; 32]));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+
+    // 1. Beneficiary not shared.
+    parse(
+        module.set_accounts(
+            &json!([{ "account": priv_text, "account_kind": "private" }]).to_string(),
+        ),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let r = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("hasn't shared"),
+        "{r}"
+    );
+
+    // 2. Private account not shared.
+    parse(
+        module
+            .set_accounts(&json!([{ "account": pub_text, "account_kind": "public" }]).to_string()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let r = parse(module.private_claim_call(0, &priv_text));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("hasn't been shared"),
+        "{r}"
+    );
+
+    // 3. A public account given as the private one (prefixed and bare).
+    let r = parse(module.private_claim_call(0, &pub_text));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("not a public one"),
+        "{r}"
+    );
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let r = parse(module.private_claim_call(0, &names::base58(&[2; 32])));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("public"), "{r}");
+
+    // 4. Nothing claimable (clock at 0, linear start = 0).
+    parse(
+        module.set_accounts(
+            &json!([
+                { "account": pub_text, "account_kind": "public" },
+                { "account": priv_text, "account_kind": "private" },
+            ])
+            .to_string(),
+        ),
+    );
+    for _ in 0..2 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(1));
+    // Wait: at clock 1 of [0..1000], 1 unit is claimable; use a schedule starting at 500 instead.
+    let future_params =
+        vesting_core::CreateParams::linear([1; 32], [2; 32], [0; 32], 1_000, 500, 1_500);
+    let future = vesting_core::create(future_params, 0).unwrap().0;
+    let s2 = [0x4bu8; 32];
+    for _ in 0..3 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &future, vesting_program::Asset::Native),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(100));
+    // Drain the earlier 3 queued replies by using schedule 0 once first.
+    assert_eq!(parse(module.private_claim_call(0, &priv_text))["ok"], true);
+    assert_eq!(parse(module.import_schedule(&hex::encode(s2)))["ok"], true);
+    let r = parse(module.private_claim_call(1, &priv_text));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("claimable"),
+        "{r}"
+    );
+}
+
+#[test]
+fn private_claim_check_reports_covered_short_reserve_and_reverts() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s = [0x4cu8; 32];
+    let pub_text = format!("Public/{}", names::base58(&[2; 32]));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    parse(
+        module.set_accounts(
+            &json!([{ "account": pub_text, "account_kind": "public", "balance": "350000" }])
+                .to_string(),
+        ),
+    );
+
+    // 1. Short between fee and reserve (mirrors words::tests / render.rs:202-214).
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let short_quote = json!({
+        "fee_about": "341088",
+        "fee_at_most": "425032",
+        "reserve": "425032",
+        "payer": pub_text,
+        "payer_balance": "350000",
+        "covered": false,
+        "short_by": "75032",
+        "reverts": false,
+        "refused": true,
+        "refusal": "fee_short",
+    });
+    let chk = parse(module.private_claim_check(0, &short_quote.to_string()));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["covered"], false);
+    assert_eq!(chk["short_by"], "75032");
+    assert_eq!(
+        chk["lines"][1],
+        "fee check: NOT ENOUGH: the payer will have 350000, 75032 short"
+    );
+    let action = chk["action"].as_str().unwrap();
+    assert!(action.starts_with("Add at least "), "{action}");
+    assert!(action.contains("then Check claim again."), "{action}");
+    assert!(chk["disclosure"]
+        .as_str()
+        .unwrap()
+        .contains("The fee is paid in public from"));
+
+    // 2. Covered at exact reserve.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let ok_quote = json!({
+        "fee_about": "341088",
+        "fee_at_most": "425032",
+        "reserve": "425032",
+        "payer": pub_text,
+        "payer_balance": "425032",
+        "covered": true,
+        "short_by": "0",
+        "reverts": false,
+        "refused": false,
+        "refusal": Value::Null,
+    });
+    let chk = parse(module.private_claim_check(0, &ok_quote.to_string()));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["covered"], true);
+    assert_eq!(chk["short_by"], "0");
+    assert_eq!(chk["action"], "");
+    assert!(chk["lines"][1]
+        .as_str()
+        .unwrap()
+        .starts_with("fee check: ok"));
+
+    // 3. Reverts.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let revert_quote = json!({
+        "fee_about": "341088",
+        "fee_at_most": "425032",
+        "reserve": "425032",
+        "payer": pub_text,
+        "payer_balance": "10000000",
+        "covered": true,
+        "short_by": "0",
+        "reverts": true,
+        "revert_reason": "nothing claimable yet",
+        "refused": true,
+        "refusal": "reverts",
+    });
+    let chk = parse(module.private_claim_check(0, &revert_quote.to_string()));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["covered"], false);
+    assert_eq!(
+        chk["action"],
+        "The network would refuse this claim: nothing claimable yet. Nothing was sent."
+    );
+    assert!(chk["lines"].as_array().unwrap().iter().any(|l| l
+        .as_str()
+        .unwrap_or("")
+        .contains("REVERTS: nothing claimable yet")));
+
+    // 4. Fallback to shared account balance when quote omits payer_balance.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let no_bal_quote = json!({
+        "fee_about": "341088",
+        "reserve": "425032",
+        "reverts": false,
+        "refused": false,
+    });
+    let chk = parse(module.private_claim_check(0, &no_bal_quote.to_string()));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["covered"], false);
+    assert_eq!(chk["available"], "350000");
+    assert_eq!(chk["short_by"], "75032");
 }

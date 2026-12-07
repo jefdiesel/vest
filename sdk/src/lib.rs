@@ -21,6 +21,8 @@ pub mod network;
 pub mod rpc_guard;
 /// Public transaction timestamp window helpers for 60 s blocks.
 pub mod time_window;
+/// Shared plain-words fee lines and privacy disclosure.
+pub mod words;
 
 pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
 pub use client::{pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary};

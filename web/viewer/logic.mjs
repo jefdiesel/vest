@@ -203,8 +203,7 @@ export function nextUnlock(schedule, now) {
 // ── presentation ─────────────────────────────────────────────────────────────────────
 
 export const NATIVE_TOKEN = '00'.repeat(32);
-export const LEZ_DECIMALS = 9;
-const LEZ_BASE = BigInt(1_000_000_000);
+export const LEZ_DECIMALS = 0;
 
 export function isNativeToken(token) {
   return token === undefined || token === null || token === '' || String(token).toLowerCase() === NATIVE_TOKEN;
@@ -215,20 +214,23 @@ export function grouped(value) {
   return /^\d+$/.test(text) ? text.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : text;
 }
 
-export function amountText(value, token = NATIVE_TOKEN) {
+export function amountText(value, token = NATIVE_TOKEN, decimals = LEZ_DECIMALS) {
   const amount = typeof value === 'bigint' ? value : BigInt(value);
   if (!isNativeToken(token)) return `${grouped(amount)} units`;
-  const whole = amount / LEZ_BASE;
-  const frac = amount % LEZ_BASE;
+  const dec = Number.isInteger(decimals) && decimals >= 0 ? decimals : LEZ_DECIMALS;
+  if (dec === 0) return `${grouped(amount)} LEZ`;
+  const base = 10n ** BigInt(dec);
+  const whole = amount / base;
+  const frac = amount % base;
   if (frac === BigInt(0)) return `${grouped(whole)} LEZ`;
-  const fracStr = frac.toString().padStart(LEZ_DECIMALS, '0').replace(/0+$/, '');
+  const fracStr = frac.toString().padStart(dec, '0').replace(/0+$/, '');
   return `${grouped(whole)}.${fracStr} LEZ`;
 }
 
-export function describeSchedule(schedule, now) {
+export function describeSchedule(schedule, now, decimals = LEZ_DECIMALS) {
   if (!schedule) return null;
   const next = nextUnlock(schedule, now);
-  const fmt = (value) => amountText(value, schedule.token);
+  const fmt = (value) => amountText(value, schedule.token, decimals);
   const stillClaimable = claimableAt(schedule, now);
   return {
     kind: schedule.kind,

@@ -63,7 +63,7 @@ test('next unlock text and time', () => {
   assert.equal(nextUnlock(cliff, 400).at, 401n);
   assert.match(nextUnlock(state('milestone').schedule, 0).text, /milestone 2/);
   assert.equal(nextUnlock(state('cancelled').schedule, 0).at, null);
-  assert.equal(describeSchedule(cliff, 700).claimable, '0.0000006 LEZ');
+  assert.equal(describeSchedule(cliff, 700).claimable, '600 LEZ');
   assert.match(describeSchedule(cliff, 700).cancelled, /^no$/);
 });
 
@@ -84,6 +84,7 @@ test('PDA derivation has a fixed vector', async () => {
 test('viewer network profile targets LEZ v0.4.1 testnet', () => {
   const profile = JSON.parse(readFileSync(new URL('../network.json', import.meta.url), 'utf8'));
   assert.equal(profile.lez_version, '0.4.1');
+  assert.equal(profile.native_decimals, 0);
   assert.equal(profile.rpc, 'https://testnet.lez.logos.co');
   assert.equal(profile.channel_id, '0404040404040404040404040404040404040404040404040404040404040404');
   assert.equal(profile.zone_id, '52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb');
@@ -109,11 +110,12 @@ test('input classification and amount formatting', () => {
   assert.equal(grouped(1234567n), '1,234,567');
 });
 
-test('amount formatting uses 9 decimals for LEZ, units for tokens, and claimable for cancelled', () => {
+test('amount formatting uses whole units (0 decimals) for LEZ by default, units for tokens, and claimable for cancelled', () => {
   assert.equal(amountText(0n), '0 LEZ');
-  assert.equal(amountText(1_000_000_000n), '1 LEZ');
-  assert.equal(amountText(94_138_000n), '0.094138 LEZ');
-  assert.equal(amountText(1_500_000_000_000n), '1,500 LEZ');
+  assert.equal(amountText(1_600_675n), '1,600,675 LEZ');
+  assert.equal(amountText(1_000_000_000n, undefined, 9), '1 LEZ');
+  assert.equal(amountText(94_138_000n, undefined, 9), '0.094138 LEZ');
+  assert.equal(amountText(1_500_000_000_000n, undefined, 9), '1,500 LEZ');
   assert.equal(amountText(1_000_000n, '07'.repeat(32)), '1,000,000 units');
 
   const tokenSchedule = { ...state('linear').schedule, token: '07'.repeat(32) };
@@ -121,7 +123,7 @@ test('amount formatting uses 9 decimals for LEZ, units for tokens, and claimable
   assert.equal(describeSchedule(tokenSchedule, 500).claimable, '500 units');
 
   const cancelled = state('cancelled').schedule; // vestedAtCancel = 500n, claimed = 250n
-  assert.match(describeSchedule(cancelled, 9999).cancelled, /0\.00000025 LEZ still claimable/);
+  assert.match(describeSchedule(cancelled, 9999).cancelled, /250 LEZ still claimable/);
   const claimedOut = { ...cancelled, claimed: 500n };
   assert.match(describeSchedule(claimedOut, 9999).cancelled, /\(0 LEZ still claimable\)/);
 });

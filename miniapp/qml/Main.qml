@@ -70,22 +70,35 @@ Item {
     property string guideRole: "receive"
     property real tick: Date.now()
     property var recipientId: null
+    onRecipientIdChanged: {
+        if (resultAt === "claim" || resultAt === "transfer") {
+            say("")
+            resultAt = ""
+        }
+    }
     property var confirm: null                 // the claim, before Names Wallet is asked
+    property string claimDest: "public"        // "public" or "Private/<base58>"
+    property bool sharingPrivate: false        // disconnecting + reconnecting to share a private account
+    property int privateClaimGen: 0            // bumped on cancel, new private claim or disconnect
+    property bool pendingResumeDone: false     // checked settings.pending_private_claim once
     property var sheet: null                   // a step that can't be undone: {kind, schedule}
     property string resultLine: ""
     property string nextLine: ""               // what happens next, after a result
     property bool resultBad: false
-    property string resultAt: ""               // "" | "create" | "settings"
+    property string resultAt: ""               // "" | "create" | "settings" | "claim" | "manage" | "import" | "transfer"
+    property bool resultOpenNames: false       // show "Open Names Wallet" beside a hidden send failure
     property string resultDetail: ""
     property string lastDetail: ""
     property bool loading: false
     property bool busy: false
     property string workingOn: ""
+    property bool openingNames: false
     property bool justCreated: false
     property bool fromFull: false             // the From row shows the whole address
     property var receipt: null                 // the last create's receipt (Logic.receiptOf input)
     property var shownAddr: ({})               // which receipt rows show their full address
     property bool autoTabDone: false           // the first read picked Unvested when nothing is claimable
+    property bool autoTabSwitching: false      // true while readChain performs the initial tab switch
 
     // ── Balance retry (when Names Wallet isn't ready with balances yet) ────────────
     property var balanceAccounts: []           // the granted accounts we are reading balances for
@@ -135,7 +148,14 @@ Item {
         return s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority })
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
+    readonly property var privateAccountList: Logic.privateAccounts(accounts)
+    readonly property bool privateSupported: Logic.privateClaimSupported(wallet.features)
+    readonly property bool privateReady: Logic.privateClaimReady(wallet.features, accounts)
     readonly property string networkName: info && info.network && info.network.name ? info.network.name : ""
+    readonly property int nativeDecimals: info && info.settings && info.settings.decimals !== null && info.settings.decimals !== undefined
+        ? Number(info.settings.decimals)
+        : (info && info.network && info.network.native_decimals !== null && info.network.native_decimals !== undefined
+            ? Number(info.network.native_decimals) : Logic.DECIMALS)
     readonly property string firstAccount: accounts.length ? accounts[0].base58 : ""
     readonly property bool guideDone: info !== null && firstAccount !== ""
         && ((info.settings || {}).guide_done || []).indexOf(firstAccount) >= 0
@@ -183,6 +203,7 @@ Item {
         wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
             if (w.state !== "connected" || root.zoneMismatch) { loading = false; return }
             namesAccountsRead(w.accounts)
+            maybeResumePrivateClaim()
         })
     }
 
@@ -200,6 +221,8 @@ Item {
             accounts = a.accounts || []
             // "Paid from" must be an account Names Wallet gives now (not one of an earlier connection).
             if (!findById(publicAccounts, cCreator)) cCreator = publicAccounts.length ? publicAccounts[0].id : ""
+            if (claimDest !== "public" && !privateAccountList.some(function(p) { return Logic.privateAccountId(p) === claimDest }))
+                claimDest = "public"
         })
     }
 
@@ -261,6 +284,13 @@ Item {
     }
     Timer { id: balanceRetryTimer; repeat: false; onTriggered: root.retryBalances() }
 
+    function openNamesWallet() {
+        openingNames = true
+        openNamesTimer.restart()
+        wallet.open()
+    }
+    Timer { id: openNamesTimer; interval: 8000; repeat: false; onTriggered: root.openingNames = false }
+
     /// 1. Connect: the person picks, in the Names app, which accounts Vest may see. The SDK takes
     /// them to Names (Basecamp's navigation intent, declared in metadata.json `uses`) and Names
     /// brings them back once they answer.
@@ -309,6 +339,10 @@ Item {
             }
             readNames()
         })
+        if (connected && !scanBusy) {
+            scanProblem = ""
+            discoverOnce()
+        }
     }
 
     function readChain() {
@@ -326,7 +360,11 @@ Item {
                 recipientId = recipientSchedules.length ? recipientSchedules[0].id : null
             if (!autoTabDone && recipientSchedules.length) {
                 autoTabDone = true
-                if (tab === "claimable" && claimableSchedules.length === 0 && unvestedSchedules.length > 0) tab = "unvested"
+                if (tab === "claimable" && claimableSchedules.length === 0 && unvestedSchedules.length > 0) {
+                    autoTabSwitching = true
+                    tab = "unvested"
+                    autoTabSwitching = false
+                }
             }
         }, 120000)
     }
@@ -350,6 +388,12 @@ Item {
     function onDisconnected() {
         stopBalanceRetry()
         resetScan()
+        privateClaimGen += 1
+        if (claimWatch) { claimWatch.stop(); claimWatch = null }
+        claimRequest = null
+        confirm = null
+        claimDest = "public"
+        clearPendingPrivateClaim()
         accountsSent = false
         accounts = []
         cCreator = ""
@@ -425,12 +469,13 @@ Item {
         clockField.text = s.clock_elf || ""
     }
 
-    /// The result line under the page, and what happens next; red only for a problem.
-    function say(message, bad, next) {
+    /// The result line under the active section, and what happens next; red only for a problem.
+    function say(message, bad, next, openNames) {
         var t = String(message || "").trim()
         resultLine = t === "" ? "" : t.charAt(0).toUpperCase() + t.substr(1) + (/[.?!…]$/.test(t) ? "" : ".")
         resultBad = !!bad
         nextLine = bad ? "" : (next || "")
+        resultOpenNames = !!bad && !!openNames
         resultDetail = bad ? lastDetail : ""
         lastDetail = ""
     }
@@ -482,7 +527,7 @@ Item {
     }
 
     function doImport() {
-        resultAt = ""
+        resultAt = "import"
         lastDetail = ""
         var a = Logic.accountInput(importField.text)
         if (!a.ok) { say("Paste the schedule code the person paying you sent.", true); return }
@@ -491,6 +536,7 @@ Item {
         call("import_schedule", [a.account], function(r) {
             busy = false
             workingOn = ""
+            resultAt = "import"
             if (!r.ok) { say(Logic.importProblem(importField.text, r.error), true); return }
             importField.text = ""
             recipientId = r.id
@@ -508,9 +554,210 @@ Item {
     }
     onTabChanged: {
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
-        confirm = null
-        if (resultBad) say("")
-        if ((resultAt === "create" && tab !== "pay") || (resultAt === "settings" && tab !== "settings")) resultAt = ""
+        if (!claimRequest) confirm = null
+        if (!autoTabSwitching) {
+            say("")
+            resultAt = ""
+        }
+    }
+
+    /// Re-open Names Wallet's access sheet so the person can also share a private account.
+    function sharePrivateAccount() {
+        sharingPrivate = true
+        busy = true
+        workingOn = "sharePrivate"
+        resultAt = ""
+        lastDetail = ""
+        say("")
+        wallet.disconnect(function() {
+            onDisconnected()
+            sharingPrivate = false
+            busy = false
+            workingOn = ""
+            connectNames()
+        }, function(r) {
+            sharingPrivate = false
+            busy = false
+            workingOn = ""
+            say(r.error || "Couldn't disconnect Names Wallet.", true)
+        })
+    }
+
+    function savePendingPrivateClaim(req, c) {
+        if (!req || !req.request || !c) return
+        var kept = JSON.stringify({
+            request: req.request,
+            id: c.id,
+            amountDisplay: c.amountDisplay,
+            destAccount: c.destAccount,
+            signer: c.signer,
+            signerHex: c.signerHex,
+            isToken: !!c.isToken,
+            disclosure: c.disclosure || ""
+        })
+        call("configure", [JSON.stringify({ pending_private_claim: kept })], function(r) { if (r.network) info = r })
+    }
+
+    function clearPendingPrivateClaim() {
+        var cur = info && info.settings && info.settings.pending_private_claim ? String(info.settings.pending_private_claim) : ""
+        if (cur === "") return
+        call("configure", [JSON.stringify({ pending_private_claim: "" })], function(r) { if (r.network) info = r })
+    }
+
+    function maybeResumePrivateClaim() {
+        if (pendingResumeDone || claimRequest !== null) return
+        pendingResumeDone = true
+        var raw = info && info.settings && info.settings.pending_private_claim ? String(info.settings.pending_private_claim) : ""
+        if (raw === "") return
+        var saved = null
+        try { saved = JSON.parse(raw) } catch (error) { clearPendingPrivateClaim(); return }
+        if (!saved || !saved.request) { clearPendingPrivateClaim(); return }
+        privateClaimGen += 1
+        var gen = privateClaimGen
+        if (saved.id !== undefined && saved.id !== "") root.recipientId = saved.id
+        confirm = {
+            id: String(saved.id || ""),
+            isPrivate: true,
+            isToken: !!saved.isToken,
+            amountDisplay: saved.amountDisplay || "",
+            destAccount: saved.destAccount || "",
+            signer: saved.signer || "",
+            signerHex: saved.signerHex || "",
+            disclosure: saved.disclosure || "",
+            checkingFee: true,
+            needsProver: false,
+            quoteChecked: false,
+            checkResult: null,
+            feeText: "Working out the fee…",
+            fee: { ok: false, message: "Checking your private claim in Names Wallet…" }
+        }
+        claimRequest = { request: saved.request, state: "pending" }
+        claimWatch = wallet.watch(saved.request, privateClaimHandlers(gen, saved.id, saved.amountDisplay, !!saved.isToken))
+    }
+
+    function privateClaimHandlers(gen, scheduleId, amountDisplay, isToken) {
+        return {
+            sent: function(v, watch) {
+                if (gen !== root.privateClaimGen) {
+                    if (watch) watch.stop()
+                    if (v && v.request) wallet.withdraw(v.request, function() {}, function() {})
+                    return
+                }
+                v.amountDisplay = amountDisplay
+                v.isToken = isToken
+                root.claimWatch = watch
+                root.claimRequest = v
+                savePendingPrivateClaim(v, root.confirm)
+                handlePrivateUpdate(gen, scheduleId, v)
+            },
+            update: function(v) {
+                if (gen !== root.privateClaimGen) return
+                v.amountDisplay = amountDisplay
+                v.isToken = isToken
+                root.claimRequest = v
+                handlePrivateUpdate(gen, scheduleId, v)
+            },
+            done: function(v) {
+                if (gen !== root.privateClaimGen) return
+                clearPendingPrivateClaim()
+                root.busy = false
+                root.workingOn = ""
+                root.claimRequest = null
+                root.claimWatch = null
+                if (v.state === "done") {
+                    root.confirm = null
+                    root.resultAt = "claim"
+                    root.say("Claimed " + (amountDisplay || "") + " privately" + (v.tx ? " · transaction " + Logic.short(v.tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true }))
+                    root.refresh()
+                } else if (root.confirm && root.confirm.isPrivate && root.confirm.checkResult && !root.confirm.fee.ok && v.state === "cancelled") {
+                    // Withdrawn automatically after a fee check refusal; keep the sheet visible with the action.
+                } else {
+                    root.confirm = null
+                    root.resultAt = "claim"
+                    root.say(Logic.sendFailedLine(v, "the private claim"), v.state === "failed", "", Logic.sendFailedInNames(v))
+                    root.refresh()
+                }
+            },
+            failed: function(r) {
+                if (gen !== root.privateClaimGen) return
+                clearPendingPrivateClaim()
+                root.busy = false
+                root.workingOn = ""
+                root.claimRequest = null
+                root.claimWatch = null
+                root.confirm = null
+                root.resultAt = "claim"
+                root.say(r.error || "Couldn't ask Names Wallet for a private claim.", true)
+            }
+        }
+    }
+
+    function handlePrivateUpdate(gen, scheduleId, v) {
+        if (gen !== root.privateClaimGen || !root.confirm || !root.confirm.isPrivate) return
+        if (v.state === "running") {
+            root.busy = true
+            root.workingOn = "claim"
+            if (root.confirm.needsProver || root.confirm.checkingFee) {
+                var resumedFee = root.confirm.feeText === "Working out the fee…" ? "Approved in Names Wallet" : root.confirm.feeText
+                var resumedMsg = root.confirm.checkResult ? root.confirm.fee.message : ""
+                root.confirm = Object.assign({}, root.confirm, {
+                    needsProver: false,
+                    checkingFee: false,
+                    feeText: resumedFee,
+                    fee: { ok: true, message: resumedMsg }
+                })
+            }
+            return
+        }
+        if (v.check === "needs_prover") {
+            if (!root.confirm.needsProver)
+                root.confirm = Object.assign({}, root.confirm, { needsProver: true, checkingFee: true })
+            return
+        }
+        if (v.check === "running" && root.confirm.needsProver) {
+            root.confirm = Object.assign({}, root.confirm, { needsProver: false })
+            return
+        }
+        if (v.check === "failed") {
+            root.confirm = Object.assign({}, root.confirm, {
+                needsProver: false,
+                checkingFee: false,
+                feeText: "Couldn't check the fee",
+                fee: { ok: false, message: v.error ? Logic.clean(v.error) : "Names Wallet couldn't check the claim. Nothing was sent." }
+            })
+            return
+        }
+        if (v.check === "ready" && !root.confirm.quoteChecked) {
+            root.confirm = Object.assign({}, root.confirm, { needsProver: false, quoteChecked: true })
+            var q = Object.assign({}, v.quote || {}, {
+                account: root.confirm.destAccount,
+                amount_display: root.confirm.amountDisplay
+            })
+            call("private_claim_check", [String(scheduleId), JSON.stringify(q)], function(chk) {
+                if (gen !== root.privateClaimGen || !root.confirm || !root.confirm.isPrivate) return
+                if (!chk.ok) {
+                    root.confirm = Object.assign({}, root.confirm, {
+                        checkingFee: false,
+                        checkResult: { covered: false },
+                        feeText: "Couldn't check the fee",
+                        fee: { ok: false, message: chk.error || "Couldn't check the fee." }
+                    })
+                    if (v.request) wallet.withdraw(v.request, function() {}, function() {})
+                    return
+                }
+                var parsed = Logic.privateFeeText(chk, root.nativeDecimals)
+                root.confirm = Object.assign({}, root.confirm, {
+                    checkingFee: false,
+                    checkResult: chk,
+                    feeText: parsed.fee,
+                    disclosure: chk.disclosure || root.confirm.disclosure,
+                    fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+                })
+                if (!chk.covered || (v.quote && v.quote.refused)) {
+                    if (v.request) wallet.withdraw(v.request, function() {}, function() {})
+                }
+            }, 60000)
+        }
     }
 
     /// The module builds the claim call; the person sees it here, then approves it in their
@@ -518,7 +765,7 @@ Item {
     function beginClaim() {
         var s = selected
         if (!s) return
-        resultAt = ""
+        resultAt = "claim"
         lastDetail = ""
         say("")
         busy = true
@@ -526,15 +773,59 @@ Item {
         call("claim_call", [String(s.id)], function(r) {
             busy = false
             workingOn = ""
-            if (!r.ok) { say(r.error, true); return }
-            confirm = { id: String(s.id), names: r, amountDisplay: r.amount_display,
+            if (!r.ok) { resultAt = "claim"; say(r.error, true); return }
+            confirm = { id: String(s.id), isPrivate: false, names: r, amountDisplay: r.amount_display,
                         destAccount: s.beneficiary, fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
         }, 120000)
+    }
+
+    /// Build a private claim call and ask Names Wallet to simulate it first (without opening
+    /// Names yet) so Vest can show the exact fee, gas check and privacy disclosure here.
+    function beginPrivateClaim(privateAccount) {
+        var s = selected
+        if (!s) return
+        resultAt = "claim"
+        lastDetail = ""
+        say("")
+        busy = true
+        workingOn = "summary"
+        privateClaimGen += 1
+        var gen = privateClaimGen
+        call("private_claim_call", [String(s.id), privateAccount], function(r) {
+            busy = false
+            workingOn = ""
+            if (gen !== root.privateClaimGen) return
+            if (!r.ok) { resultAt = "claim"; say(r.error, true); return }
+            var isToken = r.is_token === true
+            confirm = {
+                id: String(s.id),
+                isPrivate: true,
+                isToken: isToken,
+                amountDisplay: r.amount_display,
+                destAccount: r.account,
+                signer: r.caller,
+                signerHex: r.caller_hex,
+                disclosure: r.disclosure || "",
+                checkingFee: true,
+                needsProver: false,
+                quoteChecked: false,
+                checkResult: null,
+                feeText: "Working out the fee…",
+                fee: { ok: false, message: "Names Wallet is working out the fee…" }
+            }
+            wallet.proposePrivateCall(r.account, r.call, r.summary, privateClaimHandlers(gen, String(s.id), r.amount_display, isToken), { open: false })
+        }, 120000)
+    }
+
+    function openPrivateClaim() {
+        if (!confirm || !confirm.isPrivate || !confirm.fee.ok) return
+        wallet.open()
     }
 
     function confirmClaim() {
         if (!confirm || !confirm.fee.ok) return
         var c = confirm
+        resultAt = "claim"
         busy = true
         workingOn = "claim"
         var shown = function(v) { v.amountDisplay = c.amountDisplay; root.claimRequest = v }
@@ -548,20 +839,35 @@ Item {
                 root.claimRequest = null
                 root.claimWatch = null
                 root.confirm = null
+                root.resultAt = "claim"
                 if (v.state === "done") root.say("Claimed " + (v.amountDisplay || "") + (v.tx ? " · transaction " + Logic.short(v.tx) : "") + ".", false, Logic.nextLine("claim"))
-                else root.say(Logic.requestLine(v, "the claim"), v.state === "failed")
+                else root.say(Logic.sendFailedLine(v, "the claim"), v.state === "failed", "", Logic.sendFailedInNames(v))
                 root.refresh()
             },
-            failed: function(r) { root.claimRequest = null; root.claimWatch = null; busy = false; workingOn = ""; say(r.error, true) }
+            failed: function(r) { root.claimRequest = null; root.claimWatch = null; busy = false; workingOn = ""; resultAt = "claim"; say(r.error, true) }
         })
     }
 
+    function cancelClaim() {
+        if (confirm && confirm.isPrivate) {
+            privateClaimGen += 1
+            if (claimWatch) { claimWatch.stop(); claimWatch = null }
+            if (claimRequest && claimRequest.request)
+                wallet.withdraw(claimRequest.request, function() {}, function() {})
+            clearPendingPrivateClaim()
+            claimRequest = null
+            busy = false
+            workingOn = ""
+        }
+        confirm = null
+    }
+
     function withdrawClaim() {
-        if (claimRequest) wallet.withdraw(claimRequest.request, function() {}, function(r) { say(r.error, true) })
+        if (claimRequest) wallet.withdraw(claimRequest.request, function() {}, function(r) { resultAt = "claim"; say(r.error, true) })
     }
 
     function doTransfer(id, target) {
-        resultAt = ""
+        resultAt = "transfer"
         lastDetail = ""
         var typed = Logic.accountInput(target)
         if (!typed.ok) { say("Enter the address or LNS name of the person receiving.", true); return }
@@ -576,7 +882,7 @@ Item {
 
     /// Vest pays out LEZ (the wallet can't approve a token schedule yet).
     function amountOf(text) {
-        return Logic.toBase(text)
+        return Logic.toBase(text, root.nativeDecimals)
     }
 
     function sharedParams() {
@@ -611,7 +917,7 @@ Item {
                     root.busy = false
                     root.workingOn = ""
                     if (v.state === "done") done(r, v)
-                    else root.say(Logic.requestLine(v, thing), v.state === "failed")
+                    else root.say(Logic.sendFailedLine(v, thing), v.state === "failed", "", Logic.sendFailedInNames(v))
                     root.refresh()
                 },
                 failed: function(e) { root.writeRequest = null; root.busy = false; root.workingOn = ""; root.say(e.error, true) }
@@ -661,11 +967,11 @@ Item {
         var benProblem = Logic.problemRole(p.beneficiary)
         if (benProblem !== "") { say("Who receives it: " + benProblem, true); return }
         if (cKind !== "milestone") {
-            var amtProblem = Logic.amountProblem(amountField.text, "How much")
+            var amtProblem = Logic.amountProblem(amountField.text, "Amount", root.nativeDecimals)
             if (amtProblem !== "") { say(amtProblem, true); return }
         } else {
             for (var i = 0; i < cTranches.length; i++) {
-                var trProblem = Logic.amountProblem(cTranches[i], "Milestone " + (i + 1))
+                var trProblem = Logic.amountProblem(cTranches[i], "Milestone " + (i + 1), root.nativeDecimals)
                 if (trProblem !== "") { say(trProblem, true); return }
             }
         }
@@ -675,7 +981,7 @@ Item {
         if (!v.ok) { say(v.errors[0], true); return }
         // Enough LEZ in the paying account? Say so here, before Names Wallet is asked.
         var payer = findById(publicAccounts, cCreator)
-        var notEnough = Logic.shortOfFunds(payer ? payer.balance : null, p.amount, p.tranches)
+        var notEnough = Logic.shortOfFunds(payer ? payer.balance : null, p.amount, p.tranches, root.nativeDecimals)
         if (notEnough !== "") { say(notEnough, true); return }
         var looked = found !== "" ? root.payee.resolved : []
         var typed = beneficiaryField.text.trim()
@@ -711,7 +1017,7 @@ Item {
     function askGrave(kind, s) { sheet = { kind: kind, schedule: s } }
 
     function doGrave() {
-        resultAt = ""
+        resultAt = "manage"
         lastDetail = ""
         var k = sheet.kind, s = sheet.schedule
         sheet = null
@@ -726,7 +1032,7 @@ Item {
     }
 
     function doSignal(s, index) {
-        resultAt = ""
+        resultAt = "manage"
         lastDetail = ""
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built) {
             say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + ": " + built.amount_display + ".", false, Logic.nextLine("signal"))
@@ -911,7 +1217,14 @@ Item {
                                 visible: step.now && step.modelData.n === 1 && root.connectError !== ""
                                 Layout.fillWidth: true
                                 spacing: 16
-                                Action { objectName: "vest.openNamesButton"; look: root.look; label: "Open Names Wallet"; onPressed: wallet.open() }
+                                Action {
+                                    objectName: "vest.openNamesButton"
+                                    look: root.look
+                                    label: "Open Names Wallet"
+                                    busyLabel: "Opening Names Wallet…"
+                                    working: root.openingNames
+                                    onPressed: root.openNamesWallet()
+                                }
                                 Link { objectName: "vest.connectRetryLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Check again"; onPressed: root.connectNames() }
                             }
                         }
@@ -925,7 +1238,9 @@ Item {
                     Link {
                         objectName: "vest.guideLink"
                         look: root.look
-                        height: 38
+                        width: parent ? Math.min(implicitWidth, parent.width) : implicitWidth
+                        height: Math.max(38, implicitHeight)
+                        wrapMode: Text.Wrap
                         verticalAlignment: Text.AlignVCenter
                         text: "Read the full guide (opens your browser)"
                         onPressed: {
@@ -984,7 +1299,7 @@ Item {
                 Layout.fillWidth: true
                 spacing: 12
                 Text { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.newText; color: look.ink; font.family: look.sans; font.pixelSize: look.px(15); font.weight: Font.DemiBold; wrapMode: Text.Wrap }
-                Link { look: root.look; text: "Hide"; onPressed: root.newFound = [] }
+                Link { objectName: "vest.newBannerHide"; look: root.look; text: "Hide"; onPressed: root.newFound = [] }
             }
 
             // ── Claimable and Unvested: schedules paying you ────────────────────────────
@@ -1015,7 +1330,7 @@ Item {
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         detail: Logic.rowState(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; root.confirm = null }
+                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
                 }
             }
@@ -1034,7 +1349,7 @@ Item {
                         label: row.label
                         detail: row.detail
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; root.confirm = null }
+                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
                 }
             }
@@ -1052,7 +1367,7 @@ Item {
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         detail: Logic.rowState(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; root.confirm = null }
+                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
                 }
             }
@@ -1104,6 +1419,13 @@ Item {
                         Link { objectName: "vest.copyScheduleCodeLink"; look: root.look; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(root.selected.address), "Schedule code") }
                     }
                 }
+                Action {
+                    objectName: "vest.unlockMilestonesButton"
+                    visible: !!root.selected && root.selected.kind === "milestone" && !!root.selected.mine.milestone_authority && !Logic.isClosed(root.selected)
+                    look: root.look
+                    label: "Unlock milestones"
+                    onPressed: root.tab = "pay"
+                }
 
                 // Claim: where to, then the confirmation.
                 ColumnLayout {
@@ -1111,38 +1433,155 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     spacing: 10
-                    Body { text: "A public claim pays your account in the open: anyone can see the amount and where it went." }
-                    Body { text: "Private claims need Names Wallet to sign a public claim into a private account, which it can't yet: claims go to your public account for now." }
+                    Label { visible: root.privateReady; text: "Where should this claim go?" }
+                    Choice {
+                        objectName: "vest.claimDestPublic"
+                        visible: root.privateReady
+                        Layout.fillWidth: true
+                        label: "My public account"
+                        detail: root.selected ? Logic.labelled(root.selected.beneficiary, root.names) : ""
+                        chosen: root.claimDest === "public"
+                        onPressed: root.claimDest = "public"
+                    }
+                    Repeater {
+                        model: root.privateReady ? root.privateAccountList : []
+                        delegate: Choice {
+                            required property var modelData
+                            required property int index
+                            objectName: "vest.claimDestPrivate-" + index
+                            Layout.fillWidth: true
+                            label: "Private account · " + Logic.short(modelData.base58)
+                            detail: "Private"
+                            chosen: root.claimDest === Logic.privateAccountId(modelData)
+                            onPressed: root.claimDest = Logic.privateAccountId(modelData)
+                        }
+                    }
+                    Body {
+                        text: root.privateReady && root.claimDest !== "public"
+                            ? "A private claim goes to a one-time address that only your wallet can link to your private account. Proving runs on this computer and takes about " + Logic.privateProofMinutes(root.selected && !Logic.isNative(root.selected.token)) + " minutes on a recent Mac."
+                            : "A public claim pays your account in the open: anyone can see the amount and where it went."
+                    }
+                    Body {
+                        visible: !root.privateReady && root.privateSupported
+                        text: "To claim privately, share a private account with Vest in Names Wallet."
+                    }
+                    Action {
+                        objectName: "vest.sharePrivateButton"
+                        visible: !root.privateReady && root.privateSupported
+                        look: root.look; changes: true; busy: root.busy
+                        label: "Share a private account with Vest"
+                        busyLabel: "Working…"; working: root.sharingPrivate
+                        onPressed: root.sharePrivateAccount()
+                    }
+                    Body {
+                        visible: !root.privateSupported
+                        text: "To claim privately, update Names Wallet to a version that supports private claims."
+                    }
                     Action {
                         objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
-                        onPressed: root.beginClaim()
+                        onPressed: root.claimDest === "public" ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
                     }
                 }
 
                 Sheet {
                     visible: root.confirm !== null
-                    Heading { text: root.confirm ? "Claim " + root.confirm.amountDisplay + "?" : "" }
-                    FactRow { look: root.look; key: "Receives"; value: root.confirm ? Logic.labelled(root.confirm.destAccount, root.names) + " (public)" : "" }
-                    FactRow { look: root.look; key: "Network fee"; value: "shown by Names Wallet before you approve" }
-                    Body { text: root.confirm ? root.confirm.fee.message : ""; color: root.confirm && !root.confirm.fee.ok ? look.alarm : look.dim }
-                    Body { visible: root.claimRequest !== null; text: Logic.requestLine(root.claimRequest, "the claim"); color: look.ink }
+                    Heading { text: root.confirm ? (root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
+                    FactRow {
+                        look: root.look; key: "Receives"
+                        value: root.confirm
+                            ? (root.confirm.isPrivate
+                                ? Logic.short(String(root.confirm.destAccount || "").replace(/^Private\//, "")) + " (private)"
+                                : Logic.labelled(root.confirm.destAccount, root.names) + " (public)")
+                            : ""
+                    }
+                    FactRow {
+                        look: root.look; key: "Signs and pays the fee"
+                        visible: !!(root.confirm && root.confirm.isPrivate)
+                        value: root.confirm && root.confirm.isPrivate ? Logic.labelled(root.confirm.signerHex || root.confirm.signer, root.names) : ""
+                    }
+                    FactRow {
+                        look: root.look; key: "Network fee"
+                        value: root.confirm && root.confirm.isPrivate
+                            ? (root.confirm.feeText || "Working out the fee…")
+                            : "shown by Names Wallet before you approve"
+                    }
+                    Body {
+                        text: root.confirm ? root.confirm.fee.message : ""
+                        color: root.confirm && !root.confirm.fee.ok && !root.confirm.checkingFee ? look.alarm : look.dim
+                    }
+                    Body {
+                        objectName: "vest.privacyDisclosure"
+                        visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.disclosure !== "")
+                        text: root.confirm && root.confirm.isPrivate ? root.confirm.disclosure : ""
+                        color: look.ink
+                    }
+                    Body {
+                        visible: !!(root.confirm && root.confirm.isPrivate)
+                        text: root.confirm && root.confirm.isPrivate
+                            ? "Proving runs on this computer and usually takes about " + Logic.privateProofMinutes(root.confirm.isToken) + " minutes on a recent Mac. You can keep using Basecamp while it runs."
+                            : ""
+                    }
+                    Body {
+                        objectName: "vest.proverDownloadNote"
+                        visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.needsProver)
+                        text: "Names Wallet needs a one-time download to prove private claims on this computer; approve it in Names Wallet."
+                        color: look.ink
+                    }
+                    Action {
+                        objectName: "vest.openNamesForProverButton"
+                        visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.needsProver)
+                        look: root.look
+                        label: "Open Names Wallet"
+                        busyLabel: "Opening Names Wallet…"
+                        working: root.openingNames
+                        onPressed: root.openNamesWallet()
+                    }
+                    Body {
+                        objectName: "vest.claimStatusLine"
+                        visible: root.claimRequest !== null && !(root.confirm && root.confirm.isPrivate && (root.confirm.needsProver || root.confirm.checkingFee))
+                        text: root.confirm && root.confirm.isPrivate
+                            ? Logic.privatePhaseLine(root.claimRequest, root.tick, root.confirm.isToken)
+                            : Logic.requestLine(root.claimRequest, "the claim")
+                        color: look.ink
+                    }
                     Flow {
                         Layout.fillWidth: true
                         spacing: 8
                         Action {
                             objectName: "vest.confirmClaimButton"
                             look: root.look; strong: true; changes: true; busy: root.busy
-                            enabledNow: !!(root.confirm && root.confirm.fee.ok)
-                            label: "Claim in Names Wallet"
-                            busyLabel: "Waiting for Names…"; working: root.workingOn === "claim"
-                            onPressed: root.confirmClaim()
+                            enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
+                            label: root.confirm && root.confirm.isPrivate ? "Claim privately in Names Wallet" : "Claim in Names Wallet"
+                            busyLabel: root.confirm && root.confirm.isPrivate ? (root.claimRequest && root.claimRequest.state === "running" ? "Proving in Names…" : "Working…") : "Waiting for Names…"
+                            working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && root.claimRequest.state === "running")))
+                            onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
                         }
-                        Action { objectName: "vest.cancelClaimButton"; look: root.look; label: "Don't claim"; visible: root.workingOn !== "claim"; onPressed: root.confirm = null }
-                        Link { objectName: "vest.withdrawClaimLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: root.claimRequest !== null && root.claimRequest.state === "pending"; text: "Withdraw the request"; onPressed: root.withdrawClaim() }
+                        Action {
+                            objectName: "vest.recheckPrivateClaimButton"
+                            visible: !!(root.confirm && root.confirm.isPrivate && !root.confirm.checkingFee && !root.confirm.fee.ok && root.claimRequest === null)
+                            look: root.look; changes: true; busy: root.busy
+                            label: "Check claim again"; busyLabel: "Checking…"; working: root.workingOn === "summary"
+                            onPressed: root.beginPrivateClaim(root.confirm.destAccount)
+                        }
+                        Action {
+                            objectName: "vest.cancelClaimButton"
+                            look: root.look
+                            label: "Don't claim"
+                            visible: root.workingOn !== "claim" && !(root.claimRequest !== null && root.claimRequest.state === "running")
+                            onPressed: root.cancelClaim()
+                        }
+                        Link {
+                            objectName: "vest.withdrawClaimLink"
+                            look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                            visible: root.claimRequest !== null && (root.confirm && root.confirm.isPrivate ? Logic.privateCanWithdraw(root.claimRequest) : root.claimRequest.state === "pending")
+                            text: "Withdraw the request"
+                            onPressed: root.withdrawClaim()
+                        }
                     }
                 }
+                ResultLines { objectName: "vest.claimResult"; active: root.resultAt === "claim" && root.receiving && root.selected !== null }
             }
 
             Card {
@@ -1156,6 +1595,7 @@ Item {
                     label: "Transfer schedule"; busyLabel: "Transferring…"; working: root.workingOn === "transfer"
                     onPressed: root.doTransfer(root.selected.id, transferField.text)
                 }
+                ResultLines { objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) }
             }
 
             Card {
@@ -1163,6 +1603,7 @@ Item {
                 Heading { text: "Add a schedule by code" }
                 Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
                 ImportRow {}
+                ResultLines { objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.connected }
             }
 
             TechDetails {
@@ -1259,7 +1700,7 @@ Item {
                         objectName: "vest.payFrom-" + index
                         Layout.fillWidth: true
                         label: modelData.name ? modelData.name + " · " + Logic.short(modelData.base58) : Logic.short(modelData.base58)
-                        detail: Logic.balanceText(modelData, root.balanceFailed)
+                        detail: Logic.balanceText(modelData, root.balanceFailed, root.nativeDecimals)
                         chosen: root.cCreator === modelData.id
                         onPressed: root.cCreator = modelData.id
                     }
@@ -1360,7 +1801,7 @@ Item {
                         objectName: "vest.milestoneTotal"
                         visible: root.cKind === "milestone"
                         color: look.ink
-                        text: (root.trancheEdits, "Total: " + Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t) }).filter(function(v) { return v !== "" }).concat(["0"]))))
+                        text: (root.trancheEdits, "Total: " + Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.nativeDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.nativeDecimals))
                     }
                     Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
                 }
@@ -1376,7 +1817,7 @@ Item {
                     visible: root.cCancelable || root.cKind === "milestone"
                     look: root.look
                     title: "More options"
-                    summary: "Someone else who may cancel or unlock milestones"
+                    summary: column.width >= 420 ? "Someone else who may cancel or unlock milestones" : ""
                     Body { text: "By default you decide: you can cancel, and you say when a milestone is reached. Name someone else here to give them that job instead, for example a board or a lawyer." }
                     Label { visible: root.cCancelable; text: "Who may cancel (empty: you)" }
                     Field { id: cancelAuthField; objectName: "vest.cancelAuthField"; visible: root.cCancelable; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
@@ -1483,6 +1924,7 @@ Item {
                         }
                     }
                 }
+                ResultLines { objectName: "vest.manageResult"; active: root.resultAt === "manage" && root.tab === "pay" && root.mySchedules.length > 0 }
             }
 
             // ── Settings ────────────────────────────────────────────────────────────
@@ -1532,7 +1974,13 @@ Item {
             }
 
             // The result of the last step, and what happens next.
-            ResultLines { objectName: "vest.pageResult"; active: root.resultAt === "" }
+            ResultLines {
+                objectName: "vest.pageResult"
+                active: root.resultAt === ""
+                    || (root.resultAt === "claim" && !(root.receiving && root.selected !== null))
+                    || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)))
+                    || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.length > 0))
+            }
         }
     }
 
@@ -1566,6 +2014,15 @@ Item {
             font.family: root.look.sans
             font.pixelSize: root.look.px(15)
             wrapMode: Text.Wrap
+        }
+        Action {
+            objectName: rl.active ? "vest.resultOpenNamesButton" : ""
+            visible: root.resultBad && root.resultOpenNames
+            look: root.look
+            label: "Open Names Wallet"
+            busyLabel: "Opening Names Wallet…"
+            working: root.openingNames
+            onPressed: root.openNamesWallet()
         }
         TechDetails {
             visible: root.resultBad && root.resultDetail !== ""
@@ -1659,17 +2116,38 @@ Item {
         }
         RowLayout {
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-            Text { textFormat: Text.PlainText; text: line.kind === "milestone" ? "locked" : line.kind === "cliff-linear" ? "locked until the cliff" : "start"; color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12) }
+            spacing: 8
+            Text {
+                textFormat: Text.PlainText
+                text: line.kind === "milestone" ? "locked" : line.kind === "cliff-linear" ? "locked until the cliff" : "start"
+                color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
+                Layout.maximumWidth: line.width / 2
+                elide: Text.ElideRight
+            }
             Item { Layout.fillWidth: true }
-            Text { textFormat: Text.PlainText; text: line.kind === "milestone" ? "each milestone unlocks a part" : "unlocking"; color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12) }
-            Item { Layout.fillWidth: true }
-            Text { textFormat: Text.PlainText; text: "fully unlocked"; color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12) }
+            Text {
+                visible: line.width >= 360
+                textFormat: Text.PlainText
+                text: line.kind === "milestone" ? "each milestone unlocks a part" : "unlocking"
+                color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
+            }
+            Item { visible: line.width >= 360; Layout.fillWidth: true }
+            Text {
+                textFormat: Text.PlainText
+                text: "fully unlocked"
+                color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(12)
+                Layout.maximumWidth: line.width / 2
+                elide: Text.ElideRight
+            }
         }
     }
 
-    component ImportRow: RowLayout {
+    component ImportRow: GridLayout {
+        id: importRow
         Layout.fillWidth: true
-        spacing: 8
+        columns: importRow.width >= 420 ? 2 : 1
+        columnSpacing: 8
+        rowSpacing: 8
         Field { id: importInput; objectName: "vest.importField"; look: root.look; Layout.fillWidth: true; hint: "Schedule code (the person paying you has it)"; onTextChanged: importField.text = text }
         Action {
             objectName: "vest.importButton"
@@ -1686,8 +2164,9 @@ Item {
         property string label: ""
         property string detail: ""
         property bool chosen: false
+        readonly property bool narrow: choice.width < 420
         signal pressed()
-        implicitHeight: 42
+        implicitHeight: Math.max(42, grid.implicitHeight + 16)
         radius: 6
         color: choiceArea.containsMouse ? root.look.raised : "transparent"
         border.width: 1
@@ -1698,17 +2177,43 @@ Item {
         Accessible.checked: choice.chosen
         Keys.onSpacePressed: choice.pressed()
         Keys.onReturnPressed: choice.pressed()
-        RowLayout {
-            anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
-            spacing: 10
+        GridLayout {
+            id: grid
+            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+            columns: choice.narrow ? 2 : 3
+            columnSpacing: 10
+            rowSpacing: choice.narrow && choice.detail !== "" ? 4 : 0
             Rectangle {
                 implicitWidth: 14; implicitHeight: 14; radius: 7
+                Layout.alignment: choice.narrow ? Qt.AlignTop : Qt.AlignVCenter
+                Layout.topMargin: choice.narrow ? 3 : 0
                 color: choice.chosen ? root.look.brass : "transparent"
                 border.width: 1
                 border.color: choice.chosen ? root.look.brass : root.look.dim
             }
-            Text { textFormat: Text.PlainText; Layout.fillWidth: true; text: choice.label; color: root.look.ink; font.family: root.look.sans; font.pixelSize: root.look.px(15); elide: Text.ElideRight }
-            Text { textFormat: Text.PlainText; text: choice.detail; color: root.look.dim; font.family: root.look.sans; font.pixelSize: root.look.px(14) }
+            Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: choice.label
+                color: root.look.ink
+                font.family: root.look.sans
+                font.pixelSize: root.look.px(15)
+                wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
+                elide: choice.narrow ? Text.ElideNone : Text.ElideRight
+            }
+            Text {
+                visible: choice.detail !== ""
+                textFormat: Text.PlainText
+                Layout.columnSpan: choice.narrow ? 2 : 1
+                Layout.fillWidth: choice.narrow
+                Layout.leftMargin: choice.narrow ? 24 : 0
+                text: choice.detail
+                color: root.look.dim
+                font.family: root.look.sans
+                font.pixelSize: root.look.px(14)
+                wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
+            }
         }
         MouseArea { id: choiceArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: choice.pressed() }
     }
