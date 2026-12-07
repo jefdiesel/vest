@@ -15,6 +15,7 @@ support for this program is in `docs/SPEL-GAP.md`.
 
 | Chain | Program id (hex) | Image id | Updatable |
 |---|---|---|---|
+| Official LEZ v0.4.1 testnet (testnet.lez.logos.co), deployed 2026-12-03, updated in place 2026-12-06 to the reproducible build of `b0e284e` ([run](https://github.com/jefdiesel/vest/actions/runs/47709430750)); evidence: docs/live/testnet-041-20261206.md | `041ce26ec3b0f4075dea37fb67ee99b720240bf4702a5bc4d24586618b6834e9` (`H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN`) | `2358eeff8892b8a5f612da9a7c0821c177689b8665c3413f946ecfc489999a44` | yes |
 | Public rc3 demo chain (lez.nameswallet.app), 2026-11-20, updated in place 2026-11-26 to the reproducible Docker build | `1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d` | `6840821cf8104b4d027b97f52d2cf3d2adcf84d95a052e4e5704fe7fd299b81e` | yes (loader header flag 0) |
 
 Token schedules use the 0.4 fungible token program of logos-blockchain/lez-programs (`cad71fc`,

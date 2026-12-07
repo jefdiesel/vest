@@ -8,6 +8,15 @@ fees of the test chain (8 per unit of execution and of storage gas; the public r
 the same base fees on the same day). LEZ has no separate "compute unit": gas is metered zkVM
 cycles.
 
+## On the official LEZ v0.4.1 testnet (2026-12-06)
+
+Measured with `--dry-run` against the deployed program on `testnet.lez.logos.co`; the full table, with the live
+transactions of every operation, is in [docs/live/testnet-041-20261206.md](live/testnet-041-20261206.md). In short (cycles ·
+fee at head, native LEZ units): create linear 87,764 · 709,104; public claim 57,565 · 466,192; cancel 77,228 · 623,688;
+signal 75,610 · 610,256; create token (sponsored) 171,382 · 1,380,376; public token claim 87,159 · 703,984; private token claim
+fee 5,967,472 (paid by the claiming public account; the proof took 503 s on a Mac mini M4, a native private claim 276 s).
+Batch: 64 native or 64 token schedules in one transaction (the token batch at the 10M-cycle cap).
+
 ## Per operation
 
 | Operation | Cycles (public part) | Wire bytes | Declared gas | Fee at head |
