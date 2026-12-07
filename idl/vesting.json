@@ -176,7 +176,7 @@
     },
     {
       "name": "ConfigInitialized",
-      "selector": "0000000000000000",
+      "selector": "f0002943e0d4f65e",
       "type": {
         "defined": "ConfigInitializedEvent"
       }
