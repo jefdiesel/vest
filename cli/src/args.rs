@@ -95,6 +95,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
+    /// LEZ: bypass local rule pre-checks and wallet simulation refusal so a reverting transaction
+    /// is submitted on chain (adversarial testing; reverts still pay their fee).
+    #[arg(long, global = true)]
+    pub allow_revert: bool,
+
     /// Local file mapping SDK ids to on-chain schedule accounts (LEZ backend).
     #[arg(long, global = true, default_value = "vesting-lez-ids.json")]
     pub lez_map: PathBuf,

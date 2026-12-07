@@ -248,6 +248,9 @@ fn execute_with(
             if cli.dry_run && !args.iter().any(|a| a == "--dry-run") {
                 args.insert(0, "--dry-run".to_string());
             }
+            if cli.allow_revert && !args.iter().any(|a| a == "--allow-revert") {
+                args.insert(0, "--allow-revert".to_string());
+            }
             vesting_sdk::lez::wallet_cli(network, zone_id, args)?;
             return Ok(Vec::new());
         }
@@ -295,6 +298,7 @@ fn execute_with(
                 backend.set_sponsor(cli.sponsor_deposit, cli.sponsor_per_claim);
             }
             backend.set_dry_run(cli.dry_run);
+            backend.set_allow_revert(cli.allow_revert);
             backend.set_gas_limit(cli.gas_limit);
             match &cli.command {
                 Command::Deploy {
@@ -387,6 +391,9 @@ fn execute_with(
             Err("this CLI was built without the `lez` feature: rebuild with --features lez".into())
         }
     } else {
+        if cli.allow_revert {
+            return Err("--allow-revert requires --network and --wallet".into());
+        }
         let mut backend =
             JsonFileBackend::open(&cli.state, cli.now).map_err(|error| error.to_string())?;
         let now = backend.now();
@@ -571,7 +578,7 @@ fn run<B: Backend>(
                     let target = ctx.resolve(account)?;
                     // The private path's fee check (RFP Usability 4): simulate the claim first
                     // and refuse one whose fee payer could not pay its fee.
-                    if state.claimable_at(now) > 0 {
+                    if !cli.allow_revert && state.claimable_at(now) > 0 {
                         let summary = summary_of(backend, *schedule, caller, Some(target))?;
                         for line in render::fee_lines(&summary) {
                             println!("{}", line);
@@ -602,8 +609,19 @@ fn run<B: Backend>(
                     println!("{}", disclosure);
                 }
             }
-            let (next, _local, event) =
-                claim(&state, caller, now, to_private).map_err(claim_failure)?;
+            let (next, event) = match claim(&state, caller, now, to_private) {
+                Ok((next, _local, event)) => (next, event),
+                Err(_) if cli.allow_revert => (
+                    state.clone(),
+                    Event::Claimed {
+                        amount: 0,
+                        to_private,
+                        claimed_total: state.claimed,
+                        at: now,
+                    },
+                ),
+                Err(error) => return Err(claim_failure(error)),
+            };
             backend.set_claim_as_of(now);
             save_result(backend, caller, *schedule, &next, &event)?;
             // What the ledger (on LEZ, the chain) recorded, not the local estimate.
@@ -629,7 +647,18 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.cancel_authority,
             };
-            let (next, _local, event) = cancel(&state, caller, now).map_err(core_error)?;
+            let (next, event) = match cancel(&state, caller, now) {
+                Ok((next, _local, event)) => (next, event),
+                Err(_) if cli.allow_revert => (
+                    state.clone(),
+                    Event::Cancelled {
+                        vested_at_cancel: 0,
+                        refund: 0,
+                        at: now,
+                    },
+                ),
+                Err(error) => return Err(core_error(error)),
+            };
             save_result(backend, caller, *schedule, &next, &event)?;
             let next = load(backend, *schedule)?;
             let refund = next.cancelled.as_ref().map_or(0, |record| {
@@ -654,7 +683,11 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.cancel_authority,
             };
-            let (next, event) = make_irrevocable(&state, caller, now).map_err(core_error)?;
+            let (next, event) = match make_irrevocable(&state, caller, now) {
+                Ok((next, event)) => (next, event),
+                Err(_) if cli.allow_revert => (state.clone(), Event::MadeIrrevocable { at: now }),
+                Err(error) => return Err(core_error(error)),
+            };
             save_result(backend, caller, *schedule, &next, &event)?;
             Ok(vec![format!("schedule {} is now irrevocable", schedule)])
         }
@@ -669,8 +702,19 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.milestone_authority,
             };
-            let (next, amount, event) =
-                signal_milestone(&state, caller, *index, now).map_err(core_error)?;
+            let (next, amount, event) = match signal_milestone(&state, caller, *index, now) {
+                Ok(ok) => ok,
+                Err(_) if cli.allow_revert => (
+                    state.clone(),
+                    0,
+                    Event::MilestoneSignalled {
+                        index: u16::try_from(*index).unwrap_or(u16::MAX),
+                        amount: 0,
+                        at: now,
+                    },
+                ),
+                Err(error) => return Err(core_error(error)),
+            };
             save_result(backend, caller, *schedule, &next, &event)?;
             Ok(vec![format!(
                 "signalled milestone {}: unlocked {}",
@@ -689,8 +733,18 @@ fn run<B: Backend>(
                 None => state.beneficiary,
             };
             let new_beneficiary = ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
-            let (next, event) =
-                transfer_beneficiary(&state, caller, new_beneficiary, now).map_err(core_error)?;
+            let (next, event) = match transfer_beneficiary(&state, caller, new_beneficiary, now) {
+                Ok((next, event)) => (next, event),
+                Err(_) if cli.allow_revert => (
+                    state.clone(),
+                    Event::BeneficiaryTransferred {
+                        old: state.beneficiary,
+                        new: new_beneficiary,
+                        at: now,
+                    },
+                ),
+                Err(error) => return Err(core_error(error)),
+            };
             save_result(backend, caller, *schedule, &next, &event)?;
             Ok(vec![format!(
                 "beneficiary of schedule {} is now {}",
@@ -907,5 +961,23 @@ mod tests {
             "--yes",
         ]);
         assert!(execute(&ok_claim).is_ok());
+    }
+
+    #[test]
+    fn allow_revert_requires_lez_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names = dir.path().join("names.json");
+        let cli = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names.to_str().unwrap(),
+            "--allow-revert",
+            "list",
+        ]);
+        let err = execute(&cli).unwrap_err();
+        assert!(err.contains("--network"), "{err}");
     }
 }

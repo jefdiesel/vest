@@ -186,6 +186,7 @@ mod backend_impl {
         claim_as_of: Option<Timestamp>,
         caller: Option<[u8; 32]>,
         dry_run: bool,
+        allow_revert: bool,
         /// The report of the last dry-run send.
         dry_report: Option<Box<DryRunReport>>,
         /// Deployed programs read for a transaction's catalog, kept 10 minutes: a claim summary
@@ -285,6 +286,7 @@ mod backend_impl {
                 claim_as_of: None,
                 caller: None,
                 dry_run: false,
+                allow_revert: false,
                 dry_report: None,
                 programs: Default::default(),
                 reads: Default::default(),
@@ -342,6 +344,12 @@ mod backend_impl {
         /// Simulate writes only; each reports the wallet's dry-run (cycles, bytes, fee) as an error.
         pub fn set_dry_run(&mut self, on: bool) {
             self.dry_run = on;
+        }
+
+        /// Allow submitting transactions whose dry-run simulation reverts (adversarial testing;
+        /// reverted transactions still pay their fee).
+        pub fn set_allow_revert(&mut self, on: bool) {
+            self.allow_revert = on;
         }
 
         /// The execution gas a public transaction declares at most (`None`: the wallet's default).
@@ -410,6 +418,7 @@ mod backend_impl {
             )
             .map_err(|error| BackendError::Io(error.to_string()))?;
             wallet.set_dry_run(self.dry_run);
+            wallet.set_allow_revert(self.allow_revert);
             Ok(wallet)
         }
 

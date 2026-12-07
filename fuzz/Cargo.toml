@@ -1,0 +1,49 @@
+[package]
+name = "vesting-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace so fuzzing stays outside the main repo workspace and
+# does not affect CI unit/e2e builds or the reproducible guest ELFs.
+[workspace]
+members = ["."]
+
+# Same patches LEZ v0.4.1 applies, matching ../Cargo.toml.
+[patch.crates-io]
+keccak = { git = "https://github.com/logos-blockchain/sponges", rev = "3a56e99771beedf04946eab21a4a62adc2951377" }
+curve25519-dalek = { git = "https://github.com/risc0/curve25519-dalek", rev = "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32" }
+crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", rev = "3ab63a6f1048833f7047d5a50532e4a4cc789384" }
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+borsh = "1"
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }
+libfuzzer-sys = "0.4"
+vesting-core = { path = "../core" }
+vesting-program = { path = "../program" }
+
+[[bin]]
+name = "decode_instruction"
+path = "fuzz_targets/decode_instruction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_ops"
+path = "fuzz_targets/core_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_event"
+path = "fuzz_targets/decode_event.rs"
+test = false
+doc = false
+bench = false
