@@ -18,7 +18,7 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | Canonical 0.4 token program id | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
-The live testnet program currently runs the reproducible build of `b0e284e` (image `2358eeff…`). Vest 0.9.0 adds the canonical token program restriction (write-once config PDA + `init-config`); its in-place testnet update is pending ([`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)).
+The live testnet program runs Vest 0.9.0, the reproducible build of `657e2f3` (image `1335ec31…`), updated in place on 2026-12-07; its write-once config pins the canonical token program `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)).
 
 ### Basecamp mini-app
 
@@ -274,7 +274,7 @@ smoke. Deployments are updatable (the header key stays in the deploying wallet) 
 
 | Chain | Program | Token program | Image | Notes |
 |---|---|---|---|---|
-| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `2358eeff8892b8a5f612da9a7c0821c177689b8665c3413f946ecfc489999a44` (`b0e284e`) | current, updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)). Vest 0.9.0 in-place upgrade + `init-config` pending |
+| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 and 2026-12-07 (Vest 0.9.0) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)), canonical token program pinned to `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)) |
 | Public rc3 demo chain (`lez.nameswallet.app`), 2026-11-20 *(historical)* | `1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d` | `FCvRhHFs…zqz` | `2feaa8d38d50ef1e5ba5269a7bff6f9983928b4fc627c4d0780c2342d6008ab6` | historical pre-0.4.1 demo; native smoke (`docs/live/pub-smoke-program-20261120.txt`) and token / private claim / batch run (`docs/live/pub-full-20261120.txt`) |
 
 Events: every transition emits one `ProgramEvent` (selector = first 8 bytes of
