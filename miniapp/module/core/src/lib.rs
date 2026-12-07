@@ -708,25 +708,24 @@ impl Module {
         let program = token_program
             .or_else(|| self.network.as_ref().and_then(|n| n.token_program))
             .or_else(|| self.effective_network().ok().and_then(|n| n.token_program))?;
-        let bytes = if let Some(AppBackend::Names(backend)) =
-            self.client.as_ref().map(|c| c.backend())
-        {
-            backend
-                .rpc()
-                .get_actor_state(&b58(token), &b58(&program))
-                .ok()?
-        } else if cfg!(feature = "lez") {
-            let rpc = match &self.network {
-                Some(net) => net.rpc.clone(),
-                None => self.effective_network().ok()?.rpc,
+        let bytes =
+            if let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) {
+                backend
+                    .rpc()
+                    .get_actor_state(&b58(token), &b58(&program))
+                    .ok()?
+            } else if cfg!(feature = "lez") {
+                let rpc = match &self.network {
+                    Some(net) => net.rpc.clone(),
+                    None => self.effective_network().ok()?.rpc,
+                };
+                let via = self.rpc_url(&rpc).ok()?;
+                names::http_client(&via)
+                    .get_actor_state(&b58(token), &b58(&program))
+                    .ok()?
+            } else {
+                return None;
             };
-            let via = self.rpc_url(&rpc).ok()?;
-            names::http_client(&via)
-                .get_actor_state(&b58(token), &b58(&program))
-                .ok()?
-        } else {
-            return None;
-        };
         let name = display::decode_token_name(&bytes)?;
         self.token_names.insert(*token, name.clone());
         Some(name)

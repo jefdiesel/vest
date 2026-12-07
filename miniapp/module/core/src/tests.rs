@@ -1485,7 +1485,10 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
             .set_accounts(&json!([{ "account": pub_text, "account_kind": "public" }]).to_string()),
     );
     // Import schedule.
-    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
     assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
 
     // First list(): clock, schedule, then token definition read (VESTTEST).
@@ -1494,7 +1497,10 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
     def_bytes.extend_from_slice(&borsh::to_vec(&50_000_000u128).unwrap());
     def_bytes.extend_from_slice(&borsh::to_vec(&Option::<[u8; 32]>::None).unwrap());
     rpc.push_ok("getAccountView", clock_answer(500));
-    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
     rpc.push_ok(
         "getAccountView",
         json!({ "data": { "actor_states": { names::base58(&tok_prog): def_bytes } } }),
@@ -1511,10 +1517,16 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
     // Second list(): token name is cached, so only clock + schedule are read (no 3rd RPC call).
     let views_before = rpc.call_count("getAccountView");
     rpc.push_ok("getAccountView", clock_answer(500));
-    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
     let again = parse(module.list());
     assert_eq!(again["ok"], true, "{again}");
-    assert_eq!(again["schedules"][0]["total_display"], "50,000,000 VESTTEST");
+    assert_eq!(
+        again["schedules"][0]["total_display"],
+        "50,000,000 VESTTEST"
+    );
     assert_eq!(rpc.call_count("getAccountView"), views_before + 2);
 }
 
