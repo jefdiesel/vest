@@ -113,6 +113,16 @@ export function dateTimeText(ms) {
         + " (your time" + (zone ? ", " + zone : "") + ")"
 }
 
+/// "6 Dec 2026, 09:00" — "" when there is no moment yet.
+export function dateTimeShort(ms) {
+    if (ms === null || ms === undefined || ms === "" || ms < 0 || !isFinite(Number(ms))) return ""
+    var d = new Date(ms)
+    var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    function two(n) { return (n < 10 ? "0" : "") + n }
+    return d.getDate() + " " + months[d.getMonth()] + " " + d.getFullYear()
+        + ", " + two(d.getHours()) + ":" + two(d.getMinutes())
+}
+
 /// "in 3 days", "in 5 h", "in 2 min", "now". A positive duration from `now`.
 export function inText(ms, now) {
     ms = num(ms)
@@ -484,7 +494,7 @@ export function validateCreate(p) {
     if (problemRole(p.beneficiary) !== "") e.push("Who receives it: " + problemRole(p.beneficiary))
     if (tokenProblem(p.token)) e.push(tokenProblem(p.token))
     if (p.kind !== "milestone") {
-        if (!/^\d+$/.test(String(p.amount == null ? "" : p.amount)) || num(p.amount) <= 0) e.push("Amount must be a positive whole number.")
+        if (!/^\d+$/.test(String(p.amount == null ? "" : p.amount)) || num(p.amount) <= 0) e.push("Amount must be more than 0 LEZ.")
         e = e.concat(dateProblems(p))
     }
     if (p.kind === "milestone") {
@@ -492,7 +502,7 @@ export function validateCreate(p) {
         if (!Array.isArray(tr) || tr.length === 0) e.push("Add at least one milestone amount.")
         else for (var i = 0; i < tr.length; i++)
             if (!/^\d+$/.test(String(tr[i] == null ? "" : tr[i])) || num(tr[i]) <= 0) {
-                e.push("Milestone " + (i + 1) + " must be a positive whole number.")
+                e.push("Milestone " + (i + 1) + " must be more than 0 LEZ.")
                 break
             }
     }
@@ -544,6 +554,28 @@ export function toBase(text, decimals) {
     while (frac.length < d) frac += "0"
     var out = ((m[1] || "") + frac).replace(/^0+/, "")
     return out === "" ? "" : out
+}
+
+/// Why `text` isn't a valid positive LEZ amount, or "" when it is. `what` names the field.
+export function amountProblem(text, what) {
+    if (toBase(text) !== "") return ""
+    var label = what || "Amount"
+    var raw = String(text == null ? "" : text).trim()
+    if (raw === "") return label + ": enter how much LEZ."
+    var point = raw.indexOf(".")
+    if (/^\d+,\d{1,2}$/.test(raw) || (point >= 0 && raw.slice(point).indexOf(",") >= 0))
+        return "Use a dot for decimals: 1.5, not 1,5."
+    var whole = point < 0 ? raw : raw.slice(0, point)
+    var commasOk = whole.indexOf(",") < 0 || /^\d{1,3}(,\d{3})+$/.test(whole)
+    if (commasOk) {
+        var s = raw.replace(/,/g, "")
+        var m = /^(\d*)(?:\.(\d*))?$/.exec(s)
+        if (m && (m[1] !== "" || (m[2] || "") !== "")) {
+            if ((m[2] || "").length > DECIMALS) return "LEZ has at most " + DECIMALS + " decimals."
+            return label + " must be more than 0 LEZ."
+        }
+    }
+    return "Enter a number of LEZ, for example 1000 or 0.5."
 }
 
 /// Fully claimed: everything was paid to the beneficiary.
@@ -634,6 +666,23 @@ export function payeeLine(typed, r) {
 
 export const requestLine = SDK.requestLine
 export const requestOpen = SDK.requestOpen
+
+/// Plain guidance when connecting to Names Wallet fails (`{noWallet, text}`).
+export function connectProblem(error) {
+    var s = String(error == null ? "" : error)
+    if (/has no wallet|no wallet on/i.test(s))
+        return {
+            noWallet: true,
+            text: "Names Wallet has no wallet yet. Open Names Wallet, create your wallet there (Create my wallet), then come back and press Connect again."
+        }
+    return { noWallet: false, text: clean(s) }
+}
+
+/// Plain display name for the current wallet in Settings (never "Names (names)").
+export function walletDisplayName(w) {
+    if (!w) return ""
+    return w.module === "names" ? "Names Wallet" : clean(w.display_name)
+}
 
 /// What Vest says when Names Wallet is on another network than Vest's.
 export const OTHER_ZONE = "Names Wallet is on another network. Switch Names Wallet to Vest's network (in Names Wallet: Settings, Network), then come back."
@@ -785,7 +834,7 @@ export function guideSteps(role, at) {
         : ["Connect Names Wallet",
            "Your schedules appear here by themselves",
            "See what you can claim now and when the rest unlocks",
-           "Claim to your public account, or privately",
+           "Claim to your public account",
            "Approve it in Names Wallet"]
     var details = role === "pay"
         ? ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
@@ -796,7 +845,7 @@ export function guideSteps(role, at) {
         : ["Names Wallet asks you which of your accounts Vest may see. You approve it in Names Wallet; Vest never sees a key.",
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
-           "Press Check claim. Vest shows the amount and where it goes before anything is sent.",
+           "Press Check claim. Vest shows the amount and where it goes before anything is sent. Claims are public for now: anyone can see the amount and the account.",
            "Names Wallet shows the claim and its fee. Approve it there; the tokens arrive in a few seconds."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
@@ -1018,4 +1067,12 @@ export function newLine(found, names) {
 /// Whether a `discover` reply changed or added any schedule involving the wallet's accounts.
 export function scanHasChanges(r) {
     return !!(r && (r.changed || (r.found && r.found.length)))
+}
+
+/// Plain scan-error line without repeated "Try again in a minute." or doubled punctuation.
+export function scanProblemLine(problem) {
+    var reason = clean(problem).trim().replace(/\s*Try again in a minute\.?$/i, "").replace(/[.!?;:\s]+$/, "")
+    return "Couldn't look for schedules on the chain just now"
+        + (reason ? ": " + reason : "")
+        + ". Vest tries again by itself in a minute; you can still pay out and claim meanwhile."
 }

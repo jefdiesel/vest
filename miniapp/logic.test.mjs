@@ -646,11 +646,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("if (w.state !== \"connected\" || root.zoneMismatch)")
   ], [true, true]);
 
-  // Finding #5: Settings is reachable when disconnected, on another zone, or missing wallet.
-  check("Main.qml exposes Settings when the menu is hidden and on error/otherZone cards", [
-    qml.includes('visible: !root.menuShown; text: "Settings"; onPressed: root.tab = "settings"'),
+  // Finding #5 + V7(c): Settings and Back are reachable when disconnected, on another zone, or missing wallet.
+  check("Main.qml exposes Settings and Back when the menu is hidden and on error/otherZone cards", [
+    qml.includes('visible: !root.menuShown && root.tab !== "settings"; text: "Settings"; onPressed: root.tab = "settings"'),
+    qml.includes('visible: !root.menuShown && root.tab === "settings"; text: "Back"; onPressed: root.tab = "claimable"'),
     qml.includes('text: "Network settings"; onPressed: root.tab = "settings"')
-  ], [true, true]);
+  ], [true, true, true]);
 
   // Finding #6: schedule code copy uses base58 consistently across detail and managed schedules.
   check("Main.qml copies base58 schedule codes consistently", [
@@ -670,4 +671,108 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Create a Vest schedule: 1 LEZ from this account, to jefdiesel (76DoKt…j8ub)");
   check("Main.qml passes caller_hex || caller to Logic.labelled",
     qml.includes("Logic.labelled(r.caller_hex || r.caller, root.names)"), true);
+}
+
+// ── 0.7.2 UX fixes (V1–V13) ──────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const dtf = readFileSync(new URL("./qml/kit/DateTimeField.qml", import.meta.url), "utf8");
+
+  // V1: connectProblem maps Names' no-wallet refusal to plain guidance.
+  const NAMES_NO_WALLET = "The Names wallet has no wallet on LEZ 0.4.1 yet; the person creates it in the Names app first, then the app asks again.";
+  check("connectProblem: exact Names no-wallet message and fallback", [
+    L.connectProblem(NAMES_NO_WALLET),
+    L.connectProblem("Wallet has no wallet yet"),
+    L.connectProblem("Names Wallet is busy."),
+    L.connectProblem(null)
+  ], [
+    { noWallet: true, text: "Names Wallet has no wallet yet. Open Names Wallet, create your wallet there (Create my wallet), then come back and press Connect again." },
+    { noWallet: true, text: "Names Wallet has no wallet yet. Open Names Wallet, create your wallet there (Create my wallet), then come back and press Connect again." },
+    { noWallet: false, text: "Names Wallet is busy." },
+    { noWallet: false, text: "" }
+  ]);
+
+  // V3: dateTimeShort for compact date-picker boxes.
+  check("dateTimeShort: compact local moment and empty inputs", [
+    L.dateTimeShort(L.atLocal(2026, 11, 6, 9, 0)),
+    L.dateTimeShort(L.atLocal(2026, 0, 21, 14, 5)),
+    L.dateTimeShort(-1),
+    L.dateTimeShort(null),
+    L.dateTimeShort(undefined),
+    L.dateTimeShort("")
+  ], ["6 Dec 2026, 09:00", "21 Jan 2026, 14:05", "", "", "", ""]);
+  check("DateTimeField uses Logic.dateTimeShort", dtf.includes("Logic.dateTimeShort(field.ms)"), true);
+
+  // V5: amountProblem explains LEZ amount errors; validateCreate drops 'whole number' wording.
+  check("amountProblem: valid, decimal comma, zero, >9 decimals, empty, junk", [
+    L.amountProblem("1000", "How much"),
+    L.amountProblem("0.5", "How much"),
+    L.amountProblem("1,000.5", "How much"),
+    L.amountProblem("1,5", "How much"),
+    L.amountProblem("1.5,0", "How much"),
+    L.amountProblem("0", "How much"),
+    L.amountProblem("0.0", "Milestone 1"),
+    L.amountProblem("0.0000000001", "How much"),
+    L.amountProblem("", "How much"),
+    L.amountProblem("  ", "Milestone 2"),
+    L.amountProblem("abc", "How much"),
+    L.amountProblem("-1", "How much")
+  ], [
+    "",
+    "",
+    "",
+    "Use a dot for decimals: 1.5, not 1,5.",
+    "Use a dot for decimals: 1.5, not 1,5.",
+    "How much must be more than 0 LEZ.",
+    "Milestone 1 must be more than 0 LEZ.",
+    "LEZ has at most 9 decimals.",
+    "How much: enter how much LEZ.",
+    "Milestone 2: enter how much LEZ.",
+    "Enter a number of LEZ, for example 1000 or 0.5.",
+    "Enter a number of LEZ, for example 1000 or 0.5."
+  ]);
+  check("validateCreate amount messages say more than 0 LEZ", [
+    L.validateCreate(valid("linear", { amount: "0" })).errors[0],
+    L.validateCreate(valid("milestone", { tranches: ["0"] })).errors[0]
+  ], ["Amount must be more than 0 LEZ.", "Milestone 1 must be more than 0 LEZ."]);
+
+  // V6: receive guide step 4 does not promise private claims.
+  const step4 = L.guideSteps("receive", 0)[3];
+  check("receive guide step 4 promises public claims only", [
+    step4.text,
+    /privately/i.test(step4.text + " " + step4.detail),
+    /public for now/i.test(step4.detail)
+  ], ["Claim to your public account", false, true]);
+
+  // V7: walletDisplayName avoids 'Names (names)'; menu stays hidden before connecting.
+  check("walletDisplayName: Names Wallet vs other wallet vs null", [
+    L.walletDisplayName({ module: "names", display_name: "Names" }),
+    L.walletDisplayName({ module: "xwallet", display_name: "X Wallet" }),
+    L.walletDisplayName(null)
+  ], ["Names Wallet", "X Wallet", ""]);
+  check("Main.qml hides menu before connecting", qml.includes("readonly property bool menuShown: connected\n"), true);
+
+  // V8: scanProblemLine strips repeated retry wording and doubled punctuation.
+  check("scanProblemLine: strips repeated 'Try again in a minute' and trailing punctuation", [
+    L.scanProblemLine("The network answered with an error. Try again in a minute."),
+    L.scanProblemLine("The network is busy (rate limited); try again in a minute"),
+    L.scanProblemLine("")
+  ], [
+    "Couldn't look for schedules on the chain just now: The network answered with an error. Vest tries again by itself in a minute; you can still pay out and claim meanwhile.",
+    "Couldn't look for schedules on the chain just now: The network is busy (rate limited). Vest tries again by itself in a minute; you can still pay out and claim meanwhile.",
+    "Couldn't look for schedules on the chain just now. Vest tries again by itself in a minute; you can still pay out and claim meanwhile."
+  ]);
+
+  // V10 + V13: render.py marker intact, milestone total does not pass map index as decimals, vest.* objectNames set.
+  check("Main.qml keeps render.py marker and passes single arg to Logic.toBase in milestone total", [
+    qml.includes("Item {\n    id: root\n"),
+    qml.includes("cTranches.map(Logic.toBase)")
+  ], [true, false]);
+  check("Main.qml sets vest.* objectNames on key controls", [
+    "vest.root", "vest.roleReceive", "vest.rolePay", "vest.kindLinear", "vest.kindCliff", "vest.kindMilestone",
+    "vest.connectButton", "vest.openNamesButton", "vest.settingsLink", "vest.settingsBackLink", "vest.guideLink",
+    "vest.hideStepsButton", "vest.beneficiaryField", "vest.amountField", "vest.startField", "vest.cliffField",
+    "vest.endField", "vest.cancelAuthField", "vest.milestoneAuthField", "vest.createButton", "vest.saveNetworkButton",
+    "vest.resultLine", "vest.nextLine"
+  ].every(name => qml.includes('"' + name + '"')), true);
 }

@@ -21,6 +21,7 @@ import "kit"
 
 Item {
     id: root
+    objectName: "vest.root"
     property Look look: Look {}
 
     // ── The vesting module ─────────────────────────────────────────────────────────
@@ -38,7 +39,10 @@ Item {
         && Logic.zoneProblem(wallet.config, info.network.chain_id, root.networkName, info.network.zone_id, info.network.rpc) !== ""
     // "checking" | "missing" | "otherZone" | "disconnected" | "asking" | "connected"
     readonly property string namesState: root.zoneMismatch && (wallet.status === "connected" || wallet.status === "disconnected" || wallet.status === "asking") ? "otherZone" : wallet.status
+    onNamesStateChanged: if (namesState === "connected") connectError = ""
     readonly property string namesProblem: namesState === "otherZone" ? Logic.otherZoneMessage(root.networkName) : wallet.problem
+    property bool connecting: false
+    property string connectError: ""
     property var accessRequest: null           // the connect request while it waits
     property var claimRequest: null            // the claim request while it waits
     property var claimWatch: null              // its watch (withdraw)
@@ -71,6 +75,7 @@ Item {
     property string resultLine: ""
     property string nextLine: ""               // what happens next, after a result
     property bool resultBad: false
+    property string resultAt: ""               // "" | "create" | "settings"
     property string resultDetail: ""
     property string lastDetail: ""
     property bool loading: false
@@ -108,6 +113,7 @@ Item {
     // The tranches above are changed in place while typing (a new array would rebuild the fields
     // under the cursor, one character at a time); this count rebuilds them only on add and remove.
     property int trancheCount: 1
+    property int trancheEdits: 0
     property var payee: null                   // the payout box, checked: {ok, text} or null
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
@@ -122,7 +128,7 @@ Item {
     readonly property var menu: Logic.menuItems(schedules)
     // A wide window has the menu on the left; a narrow one has it as a row at the top.
     readonly property bool wide: width >= 860
-    readonly property bool menuShown: connected || tab === "settings"
+    readonly property bool menuShown: connected
     readonly property string scanText: scanBusy && scan === null ? "Looking for schedules on the chain…" : Logic.scanLine(scan)
     readonly property string newText: Logic.newLine(newFound, names)
     readonly property var mySchedules: schedules.filter(function(s) {
@@ -259,18 +265,31 @@ Item {
     /// them to Names (Basecamp's navigation intent, declared in metadata.json `uses`) and Names
     /// brings them back once they answer.
     function connectNames() {
+        connecting = true
+        connectError = ""
+        resultAt = ""
+        lastDetail = ""
         say("")
         wallet.connect("To show your schedules and claim what has unlocked for you", {}, {
-            waiting: function(v) { root.accessRequest = v },
+            waiting: function(v) { root.connecting = false; root.accessRequest = v },
             done: function(v) {
+                root.connecting = false
                 root.accessRequest = null
                 if (v.state === "approved") {
                     if (wallet.status === "connected") namesAccountsRead(wallet.accounts)
                     else loading = false
                     say("Connected.", false, Logic.nextLine("connect"))
-                } else say(Logic.requestLine(v, "the connection"), true)
+                } else if (v.state === "failed") {
+                    root.connectError = Logic.connectProblem(v.error).text || Logic.requestLine(v, "the connection")
+                } else {
+                    say(Logic.requestLine(v, "the connection"), true)
+                }
             },
-            failed: function(r) { root.accessRequest = null; say(r.error, true) }
+            failed: function(r) {
+                root.accessRequest = null
+                root.connecting = false
+                root.connectError = Logic.connectProblem(r.error).text
+            }
         })
     }
 
@@ -347,6 +366,7 @@ Item {
         scanBusy = true
         var gen = scanGen
         call("discover", ["2000"], function(r) {
+            root.lastDetail = ""
             scanBusy = false
             if (!connected || gen !== scanGen) {
                 if (connected && accountsSent) {
@@ -419,6 +439,7 @@ Item {
         clipboard.text = text
         clipboard.selectAll()
         clipboard.copy()
+        resultAt = ""
         say(what + " copied.")
     }
 
@@ -438,6 +459,8 @@ Item {
     // ── Settings ────────────────────────────────────────────────────────────────────
 
     function saveNetwork() {
+        resultAt = "settings"
+        lastDetail = ""
         say("")
         busy = true
         workingOn = "settings"
@@ -459,6 +482,8 @@ Item {
     }
 
     function doImport() {
+        resultAt = ""
+        lastDetail = ""
         var a = Logic.accountInput(importField.text)
         if (!a.ok) { say("Paste the schedule code the person paying you sent.", true); return }
         busy = true
@@ -481,13 +506,20 @@ Item {
         guideRole = role
         if (connected) tab = role === "pay" ? "pay" : (claimableSchedules.length || !unvestedSchedules.length ? "claimable" : "unvested")
     }
-    onTabChanged: { if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"; confirm = null }
+    onTabChanged: {
+        if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
+        confirm = null
+        if (resultBad) say("")
+        if ((resultAt === "create" && tab !== "pay") || (resultAt === "settings" && tab !== "settings")) resultAt = ""
+    }
 
     /// The module builds the claim call; the person sees it here, then approves it in their
     /// wallet. Claims go to the schedule's (public) beneficiary account.
     function beginClaim() {
         var s = selected
         if (!s) return
+        resultAt = ""
+        lastDetail = ""
         say("")
         busy = true
         workingOn = "summary"
@@ -529,6 +561,8 @@ Item {
     }
 
     function doTransfer(id, target) {
+        resultAt = ""
+        lastDetail = ""
         var typed = Logic.accountInput(target)
         if (!typed.ok) { say("Enter the address or LNS name of the person receiving.", true); return }
         if (Logic.problemRole(typed.account) !== "") { say(Logic.problemRole(typed.account), true); return }
@@ -550,7 +584,8 @@ Item {
             kind: cKind, token: "LEZ",
             start: startField.ms, cliff: cliffField.ms, end: endField.ms,
             cancelable: cCancelable, transferable: cTransferable,
-            cancelAuthority: cancelAuthField.text.trim(), milestoneAuthority: milestoneAuthField.text.trim()
+            cancelAuthority: cCancelable ? cancelAuthField.text.trim() : "",
+            milestoneAuthority: cKind === "milestone" ? milestoneAuthField.text.trim() : ""
         }
     }
 
@@ -614,6 +649,8 @@ Item {
     Timer { id: payeeTimer; interval: 700; onTriggered: root.checkPayee() }
 
     function doCreate() {
+        resultAt = "create"
+        lastDetail = ""
         if (cCreator === "") { say("Choose which of your accounts pays.", true); return }
         if (root.payee && !root.payee.ok && !root.payee.checking) { say(root.payee.text, true); return }
         var p = sharedParams()
@@ -621,6 +658,17 @@ Item {
         // A name Names Wallet looked up: the schedule is for the account it found.
         var found = Logic.payeeAccount(root.payee, p.beneficiary)
         if (found !== "") p.beneficiary = found
+        var benProblem = Logic.problemRole(p.beneficiary)
+        if (benProblem !== "") { say("Who receives it: " + benProblem, true); return }
+        if (cKind !== "milestone") {
+            var amtProblem = Logic.amountProblem(amountField.text, "How much")
+            if (amtProblem !== "") { say(amtProblem, true); return }
+        } else {
+            for (var i = 0; i < cTranches.length; i++) {
+                var trProblem = Logic.amountProblem(cTranches[i], "Milestone " + (i + 1))
+                if (trProblem !== "") { say(trProblem, true); return }
+            }
+        }
         p.amount = amountOf(amountField.text)
         p.tranches = cKind === "milestone" ? cTranches.map(amountOf) : []
         var v = Logic.validateCreate(p)
@@ -663,6 +711,8 @@ Item {
     function askGrave(kind, s) { sheet = { kind: kind, schedule: s } }
 
     function doGrave() {
+        resultAt = ""
+        lastDetail = ""
         var k = sheet.kind, s = sheet.schedule
         sheet = null
         if (k === "cancel")
@@ -676,6 +726,8 @@ Item {
     }
 
     function doSignal(s, index) {
+        resultAt = ""
+        lastDetail = ""
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built) {
             say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + ": " + built.amount_display + ".", false, Logic.nextLine("signal"))
         })
@@ -701,6 +753,7 @@ Item {
                 model: root.menu
                 delegate: MenuItem {
                     required property var modelData
+                    objectName: root.wide ? "vest.menu-" + modelData.key : ""
                     Layout.fillWidth: true
                     label: modelData.label
                     count: modelData.count
@@ -708,7 +761,7 @@ Item {
                     onPressed: root.tab = modelData.key
                 }
             }
-            Link { look: root.look; Layout.leftMargin: 10; Layout.topMargin: 10; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
+            Link { objectName: root.wide ? "vest.refreshLink" : ""; look: root.look; Layout.leftMargin: 10; Layout.topMargin: 10; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
         }
     }
 
@@ -737,8 +790,9 @@ Item {
                     network: root.networkName !== "" ? Logic.clean(root.networkName) : ""
                     networkDetail: root.info && root.info.network && root.info.network.rpc ? Logic.hostOf(root.info.network.rpc) : ""
                 }
-                Link { look: root.look; Layout.alignment: Qt.AlignTop; visible: root.connected; text: root.showGuide ? "Hide steps" : "Steps"; onPressed: root.showGuide ? root.finishGuide() : root.guideOpen = true }
-                Link { look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown; text: "Settings"; onPressed: root.tab = "settings" }
+                Link { objectName: "vest.stepsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: root.connected && !root.showGuide; text: "Steps"; onPressed: root.guideOpen = true }
+                Link { objectName: "vest.settingsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab !== "settings"; text: "Settings"; onPressed: root.tab = "settings" }
+                Link { objectName: "vest.settingsBackLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab === "settings"; text: "Back"; onPressed: root.tab = "claimable" }
             }
 
             // ── The wallet: none, several, not running, another network, asking ──────
@@ -746,10 +800,11 @@ Item {
                 visible: ["missing", "none", "unsupported"].indexOf(root.namesState) >= 0 && root.tab !== "settings"
                 Heading { text: "Vest needs Names Wallet" }
                 Body { text: root.namesProblem }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 16
-                    Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
-                    Link { look: root.look; text: "Network settings"; onPressed: root.tab = "settings" }
+                    Action { objectName: "vest.missingCheckAgainButton"; look: root.look; label: "Check again"; busyLabel: "Checking…"; working: root.loading; onPressed: root.refresh() }
+                    Link { objectName: "vest.missingSettingsLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Network settings"; onPressed: root.tab = "settings" }
                 }
             }
             Card {
@@ -772,10 +827,11 @@ Item {
                 visible: root.namesState === "otherZone" && root.tab !== "settings"
                 Heading { text: root.networkName !== "" ? "Switch Names Wallet to " + Logic.clean(root.networkName) : "Switch Names Wallet to Vest's network" }
                 Body { text: root.namesProblem }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 16
-                    Action { look: root.look; label: "Check again"; onPressed: root.refresh() }
-                    Link { look: root.look; text: "Network settings"; onPressed: root.tab = "settings" }
+                    Action { objectName: "vest.otherZoneCheckAgainButton"; look: root.look; label: "Check again"; busyLabel: "Checking…"; working: root.loading; onPressed: root.refresh() }
+                    Link { objectName: "vest.otherZoneSettingsLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Network settings"; onPressed: root.tab = "settings" }
                 }
             }
             // ── Steps: what to do, one at a time ─────────────────────────────────────
@@ -784,10 +840,11 @@ Item {
             Card {
                 visible: root.showGuide && ["missing", "none", "choose", "unsupported", "otherZone"].indexOf(root.namesState) < 0
                 Heading { text: "What do you want to do?" }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 8
-                    ChoiceInline { label: "Claim tokens sent to me"; chosen: root.guideRole === "receive"; onPressed: root.pickRole("receive") }
-                    ChoiceInline { label: "Pay someone over time"; chosen: root.guideRole === "pay"; onPressed: root.pickRole("pay") }
+                    ChoiceInline { objectName: "vest.roleReceive"; label: "Claim tokens sent to me"; chosen: root.guideRole === "receive"; onPressed: root.pickRole("receive") }
+                    ChoiceInline { objectName: "vest.rolePay"; label: "Pay someone over time"; chosen: root.guideRole === "pay"; onPressed: root.pickRole("pay") }
                 }
                 Repeater {
                     model: Logic.guideSteps(root.guideRole, root.guideRole === "pay" ? root.payAt : root.receiveAt)
@@ -810,6 +867,7 @@ Item {
                             Layout.fillWidth: true
                             spacing: 6
                             Text {
+                                objectName: "vest.step-" + step.modelData.n
                                 textFormat: Text.PlainText
                                 Layout.fillWidth: true
                                 text: step.modelData.text
@@ -829,24 +887,53 @@ Item {
                                 visible: step.now && step.modelData.n === 2 && root.guideRole === "pay" && !root.canWrite && root.connected
                                 text: Logic.NAMES_CANT_PAY
                             }
-                            RowLayout {
+                            Flow {
                                 visible: step.now && step.modelData.n === 1
+                                Layout.fillWidth: true
                                 spacing: 16
                                 Action {
+                                    objectName: "vest.connectButton"
                                     look: root.look; strong: true
-                                    label: "Connect"; busyLabel: "Waiting for you in Names…"; working: root.namesState === "asking"
+                                    label: "Connect"
+                                    busyLabel: root.connecting ? "Checking Names Wallet…" : "Waiting for you in Names…"
+                                    working: root.connecting || root.namesState === "asking"
                                     onPressed: root.connectNames()
                                 }
-                                Link { look: root.look; visible: root.namesState === "asking"; text: "Check again"; onPressed: root.readNames() }
+                                Link { objectName: "vest.askingCheckAgainLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: root.namesState === "asking"; text: "Check again"; onPressed: root.readNames() }
+                            }
+                            Body {
+                                objectName: "vest.connectError"
+                                visible: step.now && step.modelData.n === 1 && root.connectError !== ""
+                                color: look.alarm
+                                text: root.connectError
+                            }
+                            Flow {
+                                visible: step.now && step.modelData.n === 1 && root.connectError !== ""
+                                Layout.fillWidth: true
+                                spacing: 16
+                                Action { objectName: "vest.openNamesButton"; look: root.look; label: "Open Names Wallet"; onPressed: wallet.open() }
+                                Link { objectName: "vest.connectRetryLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Check again"; onPressed: root.connectNames() }
                             }
                         }
                     }
                 }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     Layout.topMargin: 4
                     spacing: 20
-                    Action { look: root.look; label: "Hide the steps"; visible: root.connected; onPressed: root.finishGuide() }
-                    Link { look: root.look; text: "Read the full guide"; onPressed: Qt.openUrlExternally(Logic.GUIDE_URL) }
+                    Action { objectName: "vest.hideStepsButton"; look: root.look; label: "Hide the steps"; visible: root.connected; onPressed: root.finishGuide() }
+                    Link {
+                        objectName: "vest.guideLink"
+                        look: root.look
+                        height: 38
+                        verticalAlignment: Text.AlignVCenter
+                        text: "Read the full guide (opens your browser)"
+                        onPressed: {
+                            root.resultAt = ""
+                            if (Qt.openUrlExternally(Logic.GUIDE_URL)) root.say("The guide opened in your browser.")
+                            else root.say("Couldn't open your browser. The guide is at " + Logic.GUIDE_URL, true)
+                        }
+                    }
                 }
             }
 
@@ -859,6 +946,7 @@ Item {
                     model: root.menu
                     delegate: MenuItem {
                         required property var modelData
+                        objectName: !root.wide ? "vest.menu-" + modelData.key : ""
                         label: modelData.label
                         count: modelData.count
                         active: root.tab === modelData.key
@@ -866,7 +954,7 @@ Item {
                         onPressed: root.tab = modelData.key
                     }
                 }
-                Link { look: root.look; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
+                Link { objectName: !root.wide ? "vest.refreshLink" : ""; look: root.look; height: 36; verticalAlignment: Text.AlignVCenter; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
             }
 
             // Looking for schedules on the chain: a quiet line, and one when new ones arrive.
@@ -881,10 +969,11 @@ Item {
                 wrapMode: Text.Wrap
             }
             Text {
+                objectName: "vest.scanProblem"
                 textFormat: Text.PlainText
                 visible: root.connected && root.scanProblem !== ""
                 Layout.fillWidth: true
-                text: "Couldn't look for schedules on the chain just now (" + Logic.clean(root.scanProblem) + "). Vest tries again in a minute."
+                text: Logic.scanProblemLine(root.scanProblem)
                 color: look.dim
                 font.family: look.sans
                 font.pixelSize: look.px(14)
@@ -921,6 +1010,7 @@ Item {
                     model: root.tab === "claimable" ? root.claimableSchedules : []
                     delegate: Choice {
                         required property var modelData
+                        objectName: "vest.claimableRow-" + modelData.id
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         detail: Logic.rowState(modelData)
@@ -938,6 +1028,7 @@ Item {
                     model: root.tab === "unvested" ? root.unvestedSchedules : []
                     delegate: Choice {
                         required property var modelData
+                        objectName: "vest.unvestedRow-" + modelData.id
                         readonly property var row: Logic.unvestedRow(modelData, root.names, root.viewTime())
                         Layout.fillWidth: true
                         label: row.label
@@ -956,6 +1047,7 @@ Item {
                     model: root.tab === "unvested" ? root.closedSchedules : []
                     delegate: Choice {
                         required property var modelData
+                        objectName: "vest.closedRow-" + modelData.id
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         detail: Logic.rowState(modelData)
@@ -984,20 +1076,33 @@ Item {
                 FactRow { look: root.look; key: "Claimed"; value: root.selected ? root.selected.claimed_display + (root.selected.cancelled ? "" : " of " + root.selected.total_display) : "" }
                 FactRow { look: root.look; key: "Still locked"; visible: !!root.selected && !Logic.isClosed(root.selected); value: root.selected ? root.selected.locked_display : "" }
                 FactRow { look: root.look; key: "Next"; visible: !!root.selected && !Logic.isClosed(root.selected); value: root.selected ? Logic.nextUnlock(root.selected, root.viewTime()).text : "" }
-                RowLayout {
+                ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 12
+                    spacing: 4
                     FactRow { look: root.look; Layout.fillWidth: true; key: "From"; value: root.selected ? (root.fromFull ? Logic.base58Of(root.selected.creator) : (Logic.nameOf(root.selected.creator, root.names) || Logic.short(Logic.base58Of(root.selected.creator)))) : ""; monospace: root.fromFull }
-                    Link { look: root.look; visible: !!root.selected; text: root.fromFull ? "Hide" : "Show"; onPressed: root.fromFull = !root.fromFull }
-                    Link { look: root.look; visible: !!root.selected; text: "Copy"; onPressed: root.copy(Logic.base58Of(root.selected.creator), "Address") }
-                    Link { look: root.look; visible: !!root.selected && root.connected; text: "Open in Names"; onPressed: wallet.show(Logic.nameOf(root.selected.creator, root.names) || Logic.base58Of(root.selected.creator), function(r) { if (!r || !r.ok) root.say("Names Wallet couldn't open it" + (r && r.error ? ": " + r.error : "") + ".", true) }) }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Link { look: root.look; visible: !!root.selected; text: root.fromFull ? "Hide" : "Show"; onPressed: root.fromFull = !root.fromFull }
+                        Link { look: root.look; visible: !!root.selected; text: "Copy"; onPressed: root.copy(Logic.base58Of(root.selected.creator), "Address") }
+                        Link { look: root.look; visible: !!root.selected && root.connected; text: "Open in Names"; onPressed: wallet.show(Logic.nameOf(root.selected.creator, root.names) || Logic.base58Of(root.selected.creator), function(r) { if (!r || !r.ok) { root.resultAt = ""; root.say("Names Wallet couldn't open it" + (r && r.error ? ": " + r.error : "") + ".", true) } }) }
+                    }
                 }
-                RowLayout {
+                ColumnLayout {
                     visible: !!(root.selected && root.selected.address)
-                    spacing: 16
-                    Text { textFormat: Text.PlainText; text: "Schedule code"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: look.px(132) }
-                    Text { textFormat: Text.PlainText; text: root.selected && root.selected.address ? Logic.short(Logic.base58Of(root.selected.address)) : ""; color: look.ink; font.family: look.mono; font.pixelSize: look.px(13) }
-                    Link { look: root.look; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(root.selected.address), "Schedule code") }
+                    Layout.fillWidth: true
+                    spacing: 4
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Text { textFormat: Text.PlainText; text: "Schedule code"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: column.width >= 520 ? look.px(132) : -1 }
+                        Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; text: root.selected && root.selected.address ? Logic.short(Logic.base58Of(root.selected.address)) : ""; color: look.ink; font.family: look.mono; font.pixelSize: look.px(13) }
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Link { objectName: "vest.copyScheduleCodeLink"; look: root.look; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(root.selected.address), "Schedule code") }
+                    }
                 }
 
                 // Claim: where to, then the confirmation.
@@ -1009,6 +1114,7 @@ Item {
                     Body { text: "A public claim pays your account in the open: anyone can see the amount and where it went." }
                     Body { text: "Private claims need Names Wallet to sign a public claim into a private account, which it can't yet: claims go to your public account for now." }
                     Action {
+                        objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.beginClaim()
@@ -1022,17 +1128,19 @@ Item {
                     FactRow { look: root.look; key: "Network fee"; value: "shown by Names Wallet before you approve" }
                     Body { text: root.confirm ? root.confirm.fee.message : ""; color: root.confirm && !root.confirm.fee.ok ? look.alarm : look.dim }
                     Body { visible: root.claimRequest !== null; text: Logic.requestLine(root.claimRequest, "the claim"); color: look.ink }
-                    RowLayout {
+                    Flow {
+                        Layout.fillWidth: true
                         spacing: 8
                         Action {
+                            objectName: "vest.confirmClaimButton"
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok)
                             label: "Claim in Names Wallet"
                             busyLabel: "Waiting for Names…"; working: root.workingOn === "claim"
                             onPressed: root.confirmClaim()
                         }
-                        Action { look: root.look; label: "Don't claim"; visible: root.workingOn !== "claim"; onPressed: root.confirm = null }
-                        Link { look: root.look; visible: root.claimRequest !== null && root.claimRequest.state === "pending"; text: "Withdraw the request"; onPressed: root.withdrawClaim() }
+                        Action { objectName: "vest.cancelClaimButton"; look: root.look; label: "Don't claim"; visible: root.workingOn !== "claim"; onPressed: root.confirm = null }
+                        Link { objectName: "vest.withdrawClaimLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: root.claimRequest !== null && root.claimRequest.state === "pending"; text: "Withdraw the request"; onPressed: root.withdrawClaim() }
                     }
                 }
             }
@@ -1041,8 +1149,9 @@ Item {
                 visible: root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)
                 Heading { text: "Hand this schedule to someone else" }
                 Body { text: "This schedule was made transferable: what is still locked can go to another account." }
-                Field { id: transferField; look: root.look; Layout.fillWidth: true; hint: "Who receives it: address or LNS name" }
+                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Who receives it: address or LNS name" }
                 Action {
+                    objectName: "vest.transferButton"
                     look: root.look; changes: true; busy: root.busy
                     label: "Transfer schedule"; busyLabel: "Transferring…"; working: root.workingOn === "transfer"
                     onPressed: root.doTransfer(root.selected.id, transferField.text)
@@ -1072,14 +1181,16 @@ Item {
             Sheet {
                 visible: root.tab === "pay" && root.sheet !== null
                 Heading { text: root.sheet ? Logic.confirmText(root.sheet.kind, root.sheet.schedule) : "" }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 8
                     Action {
+                        objectName: "vest.confirmGraveButton"
                         look: root.look; strong: true; grave: true; changes: true; busy: root.busy
                         label: root.sheet && root.sheet.kind === "cancel" ? "Cancel schedule" : "Make it permanent"
                         onPressed: root.doGrave()
                     }
-                    Action { look: root.look; label: "Keep it as it is"; onPressed: root.sheet = null }
+                    Action { objectName: "vest.keepScheduleButton"; look: root.look; label: "Keep it as it is"; onPressed: root.sheet = null }
                 }
             }
 
@@ -1097,30 +1208,40 @@ Item {
                 Heading { text: receiptCard.rc ? receiptCard.rc.title : "" }
                 Repeater {
                     model: receiptCard.rc ? receiptCard.rc.rows : []
-                    delegate: RowLayout {
+                    delegate: ColumnLayout {
                         required property var modelData
                         required property int index
                         Layout.fillWidth: true
-                        spacing: 12
-                        Text { textFormat: Text.PlainText; text: modelData.key; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: look.px(120) }
-                        Text {
-                            textFormat: Text.PlainText
+                        spacing: 4
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: root.shownAddr[index] && modelData.addr ? modelData.addr : modelData.value
-                            color: look.ink
-                            font.family: root.shownAddr[index] ? look.mono : look.sans
-                            font.pixelSize: look.px(root.shownAddr[index] ? 13 : 15)
-                            wrapMode: root.shownAddr[index] ? Text.WrapAnywhere : Text.WordWrap
+                            spacing: 12
+                            Text { textFormat: Text.PlainText; text: modelData.key; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14); Layout.preferredWidth: column.width >= 520 ? look.px(120) : -1; Layout.alignment: Qt.AlignTop }
+                            Text {
+                                textFormat: Text.PlainText
+                                Layout.fillWidth: true
+                                text: root.shownAddr[index] && modelData.addr ? modelData.addr : modelData.value
+                                color: look.ink
+                                font.family: root.shownAddr[index] ? look.mono : look.sans
+                                font.pixelSize: look.px(root.shownAddr[index] ? 13 : 15)
+                                wrapMode: root.shownAddr[index] ? Text.WrapAnywhere : Text.Wrap
+                            }
                         }
-                        Link { look: root.look; visible: !!modelData.addr; text: root.shownAddr[index] ? "Hide" : "Show"; onPressed: { var m = Object.assign({}, root.shownAddr); m[index] = !m[index]; root.shownAddr = m } }
-                        Link { look: root.look; visible: !!modelData.addr; text: "Copy"; onPressed: root.copy(modelData.addr, modelData.key) }
+                        Flow {
+                            visible: !!modelData.addr
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Link { look: root.look; text: root.shownAddr[index] ? "Hide" : "Show"; onPressed: { var m = Object.assign({}, root.shownAddr); m[index] = !m[index]; root.shownAddr = m } }
+                            Link { look: root.look; text: "Copy"; onPressed: root.copy(modelData.addr, modelData.key) }
+                        }
                     }
                 }
                 Body { color: look.ink; text: receiptCard.rc ? receiptCard.rc.share : "" }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 20
-                    Action { look: root.look; label: "Done"; onPressed: root.receipt = null }
-                    Link { look: root.look; visible: !!(root.receipt && root.receipt.code); text: "Copy schedule code"; onPressed: root.copy(root.receipt.code, "Schedule code") }
+                    Action { objectName: "vest.receiptDoneButton"; look: root.look; label: "Done"; onPressed: root.receipt = null }
+                    Link { objectName: "vest.receiptCopyCodeLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !!(root.receipt && root.receipt.code); text: "Copy schedule code"; onPressed: root.copy(root.receipt.code, "Schedule code") }
                 }
             }
 
@@ -1134,6 +1255,8 @@ Item {
                     model: root.publicAccounts
                     delegate: Choice {
                         required property var modelData
+                        required property int index
+                        objectName: "vest.payFrom-" + index
                         Layout.fillWidth: true
                         label: modelData.name ? modelData.name + " · " + Logic.short(modelData.base58) : Logic.short(modelData.base58)
                         detail: Logic.balanceText(modelData, root.balanceFailed)
@@ -1141,38 +1264,68 @@ Item {
                         onPressed: root.cCreator = modelData.id
                     }
                 }
+                Body {
+                    objectName: "vest.noFundsHint"
+                    visible: root.publicAccounts.length > 0 && root.publicAccounts.every(function(a) { return String(a.balance) === "0" })
+                    text: "Your accounts hold no LEZ yet. Add LEZ to the paying account in Names Wallet first; Create stops until it holds enough."
+                }
                 Label { text: "How it unlocks" }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 8
-                    ChoiceInline { label: "Evenly"; chosen: root.cKind === "linear"; onPressed: root.cKind = "linear" }
-                    ChoiceInline { label: "Cliff, then evenly"; chosen: root.cKind === "cliff-linear"; onPressed: root.cKind = "cliff-linear" }
-                    ChoiceInline { label: "Milestones"; chosen: root.cKind === "milestone"; onPressed: root.cKind = "milestone" }
+                    ChoiceInline { objectName: "vest.kindLinear"; label: "Evenly"; chosen: root.cKind === "linear"; onPressed: root.cKind = "linear" }
+                    ChoiceInline { objectName: "vest.kindCliff"; label: "Cliff, then evenly"; chosen: root.cKind === "cliff-linear"; onPressed: root.cKind = "cliff-linear" }
+                    ChoiceInline { objectName: "vest.kindMilestone"; label: "Milestones"; chosen: root.cKind === "milestone"; onPressed: root.cKind = "milestone" }
                 }
                 Timeline { kind: root.cKind }
                 Body { text: Logic.kindExplain(root.cKind) }
                 GridLayout {
                     visible: root.cKind !== "milestone"
                     Layout.fillWidth: true
-                    columns: root.cKind === "cliff-linear" ? 3 : 2
+                    columns: width >= (root.cKind === "cliff-linear" ? 520 : 350) ? (root.cKind === "cliff-linear" ? 3 : 2) : 1
                     columnSpacing: 10
-                    rowSpacing: 4
-                    Label { text: "Starts" }
-                    Label { visible: root.cKind === "cliff-linear"; text: "Cliff" }
-                    Label { text: "Fully unlocked" }
-                    DateTimeField { id: startField; look: root.look; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop; Layout.fillWidth: true; hint: "Pick a date" }
-                    DateTimeField { id: cliffField; look: root.look; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop; visible: root.cKind === "cliff-linear"; Layout.fillWidth: true; hint: "Pick a date" }
-                    DateTimeField { id: endField; look: root.look; Layout.preferredWidth: 1; Layout.alignment: Qt.AlignTop; Layout.fillWidth: true; hint: "Pick a date" }
+                    rowSpacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 4
+                        Label { text: "Starts" }
+                        DateTimeField { id: startField; objectName: "vest.startField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                    }
+                    ColumnLayout {
+                        visible: root.cKind === "cliff-linear"
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 4
+                        Label { text: "Cliff" }
+                        DateTimeField { id: cliffField; objectName: "vest.cliffField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 4
+                        Label { text: "Fully unlocked" }
+                        DateTimeField { id: endField; objectName: "vest.endField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date" }
+                    }
+                }
+                Body {
+                    visible: root.cKind !== "milestone"
+                    text: "Times are your time (" + Logic.timeZoneName(new Date()) + ")."
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     Label { text: "Who receives it" }
-                    Field { id: beneficiaryField; look: root.look; Layout.fillWidth: true; hint: "Their address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart() } }
+                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Their address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart() } }
                     Text {
+                        objectName: "vest.payeeLine"
                         textFormat: Text.PlainText
                         visible: root.payee !== null
                         Layout.fillWidth: true
-                        text: root.payee ? root.payee.text : ""
+                        text: root.payee ? root.payee.text + (root.payee.ok && (root.payee.base58 || root.payee.account) && (findById(root.publicAccounts, root.cCreator) || {}).base58 === (root.payee.base58 || root.payee.account) ? " That is the paying account itself: you would pay yourself." : "") : ""
                         color: !root.payee || root.payee.checking ? look.dim : root.payee.ok ? look.ink : look.alarm
                         font.family: look.sans
                         font.pixelSize: look.px(14)
@@ -1180,56 +1333,96 @@ Item {
                         wrapMode: Text.Wrap
                     }
                     Label { visible: root.cKind !== "milestone"; text: "How much" }
-                    Field { id: amountField; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: "LEZ, e.g. 1000" }
+                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: "LEZ, e.g. 1000" }
                     Repeater {
                         model: root.cKind === "milestone" ? root.trancheCount : 0
-                        delegate: RowLayout {
+                        delegate: ColumnLayout {
                             required property int index
                             Layout.fillWidth: true
-                            spacing: 10
-                            Field {
-                                look: root.look
+                            spacing: 4
+                            Label { text: "Milestone " + (index + 1) + " (LEZ)" }
+                            RowLayout {
                                 Layout.fillWidth: true
-                                hint: "Milestone " + (index + 1) + ": LEZ"
-                                text: root.cTranches[index]
-                                onTextChanged: root.cTranches[index] = text
+                                spacing: 10
+                                Field {
+                                    objectName: "vest.milestoneField-" + index
+                                    look: root.look
+                                    Layout.fillWidth: true
+                                    hint: "LEZ, e.g. 500"
+                                    text: root.cTranches[index]
+                                    onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1 }
+                                }
+                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove milestone"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
                             }
-                            Link { look: root.look; visible: root.trancheCount > 1; text: "Remove milestone"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length } }
                         }
                     }
-                    Link { look: root.look; visible: root.cKind === "milestone"; text: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length } }
+                    Body {
+                        objectName: "vest.milestoneTotal"
+                        visible: root.cKind === "milestone"
+                        color: look.ink
+                        text: (root.trancheEdits, "Total: " + Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t) }).filter(function(v) { return v !== "" }).concat(["0"]))))
+                    }
+                    Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
                 }
                 Body { text: "One person per schedule, in LEZ. Several people in one transaction, and schedules of other tokens, aren't offered: Names Wallet can't approve them yet." }
 
-                Tick { look: root.look; checked: root.cCancelable; text: "You can cancel it later"; onToggled: root.cCancelable = !root.cCancelable }
-                Body { text: "Cancelable: until you make it permanent, you can stop it. What hasn't unlocked comes back to you; what has stays theirs." }
-                Tick { look: root.look; checked: root.cTransferable; text: "They can hand it to someone else"; onToggled: root.cTransferable = !root.cTransferable }
+                Tick { objectName: "vest.cancelableTick"; look: root.look; checked: root.cCancelable; text: "You can cancel it later"; onToggled: root.cCancelable = !root.cCancelable }
+                Body { text: root.cCancelable ? "Cancelable: until you make it permanent, you can stop it. What hasn't unlocked comes back to you; what has stays theirs." : "Permanent from the start: nobody, you included, can cancel it." }
+                Tick { objectName: "vest.transferableTick"; look: root.look; checked: root.cTransferable; text: "They can hand it to someone else"; onToggled: root.cTransferable = !root.cTransferable }
                 Body { text: "Transferable: the person receiving can pass the rest of the schedule to another account. This can't be changed later." }
 
                 TechDetails {
+                    objectName: "vest.moreOptions"
+                    visible: root.cCancelable || root.cKind === "milestone"
                     look: root.look
                     title: "More options"
                     summary: "Someone else who may cancel or unlock milestones"
                     Body { text: "By default you decide: you can cancel, and you say when a milestone is reached. Name someone else here to give them that job instead, for example a board or a lawyer." }
-                    Label { text: "Who may cancel (empty: you)" }
-                    Field { id: cancelAuthField; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
-                    Label { text: "Who says a milestone is reached (empty: you)" }
-                    Field { id: milestoneAuthField; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                    Label { visible: root.cCancelable; text: "Who may cancel (empty: you)" }
+                    Field { id: cancelAuthField; objectName: "vest.cancelAuthField"; visible: root.cCancelable; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                    Text {
+                        objectName: "vest.cancelAuthError"
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: root.cCancelable && cancelAuthField.text.trim() !== "" && Logic.problemRole(cancelAuthField.text) !== ""
+                        text: Logic.problemRole(cancelAuthField.text)
+                        color: look.alarm
+                        font.family: look.sans
+                        font.pixelSize: look.px(14)
+                    }
+                    Label { visible: root.cKind === "milestone"; text: "Who says a milestone is reached (empty: you)" }
+                    Field { id: milestoneAuthField; objectName: "vest.milestoneAuthField"; visible: root.cKind === "milestone"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                    Text {
+                        objectName: "vest.milestoneAuthError"
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: root.cKind === "milestone" && milestoneAuthField.text.trim() !== "" && Logic.problemRole(milestoneAuthField.text) !== ""
+                        text: Logic.problemRole(milestoneAuthField.text)
+                        color: look.alarm
+                        font.family: look.sans
+                        font.pixelSize: look.px(14)
+                    }
                 }
 
                 Body {
                     color: look.ink
                     text: !root.namesCanCall
                         ? "Create needs Names Wallet 0.18 or later, which can sign a new schedule. Update Names Wallet, then come back."
-                        : "Names Wallet opens with the schedule: choose the account that pays and approve. You come back here after."
+                        : root.cCreator !== ""
+                            ? "Names Wallet opens with the schedule. Choose the same paying account there (" + Logic.labelled(root.cCreator, root.names) + ") and approve. You come back here after."
+                            : "Names Wallet opens with the schedule. Choose the paying account there and approve. You come back here after."
                 }
                 Action {
+                    objectName: "vest.createButton"
                     look: root.look; strong: true; changes: true; busy: root.busy
                     enabledNow: root.namesCanCall
                     label: "Create schedule"
                     busyLabel: "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()
                 }
+                ResultLines { objectName: "vest.createResult"; active: root.resultAt === "create" }
             }
 
             Card {
@@ -1246,27 +1439,30 @@ Item {
                     delegate: ColumnLayout {
                         id: managed
                         required property var modelData
+                        objectName: "vest.managedRow-" + managed.modelData.id
                         Layout.fillWidth: true
                         spacing: 6
                         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: look.line }
-                        Text { textFormat: Text.PlainText; Layout.fillWidth: true; text: Logic.scheduleTitle(managed.modelData); color: look.ink; font.family: look.sans; font.pixelSize: look.px(16); font.weight: Font.DemiBold }
+                        Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; text: Logic.scheduleTitle(managed.modelData); color: look.ink; font.family: look.sans; font.pixelSize: look.px(16); font.weight: Font.DemiBold }
                         Body {
                             text: "Receives " + Logic.labelled(managed.modelData.beneficiary, root.names) + " · claimed " + managed.modelData.claimed_display
                                 + (managed.modelData.cancelled ? " · cancelled" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
                         }
-                        Link { look: root.look; visible: !!managed.modelData.address; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(managed.modelData.address), "Schedule code") }
+                        Link { objectName: "vest.managedCopyCode-" + managed.modelData.id; look: root.look; visible: !!managed.modelData.address; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(managed.modelData.address), "Schedule code") }
 
                         Flow {
                             visible: root.canWrite && !Logic.isClosed(managed.modelData)
                             Layout.fillWidth: true
                             spacing: 8
                             Action {
+                                objectName: "vest.cancelSchedule-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
                                 visible: managed.modelData.cancelable && managed.modelData.mine.cancel_authority
                                 label: "Cancel schedule"; busyLabel: "Cancelling…"; working: root.workingOn === "cancel:" + managed.modelData.id
                                 onPressed: root.askGrave("cancel", managed.modelData)
                             }
                             Action {
+                                objectName: "vest.makePermanent-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
                                 visible: managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator)
                                 label: "Make it permanent"; busyLabel: "Updating…"; working: root.workingOn === "irrevocable:" + managed.modelData.id
@@ -1276,6 +1472,7 @@ Item {
                                 model: managed.modelData.kind === "milestone" && managed.modelData.mine.milestone_authority ? managed.modelData.tranches : []
                                 delegate: Action {
                                     required property int index
+                                    objectName: "vest.unlockMilestone-" + managed.modelData.id + "-" + index
                                     look: root.look; changes: true; busy: root.busy
                                     visible: !managed.modelData.signalled[index]
                                     label: "Unlock milestone " + (index + 1); busyLabel: "Unlocking…"
@@ -1293,12 +1490,13 @@ Item {
                 visible: root.tab === "settings"
                 Heading { text: "Signing" }
                 Body { text: "Vest signs through Names Wallet: you approve every payment and claim in Names Wallet. Vest has no signer of its own." }
-                FactRow { look: root.look; visible: wallet.current !== null; key: "Wallet"; value: wallet.current ? Logic.clean(wallet.current.display_name) + " (" + Logic.clean(wallet.current.module) + ")" : "" }
-                Link { look: root.look; visible: root.namesState === "connected"; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.say(r.error, true) }) }
-                Link { look: root.look; visible: wallet.wallets.length > 1; text: "Use another wallet"; onPressed: { wallet.forgetWallet(); root.refresh() } }
+                FactRow { look: root.look; visible: wallet.current !== null; key: "Wallet"; value: Logic.walletDisplayName(wallet.current) }
+                Link { objectName: "vest.disconnectLink"; look: root.look; visible: root.namesState === "connected"; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.resultAt = ""; root.say(r.error, true) }) }
+                Link { objectName: "vest.changeWalletLink"; look: root.look; visible: wallet.wallets.length > 1; text: "Use another wallet"; onPressed: { wallet.forgetWallet(); root.refresh() } }
             }
 
             TechDetails {
+                objectName: "vest.networkDetails"
                 visible: root.tab === "settings"
                 open: !root.chainOpen || root.namesState === "otherZone"
                 look: root.look
@@ -1312,57 +1510,69 @@ Item {
                 FactRow { look: root.look; key: "Token program"; value: root.info && root.info.network ? root.info.network.token_program || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "LNS registry"; value: root.info && root.info.network ? root.info.network.lns_registry || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Data folder"; value: root.info ? root.info.data_dir || "" : ""; monospace: true }
-                Body { text: "To use another network, give its network file, or change single values below." }
+                Body { text: "To use another network, give its network file, or change single values below. An empty box keeps the value shown above." }
                 Label { text: "Network file" }
-                Field { id: networkFileField; look: root.look; Layout.fillWidth: true; code: true; hint: "Empty: the built-in network" }
+                Field { id: networkFileField; objectName: "vest.networkFileField"; look: root.look; Layout.fillWidth: true; code: true; hint: "Empty: the built-in network" }
                 Label { text: "RPC" }
-                Field { id: rpcField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: rpcField; objectName: "vest.rpcField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.rpc ? "Now: " + root.info.network.rpc : "" }
                 Label { text: "Chain id" }
-                Field { id: chainField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: chainField; objectName: "vest.chainField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.chain_id ? "Now: " + root.info.network.chain_id : "" }
                 Label { text: "Zone id" }
-                Field { id: zoneField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: zoneField; objectName: "vest.zoneField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.zone_id ? "Now: " + root.info.network.zone_id : "" }
                 Label { text: "Vest program" }
-                Field { id: programField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: programField; objectName: "vest.programField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.program ? "Now: " + root.info.network.program : "" }
                 Label { text: "Token program" }
-                Field { id: tokenProgramField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: tokenProgramField; objectName: "vest.tokenProgramField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.token_program ? "Now: " + root.info.network.token_program : "" }
                 Label { text: "LNS registry" }
-                Field { id: lnsField; look: root.look; Layout.fillWidth: true; code: true }
+                Field { id: lnsField; objectName: "vest.lnsField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.lns_registry ? "Now: " + root.info.network.lns_registry : "" }
                 Label { text: "Clock program file (only if the network doesn't serve it)" }
-                Field { id: clockField; look: root.look; Layout.fillWidth: true; code: true }
-                Action { look: root.look; label: "Save network settings"; changes: true; busy: root.busy; onPressed: root.saveNetwork() }
+                Field { id: clockField; objectName: "vest.clockField"; look: root.look; Layout.fillWidth: true; code: true; hint: "Empty: the network serves it" }
+                Action { objectName: "vest.saveNetworkButton"; look: root.look; label: "Save network settings"; busyLabel: "Saving…"; working: root.workingOn === "settings"; changes: true; busy: root.busy; onPressed: root.saveNetwork() }
+                ResultLines { objectName: "vest.settingsResult"; active: root.resultAt === "settings" }
             }
 
             // The result of the last step, and what happens next.
-            Text {
-                textFormat: Text.PlainText
-                visible: root.resultLine !== ""
-                Layout.fillWidth: true
-                text: root.resultLine
-                color: root.resultBad ? look.alarm : look.ink
-                font.family: look.sans
-                font.pixelSize: look.px(16)
-                font.weight: Font.Medium
-                wrapMode: Text.Wrap
-            }
-            Text {
-                textFormat: Text.PlainText
-                visible: root.nextLine !== ""
-                Layout.fillWidth: true
-                text: "What happens next: " + root.nextLine
-                color: look.dim
-                font.family: look.sans
-                font.pixelSize: look.px(15)
-                wrapMode: Text.Wrap
-            }
-            TechDetails {
-                visible: root.resultBad && root.resultDetail !== ""
-                look: root.look
-                FactRow { look: root.look; key: "Detail"; value: root.resultDetail; monospace: true }
-            }
+            ResultLines { objectName: "vest.pageResult"; active: root.resultAt === "" }
         }
     }
 
     // ── Parts of this screen (the shared ones are in ./kit) ────────────────────────────
+
+    component ResultLines: ColumnLayout {
+        id: rl
+        property bool active: false
+        visible: active && (root.resultLine !== "" || root.nextLine !== "" || (root.resultBad && root.resultDetail !== ""))
+        Layout.fillWidth: true
+        spacing: 6
+        Text {
+            objectName: rl.active ? "vest.resultLine" : ""
+            textFormat: Text.PlainText
+            visible: root.resultLine !== ""
+            Layout.fillWidth: true
+            text: root.resultLine
+            color: root.resultBad ? root.look.alarm : root.look.ink
+            font.family: root.look.sans
+            font.pixelSize: root.look.px(16)
+            font.weight: Font.Medium
+            wrapMode: Text.Wrap
+        }
+        Text {
+            objectName: rl.active ? "vest.nextLine" : ""
+            textFormat: Text.PlainText
+            visible: root.nextLine !== ""
+            Layout.fillWidth: true
+            text: "What happens next: " + root.nextLine
+            color: root.look.dim
+            font.family: root.look.sans
+            font.pixelSize: root.look.px(15)
+            wrapMode: Text.Wrap
+        }
+        TechDetails {
+            visible: root.resultBad && root.resultDetail !== ""
+            look: root.look
+            FactRow { look: root.look; key: "Detail"; value: root.resultDetail; monospace: true }
+        }
+    }
 
     component Card: Rectangle {
         default property alias content: cardColumn.data
@@ -1460,8 +1670,9 @@ Item {
     component ImportRow: RowLayout {
         Layout.fillWidth: true
         spacing: 8
-        Field { id: importInput; look: root.look; Layout.fillWidth: true; hint: "Schedule code (the person paying you has it)"; onTextChanged: importField.text = text }
+        Field { id: importInput; objectName: "vest.importField"; look: root.look; Layout.fillWidth: true; hint: "Schedule code (the person paying you has it)"; onTextChanged: importField.text = text }
         Action {
+            objectName: "vest.importButton"
             look: root.look; changes: true; busy: root.busy
             label: "Add schedule"; busyLabel: "Adding…"; working: root.workingOn === "import"
             onPressed: { importField.text = importInput.text; root.doImport() }
@@ -1482,7 +1693,11 @@ Item {
         border.width: 1
         border.color: chosen ? root.look.brass : root.look.line
         activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: choice.label
+        Accessible.checked: choice.chosen
         Keys.onSpacePressed: choice.pressed()
+        Keys.onReturnPressed: choice.pressed()
         RowLayout {
             anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
             spacing: 10
@@ -1510,7 +1725,11 @@ Item {
         border.width: 1
         border.color: ci.chosen ? root.look.brass : root.look.line
         activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: ci.label
+        Accessible.checked: ci.chosen
         Keys.onSpacePressed: ci.pressed()
+        Keys.onReturnPressed: ci.pressed()
         Text { id: ciText; textFormat: Text.PlainText; anchors.centerIn: parent; text: ci.label; color: root.look.ink; font.family: root.look.sans; font.pixelSize: root.look.px(15); font.weight: Font.Medium }
         MouseArea { id: ciArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: ci.pressed() }
     }

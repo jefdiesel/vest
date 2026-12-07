@@ -29,7 +29,7 @@ Item {
       Text {
         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
         textFormat: Text.PlainText
-        text: field.ms >= 0 ? Logic.dateTimeText(field.ms) : field.hint
+        text: field.ms >= 0 ? Logic.dateTimeShort(field.ms) : field.hint
         color: field.ms >= 0 ? look.ink : look.faint
         font.family: look.sans
         font.pixelSize: look.px(16)
