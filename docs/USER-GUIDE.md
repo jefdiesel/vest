@@ -22,8 +22,9 @@ This guide follows the app. The same steps are on Vest's first screen, and one c
    approve, and Names
    brings you back to Vest. You can take this back in Names at any time.
 
-Amounts are in LEZ. Dates are set in a calendar: press **Starts**, **Cliff** or **Fully
-unlocked** and pick the day, hour and minute in your local time.
+Amounts are in LEZ, or in the token's own units for a token schedule. Dates are set in a calendar:
+press **Starts**, **Cliff** or **Fully unlocked** and pick the day, hour and minute in your local
+time.
 
 ---
 
@@ -90,6 +91,15 @@ still to unlock to another account; Names Wallet 0.18 or later approves it for a
    *Cliff, then evenly*, pick today in the calendar for **Starts**, one year on for **Cliff** and
    four years on for **Fully unlocked**.
 
+   - **What to pay**: choose **LEZ**, one of the tokens the paying account holds (shown with its
+     name and balance), or **Another token by its definition address** to paste a token definition
+     address directly.
+   - **How much**: enter the amount in LEZ, or in whole units of the chosen token.
+   - **Pay the beneficiary's claim fees from a float you deposit** (token schedules only): tick
+     this if you want to fund a LEZ float that pays part or all of the beneficiary's private claim
+     fees. Enter the **Float deposit** and **Paid per private claim** amounts in LEZ; Vest shows
+     the measured testnet private token claim cost (~5,967,500 LEZ) as a hint. Any unused LEZ in
+     the float returns to you when the schedule finishes.
    - **You can cancel it later**: until you make it permanent, you can stop it. What hasn't
      unlocked comes back to you; what has stays theirs. Making it permanent can't be undone.
    - **They can hand it to someone else**: the person receiving can pass the rest of the schedule
@@ -100,10 +110,11 @@ still to unlock to another account; Names Wallet 0.18 or later approves it for a
      shows who it pays (`Pays alice · 2BhK…fGrD`), or says plainly that no one holds that name.
      With Names Wallet connected, the name is looked up through Names, and the schedule is made
      for the account Names found. Create won't go ahead with a name it can't find.
-   - One person per schedule, in LEZ: Vest says so under the form (see below).
-   Before Names opens, Vest reads the paying account's balance. If it cannot cover the schedule,
-   Vest stops and says: "This schedule needs 1,000 LEZ, and the paying account holds 500 LEZ.
-   Lower the amount, or add LEZ to the account first."
+   - One person per schedule: batch creation isn't offered in the app yet (see below).
+   Before Names opens, Vest checks the paying account's balance (its LEZ balance for a LEZ
+   schedule, or its token holding — plus its LEZ balance when sponsoring claim fees — for a token
+   schedule). If it cannot cover the schedule, Vest stops with a plain message naming what is
+   needed and what the account holds.
 3. **Approve it in Names Wallet**
 4. **It reaches them by itself**. Their Vest finds the schedule on the chain and lists it under
    **Unvested** or **Claimable**. If it doesn't show up, press **Copy schedule code** and send it to
@@ -112,10 +123,11 @@ still to unlock to another account; Names Wallet 0.18 or later approves it for a
    or unlock a milestone. Cancelling and making permanent each ask you to confirm, because neither
    can be undone.
 
-**The receipt.** After a create, a card shows what was made: **Amount**, **From** (who pays),
-**Receives** (who gets it), **Plan**, **Rules**, **Transaction** and **Schedule code**. Each row
-with a full address has **Show** and **Copy**. The card ends with the same sharing line, a **Done**
-button and **Copy schedule code**.
+**The receipt.** After a create, a card shows what was made: **Amount** (plus **Token** and
+**Claim fee float** for token schedules), **From** (who pays), **Receives** (who gets it),
+**Plan**, **Rules**, **Transaction** and **Schedule code**. Each row with a full address has
+**Show** and **Copy**. The card ends with the same sharing line, a **Done** button and **Copy
+schedule code**.
 
 ## What Names Wallet can't do yet
 
@@ -124,11 +136,14 @@ public claims, cancelling, making permanent, unlocking a milestone and transferr
 read the network's clock, another program's account, which Names Wallet's program calls carry
 since 0.18; Names says "Reads the network clock" when it asks you.) With Names Wallet SDK 1.1
 (`private_call_signer`), Names Wallet also approves **private claims** for both **LEZ and token
-schedules**. Two things it still can't approve yet, so Vest doesn't offer them:
+schedules**. Vest 0.8.2 (module 0.7.2) also builds **token schedule creation** (including optional
+claim-fee sponsorship) through Names Wallet's program call review. Two things still aren't offered
+in the app yet:
 
-- **Creating, managing, or publicly claiming token schedules**: those writes reach the token
-  program's accounts, which `propose_call` doesn't carry yet. Private claims of existing token
-  schedules do work.
+- **Managing or publicly claiming token schedules**: cancelling, making permanent, unlocking a
+  milestone, transferring, or publicly claiming a token schedule through Names Wallet still awaits
+  wallet support for those token-program calls. Creating token schedules (with a wallet that
+  supports multi-program calls) and private claims of token schedules are supported in Vest.
 - **Several schedules in one transaction (batch create)**: Names Wallet does not approve batch
   creates yet. Make one schedule per person.
 

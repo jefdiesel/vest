@@ -95,11 +95,64 @@ pub fn create_params(v: &Value) -> Result<CreateParams, String> {
     })
 }
 
+/// Parse optional sponsor options (`sponsor_deposit` and `sponsor_per_claim`, decimal strings;
+/// also accepted under a nested `sponsor` object).
+pub fn sponsor(v: &Value) -> Result<Option<vesting_program::Sponsor>, String> {
+    let optional = |value: Option<&Value>, field: &str| -> Result<Amount, String> {
+        match value {
+            None | Some(Value::Null) => Ok(0),
+            Some(Value::String(text)) if text.trim().is_empty() => Ok(0),
+            other => amount(other, field),
+        }
+    };
+    let deposit = optional(
+        v.get("sponsor_deposit")
+            .or_else(|| v.get("sponsor").and_then(|s| s.get("deposit"))),
+        "sponsor_deposit",
+    )?;
+    let per_claim = optional(
+        v.get("sponsor_per_claim")
+            .or_else(|| v.get("sponsor").and_then(|s| s.get("per_claim"))),
+        "sponsor_per_claim",
+    )?;
+    if deposit == 0 && per_claim == 0 {
+        return Ok(None);
+    }
+    if deposit == 0 {
+        return Err("sponsor_deposit must be greater than 0 when sponsor_per_claim is set".into());
+    }
+    if per_claim == 0 {
+        return Err("sponsor_per_claim must be greater than 0 when sponsoring claim fees".into());
+    }
+    if per_claim > deposit {
+        return Err("sponsor_per_claim cannot be larger than sponsor_deposit".into());
+    }
+    Ok(Some(vesting_program::Sponsor { deposit, per_claim }))
+}
+
 /// Render one schedule as JSON for the `list`/`create` answers. Display strings are computed
 /// here from the core maths; the raw decimal strings are kept alongside them.
 pub fn schedule_json(id: ScheduleId, s: &Schedule, now: Timestamp) -> Value {
+    schedule_json_named(id, s, now, None)
+}
+
+/// As [`schedule_json`], using `token_name` (when known) for non-native token display strings.
+pub fn schedule_json_named(
+    id: ScheduleId,
+    s: &Schedule,
+    now: Timestamp,
+    token_name: Option<&str>,
+) -> Value {
     let claimable = s.claimable_at(now);
     let locked = s.total.saturating_sub(s.vested_at(now));
+    let is_token = s.token != [0u8; 32];
+    let clean_name = if is_token {
+        token_name.and_then(display::clean_token_name)
+    } else {
+        None
+    };
+    let token_base58 = is_token.then(|| vesting_sdk::names::base58(&s.token));
+    let fmt = |v: u128| display::amount_of_named(v, &s.token, clean_name.as_deref());
     let (kind, signalled) = match &s.kind {
         ScheduleKind::Linear { start, end } => (
             json!({ "type": "linear", "start": start, "end": end }),
@@ -124,14 +177,17 @@ pub fn schedule_json(id: ScheduleId, s: &Schedule, now: Timestamp) -> Value {
         "creator": hex::encode(s.creator),
         "beneficiary": hex::encode(s.beneficiary),
         "token": hex::encode(s.token),
+        "is_token": is_token,
+        "token_base58": token_base58,
+        "token_name": clean_name,
         "total": s.total.to_string(),
-        "total_display": display::amount_of(s.total, &s.token),
+        "total_display": fmt(s.total),
         "claimed": s.claimed.to_string(),
-        "claimed_display": display::amount_of(s.claimed, &s.token),
+        "claimed_display": fmt(s.claimed),
         "claimable": claimable.to_string(),
-        "claimable_display": display::amount_of(claimable, &s.token),
+        "claimable_display": fmt(claimable),
         "locked": locked.to_string(),
-        "locked_display": display::amount_of(locked, &s.token),
+        "locked_display": fmt(locked),
         "kind": kind,
         "signalled": signalled,
         "cancelable": s.cancelable,
@@ -144,7 +200,7 @@ pub fn schedule_json(id: ScheduleId, s: &Schedule, now: Timestamp) -> Value {
         "cancelled_at": s.cancelled.as_ref().map(|c| c.at),
         "vested_at_cancel": s.cancelled.as_ref().map(|c| c.vested_at_cancel.to_string()),
         "refund": s.cancelled.as_ref().map(|c| s.total.saturating_sub(c.vested_at_cancel).to_string()),
-        "refund_display": s.cancelled.as_ref().map(|c| display::amount_of(s.total.saturating_sub(c.vested_at_cancel), &s.token)),
+        "refund_display": s.cancelled.as_ref().map(|c| fmt(s.total.saturating_sub(c.vested_at_cancel))),
         "last_time": s.last_time,
         "version": s.version,
         // The first time after `now` at which more becomes claimable (ms), or null: none on a

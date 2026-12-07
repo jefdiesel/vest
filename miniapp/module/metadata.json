@@ -2,7 +2,7 @@
   "name": "vesting",
   "display_name": "Vest",
   "author": "lns:names",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "type": "core",
   "interface": "cdylib",
   "category": "finance",

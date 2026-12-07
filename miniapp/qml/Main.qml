@@ -118,7 +118,14 @@ Item {
     property bool accountsSent: false          // set_accounts finished for the current connection
 
     // ── Forms ───────────────────────────────────────────────────────────────────────
+    property var tokenHoldings: []             // `token_holdings` rows
+    property bool tokenHoldingsLoading: false
+    property string tokenHoldingsError: ""
+    property bool tokenHoldingsLoaded: false
     property string cCreator: ""
+    property string cAssetMode: "lez"          // "lez" | "holding" | "custom"
+    property string cTokenDef: ""              // definition base58 when cAssetMode === "holding"
+    property bool cSponsorOn: false            // pay beneficiary's claim fees from a LEZ float
     property string cKind: "linear"
     property bool cCancelable: true
     property bool cTransferable: false
@@ -149,6 +156,15 @@ Item {
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
+    readonly property var creatorHoldings: Logic.holdingsForAccount(tokenHoldings, cCreator)
+    readonly property var selectedHolding: cAssetMode === "holding"
+        ? Logic.findHolding(creatorHoldings, cTokenDef)
+        : (cAssetMode === "custom" ? Logic.findHolding(creatorHoldings, customTokenField.text) : null)
+    readonly property bool isTokenCreate: cAssetMode !== "lez"
+    readonly property string activeTokenDef: cAssetMode === "holding"
+        ? cTokenDef
+        : (cAssetMode === "custom" ? customTokenField.text.trim() : "LEZ")
+    readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnitLabel(selectedHolding, activeTokenDef) : "LEZ"
     readonly property bool privateSupported: Logic.privateClaimSupported(wallet.features)
     readonly property bool privateReady: Logic.privateClaimReady(wallet.features, accounts)
     readonly property string networkName: info && info.network && info.network.name ? info.network.name : ""
@@ -215,15 +231,43 @@ Item {
         balanceAccounts = []
     }
 
+    function syncSelectedToken() {
+        if (cAssetMode === "holding" && !Logic.findHolding(Logic.holdingsForAccount(tokenHoldings, cCreator), cTokenDef)) {
+            cAssetMode = "lez"
+            cTokenDef = ""
+        }
+    }
+
+    function selectCreator(id) {
+        cCreator = id
+        syncSelectedToken()
+    }
+
     function readAccounts() {
         call("accounts", [], function(a) {
             if (!a.ok) return
             accounts = a.accounts || []
             // "Paid from" must be an account Names Wallet gives now (not one of an earlier connection).
             if (!findById(publicAccounts, cCreator)) cCreator = publicAccounts.length ? publicAccounts[0].id : ""
+            syncSelectedToken()
             if (claimDest !== "public" && !privateAccountList.some(function(p) { return Logic.privateAccountId(p) === claimDest }))
                 claimDest = "public"
         })
+    }
+
+    function readTokenHoldings() {
+        tokenHoldingsLoading = true
+        tokenHoldingsError = ""
+        call("token_holdings", [], function(r) {
+            tokenHoldingsLoading = false
+            if (!r.ok) {
+                tokenHoldingsError = r.error || "Couldn't read token holdings."
+                return
+            }
+            tokenHoldingsLoaded = true
+            tokenHoldings = r.holdings || []
+            syncSelectedToken()
+        }, 60000)
     }
 
     function scheduleBalanceRetry(gen) {
@@ -347,6 +391,7 @@ Item {
 
     function readChain() {
         readAccounts()
+        readTokenHoldings()
         call("now", [], function(n) { if (n.ok) effectiveTime = n.time })
         call("list", [], function(l) {
             loading = false
@@ -396,7 +441,14 @@ Item {
         clearPendingPrivateClaim()
         accountsSent = false
         accounts = []
+        tokenHoldings = []
+        tokenHoldingsLoading = false
+        tokenHoldingsError = ""
+        tokenHoldingsLoaded = false
         cCreator = ""
+        cAssetMode = "lez"
+        cTokenDef = ""
+        cSponsorOn = false
         schedules = []
         call("set_accounts", ["[]"], function() {})
     }
@@ -880,18 +932,20 @@ Item {
 
     // ── Paying out ──────────────────────────────────────────────────────────────────
 
-    /// Vest pays out LEZ (the wallet can't approve a token schedule yet).
     function amountOf(text) {
-        return Logic.toBase(text, root.nativeDecimals)
+        return Logic.toBase(text, root.isTokenCreate ? 0 : root.nativeDecimals)
     }
 
     function sharedParams() {
         return {
-            kind: cKind, token: "LEZ",
+            kind: cKind,
+            token: root.isTokenCreate ? root.activeTokenDef : "LEZ",
             start: startField.ms, cliff: cliffField.ms, end: endField.ms,
             cancelable: cCancelable, transferable: cTransferable,
             cancelAuthority: cCancelable ? cancelAuthField.text.trim() : "",
-            milestoneAuthority: cKind === "milestone" ? milestoneAuthField.text.trim() : ""
+            milestoneAuthority: cKind === "milestone" ? milestoneAuthField.text.trim() : "",
+            sponsorDeposit: root.isTokenCreate && root.cSponsorOn ? Logic.toBase(sponsorDepositField.text, root.nativeDecimals) : "",
+            sponsorPerClaim: root.isTokenCreate && root.cSponsorOn ? Logic.toBase(sponsorPerClaimField.text, root.nativeDecimals) : ""
         }
     }
 
@@ -960,6 +1014,12 @@ Item {
         if (cCreator === "") { say("Choose which of your accounts pays.", true); return }
         if (root.payee && !root.payee.ok && !root.payee.checking) { say(root.payee.text, true); return }
         var p = sharedParams()
+        var isTok = root.isTokenCreate
+        var tokUnit = root.activeTokenUnit
+        if (isTok) {
+            var tokErr = Logic.tokenAddressProblem(p.token)
+            if (tokErr !== "") { say(tokErr, true); return }
+        }
         p.beneficiary = beneficiaryField.text.trim()
         // A name Names Wallet looked up: the schedule is for the account it found.
         var found = Logic.payeeAccount(root.payee, p.beneficiary)
@@ -967,22 +1027,42 @@ Item {
         var benProblem = Logic.problemRole(p.beneficiary)
         if (benProblem !== "") { say("Who receives it: " + benProblem, true); return }
         if (cKind !== "milestone") {
-            var amtProblem = Logic.amountProblem(amountField.text, "Amount", root.nativeDecimals)
+            var amtProblem = isTok
+                ? Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit)
+                : Logic.amountProblem(amountField.text, "Amount", root.nativeDecimals)
             if (amtProblem !== "") { say(amtProblem, true); return }
         } else {
             for (var i = 0; i < cTranches.length; i++) {
-                var trProblem = Logic.amountProblem(cTranches[i], "Milestone " + (i + 1), root.nativeDecimals)
+                var trProblem = isTok
+                    ? Logic.tokenAmountProblem(cTranches[i], "Milestone " + (i + 1), tokUnit)
+                    : Logic.amountProblem(cTranches[i], "Milestone " + (i + 1), root.nativeDecimals)
                 if (trProblem !== "") { say(trProblem, true); return }
             }
+        }
+        if (isTok && root.cSponsorOn) {
+            var spProblem = Logic.sponsorProblem(sponsorDepositField.text, sponsorPerClaimField.text, root.nativeDecimals)
+            if (spProblem !== "") { say(spProblem, true); return }
         }
         p.amount = amountOf(amountField.text)
         p.tranches = cKind === "milestone" ? cTranches.map(amountOf) : []
         var v = Logic.validateCreate(p)
         if (!v.ok) { say(v.errors[0], true); return }
-        // Enough LEZ in the paying account? Say so here, before Names Wallet is asked.
+        // Enough balance in the paying account? Say so here, before Names Wallet is asked.
         var payer = findById(publicAccounts, cCreator)
-        var notEnough = Logic.shortOfFunds(payer ? payer.balance : null, p.amount, p.tranches, root.nativeDecimals)
-        if (notEnough !== "") { say(notEnough, true); return }
+        if (!isTok) {
+            var notEnough = Logic.shortOfFunds(payer ? payer.balance : null, p.amount, p.tranches, root.nativeDecimals)
+            if (notEnough !== "") { say(notEnough, true); return }
+        } else {
+            var holding = root.selectedHolding
+            if (holding) {
+                var notEnoughTok = Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit)
+                if (notEnoughTok !== "") { say(notEnoughTok, true); return }
+            }
+            if (root.cSponsorOn) {
+                var notEnoughLez = Logic.shortOfSponsorFunds(payer ? payer.balance : null, p.sponsorDeposit, root.nativeDecimals)
+                if (notEnoughLez !== "") { say(notEnoughLez, true); return }
+            }
+        }
         var looked = found !== "" ? root.payee.resolved : []
         var typed = beneficiaryField.text.trim()
         // What was sent, kept for the receipt: the form may change while Names Wallet asks.
@@ -999,6 +1079,9 @@ Item {
                         root.receipt = {
                             id: id, amountDisplay: built.amount_display, kind: p.kind, start: p.start, cliff: p.cliff, end: p.end,
                             cancelable: p.cancelable, transferable: p.transferable,
+                            tokenAddr: built.token_base58 || "", tokenName: built.token_name || "",
+                            sponsorDepositDisplay: built.sponsor_deposit_display || "",
+                            sponsorPerClaimDisplay: built.sponsor_per_claim_display || "",
                             fromAddr: payerAcct ? payerAcct.base58 : "", fromName: nm,
                             toAddr: toAddr, toName: Logic.accountKind(typed) === "name" ? typed : (sentPayee && sentPayee.name ? sentPayee.name : ""),
                             tx: v.tx || "", code: built.schedule_address || ""
@@ -1382,6 +1465,12 @@ Item {
                     color: look.ink
                     font.weight: Font.DemiBold
                 }
+                FactRow {
+                    objectName: "vest.detailToken"
+                    look: root.look; key: "Token"
+                    visible: !!root.selected && !Logic.isNative(root.selected.token)
+                    value: root.selected ? Logic.tokenDetailText(root.selected) : ""
+                }
                 FactRow { look: root.look; key: "Total"; visible: !!root.selected && Logic.receiveCategory(root.selected) === "unvested"; value: root.selected ? root.selected.total_display : "" }
                 FactRow {
                     look: root.look; key: "Claimable now"
@@ -1613,7 +1702,7 @@ Item {
                 FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? Logic.base58Of(root.selected.address) : ""; monospace: true }
                 FactRow { look: root.look; key: "Receives"; value: root.selected ? root.selected.beneficiary : ""; monospace: true }
                 FactRow { look: root.look; key: "Creator"; value: root.selected ? root.selected.creator : ""; monospace: true }
-                FactRow { look: root.look; key: "Token"; value: root.selected ? root.selected.token : ""; monospace: true }
+                FactRow { look: root.look; key: "Token"; value: root.selected ? (Logic.isNative(root.selected.token) ? "LEZ" : Logic.base58Of(root.selected.token)) : ""; monospace: !!(root.selected && !Logic.isNative(root.selected.token)) }
                 FactRow { look: root.look; key: "Amounts (base units)"; value: root.selected ? "total " + root.selected.total + " · claimed " + root.selected.claimed + " · claimable " + root.selected.claimable : ""; monospace: true }
                 FactRow { look: root.look; key: "Network time"; value: Logic.dateText(root.viewTime()) + " (" + root.viewTime() + " ms)" }
             }
@@ -1689,7 +1778,7 @@ Item {
             Card {
                 visible: root.tab === "pay" && root.connected
                 Heading { text: "New schedule" }
-                Body { text: "Lock tokens for someone and let them unlock over time. Example: 1,000 LEZ, nothing for a year, then unlocking evenly over the next three years." }
+                Body { text: "Lock LEZ or a token for someone and let it unlock over time. Example: 1,000 LEZ, nothing for a year, then unlocking evenly over the next three years." }
                 Label { text: "Paid from" }
                 Body { visible: root.publicAccounts.length === 0; text: "Your wallet has no public account to pay from." }
                 Repeater {
@@ -1702,13 +1791,88 @@ Item {
                         label: modelData.name ? modelData.name + " · " + Logic.short(modelData.base58) : Logic.short(modelData.base58)
                         detail: Logic.balanceText(modelData, root.balanceFailed, root.nativeDecimals)
                         chosen: root.cCreator === modelData.id
-                        onPressed: root.cCreator = modelData.id
+                        onPressed: root.selectCreator(modelData.id)
                     }
                 }
                 Body {
                     objectName: "vest.noFundsHint"
-                    visible: root.publicAccounts.length > 0 && root.publicAccounts.every(function(a) { return String(a.balance) === "0" })
+                    visible: !root.isTokenCreate && root.publicAccounts.length > 0 && root.publicAccounts.every(function(a) { return String(a.balance) === "0" })
                     text: "Your accounts hold no LEZ yet. Add LEZ to the paying account in Names Wallet first; Create stops until it holds enough."
+                }
+                Label { text: "What to pay" }
+                Choice {
+                    objectName: "vest.assetLez"
+                    Layout.fillWidth: true
+                    label: "LEZ"
+                    detail: {
+                        var payer = findById(root.publicAccounts, root.cCreator)
+                        return payer ? Logic.balanceText(payer, root.balanceFailed, root.nativeDecimals) : ""
+                    }
+                    chosen: root.cAssetMode === "lez"
+                    onPressed: { root.cAssetMode = "lez"; root.cTokenDef = "" }
+                }
+                Repeater {
+                    model: root.creatorHoldings
+                    delegate: Choice {
+                        required property var modelData
+                        required property int index
+                        objectName: "vest.assetHolding-" + index
+                        Layout.fillWidth: true
+                        label: Logic.holdingLabel(modelData)
+                        detail: modelData.balance_display || Logic.tokenAmountText(modelData.balance, Logic.tokenNameOf(modelData))
+                        chosen: root.cAssetMode === "holding" && root.cTokenDef === modelData.definition
+                        onPressed: { root.cAssetMode = "holding"; root.cTokenDef = modelData.definition }
+                    }
+                }
+                Choice {
+                    objectName: "vest.assetCustom"
+                    Layout.fillWidth: true
+                    label: "Another token by its definition address"
+                    detail: ""
+                    chosen: root.cAssetMode === "custom"
+                    onPressed: { root.cAssetMode = "custom"; root.cTokenDef = "" }
+                }
+                Body {
+                    objectName: "vest.tokenHoldingsStatus"
+                    visible: root.tokenHoldingsLoading || root.tokenHoldingsError !== ""
+                    color: root.tokenHoldingsError !== "" ? look.alarm : look.dim
+                    text: root.tokenHoldingsLoading
+                        ? "Reading tokens held by your accounts…"
+                        : "Couldn't read token holdings: " + Logic.clean(root.tokenHoldingsError)
+                }
+                Action {
+                    objectName: "vest.refreshTokensButton"
+                    visible: root.tokenHoldingsError !== ""
+                    look: root.look
+                    label: "Check tokens again"
+                    busyLabel: "Working…"
+                    working: root.tokenHoldingsLoading
+                    onPressed: root.readTokenHoldings()
+                }
+                ColumnLayout {
+                    visible: root.cAssetMode === "custom"
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Label { text: "Token definition address" }
+                    Field {
+                        id: customTokenField
+                        objectName: "vest.customTokenField"
+                        look: root.look
+                        Layout.fillWidth: true
+                        code: true
+                        hint: "Paste the token's definition address"
+                    }
+                    Text {
+                        objectName: "vest.customTokenHint"
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: customTokenField.text.trim() !== ""
+                        text: Logic.customTokenStatus(customTokenField.text, root.creatorHoldings, root.tokenHoldingsLoaded)
+                        color: Logic.tokenAddressProblem(customTokenField.text) !== "" ? look.alarm : look.dim
+                        font.family: look.sans
+                        font.pixelSize: look.px(14)
+                    }
                 }
                 Label { text: "How it unlocks" }
                 Flow {
@@ -1773,15 +1937,15 @@ Item {
                         font.weight: root.payee && root.payee.ok ? Font.DemiBold : Font.Normal
                         wrapMode: Text.Wrap
                     }
-                    Label { visible: root.cKind !== "milestone"; text: "How much" }
-                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: "LEZ, e.g. 1000" }
+                    Label { visible: root.cKind !== "milestone"; text: root.isTokenCreate ? "How much (" + root.activeTokenUnit + ")" : "How much" }
+                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: root.isTokenCreate ? root.activeTokenUnit + ", e.g. 1000" : "LEZ, e.g. 1000" }
                     Repeater {
                         model: root.cKind === "milestone" ? root.trancheCount : 0
                         delegate: ColumnLayout {
                             required property int index
                             Layout.fillWidth: true
                             spacing: 4
-                            Label { text: "Milestone " + (index + 1) + " (LEZ)" }
+                            Label { text: "Milestone " + (index + 1) + " (" + (root.isTokenCreate ? root.activeTokenUnit : "LEZ") + ")" }
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 10
@@ -1789,7 +1953,7 @@ Item {
                                     objectName: "vest.milestoneField-" + index
                                     look: root.look
                                     Layout.fillWidth: true
-                                    hint: "LEZ, e.g. 500"
+                                    hint: (root.isTokenCreate ? root.activeTokenUnit : "LEZ") + ", e.g. 500"
                                     text: root.cTranches[index]
                                     onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1 }
                                 }
@@ -1801,11 +1965,50 @@ Item {
                         objectName: "vest.milestoneTotal"
                         visible: root.cKind === "milestone"
                         color: look.ink
-                        text: (root.trancheEdits, "Total: " + Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.nativeDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.nativeDecimals))
+                        text: (root.trancheEdits, "Total: " + (root.isTokenCreate
+                            ? Logic.tokenAmountText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, 0) }).filter(function(v) { return v !== "" }).concat(["0"])), root.activeTokenUnit)
+                            : Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.nativeDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.nativeDecimals)))
                     }
                     Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1 } }
                 }
-                Body { text: "One person per schedule, in LEZ. Several people in one transaction, and schedules of other tokens, aren't offered: Names Wallet can't approve them yet." }
+                ColumnLayout {
+                    visible: root.isTokenCreate
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Tick {
+                        objectName: "vest.sponsorTick"
+                        look: root.look
+                        checked: root.cSponsorOn
+                        text: "Pay the beneficiary's claim fees from a float you deposit"
+                        onToggled: root.cSponsorOn = !root.cSponsorOn
+                    }
+                    Body {
+                        objectName: "vest.sponsorHint"
+                        text: Logic.sponsorHint(root.nativeDecimals)
+                    }
+                    ColumnLayout {
+                        visible: root.cSponsorOn
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Label { text: "Float deposit (LEZ)" }
+                        Field {
+                            id: sponsorDepositField
+                            objectName: "vest.sponsorDepositField"
+                            look: root.look
+                            Layout.fillWidth: true
+                            hint: "LEZ, e.g. 12000000"
+                        }
+                        Label { text: "Paid per private claim (LEZ)" }
+                        Field {
+                            id: sponsorPerClaimField
+                            objectName: "vest.sponsorPerClaimField"
+                            look: root.look
+                            Layout.fillWidth: true
+                            hint: "LEZ, e.g. 6000000"
+                        }
+                    }
+                }
+                Body { text: "One person per schedule. Several people in one transaction (batch create) isn't offered yet." }
 
                 Tick { objectName: "vest.cancelableTick"; look: root.look; checked: root.cCancelable; text: "You can cancel it later"; onToggled: root.cCancelable = !root.cCancelable }
                 Body { text: root.cCancelable ? "Cancelable: until you make it permanent, you can stop it. What hasn't unlocked comes back to you; what has stays theirs." : "Permanent from the start: nobody, you included, can cancel it." }

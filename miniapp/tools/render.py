@@ -225,7 +225,8 @@ def main():
     for name in wanted:
         extra, names, script = SCENARIOS[name][:3]
         late = SCENARIOS[name][3] if len(SCENARIOS[name]) > 3 else ""
-        answers = {"settings": SETTINGS, "accounts": ACCOUNTS, "list": LIST, "now": {"ok": True, "time": NOW}, "set_accounts": {"ok": True},
+        answers = {"settings": SETTINGS, "accounts": ACCOUNTS, "token_holdings": {"ok": True, "token_program": PROFILE_PROGRAMS.get("token"), "holdings": []},
+                   "list": LIST, "now": {"ok": True, "time": NOW}, "set_accounts": {"ok": True},
                    "configure": {"ok": True}, "discover": SCAN_DONE}
         answers.update(extra)
         out = os.path.join(out_dir, name + ".png")

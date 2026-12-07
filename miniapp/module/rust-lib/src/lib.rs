@@ -20,6 +20,8 @@ pub trait VestingModule: Send + 'static {
     fn configure(&mut self, settings: String) -> String;
     /// The wallet's accounts and native balances.
     fn accounts(&mut self) -> String;
+    /// Token holdings of the shared public accounts under the network's token program.
+    fn token_holdings(&mut self) -> String;
     /// Every known schedule, with the roles the wallet holds in each.
     fn list(&mut self) -> String;
     /// The chain's time (ms), which all display maths use.
@@ -55,8 +57,9 @@ pub trait VestingModule: Send + 'static {
     fn private_claim_call(&mut self, id: String, private_account: String) -> String;
     /// Check the fee quote Names Wallet returned for schedule `id`'s private claim.
     fn private_claim_check(&mut self, id: String, quote: String) -> String;
-    /// The `propose_call` arguments that create one native-LEZ schedule (the same JSON object as
-    /// `create`); after the request is done, `import_schedule(schedule_address)`.
+    /// The `propose_call` arguments that create one native-LEZ or token schedule (the same JSON
+    /// object as `create`, plus optional `sponsor_deposit` and `sponsor_per_claim`); after the
+    /// request is done, `import_schedule(schedule_address)`.
     fn create_call(&mut self, params: String) -> String;
     /// The `propose_call` arguments that cancel schedule `id`.
     fn cancel_call(&mut self, id: String) -> String;
@@ -113,6 +116,9 @@ impl VestingModule for Vesting {
     }
     fn accounts(&mut self) -> String {
         self.m().accounts()
+    }
+    fn token_holdings(&mut self) -> String {
+        self.m().token_holdings()
     }
     fn list(&mut self) -> String {
         self.m().list()

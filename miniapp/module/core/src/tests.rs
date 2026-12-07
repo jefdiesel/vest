@@ -712,12 +712,21 @@ fn names_wallet_creates_a_schedule_with_a_call_that_reads_the_clock() {
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
     let again = parse(module.create_call(&row));
     assert_ne!(again["schedule_address"], call["schedule_address"]);
-    // A token schedule can't be created through Names yet.
-    let token_row = json!({ "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(6), "total": "10", "kind": linear(500, 1_500) }).to_string();
-    let token = parse(module.create_call(&token_row));
+    // Sponsoring a native LEZ schedule is refused.
+    let bad_sponsor = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": "LEZ",
+        "total": "10", "kind": linear(500, 1_500),
+        "sponsor_deposit": "100", "sponsor_per_claim": "50"
+    })
+    .to_string();
+    let refused_sponsor = parse(module.create_call(&bad_sponsor));
+    assert_eq!(refused_sponsor["ok"], false, "{refused_sponsor}");
     assert!(
-        token["error"].as_str().unwrap().contains("token schedule"),
-        "{token}"
+        refused_sponsor["error"]
+            .as_str()
+            .unwrap()
+            .contains("token schedules"),
+        "{refused_sponsor}"
     );
 }
 
@@ -1435,4 +1444,478 @@ fn private_claim_check_reports_covered_short_reserve_and_reverts() {
     assert_eq!(chk["covered"], false);
     assert_eq!(chk["available"], "350000");
     assert_eq!(chk["short_by"], "75032");
+}
+
+// ── Token selection and token schedule creation (RFP-017 M4) ────────────────────────
+
+fn token_state_answer(token_program: &[u8; 32], state: &names_backend::TokenState) -> Value {
+    let bytes = borsh::to_vec(state).unwrap();
+    json!({ "data": { "actor_states": { names::base58(token_program): bytes } } })
+}
+
+fn names_token_module(rpc: Arc<MockRpc>, token_program: [u8; 32]) -> Module {
+    let mut module = fresh(0, 0);
+    module.set_chain_client(RpcClient::new(rpc));
+    let answer = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex_id(0x99),
+                "token_program": hex::encode(token_program),
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    module
+}
+
+#[test]
+fn token_holdings_reads_public_holdings_and_definitions() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x88u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    parse(
+        module.set_accounts(
+            &json!([
+                { "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public", "balance": "5000" },
+                { "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public", "balance": "0" },
+                { "account": format!("Private/{}", names::base58(&[5; 32])), "account_kind": "private" },
+            ])
+            .to_string(),
+        ),
+    );
+    // Account 1 holds 1,000,000 of tok_def ("Acme"); account 2 holds none; private 5 is skipped.
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new(tok_def),
+                balance: 1_000_000,
+            }),
+        ),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: "Acme".into(),
+                total_supply: 5_000_000,
+                authority: None,
+            }),
+        ),
+    );
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+
+    let got = parse(module.token_holdings());
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(got["token_program"], names::base58(&tok_prog));
+    let rows = got["holdings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["account"], hex_id(1));
+    assert_eq!(rows[0]["account_base58"], names::base58(&[1; 32]));
+    assert_eq!(rows[0]["definition"], names::base58(&tok_def));
+    assert_eq!(rows[0]["definition_hex"], hex_id(0x62));
+    assert_eq!(rows[0]["name"], "Acme");
+    assert_eq!(rows[0]["balance"], "1000000");
+    assert_eq!(rows[0]["balance_display"], "1,000,000 Acme");
+    assert_eq!(rows[0]["total_supply"], "5000000");
+
+    // Schedules of that token in list() now show the learned token name, never "LEZ".
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params = vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 1_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4eu8; 32];
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let row = &listed["schedules"][0];
+    assert_eq!(row["is_token"], true);
+    assert_eq!(row["token_name"], "Acme");
+    assert_eq!(row["token_base58"], names::base58(&tok_def));
+    assert_eq!(row["total_display"], "1,000 Acme");
+    assert_eq!(row["claimable_display"], "400 Acme");
+}
+
+#[test]
+fn names_wallet_builds_a_token_create_call_matching_the_cli() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x88u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    parse(
+        module.set_accounts(
+            &json!([{
+                "account": format!("Public/{}", names::base58(&[1; 32])),
+                "account_kind": "public",
+                "balance": "5000000",
+            }])
+            .to_string(),
+        ),
+    );
+    // 1. creator token holding, 2. clock, 3. empty schedule address, 4. token definition.
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new(tok_def),
+                balance: 5_000_000,
+            }),
+        ),
+    );
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: "Acme".into(),
+                total_supply: 10_000_000,
+                authority: None,
+            }),
+        ),
+    );
+
+    let row = json!({
+        "creator": hex_id(1),
+        "beneficiary": hex_id(2),
+        "token": names::base58(&tok_def),
+        "total": "1000000",
+        "kind": linear(500, 1_500),
+        "cancelable": true,
+        "transferable": false,
+    })
+    .to_string();
+    let call = parse(module.create_call(&row));
+    assert_eq!(call["ok"], true, "{call}");
+    let pb = names::base58(&program);
+    let tpb = names::base58(&tok_prog);
+    let db = names::base58(&tok_def);
+    assert_eq!(call["program"], pb);
+    assert_eq!(call["programs"], json!([pb, tpb]));
+    assert_eq!(call["is_token"], true);
+    assert_eq!(call["token"], hex_id(0x62));
+    assert_eq!(call["token_base58"], db);
+    assert_eq!(call["token_name"], "Acme");
+    assert_eq!(call["token_program"], tpb);
+    assert_eq!(call["amount"], "1000000");
+    assert_eq!(call["amount_display"], "1,000,000 Acme");
+    assert_eq!(call["sponsor_deposit"], Value::Null);
+    assert_eq!(call["sponsor_per_claim"], Value::Null);
+
+    let bytes = hex::decode(call["instruction_hex"].as_str().unwrap()).unwrap();
+    let vesting_program::Instruction::Create { schedules } = borsh::from_slice(&bytes).unwrap()
+    else {
+        panic!("not a create");
+    };
+    assert_eq!(schedules.len(), 1);
+    let n = &schedules[0];
+    assert_eq!(
+        n.asset,
+        vesting_program::Asset::Token {
+            program: lee_core::account::AccountId::new(tok_prog),
+            definition: lee_core::account::AccountId::new(tok_def),
+        }
+    );
+    assert_eq!(n.total, 1_000_000);
+    assert_eq!(n.sponsor, None);
+
+    let program_id = lee_core::account::AccountId::new(program);
+    let creator = lee_core::account::AccountId::new([1; 32]);
+    let address = vesting_program::schedule_address(&program_id, &creator, &n.nonce);
+    let s = names::base58(address.value());
+    let seed = hex::encode(vesting_program::schedule_seed(&creator, &n.nonce).as_ref());
+    assert_eq!(call["schedule_address"], s);
+    assert_eq!(call["schedule_address_hex"], hex::encode(address.value()));
+
+    // Exact CLI actor order (sdk/src/lez.rs::send_create): creator holding, definition, schedule
+    // state, schedule holding, clock (root actor (creator, vesting) is prepended by Names Wallet).
+    let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([
+            { "account": "signer", "program": tpb },
+            { "account": db, "program": tpb },
+            { "account": s, "seed": seed },
+            { "account": s, "seed": seed, "program": tpb },
+            names_backend::clock_entry(),
+        ])
+    );
+}
+
+#[test]
+fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x88u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    parse(
+        module.set_accounts(
+            &json!([{
+                "account": format!("Public/{}", names::base58(&[1; 32])),
+                "account_kind": "public",
+                "balance": "20000000",
+            }])
+            .to_string(),
+        ),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new(tok_def),
+                balance: 5_000_000,
+            }),
+        ),
+    );
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+                name: "Acme".into(),
+                total_supply: 10_000_000,
+                authority: None,
+            }),
+        ),
+    );
+
+    let row = json!({
+        "creator": hex_id(1),
+        "beneficiary": hex_id(2),
+        "token": names::base58(&tok_def),
+        "total": "1000000",
+        "kind": linear(500, 1_500),
+        "sponsor_deposit": "12000000",
+        "sponsor_per_claim": "6000000",
+    })
+    .to_string();
+    let call = parse(module.create_call(&row));
+    assert_eq!(call["ok"], true, "{call}");
+    let pb = names::base58(&program);
+    let tpb = names::base58(&tok_prog);
+    let db = names::base58(&tok_def);
+    assert_eq!(call["programs"], json!([pb, tpb]));
+    assert_eq!(call["sponsor_deposit"], "12000000");
+    assert_eq!(call["sponsor_per_claim"], "6000000");
+    assert_eq!(call["sponsor_deposit_display"], "12,000,000 LEZ");
+    assert_eq!(call["sponsor_per_claim_display"], "6,000,000 LEZ");
+    let summary = call["summary"].as_str().unwrap();
+    assert!(summary.contains("1,000,000 Acme"), "{summary}");
+    assert!(summary.contains("12,000,000 LEZ fee float"), "{summary}");
+
+    let bytes = hex::decode(call["instruction_hex"].as_str().unwrap()).unwrap();
+    let vesting_program::Instruction::Create { schedules } = borsh::from_slice(&bytes).unwrap()
+    else {
+        panic!("not a create");
+    };
+    let n = &schedules[0];
+    assert_eq!(
+        n.sponsor,
+        Some(vesting_program::Sponsor {
+            deposit: 12_000_000,
+            per_claim: 6_000_000,
+        })
+    );
+
+    let program_id = lee_core::account::AccountId::new(program);
+    let creator = lee_core::account::AccountId::new([1; 32]);
+    let address = vesting_program::schedule_address(&program_id, &creator, &n.nonce);
+    let s = names::base58(address.value());
+    let seed = hex::encode(vesting_program::schedule_seed(&creator, &n.nonce).as_ref());
+
+    // Exact CLI actor order (sdk/src/lez.rs::send_create) with sponsor: creator holding,
+    // definition, creator LEZ, schedule state, schedule holding, schedule LEZ float, clock.
+    let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([
+            { "account": "signer", "program": tpb },
+            { "account": db, "program": tpb },
+            { "account": "signer", "balance": true },
+            { "account": s, "seed": seed },
+            { "account": s, "seed": seed, "program": tpb },
+            { "account": s, "seed": seed, "balance": true },
+            names_backend::clock_entry(),
+        ])
+    );
+}
+
+#[test]
+fn names_wallet_token_create_call_refusals() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x88u8; 32];
+    let tok_def = [0x62u8; 32];
+    let other_def = [0x63u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let pub1 = format!("Public/{}", names::base58(&[1; 32]));
+    parse(module.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": "20000000" }]).to_string(),
+    ));
+    let base_row = |total: &str, deposit: Option<&str>, per_claim: Option<&str>| {
+        let mut row = json!({
+            "creator": hex_id(1),
+            "beneficiary": hex_id(2),
+            "token": names::base58(&tok_def),
+            "total": total,
+            "kind": linear(500, 1_500),
+        });
+        if let Some(d) = deposit {
+            row["sponsor_deposit"] = json!(d);
+        }
+        if let Some(p) = per_claim {
+            row["sponsor_per_claim"] = json!(p);
+        }
+        row.to_string()
+    };
+
+    // 1. No holding at all on the paying account.
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let r = parse(module.create_call(&base_row("1000", None, None)));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("no holding"), "{r}");
+
+    // 2. Paying account holds a different token definition.
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new(other_def),
+                balance: 5_000,
+            }),
+        ),
+    );
+    let r = parse(module.create_call(&base_row("1000", None, None)));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("different token"),
+        "{r}"
+    );
+
+    // 3. Not enough tokens in the paying account's holding (never labelled "LEZ").
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new(tok_def),
+                balance: 500,
+            }),
+        ),
+    );
+    let r = parse(module.create_call(&base_row("1000", None, None)));
+    assert_eq!(r["ok"], false, "{r}");
+    let err = r["error"].as_str().unwrap();
+    assert!(
+        err.contains("1,000 units") && err.contains("500 units"),
+        "{r}"
+    );
+    assert!(!err.contains("LEZ"), "{r}");
+
+    // 4. Sponsor without LEZ (shared balance is 0).
+    parse(module.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": "0" }]).to_string(),
+    ));
+    let r = parse(module.create_call(&base_row("1000", Some("12000000"), Some("6000000"))));
+    assert_eq!(r["ok"], false, "{r}");
+    let err = r["error"].as_str().unwrap();
+    assert!(
+        err.contains("12,000,000 LEZ") && err.contains("0 LEZ"),
+        "{r}"
+    );
+
+    // 5. Sponsor with too little LEZ (shared balance is 5,000,000 < 12,000,000).
+    parse(module.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": "5000000" }]).to_string(),
+    ));
+    let r = parse(module.create_call(&base_row("1000", Some("12000000"), Some("6000000"))));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("5,000,000 LEZ"),
+        "{r}"
+    );
+
+    // 6. Sponsor without LEZ when shared balance is unknown: falls back to chain native balance.
+    parse(module.set_accounts(
+        &json!([{ "account": pub1, "account_kind": "public", "balance": Value::Null }]).to_string(),
+    ));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let r = parse(module.create_call(&base_row("1000", Some("12000000"), Some("6000000"))));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("0 LEZ"), "{r}");
+
+    // 7. Invalid sponsor combinations (zero per_claim, zero deposit, per_claim > deposit).
+    for (dep, per) in [
+        (Some("12000000"), Some("0")),
+        (Some("0"), Some("6000000")),
+        (Some("5000000"), Some("6000000")),
+    ] {
+        let r = parse(module.create_call(&base_row("1000", dep, per)));
+        assert_eq!(r["ok"], false, "({dep:?}, {per:?}) -> {r}");
+    }
+
+    // 8. No token program configured on the network.
+    let net_file = module.dir.join("no-token-net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2",
+            "lez": "0.4",
+            "name": "NoToken",
+            "rpc": "http://127.0.0.1:9",
+            "chain_id": "",
+            "programs": { "vesting": hex_id(0x99), "token": Value::Null }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    module.set_chain_client(RpcClient::new(rpc));
+    let cfg = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "network_file": net_file.display().to_string(),
+                "token_program": "",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cfg["ok"], true, "{cfg}");
+    let r = parse(module.create_call(&base_row("1000", None, None)));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("no token program"),
+        "{r}"
+    );
 }

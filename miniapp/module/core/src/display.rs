@@ -59,14 +59,44 @@ pub fn amount(value: u128) -> String {
     amount_with_decimals(value, decimals())
 }
 
+/// Clean an external token name for display: strip control/bidi characters, trim, cap at 64 chars.
+pub fn clean_token_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(64).collect())
+    }
+}
+
+/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
+/// base units grouped, using its name when known (never "LEZ") or "units" otherwise.
+pub fn amount_of_named(value: u128, token: &[u8; 32], token_name: Option<&str>) -> String {
+    if *token == [0u8; 32] {
+        return amount(value);
+    }
+    match token_name.and_then(clean_token_name) {
+        Some(name) if !name.eq_ignore_ascii_case(SYMBOL) => {
+            format!("{} {name}", group(&value.to_string()))
+        }
+        _ => format!("{} units", group(&value.to_string())),
+    }
+}
+
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
 /// base units grouped, as "1,000,000 units" (its decimals and symbol aren't known here).
 pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
-    if *token == [0u8; 32] {
-        amount(value)
-    } else {
-        format!("{} units", group(&value.to_string()))
-    }
+    amount_of_named(value, token, None)
 }
 
 #[cfg(test)]
@@ -81,5 +111,15 @@ mod tests {
         assert_eq!(amount_with_decimals(94_138_000, 9), "0.094138 LEZ");
         assert_eq!(amount_with_decimals(1_000_000_000, 9), "1 LEZ");
         assert_eq!(amount_of(1_000_000, &[7u8; 32]), "1,000,000 units");
+        assert_eq!(
+            amount_of_named(1_000_000, &[7u8; 32], Some("Acme")),
+            "1,000,000 Acme"
+        );
+        assert_eq!(
+            amount_of_named(1_000_000, &[7u8; 32], Some("LEZ")),
+            "1,000,000 units"
+        );
+        assert_eq!(clean_token_name("  \u{202e}Acme\x07 "), Some("Acme".into()));
+        assert_eq!(clean_token_name("   "), None);
     }
 }

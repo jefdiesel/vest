@@ -385,7 +385,12 @@ export function fromModule(row) {
     out.tranches = k.tranches || []
     out.signalled = row.signalled || []
     out.mine = row.mine || {}
-    out.tokenLabel = isNative(row.token) ? TOKEN : short(row.token)
+    out.tokenBase58 = isNative(row.token) ? "" : (row.token_base58 || base58Of(row.token))
+    out.tokenLabel = isNative(row.token)
+        ? TOKEN
+        : (row.token_name && String(row.token_name).trim().toUpperCase() !== TOKEN
+            ? clean(row.token_name)
+            : short(out.tokenBase58 || row.token))
     return out
 }
 
@@ -405,7 +410,7 @@ export function toCreateRow(p, creator) {
         if (p.kind === "cliff-linear") kind.cliff = num(p.cliff)
     }
     var total = p.kind === "milestone" ? sumAmounts(kind.tranches) : String(p.amount)
-    return {
+    var row = {
         creator: creator, beneficiary: String(p.beneficiary).trim(),
         token: isNative(p.token) ? TOKEN : String(p.token).trim(),
         total: total, kind: kind,
@@ -413,6 +418,11 @@ export function toCreateRow(p, creator) {
         cancel_authority: p.cancelAuthority ? String(p.cancelAuthority).trim() : null,
         milestone_authority: p.milestoneAuthority ? String(p.milestoneAuthority).trim() : null
     }
+    if (!isNative(p.token) && p.sponsorDeposit && above(String(p.sponsorDeposit), "0")) {
+        row.sponsor_deposit = String(p.sponsorDeposit)
+        row.sponsor_per_claim = String(p.sponsorPerClaim || "0")
+    }
+    return row
 }
 
 // ── Accounts and creation validation ────────────────────────────────────────────────
@@ -506,11 +516,13 @@ export function resolvedLines(resolved) {
 export function validateCreate(p) {
     p = p || {}
     var e = []
+    var isLez = isNative(p.token)
+    var unitSuffix = isLez ? " LEZ" : ""
     if (KINDS.indexOf(p.kind) < 0) e.push("Choose a schedule kind.")
     if (problemRole(p.beneficiary) !== "") e.push("Who receives it: " + problemRole(p.beneficiary))
     if (tokenProblem(p.token)) e.push(tokenProblem(p.token))
     if (p.kind !== "milestone") {
-        if (!/^\d+$/.test(String(p.amount == null ? "" : p.amount)) || num(p.amount) <= 0) e.push("Amount must be more than 0 LEZ.")
+        if (!/^\d+$/.test(String(p.amount == null ? "" : p.amount)) || num(p.amount) <= 0) e.push("Amount must be more than 0" + unitSuffix + ".")
         e = e.concat(dateProblems(p))
     }
     if (p.kind === "milestone") {
@@ -518,9 +530,18 @@ export function validateCreate(p) {
         if (!Array.isArray(tr) || tr.length === 0) e.push("Add at least one milestone amount.")
         else for (var i = 0; i < tr.length; i++)
             if (!/^\d+$/.test(String(tr[i] == null ? "" : tr[i])) || num(tr[i]) <= 0) {
-                e.push("Milestone " + (i + 1) + " must be more than 0 LEZ.")
+                e.push("Milestone " + (i + 1) + " must be more than 0" + unitSuffix + ".")
                 break
             }
+    }
+    var spDep = String(p.sponsorDeposit == null ? "" : p.sponsorDeposit).trim()
+    var spPer = String(p.sponsorPerClaim == null ? "" : p.sponsorPerClaim).trim()
+    var hasSponsor = (spDep !== "" && spDep !== "0") || (spPer !== "" && spPer !== "0")
+    if (hasSponsor) {
+        if (isLez) e.push("A claim fee float is for token schedules only.")
+        else if (!/^\d+$/.test(spDep) || !above(spDep, "0")) e.push("Float deposit must be more than 0 LEZ.")
+        else if (!/^\d+$/.test(spPer) || !above(spPer, "0")) e.push("Per-claim amount must be more than 0 LEZ.")
+        else if (above(spPer, spDep)) e.push("Per-claim amount can't be more than the float deposit.")
     }
     if (p.cancelAuthority && problemRole(p.cancelAuthority) !== "") e.push("Cancel authority: " + problemRole(p.cancelAuthority))
     if (p.milestoneAuthority && problemRole(p.milestoneAuthority) !== "") e.push("Milestone authority: " + problemRole(p.milestoneAuthority))
@@ -753,7 +774,8 @@ export function rowState(s) {
     s = s || {}
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
-    return (s.claimable_display || "0 LEZ") + " to claim"
+    var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountText("0", s.token_name || "units")
+    return (s.claimable_display || fallback) + " to claim"
 }
 
 /// The confirm sheet's words for a step that can't be undone.
@@ -766,11 +788,20 @@ export function confirmText(kind, s) {
     return ""
 }
 
-/// "Schedule 3 · evenly · 1.5 LEZ".
+function scheduleAmountLabel(s) {
+    var amt = (s && s.total_display) || ""
+    if (!s || isNative(s.token) || amt === "") return amt
+    var nm = s.token_name ? clean(s.token_name).trim() : ""
+    if (nm && nm.toUpperCase() !== TOKEN && amt.indexOf(nm) >= 0) return amt
+    var b58 = s.tokenBase58 || s.token_base58 || base58Of(s.token || "")
+    return b58 ? amt + " (" + short(b58) + ")" : amt
+}
+
+/// "Schedule 3 · evenly · 1.5 LEZ" (or token amount + token label for non-native schedules).
 export function scheduleTitle(s) {
     s = s || {}
     var kinds = { "linear": "evenly", "cliff-linear": "cliff, then evenly", "milestone": "milestones" }
-    return "Schedule " + s.id + " · " + (kinds[s.kind] || s.kind) + " · " + (s.total_display || "")
+    return "Schedule " + s.id + " · " + (kinds[s.kind] || s.kind) + " · " + scheduleAmountLabel(s)
 }
 
 /// Text from outside (a network's name, a reason) made safe to show: no control or bidi
@@ -1078,12 +1109,176 @@ export function shortOfFunds(balance, amount, tranches, decimals) {
     return "This schedule needs " + lezText(need, decimals) + ", and the paying account holds " + lezText(String(balance), decimals) + ". Lower the amount, or add LEZ to the account first."
 }
 
+// ── Token selection and claim-fee sponsorship (Pay form) ────────────────────────────
+
+/// Measured private token claim fee on the official LEZ v0.4.1 testnet (docs/live/testnet-041-20261206.md:
+/// 5,967,472 paid in block 7844, 5,967,504 estimated by CLI).
+export const MEASURED_TOKEN_PRIVATE_CLAIM_FEE = "5967500"
+
+/// Holdings of `accountId` (hex or base58) from the module's `token_holdings` list.
+export function holdingsForAccount(holdings, accountId) {
+    var acct = String(accountId == null ? "" : accountId).trim().replace(/^Public\//, "")
+    if (acct === "") return []
+    var acctLower = acct.toLowerCase()
+    var acctB58 = base58Of(acct)
+    return (holdings || []).filter(function(h) {
+        if (!h) return false
+        var hHex = String(h.account || "").trim().toLowerCase()
+        var hB58 = String(h.account_base58 || "").trim()
+        return hHex === acctLower || (hB58 !== "" && hB58 === acctB58)
+    })
+}
+
+/// Find a holding matching token definition `definition` (base58 or hex), or null.
+export function findHolding(holdings, definition) {
+    var def = String(definition == null ? "" : definition).trim()
+    if (def === "") return null
+    var defLower = def.toLowerCase()
+    var defB58 = base58Of(def)
+    var list = holdings || []
+    for (var i = 0; i < list.length; i++) {
+        var h = list[i]
+        if (!h) continue
+        if (String(h.definition || "").trim() === defB58) return h
+        if (String(h.definition_hex || "").trim().toLowerCase() === defLower) return h
+    }
+    return null
+}
+
+/// Safe token display name/symbol from a holding row (never "LEZ"), or "".
+export function tokenNameOf(holding) {
+    if (!holding) return ""
+    var raw = clean(holding.symbol || holding.name || "").trim()
+    if (raw === "" || raw.toUpperCase() === TOKEN) return ""
+    return raw
+}
+
+/// Choice label for a held token in "What to pay": "Acme · 87b129…xxxx" or "Token · 87b129…xxxx".
+export function holdingLabel(holding) {
+    if (!holding) return ""
+    var nm = tokenNameOf(holding)
+    var defB58 = holding.definition || base58Of(holding.definition_hex || "")
+    return (nm || "Token") + (defB58 ? " · " + short(defB58) : "")
+}
+
+/// Unit word for token amount inputs and errors: the token's name/symbol, else "units".
+export function tokenUnitLabel(holding, definition) {
+    var nm = tokenNameOf(holding)
+    if (nm) return nm
+    return "units"
+}
+
+/// Format a base-unit token amount with its unit (never "LEZ").
+export function tokenAmountText(amount, unit) {
+    var u = clean(unit || "").trim()
+    if (!u || u.toUpperCase() === TOKEN) u = "units"
+    return grouped(norm(amount)) + " " + u
+}
+
+/// Label for the Token row on a schedule detail card.
+export function tokenDetailText(s) {
+    s = s || {}
+    var b58 = s.tokenBase58 || s.token_base58 || base58Of(s.token || "")
+    var nm = s.token_name ? clean(s.token_name).trim() : ""
+    if (nm && nm.toUpperCase() !== TOKEN) return nm + " · " + short(b58)
+    return short(b58)
+}
+
+/// Why `text` isn't a valid custom token definition address, or "".
+export function tokenAddressProblem(text) {
+    var t = String(text == null ? "" : text).trim()
+    if (t === "") return "Enter the token's definition address."
+    if (isNative(t)) return "That is LEZ, not another token's definition address. Choose LEZ above."
+    if (/^(Public|Private)\//.test(t)) return "Enter the token's definition address without a Public/ or Private/ prefix."
+    var k = accountKind(t)
+    if (k === "hex" || k === "base58") return ""
+    return "Enter a valid token definition address."
+}
+
+/// Helper line under the custom token definition address field.
+export function customTokenStatus(text, creatorHoldings, holdingsLoaded) {
+    var problem = tokenAddressProblem(text)
+    if (problem !== "") return problem
+    var found = findHolding(creatorHoldings, text)
+    if (found) {
+        var shown = found.balance_display || tokenAmountText(found.balance, tokenNameOf(found))
+        return "Paying account holds " + shown + "."
+    }
+    if (holdingsLoaded)
+        return "This paying account doesn't show a holding of that token yet. Vest checks again before sending."
+    return "Token definition address looks valid."
+}
+
+/// Why `text` isn't a valid positive whole-unit token amount, or "".
+export function tokenAmountProblem(text, what, unit) {
+    if (toBase(text, 0) !== "") return ""
+    var label = what || "Amount"
+    var u = clean(unit || "").trim()
+    if (!u || u.toUpperCase() === TOKEN) u = "units"
+    var raw = String(text == null ? "" : text).trim()
+    if (raw === "") return label + ": enter how many " + u + "."
+    var point = raw.indexOf(".")
+    var whole0 = point < 0 ? raw : raw.slice(0, point)
+    var commas0 = whole0.indexOf(",") < 0 || /^\d{1,3}(,\d{3})+$/.test(whole0)
+    if (point >= 0 && commas0 && raw.slice(point).indexOf(",") < 0) {
+        var s0 = raw.replace(/,/g, "")
+        var m0 = /^(\d*)\.(\d*)$/.exec(s0)
+        if (m0 && (m0[1] !== "" || m0[2] !== "")) {
+            if (/^0*$/.test(m0[1]) && /^0*$/.test(m0[2])) return label + " must be more than 0 " + u + "."
+            return "Token amounts come in whole units: 1000, not 0.5."
+        }
+    }
+    if (/^\d+,\d{1,2}$/.test(raw)) return "Token amounts come in whole units: 1000, not 0.5."
+    if (point < 0 && commas0 && /^0+$/.test(raw.replace(/,/g, ""))) return label + " must be more than 0 " + u + "."
+    return "Enter a whole number of " + u + ", for example 1000."
+}
+
+/// "" when the paying account's token holding covers the schedule, else what to say.
+export function shortOfTokenFunds(balance, amount, tranches, unit) {
+    if (balance === null || balance === undefined || balance === "") return ""
+    var need = tranches && tranches.length ? sumAmounts(tranches.map(function(t) { return String(t || "0") })) : String(amount || "0")
+    if (!above(need, String(balance))) return ""
+    var u = clean(unit || "").trim()
+    if (!u || u.toUpperCase() === TOKEN) u = "units"
+    return "This schedule needs " + tokenAmountText(need, u) + ", and the paying account holds " + tokenAmountText(String(balance), u) + ". Lower the amount, or add more " + u + " to the account first."
+}
+
+/// Plain hint explaining the measured claim cost when sponsoring private token claims.
+export function sponsorHint(decimals) {
+    var measured = lezText(MEASURED_TOKEN_PRIVATE_CLAIM_FEE, decimals)
+    return "A private token claim costs about " + measured + " on testnet. Size the deposit for how many claims you want to cover; anything unused comes back to you when the schedule ends."
+}
+
+/// Validate sponsor deposit and per-claim LEZ inputs when sponsorship is turned on.
+export function sponsorProblem(depositText, perClaimText, decimals) {
+    var depErr = amountProblem(depositText, "Float deposit", decimals)
+    if (depErr !== "") return depErr
+    var perErr = amountProblem(perClaimText, "Per-claim amount", decimals)
+    if (perErr !== "") return perErr
+    var dep = toBase(depositText, decimals)
+    var per = toBase(perClaimText, decimals)
+    if (above(per, dep))
+        return "Per-claim amount (" + lezText(per, decimals) + ") can't be more than the float deposit (" + lezText(dep, decimals) + ")."
+    return ""
+}
+
+/// "" when the paying account's LEZ covers the sponsor float deposit, else what to say.
+export function shortOfSponsorFunds(lezBalance, depositBase, decimals) {
+    if (lezBalance === null || lezBalance === undefined || lezBalance === "") return ""
+    var need = String(depositBase || "0")
+    if (!above(need, String(lezBalance))) return ""
+    return "Sponsoring claim fees needs " + lezText(need, decimals) + ", and the paying account holds " + lezText(String(lezBalance), decimals) + ". Lower the float deposit, or add LEZ to the paying account first."
+}
+
 /// The words Names Wallet shows for a create: the LNS name the person typed, with the address.
 export function createSummary(built, typed) {
     var name = String(typed == null ? "" : typed).trim()
     var base = String((built && built.summary) || "")
     if (name === "" || accountKind(name) !== "name") return base
-    return "Create a Vest schedule: " + ((built && built.amount_display) || "") + " from this account, to " + clean(name) + (built && built.beneficiary_base58 ? " (" + short(built.beneficiary_base58) + ")" : "")
+    var floatPart = built && built.sponsor_deposit_display
+        ? ", plus " + built.sponsor_deposit_display + " fee float"
+        : ""
+    return "Create a Vest schedule: " + ((built && built.amount_display) || "") + " from this account, to " + clean(name) + (built && built.beneficiary_base58 ? " (" + short(built.beneficiary_base58) + ")" : "") + floatPart
 }
 
 /// What to say when Add schedule was given something that isn't a schedule.
@@ -1106,14 +1301,28 @@ export function receiptOf(r) {
     var plan = (kinds[r.kind] || "Evenly") + (r.kind === "milestone" ? "" :
         ", from " + dateTimeText(r.start) + (r.kind === "cliff-linear" && r.cliff > 0 ? ", cliff " + dateTimeText(r.cliff) : "") + " to " + dateTimeText(r.end))
     var rows = [
-        { key: "Amount", value: r.amountDisplay || "" },
+        { key: "Amount", value: r.amountDisplay || "" }
+    ]
+    if (r.tokenAddr) {
+        var tokLabel = r.tokenName && String(r.tokenName).trim().toUpperCase() !== TOKEN
+            ? clean(r.tokenName) + " · " + short(r.tokenAddr)
+            : short(r.tokenAddr)
+        rows.push({ key: "Token", value: tokLabel, addr: r.tokenAddr })
+    }
+    if (r.sponsorDepositDisplay) {
+        rows.push({
+            key: "Claim fee float",
+            value: r.sponsorDepositDisplay + (r.sponsorPerClaimDisplay ? " (" + r.sponsorPerClaimDisplay + " per private claim)" : "")
+        })
+    }
+    rows.push(
         { key: "From", value: r.fromName ? clean(r.fromName) : short(r.fromAddr || ""), addr: r.fromAddr || "" },
         { key: "Receives", value: r.toName ? clean(r.toName) : short(r.toAddr || ""), addr: r.toAddr || "" },
         { key: "Plan", value: plan },
         { key: "Rules", value: (r.cancelable ? "You can cancel it" : "Permanent: nobody can cancel it") + " · " + (r.transferable ? "they can hand it on" : "they can't hand it on") },
         { key: "Transaction", value: r.tx ? short(r.tx) : "sent", addr: r.tx || "" },
         { key: "Schedule code", value: r.code ? short(r.code) : "", addr: r.code || "" }
-    ]
+    )
     var share = "It shows up in their Vest by itself, under Unvested or Claimable. If it doesn't, send them the schedule code (Copy schedule code, below): they add it under Unvested."
     return { title: "Schedule " + (r.id !== undefined && r.id !== "" ? r.id + " " : "") + "created", rows: rows, share: share }
 }
@@ -1202,7 +1411,7 @@ export function unvestedRow(s, names, now) {
     s = s || {}
     var at = nextClaimAt(s, now)
     return {
-        label: "Schedule " + s.id + " · " + (s.total_display || "") + " from " + fromName(s, names),
+        label: "Schedule " + s.id + " · " + scheduleAmountLabel(s) + " from " + fromName(s, names),
         detail: s.kind === "milestone" ? "at the next milestone" : at > 0 ? "until " + dateText(at) : "soon"
     }
 }

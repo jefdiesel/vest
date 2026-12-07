@@ -1009,3 +1009,254 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('"vest.newBannerHide"')
   ], [true, true, true, true]);
 }
+
+// ── Token selection and claim-fee sponsorship in Pay form (RFP-017 M4) ──────────────
+{
+  const HEX1 = "01".repeat(32);
+  const HEX2 = "02".repeat(32);
+  const DEF1 = "07".repeat(32);
+  const DEF1_B58 = L.base58Of(DEF1);
+  const DEF2 = "08".repeat(32);
+  const DEF2_B58 = L.base58Of(DEF2);
+  const H1 = {
+    account: HEX1,
+    account_base58: L.base58Of(HEX1),
+    definition: DEF1_B58,
+    definition_hex: DEF1,
+    name: "Acme",
+    balance: "5000",
+    balance_display: "5,000 Acme"
+  };
+  const H2 = {
+    account: HEX2,
+    account_base58: L.base58Of(HEX2),
+    definition: DEF2_B58,
+    definition_hex: DEF2,
+    name: null,
+    balance: "100",
+    balance_display: "100 units"
+  };
+
+  check("holdingsForAccount and findHolding match hex or base58 accounts and definitions", [
+    L.holdingsForAccount([H1, H2], HEX1),
+    L.holdingsForAccount([H1, H2], "Public/" + L.base58Of(HEX1)),
+    L.holdingsForAccount([H1, H2], ""),
+    L.findHolding([H1], DEF1_B58),
+    L.findHolding([H1], DEF1),
+    L.findHolding([H1], "09".repeat(32))
+  ], [[H1], [H1], [], H1, H1, null]);
+
+  check("token labels never spoof LEZ", [
+    L.tokenNameOf(H1),
+    L.tokenNameOf(H2),
+    L.tokenNameOf({ name: "LEZ" }),
+    L.tokenNameOf({ name: "MyToken", symbol: "MTK" }),
+    L.holdingLabel(H1),
+    L.holdingLabel(H2),
+    L.tokenUnitLabel(H1, DEF1_B58),
+    L.tokenUnitLabel(null, DEF1_B58),
+    L.tokenAmountText("1000000", "Acme"),
+    L.tokenAmountText("1000000", "LEZ"),
+    L.tokenAmountText("1000000", ""),
+    L.tokenDetailText({ token: DEF1, token_base58: DEF1_B58, token_name: "Acme" }),
+    L.tokenDetailText({ token: DEF1, token_name: null })
+  ], [
+    "Acme",
+    "",
+    "",
+    "MTK",
+    "Acme · " + L.short(DEF1_B58),
+    "Token · " + L.short(DEF2_B58),
+    "Acme",
+    "units",
+    "1,000,000 Acme",
+    "1,000,000 units",
+    "1,000,000 units",
+    "Acme · " + L.short(DEF1_B58),
+    L.short(DEF1_B58)
+  ]);
+
+  check("tokenAddressProblem and customTokenStatus", [
+    L.tokenAddressProblem(DEF1_B58),
+    L.tokenAddressProblem(DEF1),
+    L.tokenAddressProblem(""),
+    L.tokenAddressProblem("LEZ"),
+    L.tokenAddressProblem("00".repeat(32)),
+    L.tokenAddressProblem("Public/" + DEF1_B58),
+    L.tokenAddressProblem("alice"),
+    L.customTokenStatus(DEF1_B58, [H1], true),
+    L.customTokenStatus("09".repeat(32), [H1], true),
+    L.customTokenStatus("09".repeat(32), [], false)
+  ], [
+    "",
+    "",
+    "Enter the token's definition address.",
+    "That is LEZ, not another token's definition address. Choose LEZ above.",
+    "That is LEZ, not another token's definition address. Choose LEZ above.",
+    "Enter the token's definition address without a Public/ or Private/ prefix.",
+    "Enter a valid token definition address.",
+    "Paying account holds 5,000 Acme.",
+    "This paying account doesn't show a holding of that token yet. Vest checks again before sending.",
+    "Token definition address looks valid."
+  ]);
+
+  check("tokenAmountProblem and shortOfTokenFunds use token units, never LEZ", [
+    L.tokenAmountProblem("1000", "Amount", "Acme"),
+    L.tokenAmountProblem("1,000", "Amount", "Acme"),
+    L.tokenAmountProblem("0.5", "Amount", "Acme"),
+    L.tokenAmountProblem("0", "Amount", "Acme"),
+    L.tokenAmountProblem("", "Amount", "Acme"),
+    L.tokenAmountProblem("abc", "Amount", ""),
+    L.shortOfTokenFunds("5000", "5000", null, "Acme"),
+    L.shortOfTokenFunds("5000", "6000", null, "Acme"),
+    L.shortOfTokenFunds("5000", "0", ["3000", "3000"], "units"),
+    L.shortOfTokenFunds(null, "6000", null, "Acme")
+  ], [
+    "",
+    "",
+    "Token amounts come in whole units: 1000, not 0.5.",
+    "Amount must be more than 0 Acme.",
+    "Amount: enter how many Acme.",
+    "Enter a whole number of units, for example 1000.",
+    "",
+    "This schedule needs 6,000 Acme, and the paying account holds 5,000 Acme. Lower the amount, or add more Acme to the account first.",
+    "This schedule needs 6,000 units, and the paying account holds 5,000 units. Lower the amount, or add more units to the account first.",
+    ""
+  ]);
+
+  check("sponsorHint, sponsorProblem and shortOfSponsorFunds", [
+    L.sponsorHint(0),
+    L.sponsorProblem("12000000", "6000000", 0),
+    L.sponsorProblem("", "6000000", 0),
+    L.sponsorProblem("12000000", "", 0),
+    L.sponsorProblem("5000000", "6000000", 0),
+    L.shortOfSponsorFunds("20000000", "12000000", 0),
+    L.shortOfSponsorFunds("0", "12000000", 0),
+    L.shortOfSponsorFunds(null, "12000000", 0)
+  ], [
+    "A private token claim costs about 5,967,500 LEZ on testnet. Size the deposit for how many claims you want to cover; anything unused comes back to you when the schedule ends.",
+    "",
+    "Float deposit: enter how much LEZ.",
+    "Per-claim amount: enter how much LEZ.",
+    "Per-claim amount (6,000,000 LEZ) can't be more than the float deposit (5,000,000 LEZ).",
+    "",
+    "Sponsoring claim fees needs 12,000,000 LEZ, and the paying account holds 0 LEZ. Lower the float deposit, or add LEZ to the paying account first.",
+    ""
+  ]);
+
+  const spRow = L.toCreateRow({
+    kind: "linear",
+    beneficiary: "alice",
+    token: DEF1_B58,
+    amount: "1000",
+    start: NOW,
+    end: NOW + DAY,
+    cancelable: true,
+    transferable: false,
+    sponsorDeposit: "12000000",
+    sponsorPerClaim: "6000000"
+  }, HEX1);
+  check("toCreateRow includes sponsor fields for token schedules and validates sponsor options", [
+    spRow.token,
+    spRow.sponsor_deposit,
+    spRow.sponsor_per_claim,
+    L.validateCreate(valid("linear", { token: DEF1_B58, sponsorDeposit: "12000000", sponsorPerClaim: "6000000" })).ok,
+    L.validateCreate(valid("linear", { token: "LEZ", sponsorDeposit: "12000000", sponsorPerClaim: "6000000" })).ok,
+    L.validateCreate(valid("linear", { token: DEF1_B58, sponsorDeposit: "5000000", sponsorPerClaim: "6000000" })).ok,
+    L.validateCreate(valid("linear", { token: DEF1_B58, amount: "0" })).errors[0]
+  ], [DEF1_B58, "12000000", "6000000", true, false, false, "Amount must be more than 0."]);
+
+  check("createSummary and receiptOf include token and claim fee float details", (() => {
+    const sum = L.createSummary({
+      summary: "S",
+      amount_display: "1,000 Acme",
+      beneficiary_base58: ID,
+      sponsor_deposit_display: "12,000,000 LEZ"
+    }, "alice");
+    const rc = L.receiptOf({
+      id: 4,
+      amountDisplay: "1,000 Acme",
+      tokenAddr: DEF1_B58,
+      tokenName: "Acme",
+      sponsorDepositDisplay: "12,000,000 LEZ",
+      sponsorPerClaimDisplay: "6,000,000 LEZ",
+      kind: "linear",
+      start: NOW,
+      end: NOW + DAY,
+      cancelable: true,
+      transferable: false,
+      fromAddr: L.base58Of(HEX1),
+      fromName: "bob",
+      toAddr: ID,
+      toName: "alice",
+      tx: "ab".repeat(32),
+      code: "cd".repeat(16)
+    });
+    return [sum, rc.rows[1], rc.rows[2]];
+  })(), [
+    "Create a Vest schedule: 1,000 Acme from this account, to alice (" + L.short(ID) + "), plus 12,000,000 LEZ fee float",
+    { key: "Token", value: "Acme · " + L.short(DEF1_B58), addr: DEF1_B58 },
+    { key: "Claim fee float", value: "12,000,000 LEZ (6,000,000 LEZ per private claim)" }
+  ]);
+
+  const tokNamed = L.fromModule({
+    id: 7,
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    token: DEF1,
+    token_base58: DEF1_B58,
+    token_name: "Acme",
+    total: "1000",
+    total_display: "1,000 Acme",
+    claimed: "0",
+    claimable: "0",
+    creator: HEX1,
+    mine: { beneficiary: true }
+  });
+  const tokUnnamed = L.fromModule({
+    id: 8,
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    token: DEF1,
+    token_base58: DEF1_B58,
+    token_name: null,
+    total: "1000",
+    total_display: "1,000 units",
+    claimed: "0",
+    claimable: "0",
+    creator: HEX1,
+    mine: { beneficiary: true }
+  });
+  check("lists and detail label token schedules with the token, never LEZ", [
+    tokNamed.tokenLabel,
+    tokUnnamed.tokenLabel,
+    L.scheduleTitle(tokNamed),
+    L.scheduleTitle(tokUnnamed),
+    L.unvestedRow(tokNamed, { [HEX1]: "alice" }, NOW).label,
+    L.unvestedRow(tokUnnamed, { [HEX1]: "alice" }, NOW).label,
+    L.rowState(tokNamed),
+    L.rowState(tokUnnamed)
+  ], [
+    "Acme",
+    L.short(DEF1_B58),
+    "Schedule 7 · evenly · 1,000 Acme",
+    "Schedule 8 · evenly · 1,000 units (" + L.short(DEF1_B58) + ")",
+    "Schedule 7 · 1,000 Acme from alice",
+    "Schedule 8 · 1,000 units (" + L.short(DEF1_B58) + ") from alice",
+    "0 Acme to claim",
+    "0 units to claim"
+  ]);
+
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  check("Main.qml offers token selection and sponsorship with vest.* objectNames", [
+    qml.includes('call("token_holdings"'),
+    qml.includes("Pay the beneficiary's claim fees from a float you deposit"),
+    /schedules of other tokens, aren't offered/.test(qml),
+    [
+      "vest.assetLez", "vest.assetHolding-", "vest.assetCustom",
+      "vest.tokenHoldingsStatus", "vest.refreshTokensButton",
+      "vest.customTokenField", "vest.customTokenHint",
+      "vest.sponsorTick", "vest.sponsorHint",
+      "vest.sponsorDepositField", "vest.sponsorPerClaimField",
+      "vest.detailToken"
+    ].every(name => qml.includes('"' + name + '"'))
+  ], [true, true, false, true]);
+}
