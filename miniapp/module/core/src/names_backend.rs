@@ -114,6 +114,10 @@ impl NamesBackend {
         self.accounts = accounts;
     }
 
+    pub fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
     fn persist(&self) -> Result<(), BackendError> {
         let bytes = serde_json::to_vec_pretty(&self.map)
             .map_err(|e| BackendError::Decode(e.to_string()))?;
@@ -230,7 +234,7 @@ impl NamesBackend {
         let mut programs = vec![prog.clone()];
         let mut accounts = vec![json!({ "account": s, "program": prog })];
         let mut credits = Vec::new();
-        let (is_token, token_id) = match state.asset {
+        let (is_token, token_id, token_program) = match state.asset {
             Asset::Native => {
                 accounts.push(json!({ "account": s, "program": "native" }));
                 accounts.push(json!({
@@ -240,7 +244,7 @@ impl NamesBackend {
                     "authorizes": false,
                 }));
                 credits.push(json!({ "asset": "LEZ", "amount": amount.to_string() }));
-                (false, [0u8; 32])
+                (false, [0u8; 32], None)
             }
             Asset::Token {
                 program,
@@ -276,7 +280,7 @@ impl NamesBackend {
                 if draw > 0 {
                     credits.push(json!({ "asset": "LEZ", "amount": draw.to_string() }));
                 }
-                (true, definition.into_value())
+                (true, definition.into_value(), Some(program.into_value()))
             }
         };
         // Public beneficiary signs and pays the fee from its native LEZ actor.
@@ -313,6 +317,7 @@ impl NamesBackend {
             "schedule_address": hex::encode(address),
             "as_of": now,
             "token": hex::encode(token_id),
+            "token_program": token_program.map(hex::encode),
             "is_token": is_token,
         }))
     }

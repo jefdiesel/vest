@@ -18,7 +18,7 @@ Rectangle {
     property bool enabledNow: true
     readonly property bool live: enabledNow && !working && !(changes && busy)
     signal pressed()
-    implicitWidth: actionText.implicitWidth + 28
+    implicitWidth: parent && parent.width > 0 ? Math.min(actionText.implicitWidth + 28, parent.width) : actionText.implicitWidth + 28
     implicitHeight: 38
     radius: 6
     color: !live ? "transparent" : strong ? (actionArea.containsMouse ? Qt.lighter(look.brass, 1.08) : look.brass) : (actionArea.containsMouse ? look.raised : "transparent")
@@ -33,7 +33,9 @@ Rectangle {
     Text {
         textFormat: Text.PlainText
         id: actionText
-        anchors.centerIn: parent
+        anchors { left: parent.left; right: parent.right; leftMargin: 14; rightMargin: 14; verticalCenter: parent.verticalCenter }
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideRight
         text: action.working && action.busyLabel !== "" ? action.busyLabel : action.label
         color: action.strong && action.live ? look.slate : look.ink
         font.family: look.sans

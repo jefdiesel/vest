@@ -37,6 +37,7 @@ Rectangle {
                 Text { textFormat: Text.PlainText; text: tech.title; color: look.ink; font.family: look.sans; font.pixelSize: look.px(17); font.weight: Font.DemiBold }
                 Text {
                     textFormat: Text.PlainText
+                    visible: !tech.open && tech.summary !== "" && tech.width >= 420
                     Layout.fillWidth: true
                     text: tech.open ? "" : tech.summary
                     color: look.dim

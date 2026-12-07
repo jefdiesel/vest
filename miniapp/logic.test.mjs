@@ -143,7 +143,13 @@ check("cancelled and claimed out", [L.rowState({ ...CANCELLED, claimable: "0" })
 const DONE = { id: 1, total: "500", claimed: "500", claimable: "0", claimable_display: "0 LEZ" };
 check("fully claimed: status line and row", [L.statusLine(DONE), L.rowState(DONE), L.isClosed(DONE), L.isFinished(DONE)], ["Fully claimed.", "Fully claimed", true, true]);
 check("a live schedule has no status line", [L.statusLine({ total: "10", claimed: "1", claimable: "2", claimable_display: "2 LEZ" }), L.rowState({ total: "10", claimed: "1", claimable: "2", claimable_display: "2 LEZ" })], ["", "2 LEZ to claim"]);
-check("confirm sheet: cancel", L.confirmText("cancel", { id: 0, locked_display: "0.000347 LEZ" }), "Cancel schedule 0? The locked amount 0.000347 LEZ goes back to you. This can't be undone.");
+check("confirm sheet: cancel (creator vs other cancel authority)", [
+  L.confirmText("cancel", { id: 0, locked_display: "0.000347 LEZ", mine: { creator: true } }),
+  L.confirmText("cancel", { id: 2, locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES)
+], [
+  "Cancel schedule 0? The locked amount 0.000347 LEZ goes back to you. This can't be undone.",
+  "Cancel schedule 2? The locked amount 381,484 LEZ goes back to its creator, alice · " + L.short(L.base58Of(HEXID)) + ". This can't be undone."
+]);
 check("confirm sheet: irrevocable", /can't be undone/.test(L.confirmText("irrevocable", { id: 2 })), true);
 check("scheduleTitle", L.scheduleTitle({ id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }), "Schedule 3 · cliff, then evenly · 1.5 LEZ");
 check("clean and hostOf", [L.clean("a\u202eb\u0007c"), L.hostOf("https://lez.nameswallet.app/"), L.hostOf("http://127.0.0.1:3071")], ["abc", "lez.nameswallet.app", "127.0.0.1:3071"]);
@@ -739,18 +745,18 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [
     "",
     "",
-    "LEZ comes in whole numbers: 1000, not 0.5.",
-    "LEZ comes in whole numbers: 1000, not 0.5.",
-    "LEZ comes in whole numbers: 1000, not 0.5.",
+    "Amount: LEZ comes in whole numbers (1000, not 0.5).",
+    "Amount: LEZ comes in whole numbers (1000, not 0.5).",
+    "Amount: LEZ comes in whole numbers (1000, not 0.5).",
     "Amount must be more than 0 LEZ.",
     "Milestone 1 must be more than 0 LEZ.",
     "Amount: enter how much LEZ.",
     "Milestone 2: enter how much LEZ.",
-    "Enter a whole number of LEZ, for example 1000.",
-    "Enter a whole number of LEZ, for example 1000.",
+    "Amount: enter a whole number of LEZ, for example 1000.",
+    "Amount: enter a whole number of LEZ, for example 1000.",
     "",
-    "Use a dot for decimals: 1.5, not 1,5.",
-    "LEZ has at most 9 decimals."
+    "Amount: use a dot for decimals (1.5, not 1,5).",
+    "Amount: LEZ has at most 9 decimals."
   ]);
   check("validateCreate amount messages say more than 0 LEZ", [
     L.validateCreate(valid("linear", { amount: "0" })).errors[0],
@@ -762,7 +768,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("receive guide step 4 covers public and private claims with honest proving times", [
     step4.text,
     /about 5 minutes/i.test(step4.detail),
-    /about 8/i.test(step4.detail),
+    /about 10/i.test(step4.detail),
     /public for now/i.test(step4.detail)
   ], ["Claim to your public or private account", true, true, false]);
 
@@ -817,10 +823,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.privateClaimReady([], [])
   ], [true, false, false, false]);
 
-  check("privateProofMinutes: about 5 for LEZ, about 8 for a token", [
+  check("privateProofMinutes: about 5 for LEZ, about 10 for a token", [
     L.privateProofMinutes(false),
     L.privateProofMinutes(true)
-  ], [5, 8]);
+  ], [5, 10]);
 
   check("privateFeeText: pending, covered, short, reverts, refused", [
     L.privateFeeText(null).fee,
@@ -865,7 +871,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Checking again…",
     "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
     "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 on a recent Mac. You can keep using Basecamp.",
-    "Names Wallet is proving the claim on this computer: 4 min so far, usually about 8 on a recent Mac. You can keep using Basecamp.",
+    "Names Wallet is proving the claim on this computer: 4 min so far, usually about 10 on a recent Mac. You can keep using Basecamp.",
     "Sent; waiting for a block…",
     "Sent; waiting for a block…",
     "You declined the private claim in Names Wallet. Nothing was sent."
@@ -967,13 +973,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.untilLine(MILE, NOW, true),
     qml.includes('"vest.unlockMilestonesButton"')
   ], [
-    "You say when milestone 2 is reached: unlock it under Paying out.",
-    "You say when milestone 2 is reached: unlock it under Paying out.",
-    "You say when milestone 1 is reached: unlock it under Paying out.",
-    "You say when milestone 1 is reached: unlock it under Paying out.",
+    "You say when milestone 2 is reached: press Unlock milestones below.",
+    "You say when milestone 2 is reached: press Unlock milestones below.",
+    "You say when milestone 1 is reached: press Unlock milestones below.",
+    "You say when milestone 1 is reached: press Unlock milestones below.",
     "Nothing to claim until the creator says the next milestone is reached.",
     "Next unlock: milestone 1 — when the creator says it's reached.",
-    "You say when milestone 3 is reached: unlock it under Paying out.",
+    "You say when milestone 3 is reached: press Unlock milestones below.",
     true
   ]);
 
@@ -1008,4 +1014,173 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("interval: 8000; repeat: false"),
     qml.includes('"vest.newBannerHide"')
   ], [true, true, true, true]);
+}
+
+// ── 0.8.2 fixes (Job 5: P1–P4, P9–P17, P19) ─────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const actionQml = readFileSync(new URL("./qml/kit/Action.qml", import.meta.url), "utf8");
+  const techQml = readFileSync(new URL("./qml/kit/TechDetails.qml", import.meta.url), "utf8");
+  const tx = "c6d0f1abcdef0123456789abcdef0123456789abcdef0123456789abcdef3e3a";
+
+  // P1: sent-waiting-for-block is progress, never red, and refreshes until landed.
+  const sentReq = { state: "sent", tx };
+  const sentUnconfirmed = { state: "failed", submitted: true, confirmed: false, tx };
+  const sentErrorText = { state: "failed", error: "sent, waiting for its block", tx };
+  const realFail = { state: "failed", error: "nonce mismatch" };
+  check("P1: isSentWaiting, isSendFailure, sentWaitingLine and sendFailedLine handle sent-waiting states", [
+    L.isSentWaiting(sentReq),
+    L.isSentWaiting(sentUnconfirmed),
+    L.isSentWaiting(sentErrorText),
+    L.isSentWaiting(realFail),
+    L.isSendFailure(sentReq),
+    L.isSendFailure(sentErrorText),
+    L.isSendFailure(realFail),
+    L.sendFailedInNames(sentErrorText),
+    L.requestTx({ tx_hash: tx }),
+    L.sendFailedLine(sentReq, "the claim"),
+    L.sendFailedLine({ state: "sent" }, "the claim"),
+    L.privatePhaseLine(sentReq, NOW, true)
+  ], [
+    true, true, true, false,
+    false, false, true, false,
+    tx,
+    "Sent · transaction c6d0f1…3e3a; waiting for its block.",
+    "Sent; waiting for its block.",
+    "Sent · transaction c6d0f1…3e3a; waiting for its block."
+  ]);
+  check("P1: Main.qml handles isSentWaiting as progress and polls with pendingPollTimer", [
+    qml.includes("Logic.isSentWaiting(v)"),
+    qml.includes("Logic.isSendFailure(v)"),
+    qml.includes("Timer { id: pendingPollTimer; interval: 5000; repeat: false;"),
+    qml.includes("Logic.scheduleActionLanded(")
+  ], [true, true, true, true]);
+
+  // P2 + P11: confirmText names the creator when cancel authority != creator, and explains linear drift.
+  check("P2 + P11: confirmText and vestsOverTime", [
+    L.vestsOverTime({ kind: "linear", locked: "100", cancelled: false }),
+    L.vestsOverTime({ kind: "cliff-linear", locked: "100", cancelled: false }),
+    L.vestsOverTime({ kind: "linear", locked: "0", cancelled: false }),
+    L.vestsOverTime({ kind: "linear", locked: "100", cancelled: true }),
+    L.vestsOverTime({ kind: "milestone", locked: "100", cancelled: false }),
+    L.confirmText("cancel", { id: 2, kind: "linear", locked: "381484", locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES),
+    L.confirmText("cancel", { id: 2, kind: "milestone", locked: "100", locked_display: "100 LEZ", creator: HEXID, mine: { creator: true } }, NAMES)
+  ], [
+    true, true, false, false, false,
+    "Cancel schedule 2? The locked amount 381,484 LEZ (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands) goes back to its creator, alice · " + L.short(L.base58Of(HEXID)) + ". This can't be undone.",
+    "Cancel schedule 2? The locked amount 100 LEZ goes back to you. This can't be undone."
+  ]);
+  const beginClaimBlock = qml.slice(qml.indexOf("function beginClaim()"), qml.indexOf("function beginPrivateClaim("));
+  const beginPrivateBlock = qml.slice(qml.indexOf("function beginPrivateClaim("), qml.indexOf("function openPrivateClaim()"));
+  const askGraveBlock = qml.slice(qml.indexOf("function askGrave("), qml.indexOf("function doGrave()"));
+  check("P11: Main.qml shows claim drift note and refreshes chain on Check claim and Cancel", [
+    qml.includes('"vest.claimDriftNote"'),
+    askGraveBlock.includes('if (kind === "cancel") readChain()'),
+    beginClaimBlock.includes("readChain()"),
+    beginPrivateBlock.includes("readChain()")
+  ], [true, true, true, true]);
+
+  // P3: Cancel / Make permanent confirm renders inline in managed-row delegate, not at top of page.
+  check("P3: confirm Sheet is inline in managed-row delegate and passes root.names", [
+    qml.includes('visible: root.sheet !== null && String(root.sheet.schedule.id) === String(managed.modelData.id)'),
+    qml.includes('Logic.confirmText(root.sheet.kind, root.sheet.schedule, root.names)'),
+    qml.includes('visible: root.tab === "pay" && root.sheet !== null')
+  ], [true, true, false]);
+
+  // P4: scheduleSnapshot / scheduleActionLanded and per-schedule resultFor scoping.
+  const baseSched = { id: 4, claimed: "100", cancelled: false, cancelable: true, beneficiary: "aa".repeat(32), signalled: [true, false] };
+  const snap = L.scheduleSnapshot(baseSched);
+  check("P4: scheduleActionLanded detects claim, cancel, irrevocable, signal, transfer, and rejects unchanged or other id", [
+    L.scheduleActionLanded(snap, baseSched, "claim"),
+    L.scheduleActionLanded(snap, { ...baseSched, id: 5, claimed: "200" }, "claim"),
+    L.scheduleActionLanded(snap, { ...baseSched, claimed: "200" }, "claim"),
+    L.scheduleActionLanded(snap, { ...baseSched, cancelled: true }, "cancel"),
+    L.scheduleActionLanded(snap, { ...baseSched, cancelable: false }, "irrevocable"),
+    L.scheduleActionLanded(snap, { ...baseSched, signalled: [true, true] }, "signal"),
+    L.scheduleActionLanded(snap, { ...baseSched, beneficiary: "bb".repeat(32) }, "transfer")
+  ], [false, false, true, true, true, true, true]);
+  check("P4: Main.qml scopes results by resultFor and clears stale failedAction on refresh", [
+    qml.includes('property string resultFor: ""'),
+    qml.includes('String(managed.modelData.id) === root.resultFor'),
+    qml.includes('String(root.selected.id) === root.resultFor'),
+    qml.includes('if (resultBad && failedAction !== null)')
+  ], [true, true, true, true]);
+
+  // P9: Action.qml caps width to parent and elides; Claim privately label shortened.
+  check("P9: kit/Action.qml caps width to parent and elides, and private claim label fits 390px", [
+    actionQml.includes("Math.min(actionText.implicitWidth + 28, parent.width)"),
+    actionQml.includes("elide: Text.ElideRight"),
+    qml.includes('? "Claim privately" : "Claim in Names Wallet"'),
+    qml.includes('"Claim privately in Names Wallet"')
+  ], [true, true, true, false]);
+
+  // P12: Cancel, permanent, unlock, transfer append tx hash; ResultLines has Copy link; TechDetails shows Last transaction.
+  const doGraveBlock = qml.slice(qml.indexOf("function doGrave()"), qml.indexOf("function doSignal("));
+  const doSignalBlock = qml.slice(qml.indexOf("function doSignal("), qml.indexOf("// ── Screen"));
+  check("P12: Main.qml appends tx hashes and offers full-hash Copy link and Technical details row", [
+    doGraveBlock.includes("Logic.requestTx(v)") && doGraveBlock.includes("· transaction "),
+    doSignalBlock.includes("Logic.requestTx(v)") && doSignalBlock.includes("· transaction "),
+    qml.includes('"vest.resultCopyTxLink"'),
+    qml.includes("root.copySilent(root.resultTx)"),
+    qml.includes('key: "Last transaction"')
+  ], [true, true, true, true, true]);
+
+  // P13: Narrow 390px cut-offs fixed (TechDetails summary hidden narrow, shortened hints, wrapping Timeline caption).
+  const timelineBlock = qml.slice(qml.indexOf("component Timeline:"), qml.indexOf("component ImportRow:"));
+  check("P13: TechDetails hides summary when narrow, placeholders shortened, Timeline caption wraps", [
+    techQml.includes("visible: !tech.open && tech.summary !== \"\" && tech.width >= 420"),
+    qml.includes('hint: "Who receives it: address or LNS name"'),
+    qml.includes('hint: "Schedule code (the person paying you has it)"'),
+    qml.includes('hint: "Their address or LNS name"'),
+    qml.includes('hint: "e.g. 500"'),
+    timelineBlock.includes("wrapMode: Text.Wrap"),
+    timelineBlock.includes("elide: Text.ElideRight")
+  ], [true, false, false, false, true, true, false]);
+
+  // P14: hasLockedMilestone hides Unlock milestones button once all milestones are unlocked.
+  check("P14: hasLockedMilestone and Main.qml button visibility", [
+    L.hasLockedMilestone({ kind: "milestone", tranches: ["100", "200"], signalled: [true, false] }),
+    L.hasLockedMilestone({ kind: "milestone", tranches: ["100", "200"], signalled: [true, true] }),
+    L.hasLockedMilestone({ kind: "milestone", tranches: ["100", "200"], signalled: [] }),
+    L.hasLockedMilestone({ kind: "linear", total: "100" }),
+    qml.includes("Logic.hasLockedMilestone(root.selected)")
+  ], [true, false, true, false, true]);
+
+  // P15: pastStartWarning flags start < now and doCreate clears payee/amount/tranches on success.
+  const doCreateBlock = qml.slice(qml.indexOf("function doCreate()"), qml.indexOf("function askGrave("));
+  check("P15: pastStartWarning and validateCreate warnings", [
+    L.pastStartWarning("linear", NOW - 60000, NOW).includes("starts now instead"),
+    L.pastStartWarning("linear", NOW + 60000, NOW),
+    L.pastStartWarning("milestone", NOW - 60000, NOW),
+    L.validateCreate(valid("linear", { start: NOW - 60000 }), NOW).warnings.length,
+    L.validateCreate(valid("linear", { start: NOW + 60000 }), NOW).warnings.length,
+    qml.includes('"vest.pastStartWarning"'),
+    doCreateBlock.includes('beneficiaryField.text = ""') && doCreateBlock.includes('amountField.text = ""')
+  ], [true, "", "", 1, 0, true, true]);
+
+  // P16: Milestone decimal and invalid errors include Milestone N label.
+  check("P16: amountProblem prefixes milestone errors with Milestone N", [
+    L.amountProblem("0.5", "Milestone 2"),
+    L.amountProblem("1,5", "Milestone 3"),
+    L.amountProblem("abc", "Milestone 2")
+  ], [
+    "Milestone 2: LEZ comes in whole numbers (1000, not 0.5).",
+    "Milestone 3: LEZ comes in whole numbers (1000, not 0.5).",
+    "Milestone 2: enter a whole number of LEZ, for example 1000."
+  ]);
+
+  // P17: Don't claim sets a plain result line under claim.
+  const cancelClaimBlock = qml.slice(qml.indexOf("function cancelClaim()"), qml.indexOf("function withdrawClaim()"));
+  check("P17: cancelClaim sets resultAt, resultFor and plain withdrawn/not-sent message", [
+    cancelClaimBlock.includes('resultAt = "claim"'),
+    cancelClaimBlock.includes("resultFor = scheduleId"),
+    cancelClaimBlock.includes("Nothing was sent. The request in Names Wallet was withdrawn.")
+  ], [true, true, true]);
+
+  // P19: fromModule uses token_name for tokenLabel when present.
+  check("P19: fromModule uses token_name when supplied and falls back to short token id", [
+    L.fromModule({ token: HEXID, token_name: "VESTTEST", kind: { type: "linear", start: 0, end: 10 } }).tokenLabel,
+    L.fromModule({ token: HEXID, kind: { type: "linear", start: 0, end: 10 } }).tokenLabel,
+    L.fromModule({ token: "0".repeat(64), token_name: "IGNORED", kind: { type: "linear", start: 0, end: 10 } }).tokenLabel
+  ], ["VESTTEST", L.short(HEXID), "LEZ"]);
 }
