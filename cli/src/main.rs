@@ -11,6 +11,7 @@ use backend::{Backend, JsonFileBackend, ScheduleId};
 use clap::Parser;
 use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use vesting_core::{
     cancel, claim, create, create_batch, make_irrevocable, signal_milestone, transfer_beneficiary,
     CreateParams, Event, Schedule, ScheduleKind, VestingError,
@@ -19,7 +20,10 @@ use vesting_sdk::names::{self, NameBook, NameError, RpcClient as Client};
 use vesting_sdk::network::{self as net_profile, NetworkProfile};
 #[cfg(feature = "lez")]
 use vesting_sdk::LezBackend;
-use vesting_sdk::{AccountRef, PreClaimSummary};
+use vesting_sdk::{
+    parse_allocations, plan_allocations, AccountRef, AllocationConfig, AllocationPlan,
+    PreClaimSummary, SponsorConfig, TableFormat, MEASURED_BATCH_LIMIT,
+};
 
 fn main() {
     let cli = Cli::parse();
@@ -435,6 +439,68 @@ fn claim_failure(error: VestingError) -> String {
     lines.join("\n")
 }
 
+#[derive(serde::Serialize)]
+struct AllocationResultRow {
+    row: usize,
+    batch: usize,
+    recipient: String,
+    beneficiary: String,
+    amount: String,
+    schedule_id: ScheduleId,
+}
+
+#[derive(serde::Serialize)]
+struct AllocationResultsFile<'a> {
+    source: String,
+    creator: String,
+    token: String,
+    total_rows: usize,
+    batch_count: usize,
+    total_escrow: String,
+    sponsor_deposit_per_schedule: String,
+    sponsor_per_claim: String,
+    total_sponsor_float: String,
+    results: &'a [AllocationResultRow],
+}
+
+fn default_results_path(file: &Path) -> PathBuf {
+    let mut os = file.as_os_str().to_os_string();
+    os.push(".results.json");
+    PathBuf::from(os)
+}
+
+fn write_allocation_results(
+    path: &Path,
+    source: &Path,
+    creator: &vesting_core::AccountId,
+    token: &vesting_core::TokenId,
+    plan: &AllocationPlan,
+    results: &[AllocationResultRow],
+) -> Result<(), String> {
+    let summary = &plan.summary;
+    let payload = AllocationResultsFile {
+        source: source.display().to_string(),
+        creator: names::base58(creator),
+        token: names::base58(token),
+        total_rows: summary.total_rows,
+        batch_count: summary.batch_count,
+        total_escrow: summary.total_escrow.to_string(),
+        sponsor_deposit_per_schedule: summary.sponsor.deposit.to_string(),
+        sponsor_per_claim: summary.sponsor.per_claim.to_string(),
+        total_sponsor_float: summary.total_sponsor_float.to_string(),
+        results,
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|error| format!("results file {}: {}", path.display(), error))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("results file {}: {}", path.display(), error))?;
+        }
+    }
+    fs::write(path, bytes).map_err(|error| format!("results file {}: {}", path.display(), error))
+}
+
 fn run<B: Backend>(
     backend: &mut B,
     cli: &Cli,
@@ -510,6 +576,105 @@ fn run<B: Backend>(
                 .iter()
                 .map(|(id, _, _)| format!("created schedule {}", id))
                 .collect())
+        }
+
+        Command::Allocate {
+            file,
+            creator,
+            token,
+            out,
+            batch_size,
+        } => {
+            let text = fs::read_to_string(file)
+                .map_err(|error| format!("allocation file {}: {}", file.display(), error))?;
+            let format = TableFormat::from_path(file).unwrap_or_else(|| TableFormat::detect(&text));
+            let rows =
+                parse_allocations(&text, format).map_err(|error| format!("error: {}", error))?;
+            let creator_id = ctx.resolve_public_role(creator, "creator")?;
+            let token_id = ctx.resolve(token)?;
+            let config = AllocationConfig {
+                creator: creator_id,
+                token: token_id,
+                sponsor: SponsorConfig {
+                    deposit: cli.sponsor_deposit,
+                    per_claim: cli.sponsor_per_claim,
+                },
+                batch_size: batch_size.unwrap_or(MEASURED_BATCH_LIMIT),
+            };
+            let plan = plan_allocations(&rows, &config, |raw| ctx.resolve_text(raw))
+                .map_err(|error| format!("error: {}", error))?;
+
+            let mut lines =
+                render::allocation_plan(&plan, &ctx.display(&creator_id), &ctx.display(&token_id));
+            if cli.dry_run {
+                lines.push("dry run: nothing was sent".to_string());
+                return Ok(lines);
+            }
+
+            let out_path = out.clone().unwrap_or_else(|| default_results_path(file));
+            let mut records = Vec::with_capacity(plan.summary.total_rows);
+            for batch in &plan.batches {
+                let (states, events) =
+                    create_batch(batch.params.clone(), now).map_err(core_error)?;
+                let items: Vec<(ScheduleId, Schedule, Event)> = states
+                    .into_iter()
+                    .zip(events)
+                    .map(|(state, event)| (backend.next_id(), state, event))
+                    .collect();
+                if let Some((_, first, _)) = items.first() {
+                    backend.set_caller(first.creator);
+                }
+                if let Err(error) = backend.submit_batch(&items) {
+                    if !records.is_empty() {
+                        let _ = write_allocation_results(
+                            &out_path,
+                            file,
+                            &creator_id,
+                            &token_id,
+                            &plan,
+                            &records,
+                        );
+                    }
+                    return Err(format!(
+                        "batch {} of {} failed ({} prior schedule(s) written to {}): {}",
+                        batch.batch_index + 1,
+                        plan.summary.batch_count,
+                        records.len(),
+                        out_path.display(),
+                        error
+                    ));
+                }
+                lines.push(format!(
+                    "batch {}/{}: created {} schedule(s)",
+                    batch.batch_index + 1,
+                    plan.summary.batch_count,
+                    items.len()
+                ));
+                for (((id, state, _), &row_num), recipient) in items
+                    .iter()
+                    .zip(batch.rows.iter())
+                    .zip(batch.recipients.iter())
+                {
+                    lines.push(format!(
+                        "row {} -> schedule {} (beneficiary {}, amount {})",
+                        row_num,
+                        id,
+                        ctx.display(&state.beneficiary),
+                        state.total
+                    ));
+                    records.push(AllocationResultRow {
+                        row: row_num,
+                        batch: batch.batch_index,
+                        recipient: recipient.clone(),
+                        beneficiary: names::base58(&state.beneficiary),
+                        amount: state.total.to_string(),
+                        schedule_id: *id,
+                    });
+                }
+            }
+            write_allocation_results(&out_path, file, &creator_id, &token_id, &plan, &records)?;
+            lines.push(format!("wrote results to {}", out_path.display()));
+            Ok(lines)
         }
 
         Command::Claimable { schedule } => {

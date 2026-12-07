@@ -23,8 +23,9 @@ Licence: MIT OR Apache-2.0.
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
-[reliability tests](docs/RELIABILITY-TESTS.md) · [SPEL notes](docs/SPEL-GAP.md) ·
-[the user guide](docs/USER-GUIDE.md) · [Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
+[launchpad hooks](docs/LAUNCHPADS.md) · [reliability tests](docs/RELIABILITY-TESTS.md) ·
+[SPEL notes](docs/SPEL-GAP.md) · [the user guide](docs/USER-GUIDE.md) ·
+[Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
 
 ## Build and test
 
@@ -185,6 +186,26 @@ destination, from what the claim brings it) and `fee_covered`, whether that paye
 enough. A local ledger charges no fee (`fee: None`). The CLI prints it with
 `vesting summary <id> [--to-private <account>]` and refuses a private claim whose destination
 could not pay.
+
+## Launchpad hooks (allocation tables)
+
+Launchpads (RFP-015 bonding curve, RFP-016 LBP) and TGE operators can lock team, investor,
+creator-collateral or treasury allocations from a JSON or CSV table through `vesting_sdk::allocations`
+(`parse_allocations`, `plan_allocations`, `AllocationPlan::execute`) or the CLI:
+
+```sh
+# Validate every row, split at the 64-schedule LEZ v0.4.1 batch limit, and inspect totals/fees:
+$V allocate allocations.csv --creator $ALICE --token $TOKEN \
+  --sponsor-deposit 12000000 --sponsor-per-claim 6000000 --dry-run
+
+# Send all batches sequentially and write row -> schedule_id results:
+$V allocate allocations.csv --creator $ALICE --token $TOKEN \
+  --sponsor-deposit 12000000 --sponsor-per-claim 6000000 --out results.json
+```
+
+See [`docs/LAUNCHPADS.md`](docs/LAUNCHPADS.md) for the full RFP-015/016 mapping, off-chain SDK
+integration, on-chain chained `Create` composition (and its current limits), and measured batch
+costs.
 
 ## LNS names instead of addresses
 

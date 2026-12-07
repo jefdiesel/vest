@@ -10,7 +10,7 @@ license.workspace = true
 lez = [
     "guard",
     "dep:anyhow", "dep:lee_core", "dep:lee", "dep:common", "dep:wallet",
-    "dep:vesting-program", "dep:token_core", "dep:clap", "dep:sequencer_service_rpc", "dep:sequencer_service_protocol", "dep:tokio", "dep:url", "dep:serde", "dep:serde_json",
+    "dep:vesting-program", "dep:token_core", "dep:clap", "dep:sequencer_service_rpc", "dep:sequencer_service_protocol", "dep:tokio", "dep:url",
     "dep:risc0-zkvm", "dep:risc0-binfmt",
 ]
 
@@ -18,8 +18,8 @@ lez = [
 # names through the LNS registry with it. No chain or proving dependencies.
 # A local relay in front of a public RPC: pacing, retries on HTTP 429, plain-word errors
 # (`vesting_sdk::rpc_guard`); the Basecamp module and the CLI route every request through it.
-guard = ["dep:ureq", "dep:serde_json"]
-names = ["dep:logos-lns", "dep:logos-rpc", "dep:logos-accounts", "dep:aes-gcm", "dep:bs58", "dep:serde", "dep:serde_json"]
+guard = ["dep:ureq"]
+names = ["dep:logos-lns", "dep:logos-rpc", "dep:logos-accounts", "dep:aes-gcm"]
 
 [dependencies]
 vesting-core = { path = "../core" }
@@ -27,13 +27,15 @@ logos-lns = { path = "../vendor/logos-sdk/lns", optional = true }
 logos-rpc = { path = "../vendor/logos-sdk/rpc", optional = true }
 logos-accounts = { path = "../vendor/logos-sdk/accounts", optional = true }
 aes-gcm = { version = "0.10", optional = true }
-bs58 = { version = "0.5", optional = true }
+bs58 = "0.5"
 ureq = { version = "2", optional = true }
 vesting-program = { path = "../program", optional = true }
 token_core = { path = "../vendor/lez-programs-token/core", optional = true }
 clap = { version = "4", optional = true }
 hex = "0.4"
 borsh = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # LEZ v0.4.1, pinned to upstream commit 347821138182b9daf09b5a8472ef003d959f51b2 (tag v0.4.1).
 anyhow = { version = "1", optional = true }
@@ -46,8 +48,6 @@ sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execu
 sequencer_service_protocol = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 url = { version = "2", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
 # RISC Zero 3.1.0 matching LEZ v0.4.1.
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"], optional = true }
 risc0-binfmt = { version = "3.0.6", optional = true }

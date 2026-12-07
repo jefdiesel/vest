@@ -176,6 +176,58 @@ pub fn privacy_disclosure(amount: Amount, beneficiary: &str, id: u64, destinatio
     )
 }
 
+/// Plain-words summary of an allocation plan before (or instead of) sending batches.
+pub fn allocation_plan(
+    plan: &vesting_sdk::AllocationPlan,
+    creator: &str,
+    token: &str,
+) -> Vec<String> {
+    let s = &plan.summary;
+    let asset = if s.is_native { "native LEZ" } else { "token" };
+    let mut lines = vec![
+        format!(
+            "allocation plan: {} schedule(s) in {} batch(es) (max {} per batch, {})",
+            s.total_rows, s.batch_count, s.batch_size, asset
+        ),
+        format!("creator: {}", creator),
+        format!("token: {}", token),
+        format!("total escrow: {}", s.total_escrow),
+    ];
+    if s.total_sponsor_float > 0 {
+        lines.push(format!(
+            "sponsor float: {} native LEZ ({} deposit x {} schedule(s), {} per private claim)",
+            s.total_sponsor_float, s.sponsor.deposit, s.total_rows, s.sponsor.per_claim
+        ));
+    } else {
+        lines.push("sponsor float: 0 native LEZ".to_string());
+    }
+    lines.push(format!(
+        "estimated creation fees: {} native LEZ (reserve {}, paid by creator)",
+        s.total_estimated_fee.fee, s.total_estimated_fee.reserve
+    ));
+    if s.batch_count > 1 {
+        for batch in &plan.batches {
+            lines.push(format!(
+                "  batch {}/{}: {} schedule(s), escrow {}, sponsor float {}, estimated fee {} (reserve {})",
+                batch.batch_index + 1,
+                s.batch_count,
+                batch.params.len(),
+                batch.escrow,
+                batch.sponsor_float,
+                batch.estimated_fee.fee,
+                batch.estimated_fee.reserve
+            ));
+        }
+    }
+    if s.needs_raised_gas_limit {
+        lines.push(
+            "note: a batch exceeds the LEZ wallet's 2,000,000 default gas limit; pass --gas-limit 10000000 on LEZ"
+                .to_string(),
+        );
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -78,6 +78,14 @@ run 0.4 yet. Where the RFP says testnet, those rows remain open until Logos laun
 | Separate cancellation authority | met | e2e (standalone chain in CI): the creator's cancel refused (code 11), the authority's succeeds, refund to the creator |
 | Separate milestone authority | met | e2e (standalone chain in CI): the creator's signal refused (code 12), the authority's succeeds |
 
+## Milestone 5 — Launchpad hooks (RFP-015 / RFP-016)
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Launchpad integration guide (RFP-015 & RFP-016 needs, off-chain SDK flow, on-chain chained `Create`, limits & costs) | met | `docs/LAUNCHPADS.md`: quotes each vesting touchpoint across RFP-015/016/017, documents Path A (SDK/CLI batch creation + token sponsor floats) and Path B (on-chain chained `Instruction::Create`, required actors/grants, program checks, and explicit v0.4.1 limits), with v0.4.1 testnet costs and the 64-schedule batch limit from `docs/COSTS.md` |
+| SDK allocation-table hook (`vesting_sdk::allocations`) | met | `sdk/src/allocations.rs` (exported from `sdk/src/lib.rs`): parses JSON and CSV tables (`Public/…`, base58, 64-hex, LNS names), validates every row with `vesting_core::create` reporting 1-based row numbers, splits into batches at `MEASURED_BATCH_LIMIT` (64), returns `CreateParams` batches plus escrow, sponsor-float and `FeeEstimate` totals; unit tests in `sdk/tests/allocations.rs` |
+| CLI allocation command (`vesting allocate`) | met | `cli/src/args.rs`, `cli/src/main.rs`, `cli/src/render.rs`: `vesting allocate <file> --creator … --token … [--sponsor-deposit … --sponsor-per-claim …] [--dry-run] [--out …] [--batch-size …]`; prints plan (rows, batches, escrow, sponsor float, estimated fees), honours `--dry-run`, sends batches sequentially, prints row-to-schedule-id mapping and writes a JSON results file; integration tests in `cli/tests/lifecycle.rs` |
+
 ## Test counts (2026-11-23)
 
 - Unit & e2e CI workflows on `main` (`.github/workflows/`): green.

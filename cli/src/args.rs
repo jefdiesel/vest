@@ -153,6 +153,22 @@ pub enum Command {
         file: PathBuf,
     },
 
+    /// Create vesting schedules from a JSON or CSV allocation table, split into on-chain batches.
+    Allocate {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long)]
+        creator: AccountArg,
+        #[arg(long)]
+        token: AccountArg,
+        /// Write the row-to-schedule-id mapping to this JSON file (default: <FILE>.results.json).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum schedules per batch transaction (default: 64, the measured LEZ v0.4.1 limit).
+        #[arg(long)]
+        batch_size: Option<usize>,
+    },
+
     /// Show how much is claimable now, and when the next unlock is.
     Claimable { schedule: u64 },
 
