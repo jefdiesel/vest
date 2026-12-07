@@ -43,6 +43,7 @@ $V claim 0 --yes   # or: --to-private <private-addr>  |  $V cancel 0
 - [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
 - [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
 - [`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md) — private native and token claims, schedule creation, and cancellation from the Vest Basecamp app through Names Wallet 0.20.0.
+- [`docs/live/basecamp-app-tests-041.md`](docs/live/basecamp-app-tests-041.md) — the app tested round by round inside a real Basecamp with real sends: what passed, what each round found, and what was fixed.
 
 ## What is here
 
