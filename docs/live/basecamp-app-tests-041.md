@@ -53,15 +53,39 @@ Fixed in Names 0.20.2 and Vest 0.8.4. Vest 0.9.0 carries them.
   - Fees are high next to small claims. A private claim's fee can be bigger than the claim, so Vest shows it before you agree.
   - A public transaction's fee is paid by its signer. The same rule made Vest's program account fund its own `init-config` (see [canonical-token-041-20261207.md](canonical-token-041-20261207.md)).
 - **Results belong next to their button.** Confirms and results now sit under the schedule they belong to, at every width.
-- **Test accounts must hold the wallet's fee hold, not only the fee.** Round 4's cancel failed on this, not on Vest.
+- **Fund test accounts well before every round.** Round 4's cancel failed only because we left the test account short of Names' fee hold; since round 5 every test account is topped up first.
 
-## Round 5: Vest 0.9.0
+## Round 5: Vest 0.9.0 (with Names Wallet 0.20.4)
 
-Planned, with real sends:
-- a cancel;
-- a native LEZ private claim;
-- a milestone unlock and claim;
-- a token schedule created from the canonical token program, and a token from another program refused;
-- the fee-reserve message.
+Test accounts were topped up to 410M and 180M LEZ first, so no step could fail for lack of funds.
 
-Results will be added here.
+| Flow | Result |
+|---|---|
+| Create a milestone schedule, 2 × 200,000 LEZ | **Pass.** tx `6039c4…ea7c`, under 1 min |
+| Unlock milestone 1, then claim it publicly | **Pass.** Unlock `279d17…4aec`, claim of 200,000 LEZ `f6e213…8593`, about 2 min each |
+| Unlock milestone 2, then claim it **privately** (native LEZ) | **Pass.** Unlock `576051…741e`. Claim `f83339…62fd`: proof 5–6 min, about 8 min in all. The fee (5,566,872 LEZ) was explained before sending, and the public balance afterwards matched the "Leaves about" figure exactly. Names Wallet's history lists the private claim with its fee |
+| Create a 300,000 LEZ schedule, then cancel it | **Pass.** Create `60bcf5…ed6c`, cancel `276587…b30e`. The confirm sat under its schedule. Names' fee estimate (about 672,304) matched the real fee (669,904) |
+| A token from another program | **Pass.** "Vest only accepts tokens made with the network's token program." Nothing reached Names Wallet |
+| Lists, detail and check sheets at 1280, 700 and 390 | **Pass** |
+| Public claim of a token schedule | **Fail.** Vest offers it, then refuses it after the check: Names Wallet's app calls can't reach the token program's accounts yet. Nothing was sent |
+| Create a token schedule from the picker | **Fail.** The picker shows VESTTEST and its balance, but Names Wallet refuses the call before its sheet opens, for the same reason. Nothing was sent |
+| Fee-reserve message | Not reached: no test account held less than the fee |
+
+Round-4 problems:
+- Fixed: N1–N8.
+- Looks fixed: P1. No send that landed was shown as failed, including a create that took over 2 minutes.
+- Not exercised: N9, P2, P8.
+
+Journeys: 9 journeys, 3 runs each, scored 8/9, 7/9 and 9/9. All 5 misses were the chain scan timing out on testnet RPC errors, not a failed check. The new journey proves the other-program refusal without sending.
+
+The CLI makes the same token operations live today. During this round, from the main test account:
+- it set up the account's VESTTEST holding (`150a68318be5042d7f4b2a2bc8851bbd860130a5027b6f82b09d309be30f478a`, block 9223);
+- it publicly claimed 32,581,543 VESTTEST from the token schedule (`46f77a4d6fab8a139eb9ee6d9254b0960fd68d31f379bdcd44aedc79b71e494b`, block 9225).
+
+Without the holding, the claim fails in simulation with "recipient has no token holding; initialize it first", and nothing is sent.
+
+**Next:**
+- Names Wallet 0.21.0 lets an app's call reach holdings of the network's token program, and only that program. Its sheet shows every token balance the call changes.
+- Vest 0.9.1 uses this for token creates, public token claims, cancels and unlocks, and offers to set up a missing holding first.
+- The round also found smaller fixes for 390 px layouts, stale receipts and fee wording; they go into the same release.
+- Round 6 retests token schedules live, and the fee-reserve message with an account that holds less than the fee.
