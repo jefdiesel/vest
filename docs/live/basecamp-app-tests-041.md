@@ -116,3 +116,28 @@ Round-5 fixes: R5-2 to R5-9 confirmed fixed. R5-1 (token calls) is partly confir
 - Smaller wording fixes in Names and Vest (a repeated reason line, a stale "Nothing was sent.", one withdraw control, "Still looking…" during the scan, and "Acting for …" after switching accounts).
 
 Round 7 retests the token flows end to end: create, public claim, holding set-up and first claim for a second account, and cancel, with each sheet's token lines compared against the balances on chain.
+
+## Round 7: Vest 0.9.1 (with Names Wallet 0.21.0 and its new proving tool)
+
+Names 0.21.0 is a [prerelease](https://github.com/jefdiesel/logos-names/releases/tag/names-0.21.0). Its proving tool (`names-lez04-prove-macos-arm64`, sha256 `7b489718…17b9`) reports what a call moves in tokens. The test profile started with the old 0.20.3 tool, as a real upgrade would.
+
+| Flow | Result |
+|---|---|
+| Old proving tool | **Pass.** Names refused it and kept Approve grey: "Names needs its updated proving tool … to show what this call moves". The one-time download (78 MB) took under 20 s, and the token lines appeared |
+| Public claim of a token schedule, 7,995,639 VESTTEST | **Pass.** tx `df1155f40223d8ffbd40f995d19d659e6bc65635319b3889f1473c6970796da8`, about 1.5 min. Sheet: "Your VESTTEST: 32,581,543 → 40,577,182". The balance rose by exactly that |
+| Create a 2,000,000 VESTTEST schedule (30 days) | **Pass.** tx `4d18f99d4afb22186516a6f090a0c6c14904cc49918c9bfebd3ac19068c1a123`. Sheet: "Your VESTTEST: 40,577,182 → 38,577,182", and the schedule's own new holding receives 2,000,000. Exact |
+| Cancel it, unvested tokens come back | **Pass.** tx `a09ad2801065b847257acdc7ae7e6026af60a39e6ba7f19c9b9ae15d76a2a2db`. The sheet showed +1,999,933; +1,999,886 arrived, because vesting ran on for about a minute until the block |
+| Create a 1,000,000 VESTTEST schedule to a second account | **Pass.** tx `4724156b19f46597f176fdbe0265fb4f3ee76360ef48250b29dbcb8c9d08a923` |
+| Second account: set up its VESTTEST holding, then claim | **Pass.** Vest offered "Set up your VESTTEST holding (one approval in Names Wallet)" first. Set-up `cb92e517c5b8ef31cace9bce10b1086913066b9a621f6ae0f410a36a920f427c`, then claim `23f29d814b56456a32c9db54bf5192172fcdf0efe931792c0b777b3cd68afed9`; the account went from 0 to 1,000,000 VESTTEST |
+| Create a 100,000 LEZ schedule | **Pass.** tx `da0d8cd7931353d02c0bf7451ba2b64913173990f7c416b7654ba960a0c2effd`, about 3 min |
+| Fee-reserve message, private claim from an account holding 2M LEZ | **Pass.** "Add at least 3,659,480 LEZ …". Nothing was sent |
+| Token from another program, check sheets, layout at 1280/700/390 | **Pass** |
+
+**Security check:** every token movement was on the approval sheet beforehand, with the right amounts. LEZ moved only by the fees shown and the LEZ schedule's 100,000.
+
+**Test-setup problem:** the install step counted a same-version reinstall as done without replacing the app screens. The round-6 wording and layout fixes in the Vest and Names Wallet screens weren't installed, so they weren't tested. The install script now waits for the reinstall to be confirmed. The next builds also carry new version numbers (Vest 0.9.2, Names Wallet 0.21.1).
+
+**Found:**
+- Names Wallet's Assets list doesn't show VESTTEST (being fixed in 0.21.1).
+- Small wording fixes: the proving tool's size, the time a public send waits, and a cancel result that shows the estimate instead of what moved.
+- The account-sharing sheet should keep the accounts an app already has ticked.
