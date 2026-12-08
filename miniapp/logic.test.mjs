@@ -641,7 +641,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // #14: "Paid from" follows the accounts Names Wallet gives now.
   check("Main.qml: a stale Paid-from account is replaced, and cleared on disconnect", [
-    /if \(!findById\(publicAccounts, cCreator\)\) cCreator = publicAccounts\.length \? publicAccounts\[0\]\.id : ""/.test(qml),
+    // 0.9.2: the account kept across a re-share (creatorWanted) first, else the first one given.
+    /if \(!findById\(publicAccounts, cCreator\)\)\s*cCreator = creatorWanted !== "" && findById\(publicAccounts, creatorWanted\) \? creatorWanted : \(publicAccounts\.length \? publicAccounts\[0\]\.id : ""\)/.test(qml),
     /function onDisconnected\(\)[\s\S]{0,600}cCreator = ""/.test(qml)
   ], [true, true]);
 
@@ -1832,4 +1833,89 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Acting for 2 private accounts",
     true, true, true, true, true, true, true,
   ]);
+}
+
+// ── 0.9.2 round-7 fixes ─────────────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const TX = "a09ad2801065b847257acdc7ae7e6026af60a39e6ba7f19c9b9ae15d76a2a2db";
+  const cancelled = { id: "9", cancelled: true, refund: "1999886", refund_display: "1,999,886 VESTTEST" };
+  check("R7-1: the cancel line says what moved once read, 'about' until then (tokens and LEZ)", [
+    L.cancelRefund(cancelled),
+    L.cancelRefund({ id: "9", cancelled: false, refund_display: null }),
+    L.cancelRefund({ id: "9", cancelled: true }),
+    L.cancelRefund(null),
+    L.cancelResultLine("9", "4dCroP…Fa7a", "", "1,999,979 VESTTEST", true, TX),
+    L.cancelResultLine("9", "4dCroP…Fa7a", "1,999,886 VESTTEST", "", false, TX),
+    L.cancelResultLine("3", "", "", "400,000 LEZ", false, ""),
+    L.cancelResultLine("11", "BaFNWN…MeR2", "", "99,800 LEZ", true, TX),
+    L.confirmedLine("cancel", "1,999,886 VESTTEST", TX),
+    L.confirmedLine("cancel", "", TX),
+    L.confirmedLine("claim", "5 LEZ", ""),
+  ], [
+    "1,999,886 VESTTEST",
+    "",
+    "",
+    "",
+    "Cancelled schedule 9 · 4dCroP…Fa7a. About 1,999,979 VESTTEST went back to the creator (the exact refund is what was still locked when the block landed) · transaction a09ad2…a2db.",
+    "Cancelled schedule 9 · 4dCroP…Fa7a. 1,999,886 VESTTEST went back to the creator · transaction a09ad2…a2db.",
+    "Cancelled schedule 3. 400,000 LEZ went back to the creator.",
+    "Cancelled schedule 11 · BaFNWN…MeR2. About 99,800 LEZ went back to the creator (the exact refund is what was still locked when the block landed) · transaction a09ad2…a2db.",
+    "Confirmed on the chain. 1,999,886 VESTTEST went back to the creator · transaction a09ad2…a2db.",
+    "Confirmed on the chain · transaction a09ad2…a2db.",
+    "Confirmed on the chain.",
+  ]);
+  const readChain = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
+  check("R7-1: Main.qml keeps the landed cancel and upgrades its line from the chain read", [
+    qml.includes("say(Logic.cancelResultLine(s.id, cancelCode, \"\", built.amount_display, Logic.vestsOverTime(s), tx)"),
+    qml.includes("cancelLanded = { id: String(s.id), code: cancelCode, tx: tx, line: resultLine }"),
+    readChain.includes("Logic.cancelRefund(findById(schedules, cl.id))"),
+    readChain.includes("resultLine !== cl.line"),
+    readChain.includes("Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx)"),
+    qml.includes("went back to the creator\" + (tx"),
+  ], [true, true, true, true, true, false]);
+
+  const P1 = "4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND", P2 = "7nKjuSe9zRbBbLZhkDzUKBoG2MCs7VTmTygiPPu46SSW";
+  const granted = [{ account: "Public/" + P1, account_kind: "public" }, { account: "Public/" + P2, account_kind: "public" }, { account: "Private/Zz9", account_kind: "private" }];
+  check("R7-2: re-sharing says the shared accounts stay shared when kept ticked, and says so when one wasn't", [
+    L.shareHint(granted, ["", P2]),
+    L.shareHint(granted, [P2, P1]),
+    L.shareHint(granted, ["Nope"]),
+    L.shareHint([{ account: "Private/Zz9" }], [P1]),
+    L.shareHint(null, null),
+    L.sharePrivateLine(1, "Public/" + P1),
+    L.sharePrivateLine(2, "Public/" + P1),
+    L.sharePrivateLine(1, ""),
+    L.reshareLine([], [{ account: "Public/" + P1 }]),
+    L.reshareLine(["Public/" + P1], [{ account: "Public/" + P1 }, { account: "Private/Zz9" }]),
+    L.reshareLine(["Public/" + P1, "Private/Old"], [{ account: "Private/Zz9" }]),
+    L.reshareLine(["Public/" + P1, "Public/" + P2], [{ account: "Private/Zz9" }]),
+  ], [
+    "Public/" + P2,
+    "Public/" + P2,
+    "Public/" + P1,
+    "",
+    "",
+    "To claim privately, share a private account with Vest. Names Wallet asks again which accounts Vest may see: keep your public account 4gqTip…xwND ticked so it stays shared, and tick a private account too.",
+    "To claim privately, share a private account with Vest. Names Wallet asks again which accounts Vest may see: keep the 2 accounts Vest sees now ticked so they stay shared, and tick a private account too.",
+    "To claim privately, share a private account with Vest. Names Wallet asks again which accounts Vest may see; tick a private account there.",
+    "Connected.",
+    "Connected.",
+    "Connected. Vest no longer sees your public account 4gqTip…xwND: it wasn't ticked in Names Wallet. To share it again, disconnect in Settings and connect again.",
+    "Connected. Vest no longer sees 2 of the public accounts it saw before: they weren't ticked in Names Wallet. To share them again, disconnect in Settings and connect again.",
+  ]);
+  const share = qml.slice(qml.indexOf("function sharePrivateAccount()"), qml.indexOf("function savePendingPrivateClaim("));
+  const connect = qml.slice(qml.indexOf("function connectNames("), qml.indexOf("// ── Reading"));
+  check("R7-2: Main.qml keeps 'Paid from' across a re-share, keeps Names' full sheet (no hint) and checks what came back", [
+    share.indexOf("var sharedBefore = (wallet.accounts || [])") >= 0 && share.indexOf("var sharedBefore") < share.indexOf("wallet.disconnect("),
+    share.includes("connectNames(sharedBefore)"),
+    share.includes("creatorWanted = keepCreator"),
+    connect.includes('wallet.connect("To show your schedules and claim what has unlocked for you", {}, {'),
+    connect.includes("Logic.reshareLine(sharedBefore || [], wallet.accounts)"),
+    qml.includes("creatorWanted !== \"\" && findById(publicAccounts, creatorWanted) ? creatorWanted"),
+    qml.includes("text: Logic.sharePrivateLine(root.publicAccounts.length,"),
+  ], [true, true, true, true, true, true, true]);
+
+  const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
+  check("0.9.2: app version", meta.version, "0.9.2");
 }

@@ -1819,3 +1819,72 @@ export function hiddenSchedulesLine(hidden, skipped) {
     if (count === 0) return ""
     return "Hid " + count + " schedule" + (count === 1 ? "" : "s") + ": " + NON_CANONICAL_TOKEN
 }
+
+// ── 0.9.2 (round 7) ─────────────────────────────────────────────────────────────────────────
+
+/// What a cancel moved back to the creator, read from the schedule after it landed: its
+/// `refund_display` (the total less what had vested when the cancel's block landed, exactly what
+/// the program refunded), or "" while the read doesn't show the cancel yet.
+export function cancelRefund(s) {
+    if (!s || !s.cancelled) return ""
+    var r = s.refund_display
+    return typeof r === "string" && r.trim() !== "" ? r.trim() : ""
+}
+
+/// The line under a cancel that landed. `refund`: what moved (cancelRefund), when read. Until
+/// then `estimate`, the amount locked when Vest built the call: said as "about" for a schedule
+/// that vests over time (`drifts`), since what had vested by the block is not refunded.
+export function cancelResultLine(id, code, refund, estimate, drifts, tx) {
+    var head = "Cancelled schedule " + id + (code ? " · " + code : "") + ". "
+    var txPart = tx ? " · transaction " + short(tx) : ""
+    if (refund) return head + refund + " went back to the creator" + txPart + "."
+    if (drifts)
+        return head + "About " + estimate + " went back to the creator (the exact refund is what was still locked when the block landed)" + txPart + "."
+    return head + estimate + " went back to the creator" + txPart + "."
+}
+
+/// The line once a sent change shows on the chain; for a cancel, with what moved back.
+export function confirmedLine(kind, refund, tx) {
+    return "Confirmed on the chain"
+        + (kind === "cancel" && refund ? ". " + refund + " went back to the creator" : "")
+        + (tx ? " · transaction " + short(tx) : "") + "."
+}
+
+/// Re-sharing to add a private account: the public account the line above the button names
+/// ("Public/<id>"). `granted`: the accounts given now ([{account}]); `prefer`: base58 ids to pick
+/// first (the selected schedule's beneficiary). "" when Vest sees no public account.
+/// (Not sent to Names as `account_hint`: a hinted connect gets Names' short sheet, which keeps
+/// the private accounts under Details, the very choice this step is for.)
+export function shareHint(granted, prefer) {
+    var pub = (granted || []).map(function(a) { return String(a && a.account || "") })
+        .filter(function(a) { return a.indexOf("Public/") === 0 })
+    var want = (prefer || []).filter(function(b) { return !!b }).map(function(b) { return "Public/" + b })
+    for (var i = 0; i < want.length; i++) if (pub.indexOf(want[i]) >= 0) return want[i]
+    return pub.length ? pub[0] : ""
+}
+
+/// The line above "Share a private account": Names Wallet asks once more which accounts Vest may
+/// see; the ones Vest sees now stay shared when they stay ticked. `publicCount`: public accounts
+/// Vest sees now; `named`: the one to name ("Public/<id>", shareHint).
+export function sharePrivateLine(publicCount, named) {
+    var head = "To claim privately, share a private account with Vest. Names Wallet asks again which accounts Vest may see"
+    if (publicCount > 1)
+        return head + ": keep the " + publicCount + " accounts Vest sees now ticked so they stay shared, and tick a private account too."
+    if (named)
+        return head + ": keep your public account " + short(String(named).replace(/^Public\//, "")) + " ticked so it stays shared, and tick a private account too."
+    return head + "; tick a private account there."
+}
+
+/// After a re-share: "Connected." or, when a public account Vest saw before was not ticked again,
+/// a plain line saying so. `before`: the "Public/<id>" accounts given before; `after`: the
+/// accounts given now ([{account}]).
+export function reshareLine(before, after) {
+    var now = (after || []).map(function(a) { return String(a && a.account || "") })
+    var lost = (before || []).filter(function(a) { return String(a).indexOf("Public/") === 0 && now.indexOf(String(a)) < 0 })
+    if (!lost.length) return "Connected."
+    var what = lost.length === 1
+        ? "your public account " + short(String(lost[0]).replace(/^Public\//, ""))
+        : lost.length + " of the public accounts it saw before"
+    var it = lost.length === 1 ? ["it wasn't", "it"] : ["they weren't", "them"]
+    return "Connected. Vest no longer sees " + what + ": " + it[0] + " ticked in Names Wallet. To share " + it[1] + " again, disconnect in Settings and connect again."
+}

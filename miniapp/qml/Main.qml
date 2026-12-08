@@ -98,6 +98,8 @@ Item {
         }
     }
     property bool sharingPrivate: false        // disconnecting + reconnecting to share a private account
+    property string creatorWanted: ""          // 0.9.2: the "Paid from" account to keep across a re-share
+    property var cancelLanded: null            // 0.9.2: {id, code, tx, line} until a read shows what the cancel refunded
     property int privateClaimGen: 0            // bumped on cancel, new private claim or disconnect
     property bool pendingResumeDone: false     // checked settings.pending_private_claim once
     property var sheet: null                   // a step that can't be undone: {kind, schedule}
@@ -294,7 +296,9 @@ Item {
             if (!a.ok) return
             accounts = a.accounts || []
             // "Paid from" must be an account Names Wallet gives now (not one of an earlier connection).
-            if (!findById(publicAccounts, cCreator)) cCreator = publicAccounts.length ? publicAccounts[0].id : ""
+            if (!findById(publicAccounts, cCreator))
+                cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
+            if (accounts.length) creatorWanted = ""
             syncSelectedToken()
             if (claimDest !== "public" && !privateAccountList.some(function(p) { return Logic.privateAccountId(p) === claimDest }))
                 claimDest = "public"
@@ -422,7 +426,7 @@ Item {
     /// 1. Connect: the person picks, in the Names app, which accounts Vest may see. The SDK takes
     /// them to Names (Basecamp's navigation intent, declared in metadata.json `uses`) and Names
     /// brings them back once they answer.
-    function connectNames() {
+    function connectNames(sharedBefore) {
         connecting = true
         connectError = ""
         resultAt = ""
@@ -437,7 +441,8 @@ Item {
                 if (v.state === "approved") {
                     if (wallet.status === "connected") namesAccountsRead(wallet.accounts)
                     else loading = false
-                    say("Connected.", false, Logic.nextLine("connect"))
+                    // After "Share a private account": say so when a public account wasn't ticked again.
+                    say(Logic.reshareLine(sharedBefore || [], wallet.accounts), false, Logic.nextLine("connect"))
                 } else if (v.state === "failed") {
                     root.connectError = Logic.connectProblem(v.error).text || Logic.requestLine(v, "the connection")
                 } else {
@@ -500,9 +505,20 @@ Item {
                     pendingPollTimer.stop()
                     resultAt = pa.at
                     resultFor = pa.scheduleId
-                    say("Confirmed on the chain" + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate }), false, pa.tx)
+                    say(Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx), false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate }), false, pa.tx)
                 } else if (connected && pendingAction.tries < 36 && !pendingPollTimer.running) {
                     pendingPollTimer.restart()
+                }
+            }
+            // A cancel that landed: say what actually went back, once the schedule shows the cancel.
+            if (cancelLanded !== null) {
+                var cl = cancelLanded
+                var refunded = Logic.cancelRefund(findById(schedules, cl.id))
+                if (resultAt !== "manage" || resultFor !== cl.id || resultLine !== cl.line) {
+                    cancelLanded = null
+                } else if (refunded !== "") {
+                    cancelLanded = null
+                    say(Logic.cancelResultLine(cl.id, cl.code, refunded, "", false, cl.tx), false, Logic.nextLine("cancel"), false, cl.tx)
                 }
             }
             if (resultBad && failedAction !== null) {
@@ -805,6 +821,9 @@ Item {
 
     /// Re-open Names Wallet's access sheet so the person can also share a private account.
     function sharePrivateAccount() {
+        // 0.9.2: what Vest sees now, to keep "Paid from" and to say if a public account wasn't ticked again.
+        var sharedBefore = (wallet.accounts || []).map(function(a) { return String(a && a.account || "") })
+        var keepCreator = cCreator
         sharingPrivate = true
         busy = true
         workingOn = "sharePrivate"
@@ -814,10 +833,11 @@ Item {
         say("")
         wallet.disconnect(function() {
             onDisconnected()
+            creatorWanted = keepCreator
             sharingPrivate = false
             busy = false
             workingOn = ""
-            connectNames()
+            connectNames(sharedBefore)
         }, function(r) {
             sharingPrivate = false
             busy = false
@@ -1488,7 +1508,9 @@ Item {
             namesWrite("cancel:" + s.id, "cancel_call", [String(s.id)], function(built, v) {
                 var tx = Logic.requestTx(v)
                 var cancelCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-                say("Cancelled schedule " + s.id + (cancelCode ? " · " + cancelCode : "") + ". " + built.amount_display + " went back to the creator" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("cancel"), false, tx)
+                // What was locked when the call was built; the exact refund follows once a read shows the cancel.
+                say(Logic.cancelResultLine(s.id, cancelCode, "", built.amount_display, Logic.vestsOverTime(s), tx), false, Logic.nextLine("cancel"), false, tx)
+                cancelLanded = { id: String(s.id), code: cancelCode, tx: tx, line: resultLine }
             }, null, s)
         else
             namesWrite("irrevocable:" + s.id, "irrevocable_call", [String(s.id)], function(built, v) {
@@ -1962,8 +1984,9 @@ Item {
                             : "A public claim pays your account in the open: anyone can see the amount and where it went."
                     }
                     Body {
+                        objectName: "vest.sharePrivateLine"
                         visible: !root.privateReady && root.privateSupported
-                        text: "To claim privately, share a private account with Vest in Names Wallet."
+                        text: Logic.sharePrivateLine(root.publicAccounts.length, Logic.shareHint(wallet.accounts, [root.selected ? Logic.base58Of(root.selected.beneficiary) : ""]))
                     }
                     Action {
                         objectName: "vest.sharePrivateButton"
