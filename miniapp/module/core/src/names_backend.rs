@@ -13,8 +13,14 @@
 //! (`private_call_signer`, SDK 1.1): the beneficiary's public account signs and pays the fee,
 //! while a one-time blinded address of the person's shared private account receives the payout.
 //! That path carries both native-LEZ schedules (one program) and token schedules (the vesting
-//! program plus the token program). Public token claims and management writes still refuse with
-//! plain words.
+//! program plus the token program).
+//!
+//! Names Wallet 0.21 (`call_reaches_tokens`) takes accounts of the network's canonical token
+//! program in `propose_call`, in one shape: `{"account": "signer" | <id>, "program": <token
+//! program>, "seed"?}`. So token schedules are also created, claimed publicly (`claim_call`) and
+//! managed (`op_call`) through `propose_call`, with the CLI's accounts in the CLI's order; a
+//! public token claim to an account with no holding of that token first offers the holding
+//! set-up (`holding_setup_call`, the CLI's `token-init`).
 
 use crate::backend::{ModuleBackend, WalletAccount};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -35,8 +41,28 @@ use vesting_sdk::{Backend, BackendError, ScheduleId};
 /// person approves in the Names app.
 pub const NOT_YET: &str = "With Names Wallet, Vest asks Names to sign each change: approve it in the Names app (create_call, claim_call, cancel_call, irrevocable_call, signal_call, transfer_call). To sign here instead, use a wallet folder (Settings, Advanced).";
 
-/// What Names Wallet can't do for a token schedule yet.
-const NO_TOKENS: &str = "Names Wallet can't sign for a token schedule yet: it reaches the token program's accounts, which Names Wallet's program calls don't carry. LEZ schedules work.";
+/// `token_core::Message::InitializeHolding`'s Borsh tag: variant 1 of the canonical token
+/// program's append-only `Message` (`vendor/lez-programs-token/core/src/lib.rs`).
+pub const INITIALIZE_HOLDING_TAG: u8 = 1;
+
+/// `borsh(token_core::Message::InitializeHolding { definition })`: the tag, then the definition's
+/// 32 bytes (what `sdk/src/lez.rs` `token_init` sends).
+pub fn initialize_holding_message(definition: &AccountId) -> Vec<u8> {
+    let mut message = vec![INITIALIZE_HOLDING_TAG];
+    message.extend_from_slice(definition);
+    message
+}
+
+/// The Names Wallet `propose_call` arguments that set up the chosen account's empty holding of
+/// `definition` (the CLI's `token-init`): sent to the token program itself, the definition its
+/// only other account. Names Wallet 0.21 takes this one call with the token program as the root.
+pub fn holding_setup_call(token_program: &AccountId, definition: &AccountId) -> Value {
+    json!({
+        "program": base58(token_program),
+        "accounts_json": json!([base58(definition)]).to_string(),
+        "instruction_hex": hex::encode(initialize_holding_message(definition)),
+    })
+}
 
 /// Exact plain-language message shown when a token or token schedule is not from the network's
 /// canonical token program (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
@@ -482,18 +508,24 @@ impl NamesBackend {
     }
 
     /// The `propose_call` that claims, publicly, what schedule `id` has vested for `caller` (its
-    /// beneficiary) at the network's time: `ClaimAsOf` with the schedule's data, its LEZ and the
-    /// caller's LEZ. Native-LEZ schedules only.
+    /// beneficiary) at the network's time: `ClaimAsOf` to the caller itself. A native-LEZ schedule
+    /// reaches its data, its LEZ and the caller's LEZ. A token schedule (Names Wallet 0.21,
+    /// `call_reaches_tokens`) reaches what the CLI's public claim does (`sdk/src/lez.rs` `send_op`),
+    /// in its order: the schedule's data, the schedule's token holding, the vesting config, the
+    /// caller's own token holding, and when the schedule holds a claim fee float, the schedule's
+    /// LEZ and the creator's (the float left over goes back to the creator).
+    ///
+    /// A token claim lands only in a holding of that token. When the caller has none, the answer
+    /// is `{needs_holding: true, setup: {program, accounts_json, instruction_hex}, ...}` instead:
+    /// the holding set-up to approve first ([`holding_setup_call`]). When it holds another token
+    /// (an account holds one at a time), a plain refusal.
     pub fn claim_call(&self, id: ScheduleId, caller: AccountId) -> Result<Value, String> {
         let address = self.address(id).map_err(|e| e.to_string())?;
         let state = self
             .state_of(&address)
             .map_err(|e| e.to_string())?
             .ok_or("this schedule isn't on the network")?;
-        if !matches!(state.asset, Asset::Native) {
-            self.verify_asset(&state.asset)?;
-            return Err("Names Wallet can't claim a token schedule for Vest yet: the claim reaches the token program's accounts, which Names Wallet's program calls don't carry. LEZ schedules can be claimed.".into());
-        }
+        self.verify_asset(&state.asset)?;
         let schedule = state
             .schedule
             .ok_or("this schedule is still being created; try again in a moment")?;
@@ -511,11 +543,8 @@ impl NamesBackend {
         };
         let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
         let s = base58(&address);
-        let accounts =
-            json!([s, { "account": s, "balance": true }, { "account": "signer", "balance": true }]);
-        Ok(json!({
+        let mut answer = json!({
             "program": base58(&self.program),
-            "accounts_json": accounts.to_string(),
             "instruction_hex": hex::encode(message),
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
@@ -523,7 +552,68 @@ impl NamesBackend {
             "schedule_address": hex::encode(address),
             "schedule_address_base58": s,
             "as_of": now,
-        }))
+            "is_token": false,
+        });
+        let accounts = match state.asset {
+            Asset::Native => {
+                json!([s, { "account": s, "balance": true }, { "account": "signer", "balance": true }])
+            }
+            Asset::Token {
+                program,
+                definition,
+            } => {
+                let tok_prog = base58(program.value());
+                answer["is_token"] = json!(true);
+                answer["token"] = json!(hex::encode(definition.value()));
+                answer["token_base58"] = json!(base58(definition.value()));
+                answer["token_program"] = json!(tok_prog);
+                // The claim lands in the caller's holding of this token: set it up first if there
+                // is none (the chain refuses with "recipient has no token holding").
+                match self
+                    .token_state_of(&caller, program.value())
+                    .map_err(|e| e.to_string())?
+                {
+                    None => {
+                        answer["needs_holding"] = json!(true);
+                        answer["setup"] = holding_setup_call(program.value(), definition.value());
+                        if let Some(fields) = answer.as_object_mut() {
+                            fields.remove("instruction_hex");
+                        }
+                        return Ok(answer);
+                    }
+                    Some(TokenState::Holding(holding)) if holding.definition_id == definition => {}
+                    Some(TokenState::Holding(holding)) => {
+                        return Err(format!(
+                            "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
+                            base58(holding.definition_id.value())
+                        ));
+                    }
+                    Some(TokenState::Definition(_)) => {
+                        return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                    }
+                }
+                let cfg_b58 = base58(&config_address(&lee(self.program)).into_value());
+                // Exact actor order of sdk/src/lez.rs::send_op for a public claim (the root actor
+                // (caller, vesting) is prepended by Names Wallet's propose_call).
+                let mut accounts = vec![
+                    json!(s),
+                    json!({ "account": s, "program": tok_prog }),
+                    json!(cfg_b58),
+                    json!({ "account": "signer", "program": tok_prog }),
+                ];
+                if state.float > 0 {
+                    accounts.push(json!({ "account": s, "balance": true }));
+                    accounts.push(if schedule.creator == caller {
+                        json!({ "account": "signer", "balance": true })
+                    } else {
+                        json!({ "account": base58(&schedule.creator), "balance": true })
+                    });
+                }
+                Value::Array(accounts)
+            }
+        };
+        answer["accounts_json"] = json!(accounts.to_string());
+        Ok(answer)
     }
 
     /// The `propose_private_call` arguments that claim schedule `id` privately for `caller` (its
@@ -872,9 +962,12 @@ impl NamesBackend {
         }))
     }
 
-    /// The `propose_call` for `op` on native-LEZ schedule `id` by `caller` (the account the
-    /// person must choose), checked first at the network's time as the program will run it. The
-    /// schedule's data and LEZ, the creator's LEZ for a cancel's refund, and the clock.
+    /// The `propose_call` for `op` on schedule `id` by `caller` (the account the person must
+    /// choose), checked first at the network's time as the program will run it. A native-LEZ
+    /// schedule: its data and LEZ, the creator's LEZ for a cancel's refund, and the clock. A token
+    /// schedule (Names Wallet 0.21, `call_reaches_tokens`), as the CLI's `send_op`: its data and
+    /// its token holding; for a cancel the vesting config and the creator's token holding (the
+    /// refund), and with a claim fee float its LEZ and the creator's; then the clock.
     pub fn op_call(
         &self,
         id: ScheduleId,
@@ -886,10 +979,12 @@ impl NamesBackend {
             .state_of(&address)
             .map_err(|e| e.to_string())?
             .ok_or("this schedule isn't on the network")?;
-        if !matches!(state.asset, Asset::Native) {
-            self.verify_asset(&state.asset)?;
-            return Err(NO_TOKENS.into());
-        }
+        self.verify_asset(&state.asset)?;
+        // A token schedule's escrow is its holding of the token (Names Wallet 0.21 reaches it).
+        let token_program = match state.asset {
+            Asset::Native => None,
+            Asset::Token { program, .. } => Some(base58(program.value())),
+        };
         if state.pending.is_some() {
             return Err("this schedule is still being changed; try again in a moment".into());
         }
@@ -899,19 +994,46 @@ impl NamesBackend {
         let now = self.try_now().map_err(|e| e.to_string())?;
         let schedule_id = lee(address);
         let s = base58(&address);
-        let mut accounts = vec![json!(s), json!({ "account": s, "balance": true })];
+        // The schedule's data and its escrow: its LEZ, or its holding of the token. Token
+        // schedules follow sdk/src/lez.rs::send_op's order.
+        let mut accounts = vec![
+            json!(s),
+            match &token_program {
+                None => json!({ "account": s, "balance": true }),
+                Some(tok_prog) => json!({ "account": s, "program": tok_prog }),
+            },
+        ];
         let mut amount = 0u128;
         let instruction = match op {
             NamesOp::Cancel => {
                 let (_, refund, _) =
                     vesting_core::cancel(&schedule, caller, now).map_err(|e| e.message())?;
                 amount = refund;
-                // The refund goes to the creator: the chosen account's LEZ when it is the creator.
-                accounts.push(if schedule.creator == caller {
+                // The refund goes to the creator: the chosen account's when it is the creator.
+                let creator_is_caller = schedule.creator == caller;
+                let creator_lez = if creator_is_caller {
                     json!({ "account": "signer", "balance": true })
                 } else {
                     json!({ "account": base58(&schedule.creator), "balance": true })
-                });
+                };
+                match &token_program {
+                    None => accounts.push(creator_lez),
+                    Some(tok_prog) => {
+                        accounts.push(json!(base58(
+                            &config_address(&lee(self.program)).into_value()
+                        )));
+                        accounts.push(if creator_is_caller {
+                            json!({ "account": "signer", "program": tok_prog })
+                        } else {
+                            json!({ "account": base58(&schedule.creator), "program": tok_prog })
+                        });
+                        // A claim fee float goes back to the creator too.
+                        if state.float > 0 {
+                            accounts.push(json!({ "account": s, "balance": true }));
+                            accounts.push(creator_lez);
+                        }
+                    }
+                }
                 Instruction::Cancel {
                     schedule: schedule_id,
                 }

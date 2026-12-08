@@ -1038,6 +1038,107 @@ export function sendFailedLine(v, thing) {
     return requestLine(v, thing)
 }
 
+// ── Token schedules through Names Wallet 0.21 (`call_reaches_tokens`) ────────────────────
+
+/// What Vest says when Names Wallet can't carry a public token call yet.
+export const TOKEN_NAMES_UPDATE = "Update Names Wallet to 0.21.0 to create or claim token schedules publicly."
+/// The same for a cancel or another change of a token schedule.
+export const TOKEN_NAMES_UPDATE_MANAGE = "Update Names Wallet to 0.21.0 to cancel or change token schedules."
+
+/// Whether Names Wallet's `propose_call` reaches the network token program's accounts.
+export function namesReachesTokens(features) {
+    return Array.isArray(features) && features.indexOf("call_reaches_tokens") >= 0
+}
+
+/// Why a token action can't be asked of Names Wallet ("" when it can, or when it isn't a token
+/// action): `what` is "create", "claim" or "manage".
+export function tokenWriteProblem(features, isToken, what) {
+    if (!isToken || namesReachesTokens(features)) return ""
+    return what === "manage" ? TOKEN_NAMES_UPDATE_MANAGE : TOKEN_NAMES_UPDATE
+}
+
+/// The token a claim pays, as the set-up offer names it: its name, else "token <short id>".
+export function setupTokenName(r) {
+    var x = r || {}
+    var name = clean(x.token_name || "").trim()
+    return name !== "" ? name : "token " + short(String(x.token_base58 || ""))
+}
+
+/// The offer when a public token claim needs the claimer's holding first: `{title, button, line}`.
+export function holdingSetupOffer(r) {
+    var token = setupTokenName(r)
+    return {
+        title: "Set up your " + token + " holding first?",
+        button: "Set up your " + token + " holding (one approval in Names Wallet)",
+        line: "Your account has no " + token + " holding yet, so it can't receive this claim. Set up your " + token + " holding first (one approval in Names Wallet); the claim follows once that has landed."
+    }
+}
+
+/// A Names Wallet `propose_call` refusal in plain words: `{line, detail}`. `line` never shows
+/// Names' own text or JSON; `detail` keeps it for Technical details.
+export function namesCallError(error) {
+    var raw = String(error == null ? "" : error)
+    var detail = clean(raw)
+    var said = function(line) { return { line: line, detail: detail } }
+    if (/only one account of another program|another program's account|a token account/i.test(raw))
+        return said("Names Wallet can't carry this call yet: it reaches the network token program's accounts, which needs Names Wallet 0.21.0 or later on Vest's network. Nothing was sent.")
+    if (/token program as its root|is a token program|InitializeHolding|set up the empty holding/i.test(raw))
+        return said("Names Wallet refused the token holding set-up. Update Names Wallet to 0.21.0 or later, then try again. Nothing was sent.")
+    if (/request_access|not connected|hasn't been given|access was taken back/i.test(raw))
+        return said("Vest isn't connected to Names Wallet any more. Connect again, then try again. Nothing was sent.")
+    if (/requests waiting|last hour|too many requests/i.test(raw))
+        return said("Names Wallet has too many requests from Vest waiting. Answer or reject them in Names Wallet, then try again.")
+    if (/is held for the fee|fee reserve|fee_reserve/i.test(raw))
+        return said(FEE_RESERVE_LINE)
+    return said("Names Wallet refused this request. Nothing was sent.")
+}
+
+/// R5-1: why "My public account" isn't offered for a token schedule's claim, and what to do.
+export const TOKEN_PUBLIC_CLAIM_BLOCKED = "A token schedule can be claimed to your public account only with Names Wallet 0.21.0 or later. Update Names Wallet, or claim to a private account."
+
+/// R5-5: a typed token's check (`check_token`'s answer `r` for `text`): `{text, checking, ok,
+/// error, name}`. Its error is Vest's own plain words (the canonical-token refusal).
+export function tokenCheckResult(text, r) {
+    var x = r || {}
+    if (x.ok) return { text: String(text), checking: false, ok: true, error: "", name: clean(x.name || "") }
+    return { text: String(text), checking: false, ok: false, error: clean(x.error || NON_CANONICAL_TOKEN), name: "" }
+}
+
+/// R5-5: the line under the token address field ("" when there is nothing to say).
+export function tokenCheckLine(check) {
+    if (!check) return ""
+    if (check.checking) return "Checking the token…"
+    if (check.error) return check.error
+    return check.name ? "Token: " + check.name : ""
+}
+
+/// R5-5: why Create can't go ahead with the typed token ("" when it can): a refusal for what is in
+/// the field now. A check still running, or none yet, doesn't stop it (Create checks again).
+export function tokenCheckProblem(check, typed) {
+    if (!check || check.checking) return ""
+    if (String(check.text) !== String(typed == null ? "" : typed).trim()) return ""
+    return check.ok ? "" : check.error
+}
+
+/// R5-6: the public claim sheet's one fee line.
+export function publicFeeLine(account) {
+    return "Names Wallet shows it before you approve. It is paid from " + (account || "this account") + "."
+}
+
+/// R5-8: what the private fee step says while it runs, with the time so far.
+export function privateFeeWaitLine(startedAt, now) {
+    var since = Number(startedAt) > 0 && Number(now) >= Number(startedAt) ? Math.floor((Number(now) - Number(startedAt)) / 1000) : 0
+    var took = since < 60 ? since + " s" : Math.floor(since / 60) + " min " + (since % 60) + " s"
+    return "Names Wallet runs the claim once without proving to size the fee. This usually takes about a minute, longer on a busy computer. (" + took + " so far)"
+}
+
+/// The wait before the chain scan asks again after `failures` failed calls in a row: 2 s, 4 s,
+/// 8 s, … at most a minute, so one RPC error doesn't stall the scan.
+export function scanRetryDelay(failures) {
+    var n = Math.max(1, Math.floor(Number(failures) || 1))
+    return Math.min(60000, 2000 * Math.pow(2, n - 1))
+}
+
 /// Plain guidance when connecting to Names Wallet fails (`{noWallet, text}`).
 export function connectProblem(error) {
     var s = String(error == null ? "" : error)

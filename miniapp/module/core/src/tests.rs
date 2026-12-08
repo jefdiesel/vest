@@ -600,7 +600,9 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
             "{answer}"
         );
     }
-    // A canonical token schedule can't be publicly claimed through Names yet either.
+    // 0.9.1: a canonical token schedule is claimed publicly through Names Wallet 0.21, but not
+    // to an account that holds another token (an account holds one at a time): refused in plain
+    // words before Names is asked.
     let net = module.effective_network().unwrap();
     let program = net.program.unwrap();
     let tok_prog = net.token_program.unwrap();
@@ -619,13 +621,25 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
             schedule_answer(&program, &linear_schedule(), token),
         );
     }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        token_state_answer(
+            &tok_prog,
+            &names_backend::TokenState::Holding(names_backend::TokenHolding {
+                definition_id: lee_core::account::AccountId::new([7; 32]),
+                balance: 5,
+            }),
+        ),
+    );
     assert_eq!(parse(module.import_schedule(&hex_id(0x45)))["ok"], true);
     parse(module.set_accounts(
         &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])) }]).to_string(),
     ));
     let answer = parse(module.claim_call(0));
+    assert_eq!(answer["ok"], false, "{answer}");
     assert!(
-        answer["error"].as_str().unwrap().contains("token schedule"),
+        answer["error"].as_str().unwrap().contains("holds another token"),
         "{answer}"
     );
 }
@@ -2344,4 +2358,249 @@ fn non_canonical_token_and_uninitialized_config_fail_closed_everywhere() {
         hidden[0]["reason"],
         "Vest only accepts tokens made with the network's token program."
     );
+}
+
+
+// ── Public token claims and token schedule management through Names Wallet 0.21 ──────────
+
+/// A token definition's state, as the canonical token program keeps it.
+fn token_definition_answer(token_program: &[u8; 32], name: &str) -> Value {
+    token_state_answer(
+        token_program,
+        &names_backend::TokenState::Definition(names_backend::TokenDefinition {
+            name: name.to_string(),
+            total_supply: 50_000_000,
+            authority: None,
+        }),
+    )
+}
+
+/// A holding of `definition`, as the canonical token program keeps it.
+fn token_holding_answer(token_program: &[u8; 32], definition: [u8; 32], balance: u128) -> Value {
+    token_state_answer(
+        token_program,
+        &names_backend::TokenState::Holding(names_backend::TokenHolding {
+            definition_id: lee_core::account::AccountId::new(definition),
+            balance,
+        }),
+    )
+}
+
+/// 0.9.1 (Names Wallet 0.21, `call_reaches_tokens`): the public token claim reaches the accounts
+/// the CLI's claim does (`sdk/src/lez.rs` `send_op`), in its order: the schedule's data, its
+/// token holding, the vesting config, the claimer's own token holding; with a claim fee float,
+/// the schedule's LEZ and the creator's.
+#[test]
+fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x61u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params = vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 1_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4au8; 32];
+    parse(module.set_accounts(
+        &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public", "balance": "10000000" }]).to_string(),
+    ));
+    // Import (the schedule, the config), the claim (the schedule twice, the clock, the
+    // claimer's holding), then the token's name.
+    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "VESTTEST"));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    let call = parse(module.claim_call(0));
+    assert_eq!(call["ok"], true, "{call}");
+    assert_eq!((call["is_token"].as_bool(), call["needs_holding"].as_bool()), (Some(true), None));
+    assert_eq!(call["program"], names::base58(&program));
+    assert_eq!(call["amount"], "400");
+    assert_eq!(call["amount_display"], "400 VESTTEST");
+    assert!(call["summary"].as_str().unwrap().contains("Claim 400 VESTTEST from Vest schedule"), "{call}");
+    let expected = vesting_program::Instruction::ClaimAsOf {
+        schedule: lee_core::account::AccountId::new(s),
+        to: lee_core::account::AccountId::new([2; 32]),
+        to_private: false,
+        as_of: 400,
+    };
+    assert_eq!(call["instruction_hex"], hex::encode(borsh::to_vec(&expected).unwrap()));
+    let sb = names::base58(&s);
+    let tpb = names::base58(&tok_prog);
+    let cfg_b58 = names::base58(
+        &vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value(),
+    );
+    let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([sb, { "account": sb, "program": tpb }, cfg_b58, { "account": "signer", "program": tpb }])
+    );
+
+    // A sponsored schedule: the float's LEZ, and the creator's LEZ, which takes back what is left.
+    for _ in 0..2 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer_sponsored(&program, &schedule, asset, 10_000_000, 3_000_000),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
+    let sponsored = parse(module.claim_call(0));
+    assert_eq!(sponsored["ok"], true, "{sponsored}");
+    let accounts: Value = serde_json::from_str(sponsored["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([
+            sb,
+            { "account": sb, "program": tpb },
+            cfg_b58,
+            { "account": "signer", "program": tpb },
+            { "account": sb, "balance": true },
+            { "account": names::base58(&[1; 32]), "balance": true },
+        ])
+    );
+
+    // No holding of the token yet: the holding set-up to approve first (the CLI's token-init),
+    // never a claim the chain would refuse.
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let first = parse(module.claim_call(0));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["needs_holding"], true);
+    assert!(first.get("instruction_hex").is_none(), "no claim is offered before the holding: {first}");
+    assert_eq!(first["setup"]["program"], tpb);
+    assert_eq!(first["setup"]["accounts_json"], json!([names::base58(&tok_def)]).to_string());
+    assert_eq!(first["setup"]["instruction_hex"], format!("01{}", hex::encode(tok_def)));
+    assert!(
+        first["setup"]["summary"].as_str().unwrap().starts_with("Set up a VESTTEST holding on this account"),
+        "{first}"
+    );
+}
+
+/// The holding set-up is `token_core::Message::InitializeHolding { definition }` (the vendored
+/// canonical token program's variant 1), as the CLI's `token-init` sends it.
+#[test]
+fn the_holding_set_up_is_the_token_program_s_initialize_holding() {
+    let definition = [0x62u8; 32];
+    let message = names_backend::initialize_holding_message(&definition);
+    assert_eq!(message.len(), 33);
+    assert_eq!(message[0], names_backend::INITIALIZE_HOLDING_TAG);
+    assert_eq!(&message[1..], &definition[..]);
+    let call = names_backend::holding_setup_call(&[0x61; 32], &definition);
+    assert_eq!(call["program"], names::base58(&[0x61; 32]));
+    assert_eq!(call["accounts_json"], json!([names::base58(&definition)]).to_string());
+    assert_eq!(call["instruction_hex"], hex::encode(&message));
+}
+
+/// 0.9.1: a token schedule is cancelled and managed through Names Wallet 0.21 with the CLI's
+/// accounts (`send_op`): the schedule's token holding in place of its LEZ, and for a cancel the
+/// vesting config and the creator's holding (the refund), then the clock.
+#[test]
+fn names_wallet_cancels_and_manages_a_token_schedule_like_the_cli() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x61u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params = vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 1_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4bu8; 32];
+    let sb = names::base58(&s);
+    let tpb = names::base58(&tok_prog);
+    let cfg_b58 = names::base58(
+        &vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value(),
+    );
+    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    // The cancel authority (the creator, account 1) signs: the refund goes to its own holding.
+    parse(module.set_accounts(&json!([{ "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" }]).to_string()));
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let cancel = parse(module.cancel_call(0));
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    assert_eq!(cancel["amount"], "600");
+    let accounts: Value = serde_json::from_str(cancel["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([sb, { "account": sb, "program": tpb }, cfg_b58, { "account": "signer", "program": tpb }, names_backend::clock_entry()])
+    );
+    // Sponsored: the float's LEZ goes back to the creator too.
+    for _ in 0..2 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer_sponsored(&program, &schedule, asset, 10_000_000, 3_000_000),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let cancel = parse(module.cancel_call(0));
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    let accounts: Value = serde_json::from_str(cancel["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([
+            sb,
+            { "account": sb, "program": tpb },
+            cfg_b58,
+            { "account": "signer", "program": tpb },
+            { "account": sb, "balance": true },
+            { "account": "signer", "balance": true },
+            names_backend::clock_entry(),
+        ])
+    );
+    // Irrevocable: the schedule's data and holding, and the clock.
+    for _ in 0..2 {
+        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let irrevocable = parse(module.irrevocable_call(0));
+    assert_eq!(irrevocable["ok"], true, "{irrevocable}");
+    let accounts: Value =
+        serde_json::from_str(irrevocable["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([sb, { "account": sb, "program": tpb }, names_backend::clock_entry()])
+    );
+}
+
+/// Round 5 (R5-5): a typed token address is checked with one light read under the network's
+/// canonical token program; anything else gets the plain canonical-token refusal.
+#[test]
+fn check_token_accepts_only_the_canonical_program_s_definitions() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let tok_prog = [0x61u8; 32];
+    let tok_def = [0x62u8; 32];
+    let mut module = names_token_module(rpc.clone(), tok_prog);
+    let program = module.effective_network().unwrap().program.unwrap();
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "VESTTEST"));
+    let good = parse(module.check_token(&names::base58(&tok_def)));
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!((good["definition"].as_str(), good["name"].as_str()), (Some(names::base58(&tok_def).as_str()), Some("VESTTEST")));
+    // A holding (or nothing) at that address is not a token of the canonical program.
+    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
+    let refused = parse(module.check_token(&hex::encode([0x63u8; 32])));
+    assert_eq!(refused["ok"], false);
+    assert!(refused["error"].as_str().unwrap().contains("Vest only accepts tokens made with the network's token program"), "{refused}");
+    let typo = parse(module.check_token("not an address"));
+    assert!(typo["error"].as_str().unwrap().contains("definition address"), "{typo}");
 }

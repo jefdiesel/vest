@@ -22,6 +22,9 @@ pub trait VestingModule: Send + 'static {
     fn accounts(&mut self) -> String;
     /// Token holdings of the shared public accounts under the network's token program.
     fn token_holdings(&mut self) -> String;
+    /// Whether a token definition (base58 or hex) is the network's canonical token program's: one
+    /// light read, for the create form while the address is typed.
+    fn check_token(&mut self, definition: String) -> String;
     /// Every known schedule, with the roles the wallet holds in each.
     fn list(&mut self) -> String;
     /// The chain's time (ms), which all display maths use.
@@ -119,6 +122,9 @@ impl VestingModule for Vesting {
     }
     fn token_holdings(&mut self) -> String {
         self.m().token_holdings()
+    }
+    fn check_token(&mut self, definition: String) -> String {
+        self.m().check_token(&definition)
     }
     fn list(&mut self) -> String {
         self.m().list()

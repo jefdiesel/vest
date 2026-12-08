@@ -1626,3 +1626,115 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true
   ]);
 }
+
+// ── 0.9.1: token schedules through Names Wallet 0.21 (call_reaches_tokens) ───────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  check("0.9.1: Names Wallet carries token calls only with call_reaches_tokens", [
+    L.namesReachesTokens(["call_reads_clock", "call_reaches_tokens"]),
+    L.namesReachesTokens(["call_reads_clock"]),
+    L.namesReachesTokens(null),
+  ], [true, false, false]);
+  check("0.9.1: an older Names Wallet: token create and claim say so in one plain line; LEZ is unchanged", [
+    L.tokenWriteProblem(["call_reads_clock"], true, "create"),
+    L.tokenWriteProblem(["call_reads_clock"], true, "claim"),
+    L.tokenWriteProblem(["call_reads_clock"], true, "manage"),
+    L.tokenWriteProblem(["call_reads_clock"], false, "create"),
+    L.tokenWriteProblem(["call_reads_clock", "call_reaches_tokens"], true, "claim"),
+  ], [
+    "Update Names Wallet to 0.21.0 to create or claim token schedules publicly.",
+    "Update Names Wallet to 0.21.0 to create or claim token schedules publicly.",
+    "Update Names Wallet to 0.21.0 to cancel or change token schedules.",
+    "",
+    "",
+  ]);
+  check("0.9.1: a claim with no holding of the token offers its set-up first", L.holdingSetupOffer({ token_name: "VESTTEST", token_base58: "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm" }), {
+    title: "Set up your VESTTEST holding first?",
+    button: "Set up your VESTTEST holding (one approval in Names Wallet)",
+    line: "Your account has no VESTTEST holding yet, so it can't receive this claim. Set up your VESTTEST holding first (one approval in Names Wallet); the claim follows once that has landed.",
+  });
+  check("0.9.1: an unnamed token is named by its short id", L.setupTokenName({ token_name: null, token_base58: "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm" }), "token A8gixP…bVzm");
+  const raw = "A call reads only one account of another program: the network clock, {\"account\": \"4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT\", \"program\": \"7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2\"}";
+  const mapped = L.namesCallError(raw);
+  check("0.9.1: Names' raw refusal becomes a plain sentence, the raw text kept as the detail", [
+    mapped.line,
+    mapped.line.includes("{") || mapped.line.includes("4Bdcjo"),
+    mapped.detail,
+  ], [
+    "Names Wallet can't carry this call yet: it reaches the network token program's accounts, which needs Names Wallet 0.21.0 or later on Vest's network. Nothing was sent.",
+    false,
+    L.clean(raw),
+  ]);
+  check("0.9.1: other Names refusals in plain words, never JSON", [
+    L.namesCallError("a program call has the network's token program as its root only to set up the empty holding of a token").line,
+    L.namesCallError("call request_access first").line,
+    L.namesCallError("this app already has 4 requests waiting; wait for the person to answer them").line,
+    L.namesCallError("{\"weird\": true}").line,
+  ], [
+    "Names Wallet refused the token holding set-up. Update Names Wallet to 0.21.0 or later, then try again. Nothing was sent.",
+    "Vest isn't connected to Names Wallet any more. Connect again, then try again. Nothing was sent.",
+    "Names Wallet has too many requests from Vest waiting. Answer or reject them in Names Wallet, then try again.",
+    "Names Wallet refused this request. Nothing was sent.",
+  ]);
+  check("0.9.1: Main.qml checks call_reaches_tokens, offers the holding set-up and maps Names errors", [
+    qml.includes("Logic.namesReachesTokens(wallet.features)"),
+    qml.includes('"vest.tokenNeedsNamesUpdate"'),
+    qml.includes('"vest.tokenClaimNeedsNamesUpdate"'),
+    qml.includes('"vest.setupHoldingButton"'),
+    qml.includes("function setupHolding()"),
+    qml.includes("r.needs_holding === true"),
+    qml.includes("Logic.namesCallError(e.error)"),
+    qml.includes("Logic.namesCallError(r.error)"),
+    /say\(e\.error, true\)/.test(qml),
+  ], [true, true, true, true, true, true, true, true, false]);
+}
+
+// ── 0.9.1 round-5 fixes ─────────────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ADDR = "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm";
+  check("R5-1: a token claim to the public account is not offered without Names Wallet 0.21", [
+    qml.includes("readonly property bool publicTokenClaimBlocked"),
+    qml.includes('onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"'),
+    qml.includes("text: Logic.TOKEN_PUBLIC_CLAIM_BLOCKED"),
+    L.TOKEN_PUBLIC_CLAIM_BLOCKED,
+  ], [true, true, true, "A token schedule can be claimed to your public account only with Names Wallet 0.21.0 or later. Update Names Wallet, or claim to a private account."]);
+  check("R5-4: Create and a change of kind or token clear the last receipt and create result", [
+    qml.includes("function clearCreateResult()"),
+    qml.includes("onCKindChanged: clearCreateResult()"),
+    qml.includes("onCTokenDefChanged: clearCreateResult()"),
+    qml.slice(qml.indexOf("function doCreate()"), qml.indexOf("function doCreate()") + 80).includes("receipt = null"),
+  ], [true, true, true, true]);
+  const refusal = L.tokenCheckResult(ADDR, { ok: false, error: "Vest only accepts tokens made with the network's token program." });
+  check("R5-5: the typed token is checked; a refusal shows under the field and stops Create", [
+    L.tokenCheckLine({ checking: true }),
+    L.tokenCheckLine(refusal),
+    L.tokenCheckProblem(refusal, ADDR),
+    L.tokenCheckProblem(refusal, ADDR + "x"),
+    L.tokenCheckProblem({ text: ADDR, checking: true }, ADDR),
+    L.tokenCheckLine(L.tokenCheckResult(ADDR, { ok: true, name: "VESTTEST" })),
+    L.tokenCheckProblem(L.tokenCheckResult(ADDR, { ok: true, name: "VESTTEST" }), ADDR),
+    qml.includes("Timer { id: tokenCheckTimer; interval: 700"),
+    qml.includes('call("check_token", [t]'),
+  ], ["Checking the token…", "Vest only accepts tokens made with the network's token program.", "Vest only accepts tokens made with the network's token program.", "", "", "Token: VESTTEST", "", true, true]);
+  check("R5-6: the public claim sheet says the fee once, and the amount grows", [
+    L.publicFeeLine("alice"),
+    qml.includes('"This is the amount now. It grows every minute, so Names Wallet may show slightly more."'),
+    qml.includes('"shown by Names Wallet before you approve"'),
+  ], ["Names Wallet shows it before you approve. It is paid from alice.", true, false]);
+  check("R5-7: the claim button is short at narrow widths", qml.includes('root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim"'), true);
+  check("R5-8: the private fee step shows the time so far and why", [
+    L.privateFeeWaitLine(1000, 1000 + 75000),
+    L.privateFeeWaitLine(1000, 1000 + 9000).endsWith("(9 s so far)"),
+    qml.includes('"vest.privateFeeWait"'),
+  ], ["Names Wallet runs the claim once without proving to size the fee. This usually takes about a minute, longer on a busy computer. (1 min 15 s so far)", true, true]);
+  check("R5-9: balances are read again on each scan tick and when Vest is shown", [
+    qml.includes("onTriggered: { root.refreshBalances(); root.discoverOnce() }"),
+    qml.includes("onVisibleChanged: if (visible) refreshBalances()"),
+    qml.includes('if (tab === "pay") refreshBalances()'),
+  ], [true, true, true]);
+  check("scan: an RPC error is retried with backoff, not after a minute", [
+    [1, 2, 3, 6, 10].map(L.scanRetryDelay),
+    qml.includes("scanRetryTimer.interval = Logic.scanRetryDelay(scanFailures)"),
+  ], [[2000, 4000, 8000, 60000, 60000], true]);
+}

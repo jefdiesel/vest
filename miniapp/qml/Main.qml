@@ -51,6 +51,14 @@ Item {
     property var writeRequest: null            // a create, cancel, permanent, milestone or transfer while it waits
     // Names Wallet 0.18+: its calls may read the network clock
     readonly property bool namesCanCall: wallet.features.indexOf("call_reads_clock") >= 0
+    // Names Wallet 0.21+: its calls may reach the network token program's accounts (token
+    // schedules created, claimed publicly, cancelled and changed through propose_call)
+    readonly property bool namesReachesTokens: Logic.namesReachesTokens(wallet.features)
+    // A token schedule can't be claimed to the public account until Names reaches token accounts:
+    // "My public account" is not offered for it (round 5, R5-1).
+    readonly property bool publicTokenClaimBlocked: !!selected && Logic.tokenWriteProblem(wallet.features, !Logic.isNative(selected.token), "claim") !== ""
+    property var customTokenCheck: null        // R5-5: {text, checking, ok, error, name} for the typed token
+    property int scanFailures: 0               // discover calls failed in a row (retried with backoff)
     readonly property bool connected: namesState === "connected" && chainOpen
     onConnectedChanged: {
         if (connected) {
@@ -353,6 +361,47 @@ Item {
     }
     Timer { id: balanceRetryTimer; repeat: false; onTriggered: root.retryBalances() }
 
+    /// R5-9: read the shared accounts' balances again (money can arrive from elsewhere), then what
+    /// "Paid from" and the token choices show. On each scan tick and when Vest is shown again.
+    function refreshBalances() {
+        if (namesState !== "connected" || !balanceAccounts.length || balanceRetryTimer.running) return
+        var gen = balanceGen
+        wallet.balances(function(b) {
+            if (gen !== balanceGen) return
+            var rows = Logic.namesAccounts({ accounts: balanceAccounts }, b)
+            if (!Logic.balancesKnown(rows)) return
+            call("set_accounts", [JSON.stringify(rows)], function() {
+                if (gen !== balanceGen) return
+                readAccounts()
+                readTokenHoldings()
+            })
+        }, function() {})
+    }
+    onVisibleChanged: if (visible) refreshBalances()
+
+    /// R5-5: check a typed token address while the person types (after a pause): one light read
+    /// of its definition under the network's token program.
+    function checkCustomToken() {
+        var t = customTokenField.text.trim()
+        if (cAssetMode !== "custom" || t === "" || Logic.tokenAddressProblem(t) !== "") { customTokenCheck = null; return }
+        customTokenCheck = { text: t, checking: true, ok: false, error: "", name: "" }
+        call("check_token", [t], function(r) {
+            if (cAssetMode !== "custom" || customTokenField.text.trim() !== t) return
+            customTokenCheck = Logic.tokenCheckResult(t, r)
+        }, 30000)
+    }
+    Timer { id: tokenCheckTimer; interval: 700; onTriggered: root.checkCustomToken() }
+
+    /// R5-4: an earlier create's receipt and result go when Create is pressed or the form's kind or
+    /// token changes.
+    function clearCreateResult() {
+        receipt = null
+        if (resultAt === "create") say("")
+    }
+    onCKindChanged: clearCreateResult()
+    onCAssetModeChanged: { clearCreateResult(); customTokenCheck = null }
+    onCTokenDefChanged: clearCreateResult()
+
     function openNamesWallet() {
         openingNames = true
         openNamesTimer.restart()
@@ -475,6 +524,8 @@ Item {
 
     function resetScan() {
         scanTimer.stop()
+        scanRetryTimer.stop()
+        scanFailures = 0
         scanGen += 1
         scanStarted = false
         scan = null
@@ -578,10 +629,14 @@ Item {
                 readChain()
             }
             if (!r.ok) {
+                // One RPC error doesn't end the scan: it is asked again soon, then less often.
                 scanProblem = r.error || "no answer"
-                scanTimer.restart()
+                scanFailures += 1
+                scanRetryTimer.interval = Logic.scanRetryDelay(scanFailures)
+                scanRetryTimer.restart()
                 return
             }
+            scanFailures = 0
             scanProblem = ""
             scan = r
             skippedNonCanonical = r.skipped_non_canonical || []
@@ -590,7 +645,8 @@ Item {
             else Qt.callLater(discoverOnce)
         }, 120000)
     }
-    Timer { id: scanTimer; interval: 60000; onTriggered: root.discoverOnce() }
+    Timer { id: scanTimer; interval: 60000; onTriggered: { root.refreshBalances(); root.discoverOnce() } }
+    Timer { id: scanRetryTimer; repeat: false; onTriggered: root.discoverOnce() }
 
     /// Show LNS names, not addresses: ask the wallet for the confirmed name of every account on
     /// screen (creators, people receiving, our own accounts) and keep it in the name book.
@@ -722,6 +778,7 @@ Item {
         if (connected) tab = role === "pay" ? "pay" : (claimableSchedules.length || !unvestedSchedules.length ? "claimable" : "unvested")
     }
     onTabChanged: {
+        if (tab === "pay") refreshBalances()
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
         if (!claimRequest) confirm = null
         if (tab !== "pay") sheet = null
@@ -801,6 +858,7 @@ Item {
             signerHex: saved.signerHex || "",
             disclosure: saved.disclosure || "",
             checkingFee: true,
+            checkStartedAt: Date.now(),
             needsProver: false,
             quoteChecked: false,
             checkResult: null,
@@ -962,6 +1020,9 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         say("")
+        // A token schedule is claimed publicly only through Names Wallet 0.21 or later.
+        var tokenProblem = Logic.tokenWriteProblem(wallet.features, !Logic.isNative(s.token), "claim")
+        if (tokenProblem !== "") { say(tokenProblem, true); return }
         busy = true
         workingOn = "summary"
         readChain()
@@ -969,6 +1030,13 @@ Item {
             busy = false
             workingOn = ""
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            // No holding of the token yet: offer its set-up first; the claim follows once it lands.
+            if (r.needs_holding === true) {
+                confirm = { id: String(s.id), isPrivate: false, needsHolding: true, setup: r.setup, offer: Logic.holdingSetupOffer(r),
+                            snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display, destAccount: s.beneficiary,
+                            fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
+                return
+            }
             confirm = { id: String(s.id), isPrivate: false, vestsOverTime: Logic.vestsOverTime(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
                         destAccount: s.beneficiary, fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
@@ -1008,6 +1076,7 @@ Item {
                 signerHex: r.caller_hex,
                 disclosure: r.disclosure || "",
                 checkingFee: true,
+                checkStartedAt: Date.now(),
                 needsProver: false,
                 quoteChecked: false,
                 checkResult: null,
@@ -1021,6 +1090,54 @@ Item {
     function openPrivateClaim() {
         if (!confirm || !confirm.isPrivate || !confirm.fee.ok) return
         wallet.open()
+    }
+
+    /// The holding set-up a public token claim needs first (Names Wallet 0.21): one approval in
+    /// Names Wallet; once it has landed, the claim is checked again and offered.
+    function setupHolding() {
+        if (!confirm || !confirm.needsHolding || !confirm.setup) return
+        var c = confirm
+        var sid = String(c.id || "")
+        resultAt = "claim"
+        resultFor = sid
+        lastDetail = ""
+        busy = true
+        workingOn = "setup"
+        var token = Logic.setupTokenName(c.names)
+        wallet.proposeCall(c.setup.program, c.setup.accounts_json, c.setup.instruction_hex, c.setup.summary, {
+            sent: function(v, watch) { root.claimWatch = watch; root.claimRequest = v },
+            update: function(v) { root.claimRequest = v },
+            done: function(v) {
+                root.busy = false
+                root.workingOn = ""
+                root.claimRequest = null
+                root.claimWatch = null
+                root.resultAt = "claim"
+                root.resultFor = sid
+                var tx = Logic.requestTx(v)
+                if (v.state === "done") {
+                    root.confirm = null
+                    root.say("Your " + token + " holding is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx)
+                    if (root.selected && String(root.selected.id) === sid) root.beginClaim()
+                } else if (Logic.isSentWaiting(v)) {
+                    root.confirm = null
+                    root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx)
+                } else {
+                    root.say(Logic.sendFailedLine(v, "the " + token + " holding set-up"), Logic.isSendFailure(v), "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
+                }
+            },
+            failed: function(e) {
+                root.claimRequest = null
+                root.claimWatch = null
+                root.busy = false
+                root.workingOn = ""
+                root.resultAt = "claim"
+                root.resultFor = sid
+                var m = Logic.namesCallError(e.error)
+                root.lastDetail = m.detail
+                root.say(m.line, true)
+            }
+        })
     }
 
     function confirmClaim() {
@@ -1067,7 +1184,9 @@ Item {
                 resultAt = "claim"
                 resultFor = sid
                 failedAction = { kind: "claim", scheduleId: sid, snapshot: snap }
-                say(r.error, true)
+                var m = Logic.namesCallError(r.error)
+                lastDetail = m.detail
+                say(m.line, true)
             }
         })
     }
@@ -1145,6 +1264,9 @@ Item {
         var actionKind = String(what || "").split(":")[0]
         var snap = Logic.scheduleSnapshot(targetSchedule)
         say("")
+        // A token schedule's cancel or change goes through Names Wallet 0.21 or later.
+        var tokenProblem = targetSchedule ? Logic.tokenWriteProblem(wallet.features, !Logic.isNative(targetSchedule.token), "manage") : ""
+        if (tokenProblem !== "") { say(tokenProblem, true); return }
         busy = true
         workingOn = what
         call(method, args, function(r) {
@@ -1186,7 +1308,9 @@ Item {
                     root.resultAt = targetAt
                     root.resultFor = targetFor
                     root.failedAction = { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" }
-                    root.say(e.error, true)
+                    var m = Logic.namesCallError(e.error)
+                    root.lastDetail = m.detail
+                    root.say(m.line, true)
                 }
             })
         }, 120000)
@@ -1222,6 +1346,7 @@ Item {
     Timer { id: payeeTimer; interval: 700; onTriggered: root.checkPayee() }
 
     function doCreate() {
+        receipt = null
         resultAt = "create"
         resultFor = ""
         lastDetail = ""
@@ -1230,6 +1355,10 @@ Item {
         var p = sharedParams()
         var isTok = root.isTokenCreate
         var tokUnit = root.activeTokenUnit
+        var tokenProblem = Logic.tokenWriteProblem(wallet.features, isTok, "create")
+        if (tokenProblem !== "") { say(tokenProblem, true); return }
+        var typedProblem = cAssetMode === "custom" ? Logic.tokenCheckProblem(customTokenCheck, customTokenField.text) : ""
+        if (typedProblem !== "") { say(typedProblem, true); return }
         if (isTok) {
             var tokErr = Logic.tokenAddressProblem(p.token)
             if (tokErr !== "") { say(tokErr, true); return }
@@ -1778,9 +1907,10 @@ Item {
                         visible: root.privateReady
                         Layout.fillWidth: true
                         label: "My public account"
-                        detail: root.selected ? Logic.labelled(root.selected.beneficiary, root.names) : ""
-                        chosen: root.claimDest === "public"
-                        onPressed: root.claimDest = "public"
+                        detail: root.publicTokenClaimBlocked ? "Needs Names Wallet 0.21.0" : root.selected ? Logic.labelled(root.selected.beneficiary, root.names) : ""
+                        chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked
+                        opacity: root.publicTokenClaimBlocked ? 0.5 : 1
+                        onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
                     }
                     Repeater {
                         model: root.privateReady ? root.privateAccountList : []
@@ -1816,9 +1946,16 @@ Item {
                         visible: !root.privateSupported
                         text: "To claim privately, update Names Wallet to a version that supports private claims."
                     }
+                    Body {
+                        objectName: "vest.tokenClaimNeedsNamesUpdate"
+                        visible: root.publicTokenClaimBlocked
+                        color: look.alarm
+                        text: Logic.TOKEN_PUBLIC_CLAIM_BLOCKED
+                    }
                     Action {
                         objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
+                        enabledNow: !(root.claimDest === "public" && root.publicTokenClaimBlocked)
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.claimDest === "public" ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
                     }
@@ -1836,11 +1973,17 @@ Item {
                             decimals: root.nativeDecimals
                           })
                         : null
-                    Heading { text: root.confirm ? (root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
+                    Heading { text: root.confirm ? (root.confirm.needsHolding ? root.confirm.offer.title : root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
+                    Body {
+                        objectName: "vest.holdingSetupLine"
+                        visible: !!(root.confirm && root.confirm.needsHolding)
+                        text: root.confirm && root.confirm.needsHolding ? root.confirm.offer.line : ""
+                        color: look.ink
+                    }
                     Body {
                         objectName: "vest.claimDriftNote"
                         visible: !!(root.confirm && root.confirm.vestsOverTime)
-                        text: "As of now; it grows every minute, so the card, this check and Names Wallet can show slightly different amounts."
+                        text: "This is the amount now. It grows every minute, so Names Wallet may show slightly more."
                     }
                     FactRow {
                         look: root.look; key: "Receives"
@@ -1859,9 +2002,18 @@ Item {
                         look: root.look; key: "Network fee"
                         value: root.confirm && root.confirm.isPrivate
                             ? (root.confirm.feeText || "Working out the fee…")
-                            : "shown by Names Wallet before you approve"
+                            : root.confirm ? Logic.publicFeeLine(Logic.labelled(root.confirm.destAccount, root.names)) : ""
+                    }
+                    // R5-8: the private fee step can take minutes: how long so far, and why.
+                    Body {
+                        objectName: "vest.privateFeeWait"
+                        visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.checkingFee)
+                        text: root.confirm && root.confirm.isPrivate ? Logic.privateFeeWaitLine(root.confirm.checkStartedAt, root.tick) : ""
                     }
                     Body {
+                        // A public claim says the fee once (the row above); this line is for the
+                        // private fee check and for a refusal.
+                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok))
                         text: root.confirm ? root.confirm.fee.message : ""
                         color: root.confirm && !root.confirm.fee.ok && !root.confirm.checkingFee ? look.alarm : look.dim
                     }
@@ -1914,17 +2066,27 @@ Item {
                         visible: root.claimRequest !== null && !(root.confirm && root.confirm.isPrivate && (root.confirm.needsProver || root.confirm.checkingFee))
                         text: root.confirm && root.confirm.isPrivate
                             ? Logic.privatePhaseLine(root.claimRequest, root.tick, root.confirm.isToken)
-                            : Logic.requestLine(root.claimRequest, "the claim")
+                            : Logic.requestLine(root.claimRequest, root.confirm && root.confirm.needsHolding ? "the holding set-up" : "the claim")
                         color: look.ink
                     }
                     Flow {
                         Layout.fillWidth: true
                         spacing: 8
                         Action {
+                            objectName: "vest.setupHoldingButton"
+                            visible: !!(root.confirm && root.confirm.needsHolding)
+                            look: root.look; strong: true; changes: true; busy: root.busy
+                            label: root.confirm && root.confirm.needsHolding ? root.confirm.offer.button : ""
+                            busyLabel: "Working…"
+                            working: root.workingOn === "setup"
+                            onPressed: root.setupHolding()
+                        }
+                        Action {
                             objectName: "vest.confirmClaimButton"
+                            visible: !(root.confirm && root.confirm.needsHolding)
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
-                            label: root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"
+                            label: root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet")
                             busyLabel: root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : "Waiting for Names…"
                             working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
@@ -2035,6 +2197,12 @@ Item {
                     text: "Your accounts hold no LEZ yet. Add LEZ to the paying account in Names Wallet first; Create stops until it holds enough."
                 }
                 Label { text: "What to pay" }
+                Body {
+                    objectName: "vest.tokenNeedsNamesUpdate"
+                    visible: root.namesCanCall && !root.namesReachesTokens
+                    color: root.isTokenCreate ? look.alarm : look.dim
+                    text: Logic.TOKEN_NAMES_UPDATE
+                }
                 Choice {
                     objectName: "vest.assetLez"
                     Layout.fillWidth: true
@@ -2096,7 +2264,13 @@ Item {
                         Layout.fillWidth: true
                         code: true
                         hint: "Paste the token's definition address"
-                        onTextChanged: root.clearCreateError()
+                        onTextChanged: { root.clearCreateError(); root.customTokenCheck = null; tokenCheckTimer.restart() }
+                    }
+                    Body {
+                        objectName: "vest.customTokenCheckLine"
+                        visible: root.customTokenCheck !== null && (root.customTokenCheck.checking || root.customTokenCheck.error !== "" || root.customTokenCheck.name !== "")
+                        color: root.customTokenCheck !== null && root.customTokenCheck.error !== "" ? look.alarm : look.dim
+                        text: Logic.tokenCheckLine(root.customTokenCheck)
                     }
                     Text {
                         objectName: "vest.customTokenCanonicalNote"
@@ -2309,6 +2483,8 @@ Item {
                     color: look.ink
                     text: !root.namesCanCall
                         ? "Create needs Names Wallet 0.18 or later, which can sign a new schedule. Update Names Wallet, then come back."
+                        : Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create") !== ""
+                        ? Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create")
                         : root.cCreator !== ""
                             ? "Names Wallet opens with the schedule. Choose the same paying account there (" + Logic.labelled(root.cCreator, root.names) + ") and approve. You come back here after."
                             : "Names Wallet opens with the schedule. Choose the paying account there and approve. You come back here after."
@@ -2316,7 +2492,8 @@ Item {
                 Action {
                     objectName: "vest.createButton"
                     look: root.look; strong: true; changes: true; busy: root.busy
-                    enabledNow: root.namesCanCall
+                    enabledNow: root.namesCanCall && Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create") === ""
+                        && (root.cAssetMode !== "custom" || Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text) === "")
                     label: "Create schedule"
                     busyLabel: "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()

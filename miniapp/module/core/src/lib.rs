@@ -876,6 +876,32 @@ impl Module {
     /// `{token_program, holdings: [{account, account_base58, definition, definition_hex, name,
     /// symbol, balance, balance_display, total_supply}]}`. Also remembers each token's name for
     /// schedule display in `list()`.
+    /// Whether `definition` (base58 or hex) is a token of the network's canonical token program:
+    /// one light read of its definition, while the person types it (Vest 0.9.1, round 5).
+    /// `{definition, name}`, or the plain refusal "Vest only accepts tokens made with the network's
+    /// token program." (also when the vesting config isn't initialized).
+    pub fn check_token(&mut self, definition: &str) -> String {
+        answer(|| {
+            let id = names::parse_address(definition.trim())
+                .ok_or("Enter the token's definition address (base58, or 64 hex characters).")?;
+            if !self.names_mode() {
+                return Err("check_token is for Names Wallet; this module signs with a wallet folder".into());
+            }
+            let name = {
+                let backend = self.names_backend()?;
+                backend.canonical_token_program()?;
+                let def = backend
+                    .token_definition_of(&id)?
+                    .ok_or(names_backend::NON_CANONICAL_TOKEN_MSG)?;
+                display::clean_token_name(&def.name)
+            };
+            if let Some(name) = &name {
+                self.token_names.insert(id, name.clone());
+            }
+            Ok(ok(json!({ "definition": b58(&id), "name": name })))
+        })
+    }
+
     pub fn token_holdings(&mut self) -> String {
         answer(|| {
             if !self.names_mode() {
@@ -1313,7 +1339,11 @@ impl Module {
 
     /// The Names Wallet `propose_call` arguments that claim schedule `id` publicly for its
     /// beneficiary, one of the accounts Names gave: `{program, accounts_json, instruction_hex,
-    /// summary, amount, amount_display, caller}`. Names Wallet signs it once the person approves.
+    /// summary, amount, amount_display, caller, is_token}`. Names Wallet signs it once the person
+    /// approves. A token schedule needs Names Wallet 0.21 (`call_reaches_tokens`); when the
+    /// beneficiary has no holding of the token yet, the answer is `{needs_holding: true, setup:
+    /// {program, accounts_json, instruction_hex, summary}, token_name, ...}` instead: the holding
+    /// set-up to approve first, after which the claim is asked for again.
     pub fn claim_call(&mut self, id: u64) -> String {
         answer(|| {
             if !self.names_mode() {
@@ -1334,10 +1364,26 @@ impl Module {
             };
             let mut call = backend.claim_call(id, schedule.beneficiary)?;
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
-            let token_name = self.token_names.get(&schedule.token).map(String::as_str);
-            let shown = display::amount_of_named(amount, &schedule.token, token_name);
+            let token_program = call["token_program"].as_str().and_then(names::parse_address);
+            let token_name = if call["is_token"] == true {
+                self.token_name(&schedule.token, token_program)
+            } else {
+                None
+            };
+            let shown = display::amount_of_named(amount, &schedule.token, token_name.as_deref());
             let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
             call["amount_display"] = json!(shown);
+            call["token_name"] = json!(token_name);
+            if call["needs_holding"] == true {
+                let token_shown = token_name
+                    .clone()
+                    .unwrap_or_else(|| format!("token {}", short_code(&b58(&schedule.token))));
+                call["setup"]["summary"] = json!(format!(
+                    "Set up a {token_shown} holding on this account, so it can receive {shown} from Vest schedule {code}"
+                ));
+                call["summary"] = call["setup"]["summary"].clone();
+                return Ok(ok(call));
+            }
             call["summary"] = json!(format!(
                 "Claim {shown} from Vest schedule {code} to this account"
             ));
