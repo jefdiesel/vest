@@ -89,3 +89,30 @@ Without the holding, the claim fails in simulation with "recipient has no token 
 - Vest 0.9.1 uses this for token creates, public token claims, cancels and unlocks, and offers to set up a missing holding first.
 - The round also found smaller fixes for 390 px layouts, stale receipts and fee wording; they go into the same release.
 - Round 6 retests token schedules live, and the fee-reserve message with an account that holds less than the fee.
+
+## Round 6: Vest 0.9.1 (with Names Wallet 0.21.0)
+
+Both builds passed every test before install: Vest 198 Rust, 311 JavaScript, render 43/43, end-to-end 54/54; Names 669 module tests, 199 CLI tests, all JavaScript.
+
+| Flow | Result |
+|---|---|
+| Create a 100,000 LEZ schedule over 5 min to a third account | **Pass.** tx `ab2927e4…f758`, about 2 min 20 s. The fee (700,648) was close to the sheet's estimate (about 702,528) |
+| Fee-reserve message: private claim from an account holding 2M LEZ | **Pass.** "Add at least 3,659,480 LEZ … the fee reserves 5,659,480 LEZ". Claim privately stays greyed. Nothing was sent |
+| Check sheets (public, private, Don't claim) at 1280, 700 and 390 | **Pass.** One fee line; the buttons fit at 390; the private fee step shows "(N s so far)" |
+| Lists, Names Wallet page, Vest Settings at all widths | **Pass** |
+| A token from another program | **Pass.** The refusal shows while typing and Create stays greyed |
+| Public claim of a token schedule (7,995,639 VESTTEST) | **Fail, safely.** Vest builds the call and Names accepts its shape, but the sheet keeps Approve grey: the proving tool Names pins is still the 0.20.3 one, which can't report token movements. Nothing was sent |
+| Create a 2,000,000 VESTTEST schedule | **Fail, safely.** Same block. Nothing was sent |
+| Token cancel, holding set-up for a second account | Not reached (needs a token schedule) |
+
+Journeys: 9 journeys passed 9/9 in 3 runs in a row, with no scan timeouts.
+
+Round-5 fixes: R5-2 to R5-9 confirmed fixed. R5-1 (token calls) is partly confirmed; it waits for the proving-tool fix below.
+
+**Found and being fixed (Names 0.21.0):**
+- The proving tool pin moves to a 0.21.0 build that reports token movements. Names only adopts an installed tool that matches the pin or says it reports tokens, and the sheet offers the one-time download when it doesn't.
+- Security: the network's token program is now refused as a call's root on every network setting, not only on the profile's own chain. Only a checked holding set-up is exempt.
+- Names Wallet's Assets list shows holdings of the network's token program by default.
+- Smaller wording fixes in Names and Vest (a repeated reason line, a stale "Nothing was sent.", one withdraw control, "Still looking…" during the scan, and "Acting for …" after switching accounts).
+
+Round 7 retests the token flows end to end: create, public claim, holding set-up and first claim for a second account, and cancel, with each sheet's token lines compared against the balances on chain.
