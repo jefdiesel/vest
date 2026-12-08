@@ -89,6 +89,14 @@ Item {
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
     property string claimDest: "public"        // "public" or "Private/<base58>"
+    // R6-6: a new destination drops the last claim's result ("Nothing was sent." etc.).
+    onClaimDestChanged: {
+        if (resultAt === "claim") {
+            say("")
+            resultAt = ""
+            resultFor = ""
+        }
+    }
     property bool sharingPrivate: false        // disconnecting + reconnecting to share a private account
     property int privateClaimGen: 0            // bumped on cancel, new private claim or disconnect
     property bool pendingResumeDone: false     // checked settings.pending_private_claim once
@@ -136,6 +144,7 @@ Item {
     property var scan: null                    // the last discover answer
     property bool scanBusy: false              // a discover call is out (one at a time)
     property bool scanStarted: false
+    property bool scanDone: false              // R6-8: a scan reached the chain's tip on this connection
     property string scanProblem: ""
     property var newFound: []                  // schedules a scan added: [{id, address, creator}]
     property bool scanFoundUnread: false       // a scan added schedules the list hasn't read yet
@@ -181,6 +190,10 @@ Item {
     readonly property bool wide: width >= 860
     readonly property bool menuShown: connected
     readonly property string scanText: scanBusy && scan === null ? "Looking for schedules on the chain…" : Logic.scanLine(scan)
+    // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
+    readonly property bool receiveScanWaiting: receiving && connected && !scanDone
+        && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
+    readonly property string actingForText: Logic.actingForLine(accounts, names)
     readonly property string newText: Logic.newLine(newFound, names)
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
@@ -525,6 +538,7 @@ Item {
         scanFailures = 0
         scanGen += 1
         scanStarted = false
+        scanDone = false
         scan = null
         newFound = []
         skippedNonCanonical = []
@@ -638,7 +652,10 @@ Item {
             scan = r
             skippedNonCanonical = r.skipped_non_canonical || []
             if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
-            if (r.done) scanTimer.restart()
+            if (r.done) {
+                scanDone = true
+                scanTimer.restart()
+            }
             else Qt.callLater(discoverOnce)
         }, 120000)
     }
@@ -1734,7 +1751,7 @@ Item {
             }
             Text {
                 textFormat: Text.PlainText
-                visible: root.connected && root.scanText !== "" && root.scanProblem === ""
+                visible: root.connected && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
                 Layout.fillWidth: true
                 text: root.scanText
                 color: look.dim
@@ -1762,8 +1779,25 @@ Item {
             }
 
             // ── Claimable and Unvested: schedules paying you ────────────────────────────
+            Text {
+                objectName: "vest.actingFor"
+                textFormat: Text.PlainText
+                visible: root.receiving && root.connected && root.actingForText !== ""
+                Layout.fillWidth: true
+                text: root.actingForText
+                color: look.dim
+                font.family: look.sans
+                font.pixelSize: look.px(14)
+                wrapMode: Text.Wrap
+            }
             Card {
-                visible: root.tab === "claimable" && root.connected && root.claimableSchedules.length === 0
+                objectName: "vest.scanWaitCard"
+                visible: root.receiveScanWaiting
+                Heading { text: Logic.scanWaitLine(root.scan) }
+                Body { text: "Vest reads the chain for schedules paying your accounts. This takes a few minutes after you connect; they show up here as they are found." }
+            }
+            Card {
+                visible: root.tab === "claimable" && root.connected && root.scanDone && !root.loading && root.claimableSchedules.length === 0
                 Heading { text: "Nothing to claim right now" }
                 Body {
                     text: root.unvestedSchedules.length > 0
@@ -1772,7 +1806,7 @@ Item {
                 }
             }
             Card {
-                visible: root.tab === "unvested" && root.connected && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
+                visible: root.tab === "unvested" && root.connected && root.scanDone && !root.loading && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
                 Heading { text: "No schedules on their way to you" }
                 Body { text: "Vest looks on the chain for schedules paying your accounts and lists them here until they unlock. If someone set one up for you and it isn't here, add it with its schedule code below." }
             }
@@ -2099,13 +2133,13 @@ Item {
                             objectName: "vest.cancelClaimButton"
                             look: root.look
                             label: "Don't claim"
-                            visible: root.workingOn !== "claim" && !(root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))
+                            visible: Logic.claimCancelShown(root.workingOn, root.claimRequest)
                             onPressed: root.cancelClaim()
                         }
                         Link {
                             objectName: "vest.withdrawClaimLink"
                             look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
-                            visible: root.claimRequest !== null && (root.confirm && root.confirm.isPrivate ? Logic.privateCanWithdraw(root.claimRequest) : root.claimRequest.state === "pending")
+                            visible: Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))
                             text: "Withdraw the request"
                             onPressed: root.withdrawClaim()
                         }
@@ -2285,8 +2319,8 @@ Item {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        visible: customTokenField.text.trim() !== ""
-                        text: Logic.customTokenStatus(customTokenField.text, root.creatorHoldings, root.tokenHoldingsLoaded)
+                        visible: customTokenField.text.trim() !== "" && text !== ""
+                        text: Logic.customTokenStatus(customTokenField.text, root.creatorHoldings, root.tokenHoldingsLoaded, root.customTokenCheck)
                         color: Logic.tokenAddressProblem(customTokenField.text) !== "" ? look.alarm : look.dim
                         font.family: look.sans
                         font.pixelSize: look.px(14)

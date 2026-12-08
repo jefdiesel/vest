@@ -1487,9 +1487,12 @@ export function tokenAddressProblem(text) {
 }
 
 /// Helper line under the custom token definition address field.
-export function customTokenStatus(text, creatorHoldings, holdingsLoaded) {
+/// R6-5: `check` is the typed token's check (tokenCheckResult); when it refused the token the red
+/// refusal above says it all, so this line says nothing.
+export function customTokenStatus(text, creatorHoldings, holdingsLoaded, check) {
     var problem = tokenAddressProblem(text)
     if (problem !== "") return problem
+    if (tokenCheckProblem(check, text) !== "") return ""
     var found = findHolding(creatorHoldings, text)
     if (found) {
         var shown = found.balance_display || tokenAmountText(found.balance, tokenNameOf(found))
@@ -1717,6 +1720,52 @@ export function scanLine(scan) {
     var at = scan.to_block === null || scan.to_block === undefined ? scan.from_block : scan.to_block
     if (at === undefined || at === null || !scan.tip) return "Looking for schedules on the chain…"
     return "Looking for schedules on the chain… block " + grouped(String(at)) + " of " + grouped(String(scan.tip))
+}
+
+/// R6-8: the card on Claimable or Unvested while the first scan of this connection still runs.
+export function scanWaitLine(scan) {
+    var s = scan || {}
+    var at = s.to_block === null || s.to_block === undefined ? s.from_block : s.to_block
+    if (at === undefined || at === null || !s.tip) return "Still looking for schedules on the chain…"
+    return "Still looking for schedules on the chain… block " + grouped(String(at)) + " of " + grouped(String(s.tip))
+}
+
+/// R6-8: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for (`accounts` rows:
+/// {id, base58, name, private}). "" when there are none.
+export function actingForLine(accounts, names) {
+    var shown = [], privateCount = 0
+    ;(accounts || []).forEach(function(a) {
+        if (!a) return
+        if (a["private"] === true || a.account_kind === "private" || String(a.account || "").indexOf("Private/") === 0) {
+            privateCount += 1
+            return
+        }
+        var id = a.id || a.base58 || a.account || ""
+        if (!id) return
+        var label = a.name ? clean(a.name) + " · " + short(a.base58 || base58Of(id)) : labelled(id, names)
+        shown.push(label)
+    })
+    if (!shown.length && !privateCount) return ""
+    var parts = shown.slice(0, 1)
+    var more = shown.length - parts.length
+    if (more > 0) parts.push(more + " more")
+    if (privateCount > 0) parts.push(privateCount + " private account" + (privateCount === 1 ? "" : "s"))
+    var text = parts.length === 1 ? parts[0] : parts.slice(0, -1).join(", ") + " and " + parts[parts.length - 1]
+    return "Acting for " + text
+}
+
+/// R6-7: whether "Don't claim" is offered on the claim sheet: not while the claim is being sent or
+/// a private request is running or sent (`request`: the Names Wallet request, or null).
+export function claimCancelShown(workingOn, request) {
+    if (workingOn === "claim") return false
+    return !(request && (request.state === "running" || request.state === "sent"))
+}
+
+/// R6-7: whether "Withdraw the request" is offered: only when "Don't claim" isn't (both would
+/// withdraw), and only while Names Wallet can still take the request back.
+export function claimWithdrawShown(workingOn, request, isPrivate) {
+    if (!request || claimCancelShown(workingOn, request)) return false
+    return isPrivate ? privateCanWithdraw(request) : request.state === "pending"
 }
 
 /// "New: 1 schedule from alice" for the schedules a scan just found (`[{creator}]`, hex).

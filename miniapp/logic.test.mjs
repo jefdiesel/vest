@@ -1740,3 +1740,96 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("scanRetryTimer.interval = Logic.scanRetryDelay(scanFailures)"),
   ], [[2000, 4000, 8000, 60000, 60000], true]);
 }
+
+// ── 0.9.1 round-6 fixes ─────────────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ADDR = "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm";
+  const refused = L.tokenCheckResult(ADDR, { ok: false });
+  const accepted = L.tokenCheckResult(ADDR, { ok: true, name: "VESTTEST" });
+  check("R6-5: no 'checks again' hint under the canonical-token refusal", [
+    L.customTokenStatus(ADDR, [], true, refused),
+    L.customTokenStatus(ADDR, [], true, accepted),
+    L.customTokenStatus(ADDR, [], true, { text: ADDR, checking: true }),
+    L.customTokenStatus(ADDR + "1", [], true, refused) !== "",
+    L.customTokenStatus("", [], true, refused),
+    qml.includes("root.tokenHoldingsLoaded, root.customTokenCheck)"),
+    qml.includes('visible: customTokenField.text.trim() !== "" && text !== ""'),
+  ], [
+    "",
+    "This paying account doesn't show a holding of that token yet. Vest checks again before sending.",
+    "This paying account doesn't show a holding of that token yet. Vest checks again before sending.",
+    true,
+    "Enter the token's definition address.",
+    true,
+    true,
+  ]);
+
+  // Every on<Prop>Changed handler on the root object is set once: QML refuses a file that sets one twice.
+  const rootHandlers = qml.split("\n").filter((l) => /^    on[A-Z]\w*Changed:/.test(l)).map((l) => l.trim().split(":")[0]);
+  check("R6-6: a new claim destination clears the last claim result; one handler per property", [
+    qml.split("onClaimDestChanged:").length,
+    qml.slice(qml.indexOf("onClaimDestChanged:"), qml.indexOf("onClaimDestChanged:") + 160).includes('if (resultAt === "claim")'),
+    rootHandlers.length > 5 && new Set(rootHandlers).size === rootHandlers.length,
+  ], [2, true, true]);
+
+  const pending = { request: "r1", state: "pending" };
+  const early = { request: "r1", state: "running", phase: "prove" };
+  const submitting = { request: "r1", state: "running", phase: "submit" };
+  const sent = { request: "r1", state: "sent" };
+  const both = (w, r, p) => [L.claimCancelShown(w, r), L.claimWithdrawShown(w, r, p)];
+  check("R6-7: 'Don't claim' and 'Withdraw the request' never show together", [
+    both("", null, true),
+    both("", pending, true),
+    both("", early, true),
+    both("", submitting, true),
+    both("", sent, true),
+    both("claim", pending, false),
+    both("", pending, false),
+    qml.includes("visible: Logic.claimCancelShown(root.workingOn, root.claimRequest)"),
+    qml.includes("visible: Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))"),
+  ], [
+    [true, false],
+    [true, false],
+    [false, true],
+    [false, false],
+    [false, false],
+    [false, true],
+    [true, false],
+    true,
+    true,
+  ]);
+
+  const A1 = "11".repeat(32), A2 = "22".repeat(32), A3 = "33".repeat(32);
+  check("R6-8: 'still looking' until the scan is done, and which account Vest acts for", [
+    L.scanWaitLine(null),
+    L.scanWaitLine({ done: false, from_block: 0, to_block: 12000, tip: 345678 }),
+    L.actingForLine([], {}),
+    L.actingForLine(null, {}),
+    L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }], {}),
+    L.actingForLine([{ id: A1, base58: L.base58Of(A1) }], {}),
+    L.actingForLine([{ id: A1, base58: L.base58Of(A1) }], { [A1]: "bob" }),
+    L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { id: A2, base58: L.base58Of(A2) }, { id: A3, base58: L.base58Of(A3) }], {}),
+    L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { base58: "Zz9", "private": true }], {}),
+    L.actingForLine([{ base58: "Zz9", "private": true }, { account: "Private/Yy8", account_kind: "private" }], {}),
+    qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && root.claimableSchedules.length === 0"),
+    qml.includes("root.scanDone && !root.loading && root.unvestedSchedules.length === 0"),
+    qml.includes("visible: root.receiveScanWaiting"),
+    qml.includes("Heading { text: Logic.scanWaitLine(root.scan) }"),
+    qml.includes("scanDone = true"),
+    qml.slice(qml.indexOf("function resetScan()"), qml.indexOf("function startScan()")).includes("scanDone = false"),
+    qml.includes("text: root.actingForText"),
+  ], [
+    "Still looking for schedules on the chain…",
+    "Still looking for schedules on the chain… block 12,000 of 345,678",
+    "",
+    "",
+    "Acting for alice · " + L.short(L.base58Of(A1)),
+    "Acting for " + L.short(L.base58Of(A1)),
+    "Acting for bob · " + L.short(L.base58Of(A1)),
+    "Acting for alice · " + L.short(L.base58Of(A1)) + " and 2 more",
+    "Acting for alice · " + L.short(L.base58Of(A1)) + " and 1 private account",
+    "Acting for 2 private accounts",
+    true, true, true, true, true, true, true,
+  ]);
+}
