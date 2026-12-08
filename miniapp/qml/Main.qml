@@ -151,13 +151,13 @@ Item {
     property string cCreator: ""
     onCCreatorChanged: clearCreateError()
     property string cAssetMode: "lez"          // "lez" | "holding" | "custom"
-    onCAssetModeChanged: clearCreateError()
+    onCAssetModeChanged: { clearCreateError(); clearCreateResult(); customTokenCheck = null }
     property string cTokenDef: ""              // definition base58 when cAssetMode === "holding"
-    onCTokenDefChanged: clearCreateError()
+    onCTokenDefChanged: { clearCreateError(); clearCreateResult() }
     property bool cSponsorOn: false            // pay beneficiary's claim fees from a LEZ float
     onCSponsorOnChanged: clearCreateError()
     property string cKind: "linear"
-    onCKindChanged: clearCreateError()
+    onCKindChanged: { clearCreateError(); clearCreateResult() }
     property bool cCancelable: true
     property bool cTransferable: false
     property var cTranches: [""]
@@ -398,9 +398,6 @@ Item {
         receipt = null
         if (resultAt === "create") say("")
     }
-    onCKindChanged: clearCreateResult()
-    onCAssetModeChanged: { clearCreateResult(); customTokenCheck = null }
-    onCTokenDefChanged: clearCreateResult()
 
     function openNamesWallet() {
         openingNames = true

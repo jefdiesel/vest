@@ -1549,7 +1549,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // N5: Switching schedule kind or editing create inputs clears a bad create error.
   check("N5: Main.qml clears bad create error on kind change and create field edits", [
     /function clearCreateError\(\)\s*\{\s*if \(resultAt === "create" && resultBad\) say\(""\)\s*\}/.test(qml),
-    qml.includes("onCKindChanged: clearCreateError()"),
+    qml.includes("onCKindChanged: { clearCreateError(); clearCreateResult() }"),
     /id: beneficiaryField;[^\n]*root\.clearCreateError\(\)/.test(qml),
     /id: amountField;[^\n]*onTextChanged: root\.clearCreateError\(\)/.test(qml)
   ], [true, true, true, true]);
@@ -1701,10 +1701,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, "A token schedule can be claimed to your public account only with Names Wallet 0.21.0 or later. Update Names Wallet, or claim to a private account."]);
   check("R5-4: Create and a change of kind or token clear the last receipt and create result", [
     qml.includes("function clearCreateResult()"),
-    qml.includes("onCKindChanged: clearCreateResult()"),
-    qml.includes("onCTokenDefChanged: clearCreateResult()"),
+    qml.includes("onCKindChanged: { clearCreateError(); clearCreateResult() }"),
+    qml.includes("onCTokenDefChanged: { clearCreateError(); clearCreateResult() }"),
+    // One handler per property: QML refuses to load a file that sets a handler twice.
+    ["onCKindChanged:", "onCTokenDefChanged:", "onCAssetModeChanged:", "onVisibleChanged:"].every((h) => qml.split(h).length === 2),
     qml.slice(qml.indexOf("function doCreate()"), qml.indexOf("function doCreate()") + 80).includes("receipt = null"),
-  ], [true, true, true, true]);
+  ], [true, true, true, true, true]);
   const refusal = L.tokenCheckResult(ADDR, { ok: false, error: "Vest only accepts tokens made with the network's token program." });
   check("R5-5: the typed token is checked; a refusal shows under the field and stops Create", [
     L.tokenCheckLine({ checking: true }),

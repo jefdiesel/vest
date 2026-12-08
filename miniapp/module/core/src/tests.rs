@@ -639,7 +639,10 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
     let answer = parse(module.claim_call(0));
     assert_eq!(answer["ok"], false, "{answer}");
     assert!(
-        answer["error"].as_str().unwrap().contains("holds another token"),
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("holds another token"),
         "{answer}"
     );
 }
@@ -2360,7 +2363,6 @@ fn non_canonical_token_and_uninitialized_config_fail_closed_everywhere() {
     );
 }
 
-
 // ── Public token claims and token schedule management through Names Wallet 0.21 ──────────
 
 /// A token definition's state, as the canonical token program keeps it.
@@ -2410,29 +2412,53 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
     ));
     // Import (the schedule, the config), the claim (the schedule twice, the clock, the
     // claimer's holding), then the token's name.
-    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
     rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
     for _ in 0..2 {
-        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
-    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
-    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "VESTTEST"));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 5),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "VESTTEST"),
+    );
     assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
     let call = parse(module.claim_call(0));
     assert_eq!(call["ok"], true, "{call}");
-    assert_eq!((call["is_token"].as_bool(), call["needs_holding"].as_bool()), (Some(true), None));
+    assert_eq!(
+        (call["is_token"].as_bool(), call["needs_holding"].as_bool()),
+        (Some(true), None)
+    );
     assert_eq!(call["program"], names::base58(&program));
     assert_eq!(call["amount"], "400");
     assert_eq!(call["amount_display"], "400 VESTTEST");
-    assert!(call["summary"].as_str().unwrap().contains("Claim 400 VESTTEST from Vest schedule"), "{call}");
+    assert!(
+        call["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Claim 400 VESTTEST from Vest schedule"),
+        "{call}"
+    );
     let expected = vesting_program::Instruction::ClaimAsOf {
         schedule: lee_core::account::AccountId::new(s),
         to: lee_core::account::AccountId::new([2; 32]),
         to_private: false,
         as_of: 400,
     };
-    assert_eq!(call["instruction_hex"], hex::encode(borsh::to_vec(&expected).unwrap()));
+    assert_eq!(
+        call["instruction_hex"],
+        hex::encode(borsh::to_vec(&expected).unwrap())
+    );
     let sb = names::base58(&s);
     let tpb = names::base58(&tok_prog);
     let cfg_b58 = names::base58(
@@ -2452,10 +2478,14 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
         );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
-    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 5),
+    );
     let sponsored = parse(module.claim_call(0));
     assert_eq!(sponsored["ok"], true, "{sponsored}");
-    let accounts: Value = serde_json::from_str(sponsored["accounts_json"].as_str().unwrap()).unwrap();
+    let accounts: Value =
+        serde_json::from_str(sponsored["accounts_json"].as_str().unwrap()).unwrap();
     assert_eq!(
         accounts,
         json!([
@@ -2471,19 +2501,34 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
     // No holding of the token yet: the holding set-up to approve first (the CLI's token-init),
     // never a claim the chain would refuse.
     for _ in 0..2 {
-        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
     let first = parse(module.claim_call(0));
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["needs_holding"], true);
-    assert!(first.get("instruction_hex").is_none(), "no claim is offered before the holding: {first}");
-    assert_eq!(first["setup"]["program"], tpb);
-    assert_eq!(first["setup"]["accounts_json"], json!([names::base58(&tok_def)]).to_string());
-    assert_eq!(first["setup"]["instruction_hex"], format!("01{}", hex::encode(tok_def)));
     assert!(
-        first["setup"]["summary"].as_str().unwrap().starts_with("Set up a VESTTEST holding on this account"),
+        first.get("instruction_hex").is_none(),
+        "no claim is offered before the holding: {first}"
+    );
+    assert_eq!(first["setup"]["program"], tpb);
+    assert_eq!(
+        first["setup"]["accounts_json"],
+        json!([names::base58(&tok_def)]).to_string()
+    );
+    assert_eq!(
+        first["setup"]["instruction_hex"],
+        format!("01{}", hex::encode(tok_def))
+    );
+    assert!(
+        first["setup"]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Set up a VESTTEST holding on this account"),
         "{first}"
     );
 }
@@ -2499,7 +2544,10 @@ fn the_holding_set_up_is_the_token_program_s_initialize_holding() {
     assert_eq!(&message[1..], &definition[..]);
     let call = names_backend::holding_setup_call(&[0x61; 32], &definition);
     assert_eq!(call["program"], names::base58(&[0x61; 32]));
-    assert_eq!(call["accounts_json"], json!([names::base58(&definition)]).to_string());
+    assert_eq!(
+        call["accounts_json"],
+        json!([names::base58(&definition)]).to_string()
+    );
     assert_eq!(call["instruction_hex"], hex::encode(&message));
 }
 
@@ -2526,13 +2574,19 @@ fn names_wallet_cancels_and_manages_a_token_schedule_like_the_cli() {
     let cfg_b58 = names::base58(
         &vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value(),
     );
-    rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
     rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
     assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
     // The cancel authority (the creator, account 1) signs: the refund goes to its own holding.
     parse(module.set_accounts(&json!([{ "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" }]).to_string()));
     for _ in 0..2 {
-        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
     let cancel = parse(module.cancel_call(0));
@@ -2568,7 +2622,10 @@ fn names_wallet_cancels_and_manages_a_token_schedule_like_the_cli() {
     );
     // Irrevocable: the schedule's data and holding, and the clock.
     for _ in 0..2 {
-        rpc.push_ok("getAccountView", schedule_answer(&program, &schedule, asset));
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
     let irrevocable = parse(module.irrevocable_call(0));
@@ -2592,15 +2649,36 @@ fn check_token_accepts_only_the_canonical_program_s_definitions() {
     let mut module = names_token_module(rpc.clone(), tok_prog);
     let program = module.effective_network().unwrap().program.unwrap();
     rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
-    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "VESTTEST"));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "VESTTEST"),
+    );
     let good = parse(module.check_token(&names::base58(&tok_def)));
     assert_eq!(good["ok"], true, "{good}");
-    assert_eq!((good["definition"].as_str(), good["name"].as_str()), (Some(names::base58(&tok_def).as_str()), Some("VESTTEST")));
+    assert_eq!(
+        (good["definition"].as_str(), good["name"].as_str()),
+        (Some(names::base58(&tok_def).as_str()), Some("VESTTEST"))
+    );
     // A holding (or nothing) at that address is not a token of the canonical program.
-    rpc.push_ok("getAccountView", token_holding_answer(&tok_prog, tok_def, 5));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 5),
+    );
     let refused = parse(module.check_token(&hex::encode([0x63u8; 32])));
     assert_eq!(refused["ok"], false);
-    assert!(refused["error"].as_str().unwrap().contains("Vest only accepts tokens made with the network's token program"), "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("Vest only accepts tokens made with the network's token program"),
+        "{refused}"
+    );
     let typo = parse(module.check_token("not an address"));
-    assert!(typo["error"].as_str().unwrap().contains("definition address"), "{typo}");
+    assert!(
+        typo["error"]
+            .as_str()
+            .unwrap()
+            .contains("definition address"),
+        "{typo}"
+    );
 }

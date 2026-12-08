@@ -885,7 +885,10 @@ impl Module {
             let id = names::parse_address(definition.trim())
                 .ok_or("Enter the token's definition address (base58, or 64 hex characters).")?;
             if !self.names_mode() {
-                return Err("check_token is for Names Wallet; this module signs with a wallet folder".into());
+                return Err(
+                    "check_token is for Names Wallet; this module signs with a wallet folder"
+                        .into(),
+                );
             }
             let name = {
                 let backend = self.names_backend()?;
@@ -1364,7 +1367,9 @@ impl Module {
             };
             let mut call = backend.claim_call(id, schedule.beneficiary)?;
             let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
-            let token_program = call["token_program"].as_str().and_then(names::parse_address);
+            let token_program = call["token_program"]
+                .as_str()
+                .and_then(names::parse_address);
             let token_name = if call["is_token"] == true {
                 self.token_name(&schedule.token, token_program)
             } else {
