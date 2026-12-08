@@ -1098,6 +1098,9 @@ export const TOKEN_PUBLIC_CLAIM_BLOCKED = "A token schedule can be claimed to yo
 
 /// R5-5: a typed token's check (`check_token`'s answer `r` for `text`): `{text, checking, ok,
 /// error, name}`. Its error is Vest's own plain words (the canonical-token refusal).
+/// Exact refusal text when a token or schedule is not from the network's canonical token program.
+export const NON_CANONICAL_TOKEN = "Vest only accepts tokens made with the network's token program."
+
 export function tokenCheckResult(text, r) {
     var x = r || {}
     if (x.ok) return { text: String(text), checking: false, ok: true, error: "", name: clean(x.name || "") }
@@ -1743,9 +1746,6 @@ export function scanProblemLine(problem) {
         + (reason ? ": " + reason : "")
         + ". Vest tries again by itself in a minute; you can still pay out and claim meanwhile."
 }
-
-/// Exact refusal text when a token or schedule is not from the network's canonical token program.
-export const NON_CANONICAL_TOKEN = "Vest only accepts tokens made with the network's token program."
 
 /// Whether Settings locks the Token program field (pinned by the network profile or official testnet).
 export function tokenProgramLocked(info) {
