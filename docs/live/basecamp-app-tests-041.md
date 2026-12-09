@@ -141,3 +141,42 @@ Names 0.21.0 is a [prerelease](https://github.com/jefdiesel/logos-names/releases
 - Names Wallet's Assets list doesn't show VESTTEST (being fixed in 0.21.1).
 - Small wording fixes: the proving tool's size, the time a public send waits, and a cancel result that shows the estimate instead of what moved.
 - The account-sharing sheet should keep the accounts an app already has ticked.
+
+## Round 8: Vest 0.9.2 (with Names Wallet 0.21.1)
+
+| Flow | Result |
+|---|---|
+| Create a 500,000 VESTTEST schedule | **Pass.** tx `ed27558b44f7794c8f895f52849a017bc08e7a29ab08f2b835f12f0015ab9d8d`, about 3 min |
+| Cancel it, unvested tokens come back | **Pass.** tx `e9f45f05f5ea2242b0f4fed686d4fabfb015e0101af217f6252c61be114d5ab6`; 499,278 VESTTEST came back. The sheet's figure was 115 higher, because vesting ran on until the block |
+| Create a 1,000,000 VESTTEST schedule over 5 min, then claim it publicly | **Pass.** Create `7e873fa3a0c099aaec7795bcbcf8612df561ccfb5ea61f1d6f320d148ba12fdf`, claim `fdc7c14f1535526cf0b58b3c20d1de5dd4a15a833dc72190a28a0d2b9b223825`, about 2.5 min each. Balances matched the sheets exactly |
+
+Journeys: 9/9 in three runs in a row.
+
+**Security check:** every token movement was on Names Wallet's sheet beforehand. An app can't take more of a person's tokens than the sheet showed: only the chosen account signs, and the names tool runs the call again just before signing and refuses if that account would lose more. Where a credit goes is not compared again at send time; this is written down as a known limit (C8).
+
+**Found and fixed for round 9:** Vest could stay on stale schedules after Disconnect (C1); a re-share didn't tick a non-main account shared before (C2); a false "testnet was reset" banner (C3); the Activity page and sharing sheet were cut off at narrow widths (C4, C5); and six small wording or timing issues (C6, C7, C9, C10, C11).
+
+## Round 9: Vest 0.9.3 (with Names Wallet 0.21.2)
+
+Names Wallet 0.21.2 adds **Add a token**: paste a token's address, and Names shows which of your accounts can receive it. One approval sets up a free account to receive it, and the token is listed even at 0. Vest 0.9.3 can claim to another of your accounts.
+
+| Flow | Result |
+|---|---|
+| Create two 300,000 VESTTEST schedules | **Pass.** `26307827cea52013ec69b35b380c033914b4d06bf3c257e5d3ec47d1903edbb7` and `224af36b937c4331a9f20b17c005af9fc4144bccd22bbe300fec901a4b5c803b`. Each time the main account went down exactly 300,000 |
+| Claim to another of my accounts | **Pass.** tx `9357c6fa7c4ed8c694ae0627f9822e11f027973b9d17ca951d4bf4f70a5cb983`, 44 s. The other account went from 2,000,000 to 2,300,000 VESTTEST; the main account was unchanged |
+| A new account: set up its holding, then the first claim | **Pass.** Set-up `43220d1514ed03aa439f50c4fc11afde5855b0a90003c710bebe94278c33a469` (about 2 min), then Vest offered the claim by itself: `c9687dadfeb9f888f179997680172b6af2a64a9e34ede53b613b76cb821ff98b`, 0 → 300,000 VESTTEST. The two fees (1,168,984 LEZ) were close to the sheets' estimate (1,175,080) |
+| Add a token, for an account that already holds it | **Pass.** Check shows the name, supply and short address, and what each account can do. "Add to my list" sends nothing |
+| Fee-reserve message | **Pass.** "Add at least 4,828,200 LEZ … the fee reserves 5,659,216 LEZ". Nothing was sent |
+| Round-8 fixes C1, C2, C4, C5, C6, C7, C10, C11 | **Fixed** |
+| Layout at 1280, 700 and 390 | **Pass**, except the Add a token panel at 390 (below) |
+
+Journeys: 10/10 in three runs in a row, including a new Disconnect-then-Back journey.
+
+**Security check:** as in round 8, every token movement was on the sheet beforehand and every balance moved exactly as shown.
+
+**Not tested this round:** token cancel (passed in rounds 7 and 8), the Add a token path that makes a new account, C3 and C9.
+
+**Found and fixed (Vest 0.9.4, Names Wallet 0.21.3, app screens only):**
+- Names Wallet: at 390 wide, the Add a token panel was wider than its card and cut off balances and buttons. Buttons now wrap to two lines instead of widening the card.
+- Names Wallet: the rows stayed stale after "Add to my list"; an account already on the list now says so. Account ids on the sharing sheet keep their last characters.
+- Vest: a claim to another account names that account in its result; the claim button says "Waiting for its block…" once sent; no "Nothing to claim" card while found schedules are still being read; shorter set-up buttons; no doubled "Connected.".
