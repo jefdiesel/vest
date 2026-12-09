@@ -419,6 +419,7 @@ check("guide steps: approving wins over a claim or a new schedule", [
   L.receiveStep({ connected: true, schedules: true, claimable: true, approving: true }),
   L.payStep({ connected: true, approving: true, justCreated: true, manages: true })
 ], [4, 2]);
+check("nextLine: a claim to another of my accounts names it (round 9 T2)", L.nextLine("claim", { toLabel: "bob · 7nKjuS…6SSW" }), "The tokens are in bob · 7nKjuS…6SSW. Come back when more unlocks.");
 check("nextLine: every remaining action", [
   L.nextLine("batch"), L.nextLine("claim", { next: "in 3 days" }), L.nextLine("cancel"),
   L.nextLine("irrevocable"), L.nextLine("signal"), L.nextLine("transfer"), L.nextLine("connect")
@@ -429,7 +430,7 @@ check("nextLine: every remaining action", [
   "Nobody can cancel it any more; it runs to the end.",
   "They can claim that part now.",
   "The person receiving claims from now on; send them the schedule code.",
-  "Connected. Vest now looks for schedules paying your accounts; they show up under Claimable and Unvested."
+  "Vest now looks for schedules paying your accounts; they show up under Claimable and Unvested."
 ]);
 check("writeWhat: the other write names", [L.writeWhat("irrevocable:3"), L.writeWhat("transfer:3")], ["making it permanent", "the transfer"]);
 check("an unknown kind reads as linear in words and on the timeline", [
@@ -1651,7 +1652,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ]);
   check("0.9.1: a claim with no holding of the token offers its set-up first", L.holdingSetupOffer({ token_name: "VESTTEST", token_base58: "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm" }), {
     title: "Set up your VESTTEST holding first?",
-    button: "Set up your VESTTEST holding (one approval in Names Wallet)",
+    button: "Set up your VESTTEST holding",
     line: "Your account has no VESTTEST holding yet, so it can't receive this claim. Set up your VESTTEST holding first (one approval in Names Wallet); the claim follows once that has landed.",
   });
   check("0.9.1: an unnamed token is named by its short id", L.setupTokenName({ token_name: null, token_base58: "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm" }), "token A8gixP…bVzm");
@@ -1813,8 +1814,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { id: A2, base58: L.base58Of(A2) }, { id: A3, base58: L.base58Of(A3) }], {}),
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { base58: "Zz9", "private": true }], {}),
     L.actingForLine([{ base58: "Zz9", "private": true }, { account: "Private/Yy8", account_kind: "private" }], {}),
-    qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && root.claimableSchedules.length === 0"),
-    qml.includes("root.scanDone && !root.loading && root.unvestedSchedules.length === 0"),
+    qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0"),
+    qml.includes("root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0"),
     qml.includes("visible: root.receiveScanWaiting"),
     qml.includes("Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }"),
     qml.includes("scanDone = true"),
@@ -1917,7 +1918,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.9.3: app version", meta.version, "0.9.3");
+  check("0.9.4: app version", meta.version, "0.9.4");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2029,7 +2030,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "A private claim goes to a one-time address that only your wallet can link to your private account. Proving runs on this computer and takes about 4 minutes on a recent Mac.",
     {
       title: "Set up a VESTTEST holding on bob · " + L.short(b(OTHER2)) + " first?",
-      button: "Set up the VESTTEST holding (one approval in Names Wallet)",
+      button: "Set up the VESTTEST holding",
       line: "bob · " + L.short(b(OTHER2)) + " has no VESTTEST holding yet, so it can't receive this claim. Set it up first: in Names Wallet, approve as bob · " + L.short(b(OTHER2)) + ". The claim follows once that has landed.",
     },
     "In Names Wallet, approve as bob · " + L.short(b(OTHER2)) + ".",

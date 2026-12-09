@@ -118,6 +118,7 @@ Item {
     property string resultDetail: ""
     property string lastDetail: ""
     property bool loading: false
+    property bool listPending: false  // found schedules being read (round 9 N2): no empty card meanwhile
     property bool busy: false
     property string workingOn: ""
     property bool openingNames: false
@@ -524,6 +525,7 @@ Item {
         call("now", [], function(n) { if (n.ok && current()) effectiveTime = n.time })
         call("list", [], function(l) {
             loading = false
+            listPending = false
             // The settings read is what opens chainOpen after the first list, so it always runs.
             call("settings", [], function(again) { if (again.ok) info = again })
             // C1: a list asked before a disconnect must not bring the old schedules back.
@@ -648,6 +650,7 @@ Item {
         connGen += 1
         grantedAccounts = []
         loading = false
+        listPending = false
         stopBalanceRetry()
         resetScan()
         pendingPollTimer.stop()
@@ -699,6 +702,7 @@ Item {
             if (scanFoundUnread && (r.done || !r.ok || Date.now() - scanReadAt > 30000)) {
                 scanFoundUnread = false
                 scanReadAt = Date.now()
+                listPending = true
                 readChain()
             }
             if (!r.ok) {
@@ -1258,7 +1262,7 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.failedAction = null
-                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim"), false, tx)
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", c.to ? { toLabel: Logic.labelled(c.destAccount || c.to, root.names) } : {}), false, tx)
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
@@ -1878,7 +1882,7 @@ Item {
                 Body { text: "Vest reads the chain for schedules paying your accounts. This takes a few minutes after you connect; they show up here as they are found." }
             }
             Card {
-                visible: root.tab === "claimable" && root.connected && root.scanDone && !root.loading && root.claimableSchedules.length === 0
+                visible: root.tab === "claimable" && root.connected && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0
                 Heading { text: "Nothing to claim right now" }
                 Body {
                     text: root.unvestedSchedules.length > 0
@@ -1887,7 +1891,7 @@ Item {
                 }
             }
             Card {
-                visible: root.tab === "unvested" && root.connected && root.scanDone && !root.loading && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
+                visible: root.tab === "unvested" && root.connected && root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
                 Heading { text: "No schedules on their way to you" }
                 Body { text: "Vest looks on the chain for schedules paying your accounts and lists them here until they unlock. If someone set one up for you and it isn't here, add it with its schedule code below." }
             }
@@ -2256,7 +2260,7 @@ Item {
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
                             label: root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet")
-                            busyLabel: root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : "Waiting for Names…"
+                            busyLabel: root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : (root.claimRequest !== null && Logic.isSentWaiting(root.claimRequest) ? "Waiting for its block…" : "Waiting for Names…")
                             working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
                         }

@@ -1069,7 +1069,7 @@ export function holdingSetupOffer(r) {
     var token = setupTokenName(r)
     return {
         title: "Set up your " + token + " holding first?",
-        button: "Set up your " + token + " holding (one approval in Names Wallet)",
+        button: "Set up your " + token + " holding",
         line: "Your account has no " + token + " holding yet, so it can't receive this claim. Set up your " + token + " holding first (one approval in Names Wallet); the claim follows once that has landed."
     }
 }
@@ -1371,13 +1371,13 @@ export function nextLine(action, info) {
         return who + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below)."
     }
     if (action === "batch") return "The schedules are live. Send each person their schedule code, or your LNS name."
-    if (action === "claim") return (info.isPrivate ? "The tokens are in your private account." : "The tokens are in your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
+    if (action === "claim") return (info.isPrivate ? "The tokens are in your private account." : info.toLabel ? "The tokens are in " + info.toLabel + "." : "The tokens are in your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
     if (action === "cancel") return "Nothing more unlocks. What had already unlocked stays theirs to claim."
     if (action === "irrevocable") return "Nobody can cancel it any more; it runs to the end."
     if (action === "signal") return "They can claim that part now."
     if (action === "transfer") return "The person receiving claims from now on; send them the schedule code."
     if (action === "import") return "It's in your list. Choose it to see what you can claim."
-    if (action === "connect") return "Connected. Vest now looks for schedules paying your accounts; they show up under Claimable and Unvested."
+    if (action === "connect") return "Vest now looks for schedules paying your accounts; they show up under Claimable and Unvested."
     return ""
 }
 
@@ -2051,7 +2051,7 @@ export function holdingSetupOfferFor(r, dest) {
     var token = setupTokenName(r)
     return {
         title: "Set up a " + token + " holding on " + dest + " first?",
-        button: "Set up the " + token + " holding (one approval in Names Wallet)",
+        button: "Set up the " + token + " holding",
         line: dest + " has no " + token + " holding yet, so it can't receive this claim. Set it up first: in Names Wallet, approve as " + dest + ". The claim follows once that has landed."
     }
 }
