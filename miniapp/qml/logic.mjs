@@ -1321,7 +1321,7 @@ export function guideSteps(role, at) {
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
            "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes " + PRIVATE_PROOF_TIME + " to prove.",
-           "Names Wallet shows the claim and its fee. Approve it there; a public claim arrives in a few seconds, and a private claim proves on this computer first."]
+           "Names Wallet shows the claim and its fee. Approve it there; a public claim usually lands in one to three minutes, and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
     })
