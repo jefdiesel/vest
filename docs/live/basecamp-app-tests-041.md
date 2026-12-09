@@ -180,3 +180,19 @@ Journeys: 10/10 in three runs in a row, including a new Disconnect-then-Back jou
 - Names Wallet: at 390 wide, the Add a token panel was wider than its card and cut off balances and buttons. Buttons now wrap to two lines instead of widening the card.
 - Names Wallet: the rows stayed stale after "Add to my list"; an account already on the list now says so. Account ids on the sharing sheet keep their last characters.
 - Vest: a claim to another account names that account in its result; the claim button says "Waiting for its block…" once sent; no "Nothing to claim" card while found schedules are still being read; shorter set-up buttons; no doubled "Connected.".
+
+## Rechecks after round 9 (Vest 0.9.4, Names Wallet 0.21.3 to 0.21.5)
+
+Short targeted checks on test copies, then the install on both real Basecamps.
+
+| Check | Result |
+|---|---|
+| Add a token panel at 390, 700, 1280 | **Pass.** Nothing overflows the card; long buttons wrap |
+| An account already on the list | **Pass.** "Add to my list" sends nothing, and the row then reads "On your list: holds 37,976,346 VESTTEST." with no button |
+| Claim to another account names it | **Pass.** Create `691e4f2ec9e0f2034686e89b2a361b14bd522f53575877dd4ba1e859e64e4e67`, claim `4d67a4eb65699b71b1be1d67f2b9e6c8e1a2ab774ed48275876e1b8c09c1ffc9`: "The tokens are in 7nKjuS…6SSW." The other account went +100,000 VESTTEST; the main account paid only the fee (760,720 LEZ) |
+| Claim button after the send | **Pass.** "Waiting for its block…" once Names says Sent |
+| No doubled "Connected." line; no "Nothing to claim" while found schedules load | **Pass** |
+| Names approval sheet at 390 | **Failed twice, then passed on 0.21.5.** A section heading ("What it does …") had a fixed width and made the sheet 342 px wide in a 273 px card. Headings now wrap, the sheet uses narrow margins below 560 px, and its buttons wrap. A width probe on narrow renders of five sheet types found nothing outside the card, and the live sheet measured 245 px in 245 px |
+| Sharing sheet ids at 390 | **Pass on 0.21.4.** Ids keep their head and tail, on two lines |
+
+**Installed on both real Basecamps (2026-12-09):** Names module 0.21.2 + app 0.21.5, Vest module 0.8.2 + app 0.9.4, from the same packages as the test copies. Each install backed up the four package folders first.
