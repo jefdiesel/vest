@@ -55,6 +55,9 @@ pub trait VestingModule: Send + 'static {
     fn set_accounts(&mut self, accounts: String) -> String;
     /// The Names Wallet `propose_call` arguments that claim schedule `id` publicly.
     fn claim_call(&mut self, id: String) -> String;
+    /// The same claim paid to `to`, another public account Names Wallet shared ("Public/<id>"):
+    /// the beneficiary still signs (Vest 0.9.3).
+    fn claim_call_to(&mut self, id: String, to: String) -> String;
     /// The Names Wallet `propose_private_call` arguments that claim schedule `id` privately into
     /// `private_account` (native LEZ or token).
     fn private_claim_call(&mut self, id: String, private_account: String) -> String;
@@ -192,6 +195,12 @@ impl VestingModule for Vesting {
     fn claim_call(&mut self, id: String) -> String {
         match parse_index("id", &id) {
             Ok(id) => self.m().claim_call(id),
+            Err(error) => bad_input(error),
+        }
+    }
+    fn claim_call_to(&mut self, id: String, to: String) -> String {
+        match parse_index("id", &id) {
+            Ok(id) => self.m().claim_call_to(id, &to),
             Err(error) => bad_input(error),
         }
     }

@@ -1888,3 +1888,198 @@ export function reshareLine(before, after) {
     var it = lost.length === 1 ? ["it wasn't", "it"] : ["they weren't", "them"]
     return "Connected. Vest no longer sees " + what + ": " + it[0] + " ticked in Names Wallet. To share " + it[1] + " again, disconnect in Settings and connect again."
 }
+
+// ── 0.9.3 (round 9) ─────────────────────────────────────────────────────────────────────────
+
+/// C1: whether a read's answer still belongs to the connection it was asked for. `gen`: the
+/// connection generation when it was asked; `current`: the generation now (bumped on every
+/// disconnect); `namesConnected`: Names Wallet is connected now. An answer from before a
+/// disconnect, or one arriving while disconnected, is dropped so it can't refill what the
+/// disconnect cleared.
+export function answerCurrent(gen, current, namesConnected) {
+    return gen === current && namesConnected === true
+}
+
+/// C1: whether the steps card (which holds Connect) shows: always while disconnected (except on
+/// Settings, which keeps its own Back link to it), on request, and until the guide is done.
+export function guideShown(guideOpen, connected, guideDone, tab) {
+    if (guideOpen) return true
+    if (tab === "settings") return false
+    return !connected || !guideDone
+}
+
+/// C11: whether Create can go ahead (the same test as its grey look): Names Wallet can call, a
+/// token create is allowed by this Names Wallet, and a typed token isn't refused.
+export function createAllowed(canCall, tokenProblem, assetMode, tokenRefusal) {
+    return !!canCall && String(tokenProblem || "") === "" && (assetMode !== "custom" || String(tokenRefusal || "") === "")
+}
+
+/// C11: the line above Create when it can't go ahead because the typed token was refused ("" when
+/// it can).
+export function createRefusedLine(assetMode, tokenRefusal) {
+    if (assetMode !== "custom" || !tokenRefusal) return ""
+    return "Create is off: " + clean(tokenRefusal).replace(/[.\s]+$/, "") + ". Choose another token, or pay in LEZ."
+}
+
+/// The token a schedule pays, as the claim card names it: its name, else a short id.
+export function scheduleTokenName(s) {
+    var x = s || {}
+    if (isNative(x.token)) return TOKEN
+    if (x.tokenLabel) return clean(x.tokenLabel)
+    var name = clean(x.token_name || "").trim()
+    return name !== "" ? name : "token " + short(x.token_base58 || base58Of(x.token || ""))
+}
+
+/// The name of the token in a holding row, else "token <short id>".
+function holdingTokenName(h) {
+    var name = clean((h && h.name) || "").trim()
+    return name !== "" ? name : "token " + short(String((h && (h.definition || h.definition_hex)) || ""))
+}
+
+/// Item 4: the beneficiary's own public account holds a DIFFERENT token of the token program, so
+/// a public claim to it can't land. The holding row in the way, or null. `holdings`: the
+/// module's `token_holdings` rows.
+export function beneficiarySlotTaken(s, holdings) {
+    if (!s || isNative(s.token)) return null
+    var mine = holdingsForAccount(holdings, s.beneficiary)
+    if (!mine.length) return null
+    if (findHolding(mine, s.token) || (s.token_base58 && findHolding(mine, s.token_base58))) return null
+    return mine[0]
+}
+
+/// Item 4: the sentence on the claim card before any press ("" when the account can receive).
+export function slotTakenLine(s, holdings) {
+    var h = beneficiarySlotTaken(s, holdings)
+    if (!h) return ""
+    var token = scheduleTokenName(s)
+    return "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(h)
+        + ", so it can't receive " + token + ". Claim to another of your accounts, or privately."
+}
+
+/// Item 3: "Another of my accounts" for a claim: the shared public accounts other than the
+/// beneficiary, each with what it can do with this schedule's token. `accounts`: the module's
+/// `accounts` rows ({id, base58, name, private}); `holdings`: `token_holdings` rows;
+/// `loaded`: the holdings have been read; `blocked`: this Names Wallet can't claim a token
+/// publicly. Each: {id: "Public/<base58>", base58, label, status, detail, why, usable}, status
+/// "lez" (native schedule: any account receives LEZ), "holds" (holds this token: the claim
+/// goes straight there), "free" (no holding: set it up first, then claim), "other" (holds
+/// another token: can't, greyed with `why`), "unknown" (holdings not read yet: the claim
+/// check decides), "blocked" (Names Wallet too old for a public token claim).
+export function claimDestinations(s, accounts, holdings, loaded, blocked, names) {
+    if (!s) return []
+    var ben = base58Of(s.beneficiary || "")
+    var token = scheduleTokenName(s)
+    var isLez = isNative(s.token)
+    var out = []
+    ;(accounts || []).forEach(function(a) {
+        if (!a || a["private"] === true || a.account_kind === "private") return
+        var b58 = String(a.base58 || base58Of(a.id || "")).replace(/^Public\//, "")
+        if (b58 === "" || b58 === ben) return
+        var label = a.name ? clean(a.name) + " · " + short(b58) : labelled(a.id || b58, names)
+        var row = { id: "Public/" + b58, base58: b58, label: label, status: "", detail: "", why: "", usable: true }
+        if (isLez) {
+            row.status = "lez"
+            row.detail = "Receives " + TOKEN
+        } else if (blocked) {
+            row.status = "blocked"
+            row.detail = "Needs Names Wallet 0.21.0"
+            row.usable = false
+            row.why = TOKEN_PUBLIC_CLAIM_BLOCKED
+        } else if (!loaded) {
+            row.status = "unknown"
+            row.detail = "Checking its tokens…"
+        } else {
+            var own = holdingsForAccount(holdings, a.id || b58)
+            if (!own.length) {
+                row.status = "free"
+                row.detail = "Free: set up its " + token + " holding first"
+            } else if (findHolding(own, s.token) || (s.token_base58 && findHolding(own, s.token_base58))) {
+                row.status = "holds"
+                row.detail = "Holds " + token
+            } else {
+                row.status = "other"
+                row.detail = "Holds " + holdingTokenName(own[0])
+                row.usable = false
+                row.why = "This account already holds " + holdingTokenName(own[0]) + ", and an account holds one token at a time, so it can't receive " + token + "."
+            }
+        }
+        out.push(row)
+    })
+    return out
+}
+
+/// Item 4: the destination to preselect when the beneficiary's own account can't receive: an
+/// account that holds the token (or any, for LEZ), else one that can set its holding up, else
+/// the first private account. "" when none works.
+export function workingDestination(dests, privateIds) {
+    var list = dests || []
+    var order = ["holds", "lez", "free", "unknown"]
+    for (var k = 0; k < order.length; k++)
+        for (var i = 0; i < list.length; i++)
+            if (list[i].usable && list[i].status === order[k]) return list[i].id
+    var priv = (privateIds || []).filter(function(p) { return !!p })
+    return priv.length ? String(priv[0]) : ""
+}
+
+/// Whether the claim destination `dest` ("public", "Public/<base58>" or "Private/<base58>") is
+/// still one Vest was given (after the accounts are read again).
+export function destinationKept(dest, accounts, privateIds) {
+    var d = String(dest || "")
+    if (d === "public") return true
+    if (d.indexOf("Public/") === 0) {
+        var b = d.substr(7)
+        return (accounts || []).some(function(a) {
+            return a && a["private"] !== true && String(a.base58 || base58Of(a.id || "")) === b
+        })
+    }
+    return (privateIds || []).indexOf(d) >= 0
+}
+
+/// Item 3: the line under the destination choices.
+export function destinationLine(dest, s, privateProofMinutesText, names) {
+    var d = String(dest || "public")
+    if (d.indexOf("Private/") === 0)
+        return "A private claim goes to a one-time address that only your wallet can link to your private account. Proving runs on this computer and takes about " + privateProofMinutesText + " minutes on a recent Mac."
+    if (d.indexOf("Public/") === 0)
+        return "A public claim pays " + labelled(d, names) + " in the open: anyone can see the amount and where it went. You approve it in Names Wallet as " + labelled(s ? s.beneficiary : "", names) + ", the account the schedule pays."
+    return "A public claim pays your account in the open: anyone can see the amount and where it went."
+}
+
+/// Item 3: the set-up offer for another of my accounts (`r`: the claim_call_to answer; `dest`:
+/// its label): it is approved by that account, and the claim follows.
+export function holdingSetupOfferFor(r, dest) {
+    var token = setupTokenName(r)
+    return {
+        title: "Set up a " + token + " holding on " + dest + " first?",
+        button: "Set up the " + token + " holding (one approval in Names Wallet)",
+        line: dest + " has no " + token + " holding yet, so it can't receive this claim. Set it up first: in Names Wallet, approve as " + dest + ". The claim follows once that has landed."
+    }
+}
+
+/// Which account approves in Names Wallet for this confirm ("" when nothing to say). Names
+/// Wallet lets the person pick the signing account, so Vest says which.
+export function approveAsLine(c, names) {
+    if (!c || c.isPrivate || !c.approveAs) return ""
+    return "In Names Wallet, approve as " + labelled(c.approveAs, names) + "."
+}
+
+/// Item 5: the privacy disclosure as paragraphs: its first line is the title; long account ids
+/// are shortened (they wrapped over many lines at 390 px).
+export function disclosureParts(text) {
+    var lines = String(text == null ? "" : text).split(/\n+/).map(function(l) {
+        return clean(l).trim().replace(/\b(Public\/|Private\/)?([1-9A-HJ-NP-Za-km-z]{32,44})\b/g, function(m, pre, id) { return (pre || "") + short(id) })
+    }).filter(function(l) { return l !== "" })
+    return { title: lines.length ? lines[0] : "", paragraphs: lines.slice(1) }
+}
+
+/// Item 5: "Acting for …" from what Names Wallet gave just now (`granted`: [{account,
+/// account_kind}]), as rows actingForLine takes; so it never shows the accounts of the last
+/// connection while the module's own list is read again.
+export function grantedRows(granted) {
+    return (granted || []).filter(function(a) { return a && a.account }).map(function(a) {
+        var acct = String(a.account)
+        var isPrivate = a.account_kind === "private" || acct.indexOf("Private/") === 0
+        return isPrivate ? { account: acct, account_kind: "private", "private": true }
+            : { id: acct.replace(/^Public\//, ""), base58: acct.replace(/^Public\//, ""), "private": false }
+    })
+}

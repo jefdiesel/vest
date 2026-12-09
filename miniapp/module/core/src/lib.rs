@@ -1348,52 +1348,98 @@ impl Module {
     /// {program, accounts_json, instruction_hex, summary}, token_name, ...}` instead: the holding
     /// set-up to approve first, after which the claim is asked for again.
     pub fn claim_call(&mut self, id: u64) -> String {
+        answer(|| self.claim_call_answer(id, None))
+    }
+
+    /// [`Self::claim_call`] paying `to` (Vest 0.9.3): another public account Names Wallet shared
+    /// with Vest ("Public/<base58>", base58 or hex), instead of the beneficiary's own. The
+    /// beneficiary still signs; the token holding checked (and set up when missing) is `to`'s,
+    /// whose own approval the set-up needs.
+    pub fn claim_call_to(&mut self, id: u64, to: &str) -> String {
         answer(|| {
-            if !self.names_mode() {
+            let to_text = to.trim();
+            if to_text.is_empty() {
+                return Err("choose the account to receive this claim".into());
+            }
+            if to_text.starts_with("Private/") {
+                return Err("that is a private account: claim privately to it instead".into());
+            }
+            let to_id = names::parse_address(to_text)
+                .ok_or_else(|| format!("'{to_text}' is not an account"))?;
+            self.claim_call_answer(id, Some(to_id))
+        })
+    }
+
+    /// The answer of `claim_call` (`to`: None) and `claim_call_to`.
+    fn claim_call_answer(&mut self, id: u64, to: Option<AccountId>) -> Result<String, String> {
+        if !self.names_mode() {
+            return Err(
+                "claim_call is for Names Wallet; this module signs with a wallet folder".into(),
+            );
+        }
+        if let Some(to) = to {
+            let shared = self.wallet_accounts()?;
+            if !shared.iter().any(|a| !a.private && a.id == to) {
                 return Err(
-                    "claim_call is for Names Wallet; this module signs with a wallet folder".into(),
+                    "that account hasn't been shared with Vest: share it in Names Wallet first"
+                        .into(),
                 );
             }
-            let schedule = self.schedule(id)?;
-            let mine = self.wallet_accounts()?;
-            if !mine
-                .iter()
-                .any(|a| !a.private && a.id == schedule.beneficiary)
-            {
-                return Err("this schedule pays an account Names Wallet hasn't shared with Vest: connect that account in Names Wallet".into());
-            }
-            let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) else {
-                return Err("not connected".into());
-            };
-            let mut call = backend.claim_call(id, schedule.beneficiary)?;
-            let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
-            let token_program = call["token_program"]
-                .as_str()
-                .and_then(names::parse_address);
-            let token_name = if call["is_token"] == true {
-                self.token_name(&schedule.token, token_program)
-            } else {
-                None
-            };
-            let shown = display::amount_of_named(amount, &schedule.token, token_name.as_deref());
-            let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
-            call["amount_display"] = json!(shown);
-            call["token_name"] = json!(token_name);
-            if call["needs_holding"] == true {
-                let token_shown = token_name
-                    .clone()
-                    .unwrap_or_else(|| format!("token {}", short_code(&b58(&schedule.token))));
-                call["setup"]["summary"] = json!(format!(
+        }
+        let schedule = self.schedule(id)?;
+        let mine = self.wallet_accounts()?;
+        if !mine
+            .iter()
+            .any(|a| !a.private && a.id == schedule.beneficiary)
+        {
+            return Err("this schedule pays an account Names Wallet hasn't shared with Vest: connect that account in Names Wallet".into());
+        }
+        let to = to.unwrap_or(schedule.beneficiary);
+        let Some(AppBackend::Names(backend)) = self.client.as_ref().map(|c| c.backend()) else {
+            return Err("not connected".into());
+        };
+        let mut call = backend.claim_call_to(id, schedule.beneficiary, to)?;
+        let amount: u128 = call["amount"].as_str().unwrap_or("0").parse().unwrap_or(0);
+        let token_program = call["token_program"]
+            .as_str()
+            .and_then(names::parse_address);
+        let token_name = if call["is_token"] == true {
+            self.token_name(&schedule.token, token_program)
+        } else {
+            None
+        };
+        let shown = display::amount_of_named(amount, &schedule.token, token_name.as_deref());
+        let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
+        call["amount_display"] = json!(shown);
+        call["token_name"] = json!(token_name);
+        if call["needs_holding"] == true {
+            let token_shown = token_name
+                .clone()
+                .unwrap_or_else(|| format!("token {}", short_code(&b58(&schedule.token))));
+            call["setup"]["summary"] = if to == schedule.beneficiary {
+                json!(format!(
                     "Set up a {token_shown} holding on this account, so it can receive {shown} from Vest schedule {code}"
-                ));
-                call["summary"] = call["setup"]["summary"].clone();
-                return Ok(ok(call));
-            }
-            call["summary"] = json!(format!(
+                ))
+            } else {
+                json!(format!(
+                    "Set up a {token_shown} holding on your account {}, so it can receive {shown} from Vest schedule {code}: approve as that account",
+                    self.book.display(&to)
+                ))
+            };
+            call["summary"] = call["setup"]["summary"].clone();
+            return Ok(ok(call));
+        }
+        call["summary"] = if to == schedule.beneficiary {
+            json!(format!(
                 "Claim {shown} from Vest schedule {code} to this account"
-            ));
-            Ok(ok(call))
-        })
+            ))
+        } else {
+            json!(format!(
+                "Claim {shown} from Vest schedule {code} to your account {}",
+                self.book.display(&to)
+            ))
+        };
+        Ok(ok(call))
     }
 
     /// The Names Wallet `propose_private_call` arguments that claim schedule `id` privately into

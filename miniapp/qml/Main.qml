@@ -86,6 +86,7 @@ Item {
             resultAt = ""
             resultFor = ""
         }
+        Qt.callLater(root.pickWorkingDest)
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
     property string claimDest: "public"        // "public" or "Private/<base58>"
@@ -152,6 +153,9 @@ Item {
     property bool scanFoundUnread: false       // a scan added schedules the list hasn't read yet
     property real scanReadAt: 0                // when a scan last made the list read again (ms)
     property int scanGen: 0                    // bumped on disconnect or network change to drop stale replies
+    property var scanSeen: null                // 0.9.3: the last scan answer with block numbers (kept across a reconnect)
+    property int connGen: 0                    // 0.9.3 (C1): bumped on disconnect; older reads are dropped
+    property var grantedAccounts: []           // 0.9.3: what Names Wallet gave just now (Logic.grantedRows), for "Acting for"
     property bool accountsSent: false          // set_accounts finished for the current connection
 
     // ── Forms ───────────────────────────────────────────────────────────────────────
@@ -195,7 +199,7 @@ Item {
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
     readonly property bool receiveScanWaiting: receiving && connected && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
-    readonly property string actingForText: Logic.actingForLine(accounts, names)
+    readonly property string actingForText: Logic.actingForLine(grantedAccounts.length ? grantedAccounts : accounts, names)
     readonly property string newText: Logic.newLine(newFound, names)
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
@@ -223,7 +227,20 @@ Item {
     readonly property string firstAccount: accounts.length ? accounts[0].base58 : ""
     readonly property bool guideDone: info !== null && firstAccount !== ""
         && ((info.settings || {}).guide_done || []).indexOf(firstAccount) >= 0
-    readonly property bool showGuide: guideOpen || (!guideDone && tab !== "settings")
+    // C1: the steps card holds Connect, so it shows whenever Vest is disconnected.
+    readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)
+    // 0.9.3: where a claim can go besides the beneficiary's own account, and whether that account
+    // already holds another token (then it can't receive this schedule's token).
+    readonly property var otherDestinations: Logic.claimDestinations(selected, accounts, tokenHoldings, tokenHoldingsLoaded, publicTokenClaimBlocked, names)
+    readonly property string slotTakenText: Logic.slotTakenLine(selected, tokenHoldings)
+    readonly property bool destChoicesShown: privateReady || otherDestinations.length > 0
+    readonly property var chosenOther: claimDest.indexOf("Public/") === 0
+        ? (otherDestinations.filter(function(d) { return d.id === claimDest })[0] || null) : null
+    readonly property bool claimDestUsable: claimDest === "public" ? !(publicTokenClaimBlocked || slotTakenText !== "")
+        : claimDest.indexOf("Public/") === 0 ? !!(chosenOther && chosenOther.usable) : true
+    // C11: Create's grey look and whether it takes a press are the same test.
+    readonly property bool createAllowed: Logic.createAllowed(namesCanCall, Logic.tokenWriteProblem(wallet.features, isTokenCreate, "create"),
+        cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
     readonly property int receiveAt: Logic.receiveStep({ connected: connected, schedules: recipientSchedules.length > 0,
         claimable: !!(selected && Logic.above(selected.claimable || "0", "0")), approving: claimRequest !== null })
     readonly property int payAt: Logic.payStep({ connected: connected, justCreated: justCreated, manages: mySchedules.length > 0 })
@@ -292,7 +309,10 @@ Item {
     }
 
     function readAccounts() {
+        var gen = connGen
         call("accounts", [], function(a) {
+            // C1: an answer from before a disconnect must not bring the old accounts back.
+            if (!Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
             if (!a.ok) return
             accounts = a.accounts || []
             // "Paid from" must be an account Names Wallet gives now (not one of an earlier connection).
@@ -300,15 +320,29 @@ Item {
                 cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
             if (accounts.length) creatorWanted = ""
             syncSelectedToken()
-            if (claimDest !== "public" && !privateAccountList.some(function(p) { return Logic.privateAccountId(p) === claimDest }))
+            if (!Logic.destinationKept(claimDest, publicAccounts, privateAccountList.map(Logic.privateAccountId)))
                 claimDest = "public"
+            Qt.callLater(root.pickWorkingDest)
         })
+    }
+
+    /// 0.9.3: when the beneficiary's own account holds another token (it can't receive this
+    /// schedule's), choose a destination that works, if there is one; never over a choice made.
+    function pickWorkingDest() {
+        // Another account chosen for an earlier schedule that can't take this one's token: back
+        // to the default, then pick again.
+        if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) claimDest = "public"
+        if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return
+        var pick = Logic.workingDestination(otherDestinations, privateReady ? privateAccountList.map(Logic.privateAccountId) : [])
+        if (pick !== "") claimDest = pick
     }
 
     function readTokenHoldings() {
         tokenHoldingsLoading = true
         tokenHoldingsError = ""
+        var gen = connGen
         call("token_holdings", [], function(r) {
+            if (!Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
             tokenHoldingsLoading = false
             if (!r.ok) {
                 tokenHoldingsError = r.error || "Couldn't read token holdings."
@@ -317,6 +351,7 @@ Item {
             tokenHoldingsLoaded = true
             tokenHoldings = r.holdings || []
             syncSelectedToken()
+            Qt.callLater(root.pickWorkingDest)
         }, 60000)
     }
 
@@ -331,9 +366,11 @@ Item {
         }
     }
 
-    function namesAccountsRead(grantedAccounts) {
+    function namesAccountsRead(granted) {
         stopBalanceRetry()
-        balanceAccounts = grantedAccounts || []
+        // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
+        root.grantedAccounts = Logic.grantedRows(granted)
+        balanceAccounts = granted || []
         balanceTries = 1
         var gen = balanceGen
         wallet.balances(function(b) {
@@ -482,10 +519,15 @@ Item {
     function readChain() {
         readAccounts()
         readTokenHoldings()
-        call("now", [], function(n) { if (n.ok) effectiveTime = n.time })
+        var gen = connGen
+        var current = function() { return Logic.answerCurrent(gen, root.connGen, root.namesState === "connected") }
+        call("now", [], function(n) { if (n.ok && current()) effectiveTime = n.time })
         call("list", [], function(l) {
             loading = false
+            // The settings read is what opens chainOpen after the first list, so it always runs.
             call("settings", [], function(again) { if (again.ok) info = again })
+            // C1: a list asked before a disconnect must not bring the old schedules back.
+            if (!current()) return
             if (!l.ok) { say(l.error || "Couldn't read your schedules.", true); return }
             schedules = (l.schedules || []).map(Logic.fromModule)
             hiddenSchedules = l.hidden || []
@@ -537,6 +579,7 @@ Item {
             }
             if (!findById(recipientSchedules, recipientId))
                 recipientId = recipientSchedules.length ? recipientSchedules[0].id : null
+            Qt.callLater(root.pickWorkingDest)
             if (!autoTabDone && recipientSchedules.length) {
                 autoTabDone = true
                 if (tab === "claimable" && claimableSchedules.length === 0 && unvestedSchedules.length > 0) {
@@ -602,6 +645,9 @@ Item {
     Timer { id: pendingPollTimer; interval: 5000; repeat: false; onTriggered: root.pollPendingAction() }
 
     function onDisconnected() {
+        connGen += 1
+        grantedAccounts = []
+        loading = false
         stopBalanceRetry()
         resetScan()
         pendingPollTimer.stop()
@@ -666,6 +712,7 @@ Item {
             scanFailures = 0
             scanProblem = ""
             scan = r
+            if (r.tip) scanSeen = r
             skippedNonCanonical = r.skipped_non_canonical || []
             if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
             if (r.done) {
@@ -762,6 +809,7 @@ Item {
         busy = true
         workingOn = "settings"
         resetScan()
+        scanSeen = null
         var tokenProgOverride = root.tokenProgramLocked && rpcField.text.trim() === "" ? "" : tokenProgramField.text.trim()
         var patch = {
             network_file: networkFileField.text.trim(), rpc: rpcField.text.trim(), chain_id: chainField.text.trim(),
@@ -812,6 +860,7 @@ Item {
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
         if (!claimRequest) confirm = null
         if (tab !== "pay") sheet = null
+        Qt.callLater(root.pickWorkingDest)
         if (!autoTabSwitching) {
             say("")
             resultAt = ""
@@ -1046,7 +1095,9 @@ Item {
     }
 
     /// The module builds the claim call; the person sees it here, then approves it in their
-    /// wallet. Claims go to the schedule's (public) beneficiary account.
+    /// wallet. Claims go to the schedule's (public) beneficiary account, or (0.9.3) to another of
+    /// the person's shared public accounts (`claimDest` "Public/<base58>"): the beneficiary still
+    /// signs, and a holding set-up that account needs is approved by that account.
     function beginClaim() {
         var s = selected
         if (!s) return
@@ -1057,24 +1108,32 @@ Item {
         // A token schedule is claimed publicly only through Names Wallet 0.21 or later.
         var tokenProblem = Logic.tokenWriteProblem(wallet.features, !Logic.isNative(s.token), "claim")
         if (tokenProblem !== "") { say(tokenProblem, true); return }
+        var to = claimDest.indexOf("Public/") === 0 ? claimDest : ""
         busy = true
         workingOn = "summary"
         readChain()
-        call("claim_call", [String(s.id)], function(r) {
+        var built = function(r) {
             busy = false
             workingOn = ""
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            var dest = to !== "" ? (r.to_hex || to) : s.beneficiary
             // No holding of the token yet: offer its set-up first; the claim follows once it lands.
             if (r.needs_holding === true) {
-                confirm = { id: String(s.id), isPrivate: false, needsHolding: true, setup: r.setup, offer: Logic.holdingSetupOffer(r),
-                            snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display, destAccount: s.beneficiary,
+                confirm = { id: String(s.id), isPrivate: false, needsHolding: true, setup: r.setup,
+                            offer: to !== "" ? Logic.holdingSetupOfferFor(r, Logic.labelled(dest, root.names)) : Logic.holdingSetupOffer(r),
+                            snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display, destAccount: dest,
+                            to: to, approveAs: to !== "" ? dest : "", feePayer: dest,
                             fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
                 return
             }
             confirm = { id: String(s.id), isPrivate: false, vestsOverTime: Logic.vestsOverTime(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
-                        destAccount: s.beneficiary, fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
-        }, 120000)
+                        destAccount: dest, to: to, approveAs: to !== "" ? (r.caller_hex || s.beneficiary) : "",
+                        feePayer: r.caller_hex || s.beneficiary,
+                        fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
+        }
+        if (to !== "") call("claim_call_to", [String(s.id), to], built, 120000)
+        else call("claim_call", [String(s.id)], built, 120000)
     }
 
     /// Build a private claim call and ask Names Wallet to simulate it first (without opening
@@ -1151,7 +1210,7 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.confirm = null
-                    root.say("Your " + token + " holding is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx)
+                    root.say((c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx)
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
@@ -1815,7 +1874,7 @@ Item {
             Card {
                 objectName: "vest.scanWaitCard"
                 visible: root.receiveScanWaiting
-                Heading { text: Logic.scanWaitLine(root.scan) }
+                Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }
                 Body { text: "Vest reads the chain for schedules paying your accounts. This takes a few minutes after you connect; they show up here as they are found." }
             }
             Card {
@@ -1954,17 +2013,54 @@ Item {
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     spacing: 10
-                    Label { visible: root.privateReady; text: "Where should this claim go?" }
+                    // 0.9.3: the beneficiary's own account holds another token: said before any press.
+                    Body {
+                        objectName: "vest.slotTakenLine"
+                        visible: root.slotTakenText !== ""
+                        text: root.slotTakenText
+                        color: look.ink
+                        font.weight: Font.Medium
+                    }
+                    Label { visible: root.destChoicesShown; text: "Where should this claim go?" }
                     Choice {
                         objectName: "vest.claimDestPublic"
-                        visible: root.privateReady
+                        visible: root.destChoicesShown
+                        enabled: root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: "My public account"
-                        detail: root.publicTokenClaimBlocked ? "Needs Names Wallet 0.21.0" : root.selected ? Logic.labelled(root.selected.beneficiary, root.names) : ""
-                        chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked
-                        opacity: root.publicTokenClaimBlocked ? 0.5 : 1
+                        detail: root.publicTokenClaimBlocked ? "Needs Names Wallet 0.21.0" : root.selected ? Logic.labelled(root.selected.beneficiary, root.names) + (root.slotTakenText !== "" ? " · holds another token" : "") : ""
+                        chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && root.slotTakenText === ""
+                        opacity: root.publicTokenClaimBlocked || root.slotTakenText !== "" ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
                     }
+                    // 0.9.3: another of my shared public accounts, with what it can do with this token.
+                    Label { visible: root.otherDestinations.length > 0; text: "Another of my accounts" }
+                    Repeater {
+                        model: root.otherDestinations
+                        delegate: ColumnLayout {
+                            id: otherDest
+                            required property var modelData
+                            required property int index
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Choice {
+                                objectName: "vest.claimDestOther-" + otherDest.index
+                                Layout.fillWidth: true
+                                enabled: otherDest.modelData.usable
+                                label: otherDest.modelData.label
+                                detail: otherDest.modelData.detail
+                                chosen: root.claimDest === otherDest.modelData.id
+                                opacity: otherDest.modelData.usable ? 1 : 0.5
+                                onPressed: if (otherDest.modelData.usable) root.claimDest = otherDest.modelData.id
+                            }
+                            Body {
+                                visible: otherDest.modelData.why !== ""
+                                Layout.leftMargin: 24
+                                text: otherDest.modelData.why
+                            }
+                        }
+                    }
+                    Label { visible: root.privateReady && root.privateAccountList.length > 0 && root.otherDestinations.length > 0; text: "Privately" }
                     Repeater {
                         model: root.privateReady ? root.privateAccountList : []
                         delegate: Choice {
@@ -1979,9 +2075,7 @@ Item {
                         }
                     }
                     Body {
-                        text: root.privateReady && root.claimDest !== "public"
-                            ? "A private claim goes to a one-time address that only your wallet can link to your private account. Proving runs on this computer and takes about " + Logic.privateProofMinutes(root.selected && !Logic.isNative(root.selected.token)) + " minutes on a recent Mac."
-                            : "A public claim pays your account in the open: anyone can see the amount and where it went."
+                        text: Logic.destinationLine(root.claimDest, root.selected, String(Logic.privateProofMinutes(root.selected && !Logic.isNative(root.selected.token))), root.names)
                     }
                     Body {
                         objectName: "vest.sharePrivateLine"
@@ -2009,9 +2103,10 @@ Item {
                     Action {
                         objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
-                        enabledNow: !(root.claimDest === "public" && root.publicTokenClaimBlocked)
+                        enabledNow: root.claimDestUsable
+                        enabled: root.claimDestUsable
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
-                        onPressed: root.claimDest === "public" ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
+                        onPressed: root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
                     }
                 }
 
@@ -2049,14 +2144,22 @@ Item {
                     }
                     FactRow {
                         look: root.look; key: "Signs and pays the fee"
-                        visible: !!(root.confirm && root.confirm.isPrivate)
-                        value: root.confirm && root.confirm.isPrivate ? Logic.labelled(root.confirm.signerHex || root.confirm.signer, root.names) : ""
+                        visible: !!(root.confirm && (root.confirm.isPrivate || (root.confirm.to && !root.confirm.needsHolding)))
+                        value: root.confirm && root.confirm.isPrivate ? Logic.labelled(root.confirm.signerHex || root.confirm.signer, root.names)
+                            : root.confirm && root.confirm.to ? Logic.labelled(root.confirm.feePayer, root.names) : ""
                     }
                     FactRow {
                         look: root.look; key: "Network fee"
                         value: root.confirm && root.confirm.isPrivate
                             ? (root.confirm.feeText || "Working out the fee…")
-                            : root.confirm ? Logic.publicFeeLine(Logic.labelled(root.confirm.destAccount, root.names)) : ""
+                            : root.confirm ? Logic.publicFeeLine(Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)) : ""
+                    }
+                    // 0.9.3: Names Wallet lets the person pick the signing account, so say which one.
+                    Body {
+                        objectName: "vest.approveAsLine"
+                        visible: Logic.approveAsLine(root.confirm, root.names) !== ""
+                        text: Logic.approveAsLine(root.confirm, root.names)
+                        color: look.ink
                     }
                     // R5-8: the private fee step can take minutes: how long so far, and why.
                     Body {
@@ -2088,11 +2191,23 @@ Item {
                         color: look.ink
                         font.weight: Font.Medium
                     }
-                    Body {
+                    // Item 5: the privacy disclosure in paragraphs (it read as one dense run at 390 px).
+                    ColumnLayout {
+                        id: disclosureBlock
                         objectName: "vest.privacyDisclosure"
                         visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.disclosure !== "")
-                        text: root.confirm && root.confirm.isPrivate ? root.confirm.disclosure : ""
-                        color: look.ink
+                        readonly property var parts: Logic.disclosureParts(root.confirm && root.confirm.isPrivate ? root.confirm.disclosure : "")
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Body { text: disclosureBlock.parts.title; color: look.ink; font.weight: Font.DemiBold }
+                        Repeater {
+                            model: disclosureBlock.parts.paragraphs
+                            delegate: Body {
+                                required property var modelData
+                                text: modelData
+                                color: look.ink
+                            }
+                        }
                     }
                     Body {
                         visible: !!(root.confirm && root.confirm.isPrivate)
@@ -2539,6 +2654,8 @@ Item {
                         ? "Create needs Names Wallet 0.18 or later, which can sign a new schedule. Update Names Wallet, then come back."
                         : Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create") !== ""
                         ? Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create")
+                        : Logic.createRefusedLine(root.cAssetMode, Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text)) !== ""
+                        ? Logic.createRefusedLine(root.cAssetMode, Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text))
                         : root.cCreator !== ""
                             ? "Names Wallet opens with the schedule. Choose the same paying account there (" + Logic.labelled(root.cCreator, root.names) + ") and approve. You come back here after."
                             : "Names Wallet opens with the schedule. Choose the paying account there and approve. You come back here after."
@@ -2546,8 +2663,9 @@ Item {
                 Action {
                     objectName: "vest.createButton"
                     look: root.look; strong: true; changes: true; busy: root.busy
-                    enabledNow: root.namesCanCall && Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create") === ""
-                        && (root.cAssetMode !== "custom" || Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text) === "")
+                    // C11: greyed and refusing presses on the same test; the line above says why.
+                    enabledNow: root.createAllowed
+                    enabled: root.createAllowed
                     label: "Create schedule"
                     busyLabel: "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()

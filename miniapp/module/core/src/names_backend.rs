@@ -520,6 +520,26 @@ impl NamesBackend {
     /// the holding set-up to approve first ([`holding_setup_call`]). When it holds another token
     /// (an account holds one at a time), a plain refusal.
     pub fn claim_call(&self, id: ScheduleId, caller: AccountId) -> Result<Value, String> {
+        self.claim_call_to(id, caller, caller)
+    }
+
+    /// [`Self::claim_call`] paying `to`, another public account, instead of the caller (Vest
+    /// 0.9.3): the program's `to`. `caller` (the beneficiary) still signs; the destination's LEZ
+    /// (native schedule) or its token holding (token schedule) is reached in place of the
+    /// signer's, and the holding checks above are made on `to`. Its set-up, when `to` has no
+    /// holding, is approved by `to` itself.
+    pub fn claim_call_to(
+        &self,
+        id: ScheduleId,
+        caller: AccountId,
+        to: AccountId,
+    ) -> Result<Value, String> {
+        // The destination's own entry: the signer when it claims to itself, else its address.
+        let dest = if to == caller {
+            "signer".to_string()
+        } else {
+            base58(&to)
+        };
         let address = self.address(id).map_err(|e| e.to_string())?;
         let state = self
             .state_of(&address)
@@ -537,7 +557,7 @@ impl NamesBackend {
         // even if canonical time steps backwards below `schedule.last_time`.
         let instruction = Instruction::ClaimAsOf {
             schedule: lee(address),
-            to: lee(caller),
+            to: lee(to),
             to_private: false,
             as_of: now,
         };
@@ -549,6 +569,8 @@ impl NamesBackend {
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
             "caller_hex": hex::encode(caller),
+            "to": format!("Public/{}", base58(&to)),
+            "to_hex": hex::encode(to),
             "schedule_address": hex::encode(address),
             "schedule_address_base58": s,
             "as_of": now,
@@ -556,7 +578,7 @@ impl NamesBackend {
         });
         let accounts = match state.asset {
             Asset::Native => {
-                json!([s, { "account": s, "balance": true }, { "account": "signer", "balance": true }])
+                json!([s, { "account": s, "balance": true }, { "account": dest, "balance": true }])
             }
             Asset::Token {
                 program,
@@ -567,10 +589,10 @@ impl NamesBackend {
                 answer["token"] = json!(hex::encode(definition.value()));
                 answer["token_base58"] = json!(base58(definition.value()));
                 answer["token_program"] = json!(tok_prog);
-                // The claim lands in the caller's holding of this token: set it up first if there
-                // is none (the chain refuses with "recipient has no token holding").
+                // The claim lands in the destination's holding of this token: set it up first if
+                // there is none (the chain refuses with "recipient has no token holding").
                 match self
-                    .token_state_of(&caller, program.value())
+                    .token_state_of(&to, program.value())
                     .map_err(|e| e.to_string())?
                 {
                     None => {
@@ -599,7 +621,7 @@ impl NamesBackend {
                     json!(s),
                     json!({ "account": s, "program": tok_prog }),
                     json!(cfg_b58),
-                    json!({ "account": "signer", "program": tok_prog }),
+                    json!({ "account": dest, "program": tok_prog }),
                 ];
                 if state.float > 0 {
                     accounts.push(json!({ "account": s, "balance": true }));

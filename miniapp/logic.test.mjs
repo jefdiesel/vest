@@ -1816,7 +1816,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && root.claimableSchedules.length === 0"),
     qml.includes("root.scanDone && !root.loading && root.unvestedSchedules.length === 0"),
     qml.includes("visible: root.receiveScanWaiting"),
-    qml.includes("Heading { text: Logic.scanWaitLine(root.scan) }"),
+    qml.includes("Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }"),
     qml.includes("scanDone = true"),
     qml.slice(qml.indexOf("function resetScan()"), qml.indexOf("function startScan()")).includes("scanDone = false"),
     qml.includes("text: root.actingForText"),
@@ -1917,5 +1917,206 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.9.2: app version", meta.version, "0.9.2");
+  check("0.9.3: app version", meta.version, "0.9.3");
+}
+
+// ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const BEN = "22".repeat(32), OTHER1 = "33".repeat(32), OTHER2 = "44".repeat(32), OTHER3 = "55".repeat(32);
+  const TOK = "62".repeat(32), OTOK = "63".repeat(32);
+  const b = (h) => L.base58Of(h);
+  const holding = (acct, def, name) => ({ account: acct, account_base58: b(acct), definition: b(def), definition_hex: def, name: name, balance: "5" });
+  const sched = L.fromModule({ id: "4", beneficiary: BEN, token: TOK, token_base58: b(TOK), token_name: "VESTTEST", kind: { type: "linear" } });
+  const lez = L.fromModule({ id: "5", beneficiary: BEN, token: "LEZ", kind: { type: "linear" } });
+  const accounts = [
+    { id: BEN, base58: b(BEN), name: "alice", "private": false },
+    { id: OTHER1, base58: b(OTHER1), name: null, "private": false },
+    { id: OTHER2, base58: b(OTHER2), name: "bob", "private": false },
+    { id: OTHER3, base58: b(OTHER3), "private": false },
+    { id: "66".repeat(32), base58: "Zz9", "private": true },
+  ];
+  const holdings = [holding(OTHER1, TOK, "VESTTEST"), holding(OTHER2, OTOK, "GOLD"), holding(BEN, OTOK, "GOLD")];
+
+  // C1
+  check("C1: an answer from before a disconnect, or while disconnected, is dropped", [
+    L.answerCurrent(3, 3, true), L.answerCurrent(2, 3, true), L.answerCurrent(3, 3, false), L.answerCurrent(3, 3, undefined),
+  ], [true, false, false, false]);
+  check("C1: Connect is always reachable while disconnected (the steps card shows)", [
+    L.guideShown(false, false, true, "claimable"),
+    L.guideShown(false, false, true, "unvested"),
+    L.guideShown(false, false, false, "settings"),
+    L.guideShown(false, true, true, "claimable"),
+    L.guideShown(false, true, false, "pay"),
+    L.guideShown(false, true, false, "settings"),
+    L.guideShown(true, true, true, "settings"),
+  ], [true, true, false, false, true, false, true]);
+  const readAccountsBlock = qml.slice(qml.indexOf("function readAccounts()"), qml.indexOf("function pickWorkingDest()"));
+  const holdingsBlock = qml.slice(qml.indexOf("function readTokenHoldings()"), qml.indexOf("function scheduleBalanceRetry("));
+  const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
+  const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
+  const guard = 'Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")';
+  check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
+    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
+    holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
+    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) effectiveTime = n.time"),
+    readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
+    readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
+    discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
+    qml.includes("readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)"),
+  ], [true, true, true, true, true, true, true]);
+
+  // C11
+  check("C11: Create is greyed and refuses presses on one test, and the line above says why", [
+    L.createAllowed(true, "", "custom", ""),
+    L.createAllowed(true, "", "custom", L.NON_CANONICAL_TOKEN),
+    L.createAllowed(true, "", "lez", L.NON_CANONICAL_TOKEN),
+    L.createAllowed(false, "", "lez", ""),
+    L.createAllowed(true, "update Names", "holding", ""),
+    L.createRefusedLine("custom", L.NON_CANONICAL_TOKEN),
+    L.createRefusedLine("custom", ""),
+    L.createRefusedLine("lez", L.NON_CANONICAL_TOKEN),
+    qml.includes("enabledNow: root.createAllowed\n                    enabled: root.createAllowed"),
+  ], [true, false, true, false, false,
+    "Create is off: Vest only accepts tokens made with the network's token program. Choose another token, or pay in LEZ.",
+    "", "", true]);
+
+  // Item 3: another of my accounts
+  const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
+  check("claim to another of my accounts: each shared public account (not the beneficiary, not private) with its token status", dests.map(d => [d.id, d.status, d.detail, d.usable]), [
+    ["Public/" + b(OTHER1), "holds", "Holds VESTTEST", true],
+    ["Public/" + b(OTHER2), "other", "Holds GOLD", false],
+    ["Public/" + b(OTHER3), "free", "Free: set up its VESTTEST holding first", true],
+  ]);
+  check("claim to another of my accounts: labels and the one sentence why a greyed account can't", [
+    dests[0].label, dests[1].label, dests[1].why, dests[0].why,
+  ], [
+    L.short(b(OTHER1)), "bob · " + L.short(b(OTHER2)),
+    "This account already holds GOLD, and an account holds one token at a time, so it can't receive VESTTEST.", "",
+  ]);
+  check("claim to another of my accounts: LEZ schedules work to any account; holdings not read yet; old Names Wallet", [
+    L.claimDestinations(lez, accounts, holdings, true, false, {}).map(d => [d.status, d.detail, d.usable]),
+    L.claimDestinations(sched, accounts, [], false, false, {}).map(d => d.status),
+    L.claimDestinations(sched, accounts, holdings, true, true, {}).map(d => [d.status, d.usable]),
+    L.claimDestinations(null, accounts, holdings, true, false, {}),
+    L.claimDestinations(sched, [accounts[0]], holdings, true, false, {}),
+  ], [
+    [["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true]],
+    ["unknown", "unknown", "unknown"],
+    [["blocked", false], ["blocked", false], ["blocked", false]],
+    [],
+    [],
+  ]);
+  check("claim to another of my accounts: the destination stays while still shared", [
+    L.destinationKept("public", accounts, []),
+    L.destinationKept("Public/" + b(OTHER1), accounts, []),
+    L.destinationKept("Public/" + b("77".repeat(32)), accounts, []),
+    L.destinationKept("Private/Zz9", accounts, ["Private/Zz9"]),
+    L.destinationKept("Private/Gone", accounts, ["Private/Zz9"]),
+  ], [true, true, false, true, false]);
+  check("claim to another of my accounts: the line under the choices and the set-up offer for that account", [
+    L.destinationLine("Public/" + b(OTHER2), sched, "4", { [BEN]: "alice", [OTHER2]: "bob" }),
+    L.destinationLine("public", sched, "4", {}),
+    L.destinationLine("Private/Zz9", sched, "4", {}),
+    L.holdingSetupOfferFor({ token_name: "VESTTEST" }, "bob · " + L.short(b(OTHER2))),
+    L.approveAsLine({ isPrivate: false, approveAs: OTHER2 }, { [OTHER2]: "bob" }),
+    L.approveAsLine({ isPrivate: false, approveAs: "" }, {}),
+    L.approveAsLine({ isPrivate: true, approveAs: OTHER2 }, {}),
+    L.approveAsLine(null, {}),
+  ], [
+    "A public claim pays bob · " + L.short(b(OTHER2)) + " in the open: anyone can see the amount and where it went. You approve it in Names Wallet as alice · " + L.short(b(BEN)) + ", the account the schedule pays.",
+    "A public claim pays your account in the open: anyone can see the amount and where it went.",
+    "A private claim goes to a one-time address that only your wallet can link to your private account. Proving runs on this computer and takes about 4 minutes on a recent Mac.",
+    {
+      title: "Set up a VESTTEST holding on bob · " + L.short(b(OTHER2)) + " first?",
+      button: "Set up the VESTTEST holding (one approval in Names Wallet)",
+      line: "bob · " + L.short(b(OTHER2)) + " has no VESTTEST holding yet, so it can't receive this claim. Set it up first: in Names Wallet, approve as bob · " + L.short(b(OTHER2)) + ". The claim follows once that has landed.",
+    },
+    "In Names Wallet, approve as bob · " + L.short(b(OTHER2)) + ".",
+    "", "", "",
+  ]);
+  const beginClaimBlock = qml.slice(qml.indexOf("function beginClaim()"), qml.indexOf("function beginPrivateClaim("));
+  check("claim to another of my accounts: Main.qml builds it with claim_call_to and keeps the destination", [
+    beginClaimBlock.includes('call("claim_call_to", [String(s.id), to], built, 120000)'),
+    beginClaimBlock.includes('call("claim_call", [String(s.id)], built, 120000)'),
+    beginClaimBlock.includes('var to = claimDest.indexOf("Public/") === 0 ? claimDest : ""'),
+    qml.includes("model: root.otherDestinations"),
+    qml.includes('onPressed: if (otherDest.modelData.usable) root.claimDest = otherDest.modelData.id'),
+    qml.includes('root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)'),
+    qml.includes("if (!Logic.destinationKept(claimDest, publicAccounts, privateAccountList.map(Logic.privateAccountId)))"),
+  ], [true, true, true, true, true, true, true]);
+  const rust = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
+  const modMeta = JSON.parse(readFileSync(new URL("./module/metadata.json", import.meta.url), "utf8"));
+  const appMeta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
+  check("claim to another of my accounts: the module offers claim_call_to (0.8.2) and Vest needs it", [
+    rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
+    modMeta.version,
+    appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
+  ], [true, "0.8.2", ">=0.8.2"]);
+
+  // Item 4: the beneficiary's slot is taken
+  check("slot taken: said before any press when the beneficiary's account holds another token", [
+    L.slotTakenLine(sched, holdings),
+    L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")]),
+    L.slotTakenLine(sched, []),
+    L.slotTakenLine(lez, holdings),
+    L.slotTakenLine(null, holdings),
+    L.slotTakenLine(sched, [holding(BEN, OTOK, null)]),
+  ], [
+    "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
+    "", "", "", "",
+    "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
+  ]);
+  check("slot taken: a working destination is preselected (holds, then free, then private), none when nothing works", [
+    L.workingDestination(dests, ["Private/Zz9"]),
+    L.workingDestination(dests.filter(d => d.status !== "holds"), ["Private/Zz9"]),
+    L.workingDestination(dests.filter(d => d.status === "other"), ["Private/Zz9"]),
+    L.workingDestination(dests.filter(d => d.status === "other"), []),
+    L.workingDestination([], null),
+  ], ["Public/" + b(OTHER1), "Public/" + b(OTHER3), "Private/Zz9", "", ""]);
+  check("slot taken: Main.qml shows the warning, greys My public account and preselects only over the default", [
+    qml.includes('objectName: "vest.slotTakenLine"'),
+    qml.includes('enabled: root.slotTakenText === ""'),
+    qml.includes('if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return'),
+    qml.includes('if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) claimDest = "public"'),
+    qml.includes("enabledNow: root.claimDestUsable"),
+  ], [true, true, true, true, true]);
+
+  // Item 5
+  check("acting for: what Names Wallet gave just now", [
+    L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER1), account_kind: "public" }, { account: "Private/Zz9", account_kind: "private" }]), {}),
+    L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER2), account_kind: "public" }]), { [OTHER2]: "bob" }),
+    L.grantedRows(null),
+    qml.includes("Logic.actingForLine(grantedAccounts.length ? grantedAccounts : accounts, names)"),
+    qml.includes("root.grantedAccounts = Logic.grantedRows(granted)"),
+  ], [
+    "Acting for " + L.short(b(OTHER1)) + " and 1 private account",
+    "Acting for bob · " + L.short(b(OTHER2)),
+    [], true, true,
+  ]);
+  check("still looking: the card keeps the last block numbers across a reconnect", [
+    L.scanWaitLine(null || { done: false, to_block: 7989, tip: 10282 }),
+    qml.includes("if (r.tip) scanSeen = r"),
+    qml.slice(qml.indexOf("function resetScan()"), qml.indexOf("function startScan()")).includes("scanSeen"),
+    qml.slice(qml.indexOf("function saveNetwork()"), qml.indexOf("function doImport()")).includes("scanSeen = null"),
+  ], ["Still looking for schedules on the chain… block 7,989 of 10,282", true, false, true]);
+  const disclosure = "Privacy disclosure — claim to a private account\nClaiming 611,061 LEZ from schedule 0.\nVisible on-chain: the claim amount (611,061 LEZ), the beneficiary address (4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND), and the vesting schedule address.\nThe fee is paid in public from alice (4gqTip…).\nNot traceable: the destination private account (Private/E4nLMPqtAXS9yS7HBzAHwDwNYK9zmShAFDny7FzLY) and any subsequent movements of the claimed tokens.\nA one-time address receives it; only your wallet can link it to your account.";
+  check("privacy disclosure: a title and paragraphs, long ids shortened", L.disclosureParts(disclosure), {
+    title: "Privacy disclosure — claim to a private account",
+    paragraphs: [
+      "Claiming 611,061 LEZ from schedule 0.",
+      "Visible on-chain: the claim amount (611,061 LEZ), the beneficiary address (4gqTip…xwND), and the vesting schedule address.",
+      "The fee is paid in public from alice (4gqTip…).",
+      "Not traceable: the destination private account (Private/E4nLMP…FzLY) and any subsequent movements of the claimed tokens.",
+      "A one-time address receives it; only your wallet can link it to your account.",
+    ],
+  });
+  check("privacy disclosure: empty text, and Main.qml lays it out with paragraph spacing", [
+    L.disclosureParts(""), L.disclosureParts(null),
+    qml.includes("model: disclosureBlock.parts.paragraphs"),
+  ], [{ title: "", paragraphs: [] }, { title: "", paragraphs: [] }, true]);
+
+  // Hygiene for this round's QML.
+  const handlers = [...qml.matchAll(/^\s*(on[A-Z]\w*Changed)\s*:/gm)].map(m => m[1]);
+  check("0.9.3: no property has two on<Prop>Changed handlers in Main.qml's root", handlers.filter((h, i) => handlers.indexOf(h) !== i && ["onRecipientIdChanged", "onTabChanged", "onClaimDestChanged", "onConnectedChanged", "onTokenHoldingsChanged"].indexOf(h) >= 0), []);
 }

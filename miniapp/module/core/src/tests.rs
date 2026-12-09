@@ -2533,6 +2533,72 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
     );
 }
 
+/// 0.9.3: a public claim paid to another shared public account (`claim_call_to`). The beneficiary
+/// still signs; the program's `to` and the destination's entry are the other account's. A native
+/// schedule reaches that account's LEZ; an account Vest wasn't given is refused before any read.
+#[test]
+fn names_wallet_claims_to_another_shared_account() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s = [0x48u8; 32];
+    for _ in 0..3 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(500));
+    assert_eq!(parse(module.import_schedule(&hex::encode(s)))["ok"], true);
+    parse(module.set_accounts(
+        &json!([
+            { "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public" },
+            { "account": format!("Public/{}", names::base58(&[3; 32])), "account_kind": "public" },
+        ])
+        .to_string(),
+    ));
+    let other = names::base58(&[3; 32]);
+    let call = parse(module.claim_call_to(0, &format!("Public/{other}")));
+    assert_eq!(call["ok"], true, "{call}");
+    assert_eq!(call["caller_hex"], hex::encode([2u8; 32]));
+    assert_eq!(call["to"], format!("Public/{other}"));
+    let expected = vesting_program::Instruction::ClaimAsOf {
+        schedule: lee_core::account::AccountId::new(s),
+        to: lee_core::account::AccountId::new([3; 32]),
+        to_private: false,
+        as_of: 500,
+    };
+    assert_eq!(
+        call["instruction_hex"],
+        hex::encode(borsh::to_vec(&expected).unwrap())
+    );
+    let sb = names::base58(&s);
+    let accounts: Value = serde_json::from_str(call["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([sb, { "account": sb, "balance": true }, { "account": other, "balance": true }])
+    );
+    assert!(
+        call["summary"]
+            .as_str()
+            .unwrap()
+            .contains("to your account"),
+        "{call}"
+    );
+
+    let unshared = parse(module.claim_call_to(0, &names::base58(&[4; 32])));
+    assert_eq!(unshared["ok"], false, "{unshared}");
+    assert!(
+        unshared["error"]
+            .as_str()
+            .unwrap()
+            .contains("hasn't been shared with Vest"),
+        "{unshared}"
+    );
+}
+
 /// The holding set-up is `token_core::Message::InitializeHolding { definition }` (the vendored
 /// canonical token program's variant 1), as the CLI's `token-init` sends it.
 #[test]
