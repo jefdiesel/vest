@@ -1868,8 +1868,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ]);
   const readChain = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
   check("R7-1: Main.qml keeps the landed cancel and upgrades its line from the chain read", [
-    qml.includes("say(Logic.cancelResultLine(s.id, cancelCode, \"\", built.amount_display, Logic.vestsOverTime(s), tx)"),
-    qml.includes("cancelLanded = { id: String(s.id), code: cancelCode, tx: tx, line: resultLine }"),
+    qml.includes("say(Logic.cancelResultLine(Logic.scheduleNumber(s), cancelCode, \"\", built.amount_display, Logic.vestsOverTime(s), tx)"),
+    qml.includes("cancelLanded = { id: String(s.id), number: Logic.scheduleNumber(s), code: cancelCode, tx: tx, line: resultLine }"),
     readChain.includes("Logic.cancelRefund(findById(schedules, cl.id))"),
     readChain.includes("resultLine !== cl.line"),
     readChain.includes("Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx)"),
@@ -2038,8 +2038,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ]);
   const beginClaimBlock = qml.slice(qml.indexOf("function beginClaim()"), qml.indexOf("function beginPrivateClaim("));
   check("claim to another of my accounts: Main.qml builds it with claim_call_to and keeps the destination", [
-    beginClaimBlock.includes('call("claim_call_to", [String(s.id), to], built, 120000)'),
-    beginClaimBlock.includes('call("claim_call", [String(s.id)], built, 120000)'),
+    beginClaimBlock.includes('call("claim_call_to", [Logic.scheduleArg(s), to], built, 120000)'),
+    beginClaimBlock.includes('call("claim_call", [Logic.scheduleArg(s)], built, 120000)'),
     beginClaimBlock.includes('var to = claimDest.indexOf("Public/") === 0 ? claimDest : ""'),
     qml.includes("model: root.otherDestinations"),
     qml.includes('onPressed: if (otherDest.modelData.usable) root.claimDest = otherDest.modelData.id'),
@@ -2120,4 +2120,81 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // Hygiene for this round's QML.
   const handlers = [...qml.matchAll(/^\s*(on[A-Z]\w*Changed)\s*:/gm)].map(m => m[1]);
   check("0.9.3: no property has two on<Prop>Changed handlers in Main.qml's root", handlers.filter((h, i) => handlers.indexOf(h) !== i && ["onRecipientIdChanged", "onTabChanged", "onClaimDestChanged", "onConnectedChanged", "onTokenHoldingsChanged"].indexOf(h) >= 0), []);
+}
+
+// ── Two deployments (Vest 0.10): the current Vest and the earlier one, in one list ────────
+{
+  const OLD = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN", OLD_TOKEN = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
+  const NEW = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", NEW_TOKEN = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";
+  const DEF = "62".repeat(32);
+  const ADDR = "4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND";
+  // As the module's list() writes them: the same number 0 in both deployments, distinct ids.
+  const current = L.fromModule({ id: 0, kind: { type: "linear", start: 0, end: 10 }, total: "10", total_display: "10 LEZ", token: "00".repeat(32),
+    program: NEW, token_program: NEW_TOKEN, earlier: false, address_base58: ADDR });
+  const older = L.fromModule({ id: 1000000000, number: 0, kind: { type: "linear", start: 0, end: 10 }, total: "1000", total_display: "1,000 VESTTEST",
+    token: DEF, token_base58: "7nKjuSe9zRbBbLZhkDzUKBoG2MCs7VTmTygiPPu46SSW", token_name: "VESTTEST",
+    program: OLD, token_program: OLD_TOKEN, earlier: true, address_base58: ADDR });
+  const olderNative = L.fromModule({ id: 1000000001, number: 1, kind: { type: "linear", start: 0, end: 10 }, total: "5", total_display: "5 LEZ", token: "00".repeat(32),
+    program: OLD, token_program: OLD_TOKEN, earlier: true });
+
+  check("two deployments: each row keeps the program it lives in and its token program", [
+    [current.program, current.token_program, L.isEarlier(current)],
+    [older.program, older.token_program, L.isEarlier(older)],
+  ], [[NEW, NEW_TOKEN, false], [OLD, OLD_TOKEN, true]]);
+  check("two deployments: one list, no two rows share an id", [current, older, olderNative].map(s => String(s.id)), ["0", "1000000000", "1000000001"]);
+  check("two deployments: a person sees each deployment's own number", [current, older, olderNative].map(L.scheduleNumber), [0, 0, 1]);
+  check("two deployments: the earlier one is marked plainly, with its token", [L.deploymentLabel(current), L.deploymentLabel(older), L.deploymentLabel(olderNative)],
+    ["", "Earlier Vest (VESTTEST)", "Earlier Vest"]);
+  check("two deployments: headings and titles carry the mark; the current one's are unchanged", [
+    L.scheduleHeading(current),
+    L.scheduleHeading(older),
+    L.scheduleTitle(older),
+    L.scheduleTitle({ id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }),
+  ], [
+    "Schedule 0 · 4gqTip…xwND",
+    "Schedule 0 · 4gqTip…xwND · Earlier Vest (VESTTEST)",
+    "Schedule 0 · 4gqTip…xwND · Earlier Vest (VESTTEST) · evenly · 1,000 VESTTEST",
+    "Schedule 3 · cliff, then evenly · 1.5 LEZ",
+  ]);
+  check("two deployments: the cancel sheet names the earlier deployment", [
+    /^Cancel schedule 0 \(4gqTip…xwND\) in Earlier Vest \(VESTTEST\)\? /.test(L.confirmText("cancel", { ...older, locked_display: "600 VESTTEST", mine: { creator: true } })),
+    /^Cancel schedule 0 \(4gqTip…xwND\)\? /.test(L.confirmText("cancel", { ...current, locked_display: "5 LEZ", mine: { creator: true } })),
+  ], [true, true]);
+  // Claim and cancel send the schedule's own id, which names its deployment: the module builds
+  // the call for that program.
+  check("two deployments: claim and cancel send the schedule's own id", [L.scheduleArg(current), L.scheduleArg(older), L.scheduleArg(null)], ["0", "1000000000", ""]);
+  check("two deployments: a built call must be for the schedule's own program", [
+    L.callProgramProblem({ program: OLD }, older),
+    L.callProgramProblem({ program: NEW }, current),
+    L.callProgramProblem({ call: { programs: [OLD, OLD_TOKEN] } }, older),
+    L.callProgramProblem({ program: NEW }, older),
+    L.callProgramProblem({ call: { programs: [NEW] } }, older),
+    L.callProgramProblem({}, older),
+    L.callProgramProblem({ program: NEW }, { id: 4 }),
+  ], [
+    "", "", "",
+    "Vest built this for another program than the one schedule 0 lives in, so nothing was sent. Refresh and try again.",
+    "Vest built this for another program than the one schedule 0 lives in, so nothing was sent. Refresh and try again.",
+    "", "",
+  ]);
+  check("two deployments: an import of an earlier schedule is told by its own number", [L.scheduleNumber({ id: 1000000002, number: 2, earlier: true }), L.scheduleNumber({ id: 7 })], [2, 7]);
+
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (a, b) => qml.slice(qml.indexOf(a), qml.indexOf(b));
+  const claimBlock = between("function beginClaim()", "function beginPrivateClaim(");
+  const privateBlock = between("function beginPrivateClaim(", "function openPrivateClaim()");
+  const writeBlock = between("function namesWrite(", "function doGrave()") || qml.slice(qml.indexOf("function namesWrite("), qml.indexOf("function namesWrite(") + 3000);
+  const graveBlock = between("function doGrave()", "function doSignal(");
+  check("two deployments: Main.qml sends the schedule's id and refuses a call for another program", [
+    claimBlock.includes('call("claim_call", [Logic.scheduleArg(s)], built, 120000)'),
+    claimBlock.includes("var otherProgram = Logic.callProgramProblem(r, s)"),
+    privateBlock.includes('call("private_claim_call", [Logic.scheduleArg(s), privateAccount]'),
+    privateBlock.includes("var otherProgram = Logic.callProgramProblem(r, s)"),
+    writeBlock.includes("var otherProgram = Logic.callProgramProblem(r, targetSchedule)"),
+    writeBlock.indexOf("Logic.callProgramProblem(r, targetSchedule)") < writeBlock.indexOf("wallet.proposeCall("),
+    graveBlock.includes('namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)]'),
+    qml.includes('"Added schedule " + Logic.scheduleNumber(r)'),
+  ], [true, true, true, true, true, true, true, true]);
+  // New schedules: the create call is the module's, which builds it for the current program only.
+  check("two deployments: the view never names a program when it creates", /create_call", \[[^\]]*program/.test(qml), false);
 }

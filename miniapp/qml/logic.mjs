@@ -865,19 +865,75 @@ export function scheduleCodeShort(sOrAddr) {
     return short(base58Of(raw))
 }
 
-/// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5".
+// ── Two deployments (Vest 0.10) ──────────────────────────────────────────────────────
+// New schedules go to Vest's current program. Schedules of the earlier deployment (the first
+// testnet Vest, on its own token program) are still listed, claimed and cancelled: the module
+// marks their rows `earlier: true` with `program`, `token_program` and their own deployment's
+// id as `number`; their `id` (from 1,000,000,000 up) names the deployment, so the claim and
+// cancel calls the view sends with it are built for the schedule's own program.
+
+/// What the view calls the earlier deployment.
+export const EARLIER_VEST = "Earlier Vest"
+
+/// Whether a schedule row lives in the earlier Vest deployment.
+export function isEarlier(s) {
+    return !!(s && s.earlier === true)
+}
+
+/// The number a person sees for a schedule: an earlier deployment's own number, else its id.
+export function scheduleNumber(s) {
+    if (!s) return ""
+    if (isEarlier(s) && s.number !== undefined && s.number !== null && s.number !== "") return s.number
+    return s.id
+}
+
+/// The plain mark of an earlier deployment's schedule: "Earlier Vest (VESTTEST)" for a token
+/// schedule (its token's name), "Earlier Vest" for native LEZ; "" for the current deployment.
+export function deploymentLabel(s) {
+    if (!isEarlier(s)) return ""
+    var unit = ""
+    if (!isNative(s.token)) {
+        var name = s.token_name ? clean(s.token_name).trim() : ""
+        unit = s.tokenLabel || (name !== "" && name.toUpperCase() !== TOKEN ? name : short(s.tokenBase58 || s.token_base58 || base58Of(s.token)))
+    }
+    return unit ? EARLIER_VEST + " (" + unit + ")" : EARLIER_VEST
+}
+
+/// The schedule id the view sends the module for a claim or a cancel: the row's own id, which
+/// names its deployment (see above), as text (Basecamp refuses a number for a text argument).
+export function scheduleArg(s) {
+    return s && s.id !== undefined && s.id !== null ? String(s.id) : ""
+}
+
+/// A built claim or change must be for the Vest program the schedule lives in (`program` on its
+/// row): "" when it is (or either is unknown), else plain words, and nothing is sent.
+export function callProgramProblem(built, s) {
+    if (!built || !s || !s.program) return ""
+    var programs = built.call && built.call.programs ? built.call.programs : []
+    var p = built.program || (programs.length ? programs[0] : "")
+    if (!p || String(p) === String(s.program)) return ""
+    return "Vest built this for another program than the one schedule " + scheduleNumber(s)
+        + " lives in, so nothing was sent. Refresh and try again."
+}
+
+/// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5"; a schedule of
+/// the earlier deployment ends with its mark, "· Earlier Vest (VESTTEST)".
 export function scheduleHeading(s) {
     s = s || {}
     var code = scheduleCodeShort(s)
-    var numPart = s.id !== undefined && s.id !== null && s.id !== "" ? "Schedule " + s.id : "Schedule"
-    return code ? numPart + " · " + code : numPart
+    var num = scheduleNumber(s)
+    var numPart = num !== undefined && num !== null && num !== "" ? "Schedule " + num : "Schedule"
+    var head = code ? numPart + " · " + code : numPart
+    var mark = deploymentLabel(s)
+    return mark ? head + " · " + mark : head
 }
 
 /// The confirm sheet's words for a step that can't be undone.
 export function confirmText(kind, s, names) {
     s = s || {}
     var code = scheduleCodeShort(s)
-    var ref = code ? s.id + " (" + code + ")" : String(s.id)
+    var num = scheduleNumber(s)
+    var ref = (code ? num + " (" + code + ")" : String(num)) + (isEarlier(s) ? " in " + deploymentLabel(s) : "")
     if (kind === "cancel") {
         var isCreator = !!(s.mine && s.mine.creator)
         var target = isCreator ? "you" : (s.creator ? "its creator, " + labelled(s.creator, names) : "its creator")

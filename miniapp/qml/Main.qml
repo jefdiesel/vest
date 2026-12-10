@@ -562,7 +562,7 @@ Item {
                     cancelLanded = null
                 } else if (refunded !== "") {
                     cancelLanded = null
-                    say(Logic.cancelResultLine(cl.id, cl.code, refunded, "", false, cl.tx), false, Logic.nextLine("cancel"), false, cl.tx)
+                    say(Logic.cancelResultLine(cl.number !== undefined ? cl.number : cl.id, cl.code, refunded, "", false, cl.tx), false, Logic.nextLine("cancel"), false, cl.tx)
                 }
             }
             if (resultBad && failedAction !== null) {
@@ -847,7 +847,7 @@ Item {
             importField.text = ""
             recipientId = r.id
             var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
-            say("Added schedule " + r.id + (importCode ? " · " + importCode : "") + ".", false, Logic.nextLine("import"))
+            say("Added schedule " + Logic.scheduleNumber(r) + (importCode ? " · " + importCode : "") + (Logic.isEarlier(r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
             refresh()
         }, 60000)
     }
@@ -1120,6 +1120,9 @@ Item {
             busy = false
             workingOn = ""
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
+            var otherProgram = Logic.callProgramProblem(r, s)
+            if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var dest = to !== "" ? (r.to_hex || to) : s.beneficiary
             // No holding of the token yet: offer its set-up first; the claim follows once it lands.
             if (r.needs_holding === true) {
@@ -1136,8 +1139,8 @@ Item {
                         feePayer: r.caller_hex || s.beneficiary,
                         fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
         }
-        if (to !== "") call("claim_call_to", [String(s.id), to], built, 120000)
-        else call("claim_call", [String(s.id)], built, 120000)
+        if (to !== "") call("claim_call_to", [Logic.scheduleArg(s), to], built, 120000)
+        else call("claim_call", [Logic.scheduleArg(s)], built, 120000)
     }
 
     /// Build a private claim call and ask Names Wallet to simulate it first (without opening
@@ -1155,11 +1158,13 @@ Item {
         var gen = privateClaimGen
         var snap = Logic.scheduleSnapshot(s)
         readChain()
-        call("private_claim_call", [String(s.id), privateAccount], function(r) {
+        call("private_claim_call", [Logic.scheduleArg(s), privateAccount], function(r) {
             busy = false
             workingOn = ""
             if (gen !== root.privateClaimGen) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            var otherProgram = Logic.callProgramProblem(r, s)
+            if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var isToken = r.is_token === true
             confirm = {
                 id: String(s.id),
@@ -1325,7 +1330,7 @@ Item {
             var tx = Logic.requestTx(v)
             var transferCode = Logic.scheduleCodeShort(built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
             transferField.text = ""
-            say("Schedule " + id + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
+            say("Schedule " + (selected ? Logic.scheduleNumber(selected) : id) + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
         }, null, selected)
     }
 
@@ -1368,6 +1373,9 @@ Item {
         workingOn = what
         call(method, args, function(r) {
             if (!r.ok) { busy = false; workingOn = ""; root.resultAt = targetAt; root.resultFor = targetFor; say(r.error, true); return }
+            // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
+            var otherProgram = Logic.callProgramProblem(r, targetSchedule)
+            if (otherProgram !== "") { busy = false; workingOn = ""; root.resultAt = targetAt; root.resultFor = targetFor; say(otherProgram, true); return }
             var thing = Logic.writeWhat(what)
             // The summary Names shows is Vest's own words: say the LNS name the person typed, not only an address.
             var summary = summaryFor ? summaryFor(r) : r.summary
@@ -1568,18 +1576,18 @@ Item {
         lastDetail = ""
         sheet = null
         if (k === "cancel")
-            namesWrite("cancel:" + s.id, "cancel_call", [String(s.id)], function(built, v) {
+            namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
                 var cancelCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
                 // What was locked when the call was built; the exact refund follows once a read shows the cancel.
-                say(Logic.cancelResultLine(s.id, cancelCode, "", built.amount_display, Logic.vestsOverTime(s), tx), false, Logic.nextLine("cancel"), false, tx)
-                cancelLanded = { id: String(s.id), code: cancelCode, tx: tx, line: resultLine }
+                say(Logic.cancelResultLine(Logic.scheduleNumber(s), cancelCode, "", built.amount_display, Logic.vestsOverTime(s), tx), false, Logic.nextLine("cancel"), false, tx)
+                cancelLanded = { id: String(s.id), number: Logic.scheduleNumber(s), code: cancelCode, tx: tx, line: resultLine }
             }, null, s)
         else
-            namesWrite("irrevocable:" + s.id, "irrevocable_call", [String(s.id)], function(built, v) {
+            namesWrite("irrevocable:" + s.id, "irrevocable_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
                 var permCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-                say("Schedule " + s.id + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
+                say("Schedule " + Logic.scheduleNumber(s) + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
             }, null, s)
     }
 
@@ -1587,10 +1595,10 @@ Item {
         resultAt = "manage"
         resultFor = String(s.id)
         lastDetail = ""
-        namesWrite("signal:" + s.id + ":" + index, "signal_call", [String(s.id), String(index)], function(built, v) {
+        namesWrite("signal:" + s.id + ":" + index, "signal_call", [Logic.scheduleArg(s), String(index)], function(built, v) {
             var tx = Logic.requestTx(v)
             var sigCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-            say("Unlocked milestone " + (index + 1) + " of schedule " + s.id + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
+            say("Unlocked milestone " + (index + 1) + " of schedule " + Logic.scheduleNumber(s) + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
         }, null, s)
     }
 
