@@ -322,3 +322,54 @@ export function classifyInput(text) {
   if (isValidName(normalized)) return { type: 'name', value: normalized };
   throw new Error('Enter an address or an LNS name.');
 }
+
+/** What the viewer calls an earlier Vest deployment without a label of its own. */
+export const EARLIER_VEST = 'Earlier Vest';
+
+/**
+ * The Vest deployments to read, current first: `[{ program, tokenProgram, floor, earlier,
+ * label }]`. The current one is `program` (the page's field) or the profile's
+ * `programs.vesting`, on `programs.token`; the earlier ones are `programs.vesting_legacy`
+ * (`{id, floor_block, token, label?}`), each on its own token program: their schedules are still
+ * shown, and no new schedule is made there. A field naming an earlier deployment reads that one
+ * alone. `sameNetwork` false (another node than the profile's): the field's program only, with
+ * no pinned token program.
+ */
+export function deploymentsOf(profile, program = '', sameNetwork = true) {
+  const entry = profile?.programs?.vesting;
+  const profileProgram = String((entry && typeof entry === 'object' ? entry.id : entry) || '').trim();
+  const current = String(program || profileProgram || '').trim();
+  if (!sameNetwork) {
+    return current ? [{ program: current, tokenProgram: '', floor: null, earlier: false, label: '' }] : [];
+  }
+  const legacy = (Array.isArray(profile?.programs?.vesting_legacy) ? profile.programs.vesting_legacy : [])
+    .map((item) => ({
+      program: String(item?.id || '').trim(),
+      tokenProgram: String(item?.token || ''),
+      floor: item?.floor_block ?? null,
+      earlier: true,
+      label: String(item?.label || EARLIER_VEST),
+    }))
+    .filter((d, i, all) => d.program && d.program !== profileProgram && all.findIndex((o) => o.program === d.program) === i);
+  const chosenEarlier = legacy.find((d) => d.program === current);
+  if (chosenEarlier) return [chosenEarlier];
+  const out = [];
+  if (current) {
+    out.push({
+      program: current,
+      tokenProgram: String(profile?.programs?.token || ''),
+      floor: current === profileProgram && entry && typeof entry === 'object' ? (entry.floor_block ?? null) : null,
+      earlier: false,
+      label: '',
+    });
+  }
+  return out.concat(legacy);
+}
+
+/** The deployment line under a schedule: "Current Vest (<program>)" or its earlier label. */
+export function deploymentLine(deployment) {
+  if (!deployment) return '';
+  return deployment.earlier
+    ? `${deployment.label || EARLIER_VEST} (${deployment.program}): its schedules can still be claimed and cancelled; no new schedule is made there.`
+    : `Current Vest (${deployment.program})`;
+}

@@ -6,6 +6,7 @@ import { forwardOf } from '../logos-sdk/lns.js';
 import {
   amountText, checkScheduleAsset, claimableAt, classifyInput, configAddress, CONFIG_STATE_TAG,
   CONFIG_VERSION, decodeConfigState, decodeScheduleState, decodeVestingEvent, describeSchedule,
+  deploymentLine, deploymentsOf, EARLIER_VEST,
   grouped, lockedAt, nextUnlock, NON_CANONICAL_TOKEN_MSG, scheduleAddress, vestedAt,
 } from '../logic.mjs';
 
@@ -209,4 +210,36 @@ test('configAddress, decodeConfigState, and fail-closed checkScheduleAsset', asy
   const viewerSrc = readFileSync(new URL('../viewer.mjs', import.meta.url), 'utf8');
   assert.ok(viewerSrc.includes('checkScheduleAsset('));
   assert.ok(viewerSrc.includes('configAddress('));
+});
+
+test('both Vest deployments are read: the current one first, the earlier one on its own token program', async () => {
+  const profile = JSON.parse(readFileSync(new URL('../network.json', import.meta.url), 'utf8'));
+  const NEW = 'Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE';
+  const OLD = 'H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN';
+  const FWX = 'FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y';
+  const DTF = 'DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD';
+  const both = deploymentsOf(profile);
+  assert.deepEqual(both.map((d) => [d.program, d.tokenProgram, d.earlier]), [[NEW, FWX, false], [OLD, DTF, true]]);
+  assert.equal(both[1].label, 'Earlier Vest (VESTTEST)');
+  assert.equal(both[1].floor, 2690);
+  // The page's field holding the current program reads both; holding the earlier one reads it
+  // alone, still on its own token program.
+  assert.deepEqual(deploymentsOf(profile, NEW).map((d) => d.program), [NEW, OLD]);
+  assert.deepEqual(deploymentsOf(profile, OLD).map((d) => [d.program, d.tokenProgram, d.earlier]), [[OLD, DTF, true]]);
+  // Another node than the profile's: the field's program only, nothing pinned.
+  assert.deepEqual(deploymentsOf(profile, NEW, false), [{ program: NEW, tokenProgram: '', floor: null, earlier: false, label: '' }]);
+  assert.deepEqual(deploymentsOf(null, ''), []);
+  // An earlier entry without a label is called Earlier Vest; one repeating the current program is dropped.
+  const plain = { programs: { vesting: { id: NEW, floor_block: 12604 }, token: FWX, vesting_legacy: [{ id: OLD, token: DTF }, { id: NEW }] } };
+  assert.deepEqual(deploymentsOf(plain).map((d) => [d.program, d.floor, d.label]), [[NEW, 12604, ''], [OLD, null, EARLIER_VEST]]);
+  assert.match(deploymentLine(both[1]), /^Earlier Vest \(VESTTEST\) \(H4BEP7.*\): its schedules can still be claimed and cancelled; no new schedule is made there\.$/);
+  assert.equal(deploymentLine(both[0]), `Current Vest (${NEW})`);
+
+  // Each deployment's token schedules are checked against its own token program.
+  const cfg = (tokenProgram) => ({ tag: CONFIG_STATE_TAG, version: CONFIG_VERSION, tokenProgram });
+  const oldAsset = { kind: 'token', program: DTF, definition: '62'.repeat(32) };
+  assert.equal(checkScheduleAsset(oldAsset, cfg(DTF), both[1].tokenProgram).ok, true);
+  assert.equal(checkScheduleAsset(oldAsset, cfg(DTF), both[0].tokenProgram).ok, false);
+  const newAsset = { kind: 'token', program: FWX, definition: '62'.repeat(32) };
+  assert.equal(checkScheduleAsset(newAsset, cfg(FWX), both[0].tokenProgram).ok, true);
 });

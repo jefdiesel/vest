@@ -22,8 +22,11 @@ serve from an allowed origin or use a local proxy if a page is blocked.
   schedule account or the creator + nonce; a beneficiary-only lookup needs an event-capable
   sequencer and is not guaranteed.
 
-Program id is a field, defaulting to `2kgxMAueD56gK2tArRA4ziFFw1Hz4W6njVZWGNJXHeM2`. Change it if
-the program is redeployed.
+Program id is a field, defaulting to `programs.vesting` of `network.json` (Vest `Ag79c…z4WE` on
+Logos's token program `FWX7CE…aK2Y`). The earlier deployment in `programs.vesting_legacy` (the
+first testnet Vest, `H4BEP7…UeDN` on its own token program `DtFUN7…8BzD`) is read too: a schedule
+is looked up in both, each on its own token program, and one found there is marked "Earlier Vest
+(VESTTEST)". Typing the earlier program in the field reads that one alone.
 
 ## What is shown
 
@@ -41,5 +44,5 @@ MadeIrrevocable) is shown when the RPC serves `getEvents`; otherwise the page sa
 - `viewer.mjs` — DOM wiring and RPC reads.
 - `logos-sdk/` — vendored read-only modules from logos-sdk-js (plus a small
   facade), so the page has no package install step.
-- `test/` — `node --test test/logic.test.mjs` (9 tests) against recorded borsh fixtures in
+- `test/` — `node --test test/logic.test.mjs` (15 tests) against recorded borsh fixtures in
   `test/fixtures/`; regenerate them with `node test/fixtures/generate.mjs`. No live chain needed.

@@ -7,7 +7,7 @@ import { clock, lns } from './logos-sdk/index.js';
 import { toHex } from './logos-sdk/util.js';
 import {
   amountText, checkScheduleAsset, classifyInput, configAddress, decodeConfigState,
-  decodeScheduleState, decodeVestingEvent, describeSchedule, scheduleAddress,
+  decodeScheduleState, decodeVestingEvent, deploymentLine, describeSchedule, scheduleAddress,
 } from './logic.mjs';
 
 /** Load the active network profile (`./network.json` by default). */
@@ -93,9 +93,15 @@ function table(rows) {
   return element;
 }
 
-function showSchedule(schedule, details, history, container, nativeDecimals, tokenProgram = '') {
+function showSchedule(schedule, details, history, container, nativeDecimals, tokenProgram = '', deployment = null) {
   const card = document.createElement('section');
   card.className = 'card';
+  if (deployment) {
+    const where = document.createElement('p');
+    where.className = 'note';
+    where.textContent = deploymentLine(deployment);
+    card.append(where);
+  }
   const rows = [
     ['Kind', details.kind], ['Total', details.total], ['Unlocked now', details.vested],
     ['Claimed', details.claimed], ['Claimable', details.claimable], ['Locked', details.locked],
@@ -129,9 +135,17 @@ function showSchedule(schedule, details, history, container, nativeDecimals, tok
   container.append(card);
 }
 
-export async function run({ rpcUrl, program, tokenProgram = '', lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
+/**
+ * Read a schedule from every Vest deployment the page knows (`deployments`, current first; see
+ * `deploymentsOf`), or from `program` alone. A schedule address lives in one program; a creator
+ * and label can name one schedule in each, and every one found is shown.
+ */
+export async function run({ rpcUrl, program, tokenProgram = '', deployments = null, lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
   if (!rpcUrl) throw new Error('Enter a node RPC address (or load network.json).');
-  if (!program) {
+  const targets = deployments && deployments.length
+    ? deployments
+    : (program ? [{ program, tokenProgram, floor: null, earlier: false, label: '' }] : []);
+  if (!targets.length) {
     throw new Error('No vesting program is configured for this network yet. Enter a deployed vesting program ID.');
   }
   const client = new Client({ url: rpcUrl, ratePerSec: 4, burst: 1 });
@@ -140,54 +154,70 @@ export async function run({ rpcUrl, program, tokenProgram = '', lnsProgram, zone
     await verifyChain(client, { zoneId, channelId });
   }
   const kind = classifyInput(input);
-  let account = kind.value;
+  let typed = kind.value;
 
   if (kind.type === 'name') {
     if (!lnsProgram) throw new Error('No LNS registry program is configured in the network profile. Enter an address instead.');
     status.textContent = `Resolving ${kind.value}…`;
     const record = await lns.resolveUsing(client, lnsProgram, kind.value);
-    account = lns.publicView(record)?.publicAccount;
-    if (!account) throw new Error(`No public account is published on that LNS name. Enter the address instead.`);
+    typed = lns.publicView(record)?.publicAccount;
+    if (!typed) throw new Error(`No public account is published on that LNS name. Enter the address instead.`);
   }
 
-  status.textContent = 'Reading chain state…';
-  let state = await readState(client, program, account);
-  if (!state && nonce) {
-    status.textContent = 'Finding the schedule from its creator…';
-    account = await scheduleAddress(program, account, nonce);
-    state = await readState(client, program, account);
-  }
-  if (!state) {
-    throw new Error('No schedule found at that address. Enter its address, or the creator and label.');
-  }
-  if (!state.schedule) throw new Error('The schedule is still being created. Try again in a moment.');
-
-  let canonicalTokenProgram = '';
-  if (state.asset?.kind === 'token') {
-    status.textContent = 'Checking canonical token program…';
-    const onChainConfig = await readConfig(client, program);
-    const assetCheck = checkScheduleAsset(state.asset, onChainConfig, tokenProgram);
-    if (!assetCheck.ok) {
-      result.replaceChildren();
-      const card = document.createElement('section');
-      card.className = 'card';
-      const msg = document.createElement('p');
-      msg.className = 'err';
-      msg.textContent = assetCheck.reason;
-      card.append(msg);
-      result.append(card);
-      status.textContent = assetCheck.reason;
-      status.className = 'err';
-      return;
+  const found = [];
+  for (const deployment of targets) {
+    const where = deployment.earlier ? ` in ${deployment.label}` : '';
+    status.textContent = `Reading chain state${where}…`;
+    let account = typed;
+    let state = await readState(client, deployment.program, account);
+    if (!state && nonce) {
+      status.textContent = `Finding the schedule from its creator${where}…`;
+      account = await scheduleAddress(deployment.program, typed, nonce);
+      state = await readState(client, deployment.program, account);
     }
-    canonicalTokenProgram = assetCheck.tokenProgram;
+    if (state) found.push({ deployment, account, state });
+  }
+  if (!found.length) {
+    throw new Error('No schedule found at that address. Enter its address, or the creator and label.');
   }
 
   status.textContent = 'Reading clock and events…';
   let now = Date.now();
   try { now = (await clock.read(client)).timestamp; } catch { /* fall back to local time */ }
-  const history = await readEvents(client, program, account);
   result.replaceChildren();
-  showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals, canonicalTokenProgram);
-  status.textContent = `Account ${account} · program ${program}`;
+  const lines = [];
+  let failures = 0;
+  const showWhere = targets.length > 1;
+  for (const { deployment, account, state } of found) {
+    if (!state.schedule) {
+      lines.push(`The schedule at ${account} is still being created. Try again in a moment.`);
+      failures += 1;
+      continue;
+    }
+    let canonicalTokenProgram = '';
+    if (state.asset?.kind === 'token') {
+      status.textContent = 'Checking canonical token program…';
+      // Each deployment's own token program: an earlier one keeps its own.
+      const onChainConfig = await readConfig(client, deployment.program);
+      const assetCheck = checkScheduleAsset(state.asset, onChainConfig, deployment.tokenProgram);
+      if (!assetCheck.ok) {
+        const card = document.createElement('section');
+        card.className = 'card';
+        const msg = document.createElement('p');
+        msg.className = 'err';
+        msg.textContent = assetCheck.reason;
+        card.append(msg);
+        result.append(card);
+        lines.push(assetCheck.reason);
+        failures += 1;
+        continue;
+      }
+      canonicalTokenProgram = assetCheck.tokenProgram;
+    }
+    const history = await readEvents(client, deployment.program, account);
+    showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals, canonicalTokenProgram, showWhere ? deployment : null);
+    lines.push(`Account ${account} · program ${deployment.program}${deployment.earlier ? ` (${deployment.label})` : ''}`);
+  }
+  status.textContent = lines.join(' · ');
+  status.className = failures ? 'err' : '';
 }

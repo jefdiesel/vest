@@ -30,6 +30,7 @@
 
 <script type="module">
   import { loadProfile, run } from './viewer.mjs';
+  import { deploymentsOf } from './logic.mjs';
   const rpcInput = document.querySelector('#rpc');
   const programInput = document.querySelector('#program');
   const profileNote = document.querySelector('#profile-note');
@@ -45,7 +46,9 @@
     const label = profile?.web?.label || profile?.name || 'network profile';
     const version = profile?.lez_version ? ` (LEZ v${profile.lez_version})` : '';
     const zone = profile?.zone_id ? ` · zone ${profile.zone_id.slice(0, 12)}…` : '';
-    profileNote.textContent = `Profile: ${label}${version}${zone}`;
+    const earlier = deploymentsOf(profile).filter((d) => d.earlier).map((d) => d.label);
+    const also = earlier.length ? ` · also reads ${earlier.join(', ')}` : '';
+    profileNote.textContent = `Profile: ${label}${version}${zone}${also}`;
   } catch (error) {
     profileNote.textContent = `Could not load network.json: ${error?.message ?? error}`;
   }
@@ -65,6 +68,8 @@
         rpcUrl,
         program: programInput.value.trim(),
         tokenProgram: sameRpc ? (profile?.programs?.token || '') : '',
+        // The current Vest and, on the profile's own node, its earlier deployment too.
+        deployments: deploymentsOf(profile, programInput.value.trim(), !!sameRpc),
         lnsProgram: profile?.programs?.registry || '',
         zoneId: sameRpc ? (profile?.zone_id || '') : '',
         channelId: sameRpc ? (profile?.channel_id || '') : '',
