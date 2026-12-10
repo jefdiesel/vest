@@ -102,6 +102,19 @@ INCOMING = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedu
 ]}
 SCAN_DONE = {"ok": True, "chain_id": SETTINGS["network"]["chain_id"], "from_block": 45884, "to_block": 45883, "tip": 45883, "done": True, "found": [], "new": [], "incoming": 4, "known": 20, "pending": 0}
 SCAN_NEW = dict(SCAN_DONE, found=["7Ue2Wx…"], new=[{"id": 3, "address": "66" * 32, "creator": BOB}])
+# Two deployments (Vest 0.10): the current Vest's schedule 0 and the earlier deployment's own 0
+# (id 1000000000, a VESTTEST token schedule on its own token program), in one list.
+EARLIER = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedules": [
+    schedule(0, {"type": "linear", "start": NOW - 30 * DAY, "end": NOW + 330 * DAY}, "1000000", "52000", "31333",
+             {"beneficiary": True, "creator": True, "cancel_authority": True, "milestone_authority": True},
+             program="Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", token_program="FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y", earlier=False),
+    schedule(1000000000, {"type": "linear", "start": NOW - 60 * DAY, "end": NOW + 300 * DAY}, "1000", "0", "166",
+             {"beneficiary": True, "creator": False, "cancel_authority": False, "milestone_authority": False}, creator=BOB, cancel_authority=BOB, milestone_authority=BOB,
+             number=0, earlier=True, program="H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN", token_program="DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD",
+             token="62" * 32, token_base58="7nKjuSe9zRbBbLZhkDzUKBoG2MCs7VTmTygiPPu46SSW", token_name="VESTTEST",
+             total_display="1,000 VESTTEST", claimed_display="0 VESTTEST", claimable_display="166 VESTTEST", locked_display="834 VESTTEST", address="77" * 32),
+]}
+
 # The app calls discover again until it is done: three answers not done, then the one that finds
 # a schedule. Only the fourth answer names bob, so the line shows only if the loop went on.
 SCAN_LOOP = [dict(SCAN_DONE, done=False, to_block=b, from_block=b - 1999) for b in (40699, 42699, 44699)] + [SCAN_NEW]
@@ -166,6 +179,8 @@ SCENARIOS = {
     "unvested-list": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.tab = 'unvested'"),
     "unvested-detail": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.tab = 'unvested'; root.recipientId = 3; page.contentY = 300"),
     "unvested-add-by-code": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.tab = 'unvested'; page.contentY = page.contentHeight - page.height"),
+    "two-deployments": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, ""),
+    "two-deployments-detail": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "", "root.recipientId = 1000000000"),
     "unvested-empty": ({"settings": DONE_GUIDE, "list": {"ok": True, "time": NOW, "names": {}, "schedules": []}}, WALLET_ON, "", "root.tab = 'unvested'"),
     "scanning": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.scan = { ok: true, from_block: 38700, to_block: 40699, tip: 45883, done: false }"),
     "new-schedule": ({"settings": DONE_GUIDE, "list": INCOMING, "discover": SCAN_NEW}, WALLET_ON, ""),
