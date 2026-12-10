@@ -303,10 +303,12 @@ mod tests {
             "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
         );
         assert!(p.zone_id_bytes().unwrap().is_some());
+        // Every new schedule goes to Vest Ag79c (2026-12-10).
         assert_eq!(
             p.vesting.map(|id| crate::names::base58(&id)),
-            Some("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN".to_string())
+            Some("Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE".to_string())
         );
+        assert_eq!(p.vesting_floor, Some(12604));
         assert_eq!(
             // Logos's official token program since 2026-12-10 (the first deployment, on DtFUN7,
             // is in programs.vesting_legacy).

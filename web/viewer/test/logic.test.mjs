@@ -90,7 +90,13 @@ test('viewer network profile targets LEZ v0.4.1 testnet', () => {
   assert.equal(profile.channel_id, '0404040404040404040404040404040404040404040404040404040404040404');
   assert.equal(profile.zone_id, '52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb');
   assert.equal(profile.programs.registry, '7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U');
-  assert.equal(profile.programs.vesting, 'H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN');
+  // New schedules: Vest Ag79c on Logos's official token program FWX7CE (2026-12-10).
+  assert.equal(profile.programs.vesting, 'Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE');
+  assert.equal(profile.programs.token, 'FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y');
+  // The first deployment stays readable, on its own token program.
+  assert.deepEqual(profile.programs.vesting_legacy.map((d) => [d.id, d.floor_block, d.token]), [
+    ['H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN', 2690, 'DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD'],
+  ]);
 });
 
 test('input classification and amount formatting', () => {

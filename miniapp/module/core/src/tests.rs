@@ -84,11 +84,11 @@ fn settings_persist_and_name_the_built_in_network() {
     );
     assert_eq!(
         settings["network"]["program"],
-        "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+        "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"
     );
     assert_eq!(
         settings["network"]["token_program"],
-        "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+        "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y"
     );
     // The password is held in memory, never written.
     parse(module.configure(r#"{"password":"secret","clock_elf":"/x/clock.bin"}"#));
