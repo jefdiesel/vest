@@ -12,6 +12,11 @@
 //!
 //! Answers are `{"ok":true,...}` or `{"ok":false,"error":"...","code":<n>?}` with the SDK's own
 //! message and code. Amounts are decimal strings with a ready `*_display` string next to them.
+//!
+//! Two deployments: new schedules go to the network's Vest program (`programs.vesting`); an
+//! earlier deployment (`programs.vesting_legacy`) keeps its schedules, which are listed, found,
+//! claimed and cancelled with that program and its own token program. Its schedules have ids
+//! from [`EARLIER_ID_BASE`] up (see there), so every call that takes an id reaches the right one.
 
 mod backend;
 pub mod discover;
@@ -116,6 +121,16 @@ impl ModuleBackend for AppBackend {
     }
 }
 
+/// Ids of an earlier deployment's schedules: `EARLIER_ID_BASE * n + local`, where `n` (1, 2, …)
+/// is the deployment's place in `programs.vesting_legacy` and `local` its own id map's id. Below
+/// 2^53 (a JSON number QML keeps exact), and far above any id a deployment's own map reaches.
+pub const EARLIER_ID_BASE: u64 = 1_000_000_000;
+
+/// The id the interface gives schedule `local` of the earlier deployment at `slot` (0-based).
+pub fn earlier_id(slot: usize, local: u64) -> u64 {
+    EARLIER_ID_BASE * (slot as u64 + 1) + local
+}
+
 /// Why a private account can't be a beneficiary or an authority.
 const PRIVATE_ROLE: &str = "a private account can't receive or manage a schedule (it could never sign the claim or the change); use a public address";
 
@@ -200,6 +215,10 @@ pub struct Module {
     /// `token_holdings`, `create_call`, and on-demand definition reads so `list()` and summaries
     /// label token schedules with their name.
     token_names: std::collections::BTreeMap<AccountId, String>,
+    /// Open clients of the earlier deployments (`programs.vesting_legacy`), by Vest program.
+    earlier: std::collections::BTreeMap<AccountId, Client<AppBackend>>,
+    /// Tests: the Names signer of an earlier deployment reads the chain through this client.
+    earlier_chain_client: Option<RpcClient>,
 }
 
 fn ok(mut value: Value) -> String {
@@ -287,6 +306,8 @@ impl Module {
             scan_gap: discover::GAP,
             scan_budget: discover::BUDGET,
             token_names: std::collections::BTreeMap::new(),
+            earlier: std::collections::BTreeMap::new(),
+            earlier_chain_client: None,
         }
     }
 
@@ -321,6 +342,11 @@ impl Module {
     /// Tests: the Names signer reads the chain through this client (used at the next open).
     pub fn set_chain_client(&mut self, client: RpcClient) {
         self.chain_client = Some(client);
+    }
+
+    /// Tests: the Names signer of the next earlier deployment opened reads through this client.
+    pub fn set_earlier_chain_client(&mut self, client: RpcClient) {
+        self.earlier_chain_client = Some(client);
     }
 
     /// Tests: route even a local RPC through the relay, with `policy`.
@@ -360,12 +386,15 @@ impl Module {
                 // Another RPC is another chain unless a chain id / zone id says otherwise.
                 net.chain_id = String::new();
                 net.zone_id = String::new();
-                // ... and the file's first Vest block is not known for it.
+                // ... and the file's first Vest block is not known for it, nor its earlier
+                // deployments.
                 net.vesting_floor = None;
+                net.legacy = Vec::new();
                 if network::is_official_testnet(&net.rpc) {
                     let official = network::built_in();
                     net.token_program = official.token_program;
                     net.token_program_pinned = official.token_program.is_some();
+                    net.legacy = official.legacy;
                 } else {
                     net.token_program_pinned = false;
                 }
@@ -391,8 +420,15 @@ impl Module {
                 .to_lowercase();
         }
         if let Some(program) = id(&s.program, "program")? {
-            if net.program != Some(program) {
+            if let Some(earlier) = net.earlier(&program) {
+                // An earlier deployment chosen in Settings: its token program and first block,
+                // and no new schedule there (create names the network's own program).
+                net = earlier;
+            } else if net.program != Some(program) {
                 net.vesting_floor = None;
+                // Another program than the file's: its earlier deployments are the file's
+                // program's, not this one's.
+                net.legacy = Vec::new();
             }
             net.program = Some(program);
         }
@@ -515,16 +551,33 @@ impl Module {
     fn open(&mut self) -> Result<(), String> {
         let net = self.effective_network()?;
         display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
-        if self.names_mode() {
+        if self.names_mode() || cfg!(feature = "lez") {
             self.check_chain(&net)?;
+        }
+        let client = self.open_client(&net, false)?;
+        self.network = Some(net);
+        self.client = Some(client);
+        self.status = "ready".into();
+        Ok(())
+    }
+
+    /// A client of `net`'s Vest program (`earlier`: one of the network's earlier deployments,
+    /// whose chain the network's own open already checked). Its id map is the program's own.
+    fn open_client(&mut self, net: &Network, earlier: bool) -> Result<Client<AppBackend>, String> {
+        if self.names_mode() {
             let program = net
                 .program
                 .ok_or("this network names no vesting program: set one in Settings")?;
-            let reads = match self.chain_client.take() {
+            let hook = if earlier {
+                self.earlier_chain_client.take()
+            } else {
+                self.chain_client.take()
+            };
+            let reads = match hook {
                 Some(client) => client,
                 None => names::http_client(&self.rpc_url(&net.rpc)?),
             };
-            let map_path = self.id_map_path("names", &net, &program);
+            let map_path = self.id_map_path("names", net, &program);
             let backend = names_backend::NamesBackend::open(
                 reads,
                 program,
@@ -533,15 +586,11 @@ impl Module {
                 self.names_accounts.clone(),
             )
             .map_err(|e| e.to_string())?;
-            self.network = Some(net);
-            self.client = Some(Client::new(AppBackend::Names(backend)));
-            self.status = "ready".into();
-            return Ok(());
+            return Ok(Client::new(AppBackend::Names(backend)));
         }
         #[cfg(feature = "lez")]
         let client = {
             use std::path::PathBuf;
-            self.check_chain(&net)?;
             let wallet_dir = self.settings.wallet_dir.trim().to_string();
             if wallet_dir.is_empty() {
                 return Err("set the wallet folder in Settings, Advanced".into());
@@ -553,7 +602,7 @@ impl Module {
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from);
             let via = self.rpc_url(&net.rpc)?;
-            let map_path = self.id_map_path("lez", &net, &program);
+            let map_path = self.id_map_path("lez", net, &program);
             let mut backend = vesting_sdk::LezBackend::open_with_password(
                 &via,
                 Path::new(&wallet_dir),
@@ -581,6 +630,8 @@ impl Module {
         };
         #[cfg(not(feature = "lez"))]
         let client = {
+            // The JSON test ledger has one deployment only (see `earlier_networks`).
+            let _ = earlier;
             let path = if self.settings.state_path.trim().is_empty() {
                 self.dir.join("vesting-state.json")
             } else {
@@ -600,10 +651,95 @@ impl Module {
                     .map_err(|e| e.to_string())?,
             ))
         };
-        self.network = Some(net);
-        self.client = Some(client);
-        self.status = "ready".into();
-        Ok(())
+        Ok(client)
+    }
+
+    /// The network's earlier deployments (`programs.vesting_legacy`), each as it sees the
+    /// network ([`Network::earlier`]), in the file's order: their place is their id slot. None
+    /// for the JSON test ledger, which has one deployment.
+    fn earlier_networks(&self, net: &Network) -> Vec<Network> {
+        if !(self.names_mode() || cfg!(feature = "lez")) || net.earlier_than.is_some() {
+            return Vec::new();
+        }
+        net.legacy
+            .iter()
+            .filter_map(|l| net.earlier(&l.program))
+            .collect()
+    }
+
+    /// The deployment and local id of interface id `id` (at or above [`EARLIER_ID_BASE`]).
+    fn earlier_of(&self, id: u64) -> Result<(Network, u64), String> {
+        let slot = id / EARLIER_ID_BASE;
+        let net = match &self.network {
+            Some(net) if net.earlier_than.is_none() => net.clone(),
+            _ => self.effective_network()?,
+        };
+        let earlier = self.earlier_networks(&net);
+        let found = (slot as usize)
+            .checked_sub(1)
+            .and_then(|index| earlier.into_iter().nth(index))
+            .ok_or_else(|| {
+                format!("schedule {id} belongs to an earlier Vest deployment this network doesn't list")
+            })?;
+        Ok((found, id % EARLIER_ID_BASE))
+    }
+
+    /// Run `body` against the earlier deployment `net` (from [`Self::earlier_networks`]): its
+    /// client and network stand in for the network's own while `body` runs, then the network's
+    /// own come back. The network's own client is opened first (it checks the chain).
+    fn on_earlier<T>(
+        &mut self,
+        net: Network,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, String> {
+        let program = net
+            .program
+            .ok_or("this earlier deployment names no vesting program")?;
+        self.client()?;
+        let client = match self.earlier.remove(&program) {
+            Some(client) => client,
+            None => self.open_client(&net, true)?,
+        };
+        let own_client = self.client.replace(client);
+        let own_network = self.network.replace(net);
+        let out = body(self);
+        let used = std::mem::replace(&mut self.client, own_client);
+        self.network = own_network;
+        if let Some(used) = used {
+            self.earlier.insert(program, used);
+        }
+        Ok(out)
+    }
+
+    /// New schedules go to the network's own Vest program only: refused when Settings point at
+    /// an earlier deployment, in words that name the program to use.
+    fn refuse_create_on_earlier(&self) -> Result<(), String> {
+        let net = match &self.network {
+            Some(net) => net.clone(),
+            None => self.effective_network()?,
+        };
+        match (net.earlier_than, net.program) {
+            (Some(current), Some(program)) => Err(format!(
+                "{} is an earlier Vest deployment: its schedules can still be claimed and cancelled, but no new schedule is made there. Clear the program in Settings to create on Vest's current program, {}.",
+                b58(&program),
+                b58(&current)
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Run `body` for schedule `id` in the deployment it lives in, with that deployment's own
+    /// id: the network's own below [`EARLIER_ID_BASE`], else an earlier one.
+    fn routed(&mut self, id: u64, body: impl FnOnce(&mut Self, u64) -> String) -> String {
+        if id < EARLIER_ID_BASE {
+            return body(self, id);
+        }
+        let (net, local) = match self.earlier_of(id) {
+            Ok(found) => found,
+            Err(error) => return fail(error),
+        };
+        self.on_earlier(net, |m| body(m, local))
+            .unwrap_or_else(fail)
     }
 
     fn client(&mut self) -> Result<&mut Client<AppBackend>, String> {
@@ -779,15 +915,31 @@ impl Module {
             map.remove("accounts");
         }
         let net = match network {
-            Ok(net) => json!({
-                "name": net.name, "source": net.source, "lez_version": net.lez_version,
-                "native_decimals": net.native_decimals,
-                "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
-                "program": net.program.map(|p| b58(&p)),
-                "token_program": net.token_program.map(|p| b58(&p)),
-                "token_program_pinned": net.token_program_pinned,
-                "lns_registry": net.lns_registry.map(|p| b58(&p)),
-            }),
+            Ok(net) => {
+                // Earlier deployments: listed, claimed and cancelled; no new schedule there.
+                let earlier: Vec<Value> = net
+                    .legacy
+                    .iter()
+                    .map(|l| {
+                        json!({
+                            "program": b58(&l.program),
+                            "token_program": l.token_program.map(|p| b58(&p)),
+                            "floor_block": l.floor,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": net.name, "source": net.source, "lez_version": net.lez_version,
+                    "native_decimals": net.native_decimals,
+                    "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
+                    "program": net.program.map(|p| b58(&p)),
+                    "token_program": net.token_program.map(|p| b58(&p)),
+                    "token_program_pinned": net.token_program_pinned,
+                    "lns_registry": net.lns_registry.map(|p| b58(&p)),
+                    "earlier": earlier,
+                    "earlier_than": net.earlier_than.map(|p| b58(&p)),
+                })
+            }
             Err(error) => json!({ "error": error }),
         };
         ok(json!({
@@ -837,6 +989,7 @@ impl Module {
         }
         self.client = None;
         self.network = None;
+        self.earlier.clear();
         self.token_names.clear();
         match self.open() {
             Ok(()) => self.settings(),
@@ -947,7 +1100,10 @@ impl Module {
         })
     }
 
-    /// `Client::list()`: every schedule this module knows, with which roles the wallet holds.
+    /// `Client::list()`: every schedule this module knows, with which roles the wallet holds,
+    /// from the network's own Vest program and its earlier deployments. Each row says the
+    /// program it lives in (`program`), its token program (`token_program`) and whether that is
+    /// an earlier deployment (`earlier`, with the deployment's own id as `number`).
     pub fn list(&mut self) -> String {
         answer(|| {
             let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
@@ -958,69 +1114,31 @@ impl Module {
             if now == 0 && on_chain {
                 return Err("could not read the chain's clock".into());
             }
-            let (schedules, hidden): (Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>) =
-                match client.backend() {
-                    AppBackend::Names(backend) => backend.list_checked(),
-                    #[cfg(feature = "lez")]
-                    AppBackend::Wallet(backend) => {
-                        let (valid, skipped) = backend.list_checked();
-                        let valid = valid
-                            .into_iter()
-                            .map(|(id, state, _)| {
-                                let address = backend.schedule_address(id);
-                                (id, state, address)
-                            })
-                            .collect();
-                        let skipped = skipped
-                            .into_iter()
-                            .map(|(id, addr, reason)| {
-                                json!({
-                                    "id": id,
-                                    "address": hex::encode(addr),
-                                    "address_base58": b58(&addr),
-                                    "reason": reason,
-                                })
-                            })
-                            .collect();
-                        (valid, skipped)
-                    }
-                    #[cfg(not(feature = "lez"))]
-                    AppBackend::Wallet(_) => (
-                        client
-                            .list()
-                            .into_iter()
-                            .map(|(id, state)| {
-                                let address = client.backend().schedule_address(id);
-                                (id, state, address)
-                            })
-                            .collect(),
-                        Vec::new(),
-                    ),
-                };
             let mut labels = serde_json::Map::new();
-            let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
-            for (id, state, address) in &schedules {
-                for account in [
-                    state.creator,
-                    state.beneficiary,
-                    state.cancel_authority,
-                    state.milestone_authority,
-                ] {
-                    if let Some(name) = self.book.label(&account) {
-                        labels.insert(hex::encode(account), json!(name));
-                    }
+            let (mut rows, mut hidden) = self.list_here(&mine, now, &mut labels)?;
+            let own = self.network.clone().ok_or("not connected")?;
+            for row in rows.iter_mut() {
+                mark_deployment(row, &own, None);
+            }
+            for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
+                let net = earlier.clone();
+                let (more, more_hidden) =
+                    self.on_earlier(earlier, |m| m.list_here(&mine, now, &mut labels))??;
+                for mut row in more {
+                    let local = row["id"].as_u64().unwrap_or(0);
+                    row["id"] = json!(earlier_id(slot, local));
+                    mark_deployment(&mut row, &net, Some(local));
+                    rows.push(row);
                 }
-                let token_name = self.token_name(&state.token, None);
-                let mut row = wire::schedule_json_named(*id, state, now, token_name.as_deref());
-                row["address"] = json!(address.map(hex::encode));
-                row["address_base58"] = json!(address.as_ref().map(b58));
-                row["mine"] = json!({
-                    "beneficiary": mine.contains(&state.beneficiary),
-                    "creator": mine.contains(&state.creator),
-                    "cancel_authority": mine.contains(&state.cancel_authority),
-                    "milestone_authority": mine.contains(&state.milestone_authority),
-                });
-                rows.push(row);
+                for mut row in more_hidden {
+                    if let Some(local) = row["id"].as_u64() {
+                        row["id"] = json!(earlier_id(slot, local));
+                        row["number"] = json!(local);
+                    }
+                    row["earlier"] = json!(true);
+                    row["program"] = json!(net.program.map(|p| b58(&p)));
+                    hidden.push(row);
+                }
             }
             Ok(ok(json!({
                 "time": now,
@@ -1029,6 +1147,80 @@ impl Module {
                 "names": labels,
             })))
         })
+    }
+
+    /// The rows of the deployment open now (`self.client`), at `now`: `(schedules, hidden)`.
+    fn list_here(
+        &mut self,
+        mine: &[AccountId],
+        now: u64,
+        labels: &mut serde_json::Map<String, Value>,
+    ) -> Result<(Vec<Value>, Vec<Value>), String> {
+        let client = self.client()?;
+        let (schedules, hidden): (Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>) =
+            match client.backend() {
+                AppBackend::Names(backend) => backend.list_checked(),
+                #[cfg(feature = "lez")]
+                AppBackend::Wallet(backend) => {
+                    let (valid, skipped) = backend.list_checked();
+                    let valid = valid
+                        .into_iter()
+                        .map(|(id, state, _)| {
+                            let address = backend.schedule_address(id);
+                            (id, state, address)
+                        })
+                        .collect();
+                    let skipped = skipped
+                        .into_iter()
+                        .map(|(id, addr, reason)| {
+                            json!({
+                                "id": id,
+                                "address": hex::encode(addr),
+                                "address_base58": b58(&addr),
+                                "reason": reason,
+                            })
+                        })
+                        .collect();
+                    (valid, skipped)
+                }
+                #[cfg(not(feature = "lez"))]
+                AppBackend::Wallet(_) => (
+                    client
+                        .list()
+                        .into_iter()
+                        .map(|(id, state)| {
+                            let address = client.backend().schedule_address(id);
+                            (id, state, address)
+                        })
+                        .collect(),
+                    Vec::new(),
+                ),
+            };
+        let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
+        for (id, state, address) in &schedules {
+            for account in [
+                state.creator,
+                state.beneficiary,
+                state.cancel_authority,
+                state.milestone_authority,
+            ] {
+                if let Some(name) = self.book.label(&account) {
+                    labels.insert(hex::encode(account), json!(name));
+                }
+            }
+            let token_name = self.token_name(&state.token, None);
+            let mut row = wire::schedule_json_named(*id, state, now, token_name.as_deref());
+            row["address"] = json!(address.map(hex::encode));
+            row["address_base58"] = json!(address.as_ref().map(b58));
+            row["mine"] = json!({
+                "beneficiary": mine.contains(&state.beneficiary),
+                "creator": mine.contains(&state.creator),
+                "cancel_authority": mine.contains(&state.cancel_authority),
+                "milestone_authority": mine.contains(&state.milestone_authority),
+            });
+            rows.push(row);
+        }
+        Ok((rows, hidden))
     }
 
     /// `Client::now()`: the time all display maths use (the chain's clock on LEZ).
@@ -1046,6 +1238,10 @@ impl Module {
     /// beneficiary would send, and whether its payer can pay it. `private_target` empty: a
     /// public claim.
     pub fn pre_claim_summary(&mut self, id: u64, private_target: &str) -> String {
+        self.routed(id, |m, id| m.pre_claim_summary_here(id, private_target))
+    }
+
+    fn pre_claim_summary_here(&mut self, id: u64, private_target: &str) -> String {
         answer(|| {
             let summary = self.summary(id, private_target)?;
             let fee = summary.fee.as_ref();
@@ -1095,6 +1291,7 @@ impl Module {
             return fail(NAMES_NOT_YET);
         }
         answer(|| {
+            self.refuse_create_on_earlier()?;
             let mut row: Value =
                 serde_json::from_str(input).map_err(|e| format!("invalid JSON: {e}"))?;
             let mut resolved = Vec::new();
@@ -1121,6 +1318,7 @@ impl Module {
             return fail(NAMES_NOT_YET);
         }
         answer(|| {
+            self.refuse_create_on_earlier()?;
             let value: Value =
                 serde_json::from_str(input).map_err(|e| format!("invalid JSON: {e}"))?;
             let rows = value
@@ -1162,6 +1360,10 @@ impl Module {
 
     /// `Client::claim_public`, by the schedule's beneficiary.
     pub fn claim_public(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.claim_public_here(id))
+    }
+
+    fn claim_public_here(&mut self, id: u64) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1179,6 +1381,10 @@ impl Module {
     /// comes from the wallet (a private account it holds), never from the view, and the claim's
     /// fee is simulated first: a claim whose private destination couldn't pay is not sent.
     pub fn claim_private(&mut self, id: u64, target: &str) -> String {
+        self.routed(id, |m, id| m.claim_private_here(id, target))
+    }
+
+    fn claim_private_here(&mut self, id: u64, target: &str) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1219,6 +1425,10 @@ impl Module {
 
     /// `Client::cancel`, by the schedule's cancel authority.
     pub fn cancel(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.cancel_here(id))
+    }
+
+    fn cancel_here(&mut self, id: u64) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1237,6 +1447,10 @@ impl Module {
 
     /// `Client::make_irrevocable`, by the schedule's cancel authority.
     pub fn make_irrevocable(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.make_irrevocable_here(id))
+    }
+
+    fn make_irrevocable_here(&mut self, id: u64) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1260,6 +1474,10 @@ impl Module {
 
     /// `Client::signal_milestone`, by the schedule's milestone authority.
     pub fn signal_milestone(&mut self, id: u64, index: u64) -> String {
+        self.routed(id, |m, id| m.signal_milestone_here(id, index))
+    }
+
+    fn signal_milestone_here(&mut self, id: u64, index: u64) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1278,6 +1496,10 @@ impl Module {
 
     /// `Client::transfer_beneficiary`, by the schedule's beneficiary.
     pub fn transfer_beneficiary(&mut self, id: u64, new_beneficiary: &str) -> String {
+        self.routed(id, |m, id| m.transfer_beneficiary_here(id, new_beneficiary))
+    }
+
+    fn transfer_beneficiary_here(&mut self, id: u64, new_beneficiary: &str) -> String {
         self.forget_reads();
         if self.names_mode() {
             return fail(NAMES_NOT_YET);
@@ -1295,12 +1517,33 @@ impl Module {
     }
 
     /// Give an on-chain schedule account (made elsewhere) a local id, so its beneficiary sees it.
+    /// A schedule of an earlier deployment gets that deployment's id (`earlier`, `number`,
+    /// `program`); the network's own program is tried first.
     pub fn import_schedule(&mut self, account: &str) -> String {
         self.forget_reads();
         answer(|| {
             let (account, _) = self.resolve(account.trim())?;
-            let id = self.client()?.backend_mut().import_account(account)?;
-            Ok(ok(json!({ "id": id, "address_base58": b58(&account) })))
+            let refused = match self.client()?.backend_mut().import_account(account) {
+                Ok(id) => return Ok(ok(json!({ "id": id, "address_base58": b58(&account) }))),
+                Err(error) => error,
+            };
+            let own = self.network.clone().ok_or("not connected")?;
+            for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
+                let program = earlier.program;
+                let imported = self.on_earlier(earlier, |m| {
+                    m.client()?.backend_mut().import_account(account)
+                })?;
+                if let Ok(local) = imported {
+                    return Ok(ok(json!({
+                        "id": earlier_id(slot, local),
+                        "number": local,
+                        "earlier": true,
+                        "program": program.map(|p| b58(&p)),
+                        "address_base58": b58(&account),
+                    })));
+                }
+            }
+            Err(refused)
         })
     }
 
@@ -1336,6 +1579,11 @@ impl Module {
             {
                 backend.set_accounts(accounts.clone());
             }
+            for client in self.earlier.values_mut() {
+                if let AppBackend::Names(backend) = client.backend_mut() {
+                    backend.set_accounts(accounts.clone());
+                }
+            }
             Ok(ok(json!({ "accounts": accounts.len() })))
         })
     }
@@ -1348,6 +1596,10 @@ impl Module {
     /// {program, accounts_json, instruction_hex, summary}, token_name, ...}` instead: the holding
     /// set-up to approve first, after which the claim is asked for again.
     pub fn claim_call(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.claim_call_here(id))
+    }
+
+    fn claim_call_here(&mut self, id: u64) -> String {
         answer(|| self.claim_call_answer(id, None))
     }
 
@@ -1356,6 +1608,10 @@ impl Module {
     /// beneficiary still signs; the token holding checked (and set up when missing) is `to`'s,
     /// whose own approval the set-up needs.
     pub fn claim_call_to(&mut self, id: u64, to: &str) -> String {
+        self.routed(id, |m, id| m.claim_call_to_here(id, to))
+    }
+
+    fn claim_call_to_here(&mut self, id: u64, to: &str) -> String {
         answer(|| {
             let to_text = to.trim();
             if to_text.is_empty() {
@@ -1447,6 +1703,10 @@ impl Module {
     /// amount, amount_display, caller, caller_hex, schedule_address, as_of, token, is_token,
     /// disclosure}`. Supports both native-LEZ and token schedules.
     pub fn private_claim_call(&mut self, id: u64, private_account: &str) -> String {
+        self.routed(id, |m, id| m.private_claim_call_here(id, private_account))
+    }
+
+    fn private_claim_call_here(&mut self, id: u64, private_account: &str) -> String {
         answer(|| {
             if !self.names_mode() {
                 return Err(
@@ -1524,6 +1784,10 @@ impl Module {
     /// `{lines, covered, short_by, action, disclosure, ...}`. Uses `FeeEstimate::needed()` /
     /// `covered()` with `FeePayer::Caller` and the shared `vesting_sdk::words` phrasing.
     pub fn private_claim_check(&mut self, id: u64, quote_json: &str) -> String {
+        self.routed(id, |m, id| m.private_claim_check_here(id, quote_json))
+    }
+
+    fn private_claim_check_here(&mut self, id: u64, quote_json: &str) -> String {
         answer(|| {
             let quote: Value =
                 serde_json::from_str(quote_json).map_err(|e| format!("invalid quote JSON: {e}"))?;
@@ -1739,6 +2003,8 @@ impl Module {
                         .into(),
                 );
             }
+            // New schedules go to the network's own Vest program, never an earlier one.
+            self.refuse_create_on_earlier()?;
             let mut row: Value =
                 serde_json::from_str(input).map_err(|e| format!("invalid JSON: {e}"))?;
             let mut resolved = Vec::new();
@@ -1815,6 +2081,10 @@ impl Module {
     /// not vested goes back to the creator, `amount`). Reply as `create_call`'s, without the
     /// schedule fields beyond `schedule_address`.
     pub fn cancel_call(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.cancel_call_here(id))
+    }
+
+    fn cancel_call_here(&mut self, id: u64) -> String {
         self.op_call(
             id,
             names_backend::NamesOp::Cancel,
@@ -1831,6 +2101,10 @@ impl Module {
     /// `propose_call` arguments that make schedule `id` irrevocable (its cancel authority or
     /// creator signs).
     pub fn irrevocable_call(&mut self, id: u64) -> String {
+        self.routed(id, |m, id| m.irrevocable_call_here(id))
+    }
+
+    fn irrevocable_call_here(&mut self, id: u64) -> String {
         self.op_call(
             id,
             names_backend::NamesOp::MakeIrrevocable,
@@ -1847,6 +2121,10 @@ impl Module {
     /// `propose_call` arguments that signal milestone tranche `index` of schedule `id` (its
     /// milestone authority signs; `amount` is what the tranche unlocks).
     pub fn signal_call(&mut self, id: u64, index: u64) -> String {
+        self.routed(id, |m, id| m.signal_call_here(id, index))
+    }
+
+    fn signal_call_here(&mut self, id: u64, index: u64) -> String {
         let Ok(tranche) = u32::try_from(index) else {
             return fail("index: too large");
         };
@@ -1867,6 +2145,10 @@ impl Module {
     /// `propose_call` arguments that move schedule `id` to another beneficiary (hex, base58 or a
     /// name; its beneficiary signs, and the schedule must be transferable).
     pub fn transfer_call(&mut self, id: u64, new_beneficiary: &str) -> String {
+        self.routed(id, |m, id| m.transfer_call_here(id, new_beneficiary))
+    }
+
+    fn transfer_call_here(&mut self, id: u64, new_beneficiary: &str) -> String {
         if self.is_private_text(new_beneficiary.trim()) {
             return fail(format!("new beneficiary: {PRIVATE_ROLE}"));
         }
@@ -1902,6 +2184,14 @@ impl Module {
     /// pending}`: `found` are the schedule addresses (base58) paying you that this call added,
     /// `new` the same with their creator (hex, as `list()` writes accounts), `incoming` how many
     /// known schedules pay one of the wallet's accounts now. The app calls again until `done`.
+    ///
+    /// The network's own Vest program is read first, then each earlier deployment
+    /// (`programs.vesting_legacy`) from its own first block, with its own scan state file; the
+    /// chain id, zone id and tip are read once per call. With earlier deployments the network's
+    /// own scan gets two thirds of the call's time, so theirs always move too. `from_block`,
+    /// `to_block` and `floor` are the network's own scan's; `earlier` lists the others'; `done`
+    /// is all of them; `known`, `pending` and `incoming` count all; `new` rows of an earlier
+    /// deployment carry its ids (see [`EARLIER_ID_BASE`]).
     pub fn discover(&mut self, max_blocks: &str) -> String {
         let max = match discover::parse_max_blocks(max_blocks) {
             Ok(max) => max,
@@ -1910,8 +2200,7 @@ impl Module {
         answer(|| {
             let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
             let net = self.effective_network()?;
-            let program = net
-                .program
+            net.program
                 .ok_or("this network names no vesting program: set one in Settings")?;
             let client = match &self.scan_client {
                 Some(client) => client.clone(),
@@ -1954,333 +2243,480 @@ impl Module {
             } else {
                 String::new()
             };
-            let floor = net.vesting_floor.unwrap_or(0);
-            let mut dirty = false;
-            let mut state = match discover::ScanState::load(&self.dir) {
-                Some(saved)
-                    if saved.chain_id == served
-                        && saved.zone_id == served_zone
-                        && saved.program == b58(&program) =>
-                {
-                    saved
-                }
-                // Another chain (a reset), another zone, or another program: start over.
-                _ => {
-                    dirty = true;
-                    discover::ScanState::fresh_in_zone(&served, &served_zone, &program, floor)
-                }
-            };
+            let earlier = self.earlier_networks(&net);
+            self.adopt_earlier_scans(&earlier);
             let tip = pace
                 .call(&client, "getLastBlockId", json!([]))?
                 .as_u64()
                 .ok_or("getLastBlockId: expected a block number")?;
-            if state.last_block.is_some_and(|last| tip < last) {
-                state = discover::ScanState::fresh_in_zone(&served, &served_zone, &program, floor);
-                dirty = true;
-            }
-            if state.tip != tip {
-                state.tip = tip;
-                dirty = true;
-            }
-            let from_block = state.next_block();
-            let out_of_time = |started: &std::time::Instant| started.elapsed() >= budget;
-            let mut error = None;
-            let mut read = 0u64;
-            let mut changed = false;
-
-            // Views first (left over from a call that stopped), then block ranges, each range's
-            // views read before the next range; the state is saved only when it changed.
-            'scan: loop {
-                let mut drained = false;
-                while let Some(account) = state.pending.first().cloned() {
-                    if out_of_time(&started) {
-                        break 'scan;
-                    }
-                    let Some(id) = discover::parse_b58(&account) else {
-                        state.pending.remove(0);
-                        dirty = true;
-                        drained = true;
-                        continue;
-                    };
-                    pace.wait();
-                    let view = discover::read_state(&client, &id, &program);
-                    pace.mark();
-                    match view {
-                        Ok(found) => {
-                            let prev = state.schedules.get(&account).cloned();
-                            let was_involved = prev
-                                .as_ref()
-                                .and_then(discover::Known::decoded)
-                                .is_some_and(|s| involves(&s, &mine));
-                            let block = state
-                                .touched
-                                .get(&account)
-                                .and_then(|t| t.last())
-                                .map_or(0, |t| t.0);
-                            match found.as_ref().and_then(|s| discover::known_of(s, block)) {
-                                Some(known) => {
-                                    let now_involved =
-                                        known.decoded().is_some_and(|s| involves(&s, &mine));
-                                    let same = prev.as_ref().is_some_and(|p| {
-                                        p.schedule == known.schedule && p.native == known.native
-                                    });
-                                    if (was_involved || now_involved) && !same {
-                                        changed = true;
-                                    }
-                                    state.schedules.insert(account.clone(), known);
-                                }
-                                // Being created (no schedule yet): read again when touched again.
-                                None if found.is_some() => {}
-                                None => {
-                                    if was_involved {
-                                        changed = true;
-                                    }
-                                    state.schedules.remove(&account);
-                                }
-                            }
-                            state.pending.remove(0);
-                            dirty = true;
-                            drained = true;
-                        }
-                        Err(e) => {
-                            error = Some(e);
-                            break 'scan;
-                        }
-                    }
-                }
-                if drained {
-                    state.save(&self.dir)?;
-                    dirty = false;
-                }
-                let Some(next) = state.next_block() else {
-                    break;
-                };
-                if next > tip || read >= max || out_of_time(&started) {
-                    break;
-                }
-                let req_span = state.span.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
-                let mut end = next
-                    .saturating_add(req_span - 1)
-                    .min(tip)
-                    .min(next.saturating_add(max - read - 1));
-                let blocks = loop {
-                    let attempt_span = end - next + 1;
-                    match pace
-                        .call(&client, "getBlockRange", json!([next, end]))
-                        .and_then(|answer| discover::decode_blocks(&answer))
-                    {
-                        Ok(blocks) => break blocks,
-                        Err(e) => {
-                            let half = (attempt_span / 2).max(1);
-                            state.span = Some(half);
-                            dirty = true;
-                            if end > next && !out_of_time(&started) {
-                                end = next + half - 1;
-                            } else {
-                                error = Some(e);
-                                break 'scan;
-                            }
-                        }
-                    }
-                };
-                let mut returned = std::collections::BTreeSet::new();
-                for block in &blocks {
-                    let id = block.header.block_id;
-                    if id < next || id > end {
-                        error = Some(format!("getBlockRange [{next}, {end}] answered block {id}"));
-                        break 'scan;
-                    }
-                    returned.insert(id);
-                }
-                if !returned.contains(&next) {
-                    error = Some(format!(
-                        "getBlockRange [{next}, {end}] did not return block {next}"
-                    ));
-                    break 'scan;
-                }
-                let mut hi = next;
-                while hi < end && returned.contains(&(hi + 1)) {
-                    hi += 1;
-                }
-                for block in &blocks {
-                    let id = block.header.block_id;
-                    if id <= hi {
-                        for (account, tx) in discover::vest_accounts(block, &program) {
-                            state.touch(&b58(&account), id, &tx);
-                        }
-                    }
-                }
-                read = read.saturating_add(hi - next + 1);
-                state.last_block = Some(hi);
-                if let Some(current) = state.span {
-                    let next_span = current.saturating_mul(2).min(RANGE_LEN);
-                    state.span = (next_span < RANGE_LEN).then_some(next_span);
-                }
-                state.save(&self.dir)?;
-                dirty = false;
-            }
-            if dirty {
-                state.save(&self.dir)?;
-                dirty = false;
-            }
-
-            // Every known schedule against the accounts of now: one shared since, or one that
-            // moved to you, is imported even when no new block mentions it. Non-canonical token
-            // schedules are skipped (never imported or announced) and reported so the UI explains.
-            let mut found = Vec::new();
-            let mut new_rows = Vec::new();
-            let mut skipped_non_canonical = Vec::new();
-            let mut incoming = 0;
-            let mut imports = 0;
-            let mut imports_left = false;
+            let chain = ScanChain {
+                client: &client,
+                served: &served,
+                served_zone: &served_zone,
+                tip,
+                max,
+            };
+            let own_deadline = if earlier.is_empty() {
+                started + budget
+            } else {
+                started + budget * 2 / 3
+            };
+            let own = self.scan_deployment(
+                &net,
+                discover::STATE_FILE,
+                &mine,
+                &chain,
+                &mut pace,
+                own_deadline,
+            )?;
+            let mut found = own.found.clone();
+            let mut new_rows = own.new_rows.clone();
+            let mut changed = own.changed;
+            let mut done = own.done;
+            let mut incoming = own.incoming;
+            let mut known = own.known;
+            let mut pending = own.pending;
+            let mut skipped_non_canonical = own.skipped.clone();
+            let mut error = own.error.clone();
+            let mut others = Vec::new();
             if error.is_none() {
-                let has_tokens = state.schedules.values().any(|k| !k.native);
-                let canonical_b58: Option<String> = if has_tokens {
-                    pace.wait();
-                    let cfg_read = discover::read_config(&client, &program);
-                    pace.mark();
-                    match cfg_read {
-                        Ok(Some(cfg)) => {
-                            let on_chain = cfg.token_program.into_value();
-                            if net.token_program.map_or(true, |p| p == on_chain) {
-                                Some(b58(&on_chain))
-                            } else {
-                                None
-                            }
-                        }
-                        // Fail closed when config is uninitialized or unreadable.
-                        Ok(None) | Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                let candidates: Vec<(String, discover::Known, Schedule)> = state
-                    .schedules
-                    .iter()
-                    .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
-                    .collect();
-                for (address, known, schedule) in candidates {
-                    if !known.is_canonical(canonical_b58.as_deref()) {
-                        if involves(&schedule, &mine) {
-                            skipped_non_canonical.push(json!(address));
-                        }
-                        if state.announced.remove(&address) {
-                            dirty = true;
-                        }
-                        continue;
-                    }
-                    let pays_me = mine.contains(&schedule.beneficiary);
-                    if pays_me {
-                        incoming += 1;
-                    } else if state.announced.remove(&address) {
-                        dirty = true;
-                    }
-                    let roles = involves(&schedule, &mine);
-                    let Some(account) = discover::parse_b58(&address) else {
+                for (slot, earlier_net) in earlier.into_iter().enumerate() {
+                    let Some(program) = earlier_net.program else {
                         continue;
                     };
-                    if !roles {
-                        continue;
+                    let file = discover::earlier_state_file(&program);
+                    let scan_net = earlier_net.clone();
+                    let scan = self.on_earlier(earlier_net, |m| {
+                        m.scan_deployment(
+                            &scan_net,
+                            &file,
+                            &mine,
+                            &chain,
+                            &mut pace,
+                            started + budget,
+                        )
+                    })??;
+                    found.extend(scan.found.iter().cloned());
+                    for mut row in scan.new_rows.iter().cloned() {
+                        if let Some(local) = row["id"].as_u64() {
+                            row["id"] = json!(earlier_id(slot, local));
+                            row["number"] = json!(local);
+                        }
+                        row["earlier"] = json!(true);
+                        row["program"] = json!(b58(&program));
+                        new_rows.push(row);
                     }
-                    let backend = self.client()?.backend_mut();
-                    if backend.knows(&account) {
-                        let local_id = backend.schedule_id(&account);
-                        let previously_imported = state.imported.contains(&address);
-                        if state.imported.insert(address.clone()) {
-                            dirty = true;
-                        }
-                        if pays_me && !state.announced.contains(&address) {
-                            state.announced.insert(address.clone());
-                            dirty = true;
-                            if previously_imported {
-                                changed = true;
-                                found.push(json!(address));
-                                new_rows.push(json!({
-                                    "id": local_id,
-                                    "address": hex::encode(account),
-                                    "address_base58": address,
-                                    "creator": hex::encode(schedule.creator),
-                                }));
-                            }
-                        }
-                        continue;
-                    }
-                    // An import reads the account once more: paced like the scan, a few per call.
-                    if imports >= discover::IMPORTS_PER_CALL || out_of_time(&started) {
-                        imports_left = true;
-                        continue;
-                    }
-                    imports += 1;
-                    pace.wait();
-                    let imported = self.client()?.backend_mut().import_account(account);
-                    pace.mark();
-                    match imported {
-                        Ok(id) => {
-                            changed = true;
-                            if state.imported.insert(address.clone()) {
-                                dirty = true;
-                            }
-                            if pays_me && !state.announced.contains(&address) {
-                                state.announced.insert(address.clone());
-                                dirty = true;
-                                found.push(json!(address));
-                                new_rows.push(json!({
-                                    "id": id,
-                                    "address": hex::encode(account),
-                                    "address_base58": address,
-                                    "creator": hex::encode(schedule.creator),
-                                }));
-                            }
-                        }
-                        Err(e) => {
-                            error.get_or_insert(e);
-                            imports_left = true;
-                            break;
-                        }
+                    changed |= scan.changed;
+                    done &= scan.done;
+                    incoming += scan.incoming;
+                    known += scan.known;
+                    pending += scan.pending;
+                    skipped_non_canonical.extend(scan.skipped.iter().cloned());
+                    others.push(json!({
+                        "program": b58(&program),
+                        "from_block": scan.from_block,
+                        "to_block": scan.to_block,
+                        "floor": scan.floor,
+                        "done": scan.done,
+                        "known": scan.known,
+                        "pending": scan.pending,
+                    }));
+                    if scan.error.is_some() {
+                        error = scan.error.clone();
+                        break;
                     }
                 }
-            }
-            if dirty {
-                state.save(&self.dir)?;
             }
             if changed || !found.is_empty() {
                 self.forget_reads();
             }
             if let Some(error) = error {
                 let mut failed: Value = serde_json::from_str(&fail(error)).unwrap_or_default();
-                failed["to_block"] = json!(state.last_block);
+                failed["to_block"] = json!(own.to_block);
                 failed["tip"] = json!(tip);
                 failed["found"] = json!(found);
                 failed["changed"] = json!(changed);
                 return Ok(failed.to_string());
             }
-            let to_block = state.last_block;
             let skipped_reason = (!skipped_non_canonical.is_empty())
                 .then_some(names_backend::NON_CANONICAL_TOKEN_MSG);
-            Ok(ok(json!({
+            let mut reply = json!({
                 "chain_id": served,
-                "from_block": from_block,
-                "to_block": to_block,
+                "from_block": own.from_block,
+                "to_block": own.to_block,
                 "tip": tip,
-                "done": state.pending.is_empty() && state.next_block().map_or(true, |n| n > tip) && !imports_left,
+                "done": done,
                 "found": found,
                 "new": new_rows,
                 "changed": changed,
                 "incoming": incoming,
-                "known": state.schedules.len(),
-                "pending": state.pending.len(),
-                "floor": state.floor,
+                "known": known,
+                "pending": pending,
+                "floor": own.floor,
                 "skipped_non_canonical": skipped_non_canonical,
                 "skipped_reason": skipped_reason,
-            })))
+            });
+            if !others.is_empty() {
+                reply["earlier"] = json!(others);
+            }
+            Ok(ok(reply))
+        })
+    }
+
+    /// The first deployment's scan was saved as `vesting-discover.json` while it was the
+    /// network's own program: once it is an earlier deployment, keep that scan under its own
+    /// file, so its progress (and what it already imported and announced) carries over.
+    fn adopt_earlier_scans(&self, earlier: &[Network]) {
+        if earlier.is_empty() {
+            return;
+        }
+        let Some(saved) = discover::ScanState::load(&self.dir) else {
+            return;
+        };
+        for net in earlier {
+            let Some(program) = net.program else {
+                continue;
+            };
+            if saved.program != b58(&program) {
+                continue;
+            }
+            let file = discover::earlier_state_file(&program);
+            if discover::ScanState::load_from(&self.dir, &file).is_none() {
+                let _ = saved.save_to(&self.dir, &file);
+            }
+        }
+    }
+
+    /// One deployment's scan (`net`, saved in `file` in the module's folder), with the open
+    /// client being that deployment's (see [`Self::on_earlier`]): its blocks from its own first
+    /// block up to the tip until `deadline`, its touched accounts, then its imports.
+    fn scan_deployment(
+        &mut self,
+        net: &Network,
+        file: &str,
+        mine: &[AccountId],
+        chain: &ScanChain<'_>,
+        pace: &mut discover::Pacer,
+        deadline: std::time::Instant,
+    ) -> Result<DeploymentScan, String> {
+        let program = net
+            .program
+            .ok_or("this network names no vesting program: set one in Settings")?;
+        let client = chain.client;
+        let (served, served_zone, tip, max) =
+            (chain.served, chain.served_zone, chain.tip, chain.max);
+        let floor = net.vesting_floor.unwrap_or(0);
+        let mut dirty = false;
+        let mut state = match discover::ScanState::load_from(&self.dir, file) {
+            Some(saved)
+                if saved.chain_id == served
+                    && saved.zone_id == served_zone
+                    && saved.program == b58(&program) =>
+            {
+                saved
+            }
+            // Another chain (a reset), another zone, or another program: start over.
+            _ => {
+                dirty = true;
+                discover::ScanState::fresh_in_zone(served, served_zone, &program, floor)
+            }
+        };
+        if state.last_block.is_some_and(|last| tip < last) {
+            state = discover::ScanState::fresh_in_zone(served, served_zone, &program, floor);
+            dirty = true;
+        }
+        if state.tip != tip {
+            state.tip = tip;
+            dirty = true;
+        }
+        let from_block = state.next_block();
+        let out_of_time = || std::time::Instant::now() >= deadline;
+        let mut error = None;
+        let mut read = 0u64;
+        let mut changed = false;
+
+        // Views first (left over from a call that stopped), then block ranges, each range's
+        // views read before the next range; the state is saved only when it changed.
+        'scan: loop {
+            let mut drained = false;
+            while let Some(account) = state.pending.first().cloned() {
+                if out_of_time() {
+                    break 'scan;
+                }
+                let Some(id) = discover::parse_b58(&account) else {
+                    state.pending.remove(0);
+                    dirty = true;
+                    drained = true;
+                    continue;
+                };
+                pace.wait();
+                let view = discover::read_state(client, &id, &program);
+                pace.mark();
+                match view {
+                    Ok(found) => {
+                        let prev = state.schedules.get(&account).cloned();
+                        let was_involved = prev
+                            .as_ref()
+                            .and_then(discover::Known::decoded)
+                            .is_some_and(|s| involves(&s, mine));
+                        let block = state
+                            .touched
+                            .get(&account)
+                            .and_then(|t| t.last())
+                            .map_or(0, |t| t.0);
+                        match found.as_ref().and_then(|s| discover::known_of(s, block)) {
+                            Some(known) => {
+                                let now_involved =
+                                    known.decoded().is_some_and(|s| involves(&s, mine));
+                                let same = prev.as_ref().is_some_and(|p| {
+                                    p.schedule == known.schedule && p.native == known.native
+                                });
+                                if (was_involved || now_involved) && !same {
+                                    changed = true;
+                                }
+                                state.schedules.insert(account.clone(), known);
+                            }
+                            // Being created (no schedule yet): read again when touched again.
+                            None if found.is_some() => {}
+                            None => {
+                                if was_involved {
+                                    changed = true;
+                                }
+                                state.schedules.remove(&account);
+                            }
+                        }
+                        state.pending.remove(0);
+                        dirty = true;
+                        drained = true;
+                    }
+                    Err(e) => {
+                        error = Some(e);
+                        break 'scan;
+                    }
+                }
+            }
+            if drained {
+                state.save_to(&self.dir, file)?;
+                dirty = false;
+            }
+            let Some(next) = state.next_block() else {
+                break;
+            };
+            if next > tip || read >= max || out_of_time() {
+                break;
+            }
+            let req_span = state.span.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
+            let mut end = next
+                .saturating_add(req_span - 1)
+                .min(tip)
+                .min(next.saturating_add(max - read - 1));
+            let blocks = loop {
+                let attempt_span = end - next + 1;
+                match pace
+                    .call(client, "getBlockRange", json!([next, end]))
+                    .and_then(|answer| discover::decode_blocks(&answer))
+                {
+                    Ok(blocks) => break blocks,
+                    Err(e) => {
+                        let half = (attempt_span / 2).max(1);
+                        state.span = Some(half);
+                        dirty = true;
+                        if end > next && !out_of_time() {
+                            end = next + half - 1;
+                        } else {
+                            error = Some(e);
+                            break 'scan;
+                        }
+                    }
+                }
+            };
+            let mut returned = std::collections::BTreeSet::new();
+            for block in &blocks {
+                let id = block.header.block_id;
+                if id < next || id > end {
+                    error = Some(format!("getBlockRange [{next}, {end}] answered block {id}"));
+                    break 'scan;
+                }
+                returned.insert(id);
+            }
+            if !returned.contains(&next) {
+                error = Some(format!(
+                    "getBlockRange [{next}, {end}] did not return block {next}"
+                ));
+                break 'scan;
+            }
+            let mut hi = next;
+            while hi < end && returned.contains(&(hi + 1)) {
+                hi += 1;
+            }
+            for block in &blocks {
+                let id = block.header.block_id;
+                if id <= hi {
+                    for (account, tx) in discover::vest_accounts(block, &program) {
+                        state.touch(&b58(&account), id, &tx);
+                    }
+                }
+            }
+            read = read.saturating_add(hi - next + 1);
+            state.last_block = Some(hi);
+            if let Some(current) = state.span {
+                let next_span = current.saturating_mul(2).min(RANGE_LEN);
+                state.span = (next_span < RANGE_LEN).then_some(next_span);
+            }
+            state.save_to(&self.dir, file)?;
+            dirty = false;
+        }
+        if dirty {
+            state.save_to(&self.dir, file)?;
+            dirty = false;
+        }
+
+        // Every known schedule against the accounts of now: one shared since, or one that
+        // moved to you, is imported even when no new block mentions it. Non-canonical token
+        // schedules are skipped (never imported or announced) and reported so the UI explains.
+        let mut found = Vec::new();
+        let mut new_rows = Vec::new();
+        let mut skipped_non_canonical = Vec::new();
+        let mut incoming = 0;
+        let mut imports = 0;
+        let mut imports_left = false;
+        if error.is_none() {
+            let has_tokens = state.schedules.values().any(|k| !k.native);
+            let canonical_b58: Option<String> = if has_tokens {
+                pace.wait();
+                let cfg_read = discover::read_config(client, &program);
+                pace.mark();
+                match cfg_read {
+                    Ok(Some(cfg)) => {
+                        let on_chain = cfg.token_program.into_value();
+                        // This deployment's own token program (an earlier one keeps its own).
+                        if net.token_program.map_or(true, |p| p == on_chain) {
+                            Some(b58(&on_chain))
+                        } else {
+                            None
+                        }
+                    }
+                    // Fail closed when config is uninitialized or unreadable.
+                    Ok(None) | Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let candidates: Vec<(String, discover::Known, Schedule)> = state
+                .schedules
+                .iter()
+                .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
+                .collect();
+            for (address, known, schedule) in candidates {
+                if !known.is_canonical(canonical_b58.as_deref()) {
+                    if involves(&schedule, mine) {
+                        skipped_non_canonical.push(json!(address));
+                    }
+                    if state.announced.remove(&address) {
+                        dirty = true;
+                    }
+                    continue;
+                }
+                let pays_me = mine.contains(&schedule.beneficiary);
+                if pays_me {
+                    incoming += 1;
+                } else if state.announced.remove(&address) {
+                    dirty = true;
+                }
+                let roles = involves(&schedule, mine);
+                let Some(account) = discover::parse_b58(&address) else {
+                    continue;
+                };
+                if !roles {
+                    continue;
+                }
+                let backend = self.client()?.backend_mut();
+                if backend.knows(&account) {
+                    let local_id = backend.schedule_id(&account);
+                    let previously_imported = state.imported.contains(&address);
+                    if state.imported.insert(address.clone()) {
+                        dirty = true;
+                    }
+                    if pays_me && !state.announced.contains(&address) {
+                        state.announced.insert(address.clone());
+                        dirty = true;
+                        if previously_imported {
+                            changed = true;
+                            found.push(json!(address));
+                            new_rows.push(json!({
+                                "id": local_id,
+                                "address": hex::encode(account),
+                                "address_base58": address,
+                                "creator": hex::encode(schedule.creator),
+                            }));
+                        }
+                    }
+                    continue;
+                }
+                // An import reads the account once more: paced like the scan, a few per call.
+                if imports >= discover::IMPORTS_PER_CALL || out_of_time() {
+                    imports_left = true;
+                    continue;
+                }
+                imports += 1;
+                pace.wait();
+                let imported = self.client()?.backend_mut().import_account(account);
+                pace.mark();
+                match imported {
+                    Ok(id) => {
+                        changed = true;
+                        if state.imported.insert(address.clone()) {
+                            dirty = true;
+                        }
+                        if pays_me && !state.announced.contains(&address) {
+                            state.announced.insert(address.clone());
+                            dirty = true;
+                            found.push(json!(address));
+                            new_rows.push(json!({
+                                "id": id,
+                                "address": hex::encode(account),
+                                "address_base58": address,
+                                "creator": hex::encode(schedule.creator),
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        imports_left = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if dirty {
+            state.save_to(&self.dir, file)?;
+        }
+        Ok(DeploymentScan {
+            from_block,
+            to_block: state.last_block,
+            floor: state.floor,
+            done: state.pending.is_empty()
+                && state.next_block().map_or(true, |n| n > tip)
+                && !imports_left,
+            found,
+            new_rows,
+            changed,
+            incoming,
+            known: state.schedules.len(),
+            pending: state.pending.len(),
+            skipped: skipped_non_canonical,
+            error,
         })
     }
 
     /// For another app (Names Wallet): the known schedules paying any of `accounts_json` (a JSON
     /// array of account ids, base58 or hex), from the scan state only (no new scanning):
     /// `{to_block, tip, time, schedules: [{address, creator, beneficiary, total_display,
-    /// claimed_display, claimable_display, next_unlock_ms, status, ...}]}`, status `unvested`,
-    /// `claimable` or `closed`. Times use this computer's clock (no network read).
+    /// claimed_display, claimable_display, next_unlock_ms, status, program, earlier, ...}]}`,
+    /// status `unvested`, `claimable` or `closed`. Times use this computer's clock (no network
+    /// read). Schedules of the network's earlier deployments are included (`earlier: true`),
+    /// each checked against its own deployment's token program; `to_block` and `tip` are the
+    /// network's own scan's.
     pub fn incoming(&mut self, accounts_json: &str) -> String {
         answer(|| {
             let rows: Vec<Value> = serde_json::from_str(accounts_json)
@@ -2299,38 +2735,57 @@ impl Module {
                 .as_millis() as u64;
             let net = self.effective_network()?;
             display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
-            let state = discover::ScanState::load(&self.dir).filter(|s| {
-                net.program.map(|p| b58(&p)) == Some(s.program.clone())
-                    && (net.chain_id.is_empty() || net.chain_id == s.chain_id)
-                    && (net.zone_id.is_empty() || net.zone_id == s.zone_id)
-            });
-            let Some(state) = state else {
+            let mut deployments: Vec<(Network, String, bool)> =
+                vec![(net.clone(), discover::STATE_FILE.to_string(), false)];
+            for earlier in self.earlier_networks(&net) {
+                if let Some(program) = earlier.program {
+                    deployments.push((earlier, discover::earlier_state_file(&program), true));
+                }
+            }
+            let mut head: Option<discover::ScanState> = None;
+            let mut schedules = Vec::new();
+            let mut skipped_non_canonical = Vec::new();
+            for (dep, file, is_earlier) in deployments {
+                let state = discover::ScanState::load_from(&self.dir, &file).filter(|s| {
+                    dep.program.map(|p| b58(&p)) == Some(s.program.clone())
+                        && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                        && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+                });
+                let Some(state) = state else {
+                    continue;
+                };
+                let canonical_b58 = dep.token_program.map(|p| b58(&p));
+                for (address, known) in &state.schedules {
+                    let (Some(account), Some(schedule)) =
+                        (discover::parse_b58(address), known.decoded())
+                    else {
+                        continue;
+                    };
+                    if wanted.contains(&schedule.beneficiary) {
+                        if !known.is_canonical(canonical_b58.as_deref()) {
+                            skipped_non_canonical.push(json!(address));
+                            continue;
+                        }
+                        let cached_name =
+                            self.token_names.get(&schedule.token).map(String::as_str);
+                        if let Some(mut row) =
+                            discover::incoming_row_named(&account, known, now, cached_name)
+                        {
+                            row["program"] = json!(state.program);
+                            row["earlier"] = json!(is_earlier);
+                            schedules.push(row);
+                        }
+                    }
+                }
+                if head.is_none() {
+                    head = Some(state);
+                }
+            }
+            let Some(state) = head else {
                 return Ok(ok(json!({
                     "to_block": Value::Null, "tip": Value::Null, "time": now, "schedules": [],
                 })));
             };
-            let canonical_b58 = net.token_program.map(|p| b58(&p));
-            let mut schedules = Vec::new();
-            let mut skipped_non_canonical = Vec::new();
-            for (address, known) in &state.schedules {
-                let (Some(account), Some(schedule)) =
-                    (discover::parse_b58(address), known.decoded())
-                else {
-                    continue;
-                };
-                if wanted.contains(&schedule.beneficiary) {
-                    if !known.is_canonical(canonical_b58.as_deref()) {
-                        skipped_non_canonical.push(json!(address));
-                        continue;
-                    }
-                    let cached_name = self.token_names.get(&schedule.token).map(String::as_str);
-                    if let Some(row) =
-                        discover::incoming_row_named(&account, known, now, cached_name)
-                    {
-                        schedules.push(row);
-                    }
-                }
-            }
             let skipped_reason = (!skipped_non_canonical.is_empty())
                 .then_some(names_backend::NON_CANONICAL_TOKEN_MSG);
             Ok(ok(json!({
@@ -2343,6 +2798,17 @@ impl Module {
     }
 }
 
+/// Mark a `list()` row with the deployment it lives in: `program`, `token_program`, `earlier`,
+/// and for an earlier deployment the id its own map gave it (`number`).
+fn mark_deployment(row: &mut Value, net: &Network, earlier_local: Option<u64>) {
+    row["program"] = json!(net.program.map(|p| b58(&p)));
+    row["token_program"] = json!(net.token_program.map(|p| b58(&p)));
+    row["earlier"] = json!(earlier_local.is_some());
+    if let Some(local) = earlier_local {
+        row["number"] = json!(local);
+    }
+}
+
 /// Blocks per `getBlockRange` of a scan.
 const RANGE_LEN: u64 = discover::RANGE;
 
@@ -2351,6 +2817,32 @@ fn involves(s: &Schedule, mine: &[AccountId]) -> bool {
         || mine.contains(&s.creator)
         || mine.contains(&s.cancel_authority)
         || mine.contains(&s.milestone_authority)
+}
+
+/// What one `discover` call reads once for every deployment: the scan client, the chain id and
+/// zone id it serves, its tip, and the most blocks a deployment's scan reads in this call.
+struct ScanChain<'a> {
+    client: &'a std::sync::Arc<RpcClient>,
+    served: &'a str,
+    served_zone: &'a str,
+    tip: u64,
+    max: u64,
+}
+
+/// One deployment's part of a `discover` call.
+struct DeploymentScan {
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    floor: u64,
+    done: bool,
+    found: Vec<Value>,
+    new_rows: Vec<Value>,
+    changed: bool,
+    incoming: usize,
+    known: usize,
+    pending: usize,
+    skipped: Vec<Value>,
+    error: Option<String>,
 }
 
 #[cfg(all(test, not(feature = "lez")))]

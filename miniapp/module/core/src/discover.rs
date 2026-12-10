@@ -14,7 +14,9 @@
 //! [`BUDGET`] of wall time per call, so a call stays inside the app's call timeout and the
 //! module (one call at a time) answers the person's own presses soon; the app calls again until
 //! `done`. The state lives in `vesting-discover.json` in the module's folder, keyed by chain id
-//! and program: another chain or program starts over from the program's first block.
+//! and program: another chain or program starts over from the program's first block. An earlier
+//! Vest deployment of the network (`programs.vesting_legacy`) has its own state file,
+//! [`earlier_state_file`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +30,12 @@ use vesting_program::{
 use vesting_sdk::names::{base58, RpcClient};
 
 pub const STATE_FILE: &str = "vesting-discover.json";
+
+/// The scan state file of an earlier Vest deployment `program`:
+/// `vesting-discover-<program base58>.json`.
+pub fn earlier_state_file(program: &AccountId) -> String {
+    format!("vesting-discover-{}.json", base58(program))
+}
 const FORMAT: &str = "vest-discover/1";
 /// Blocks per call when the app gives none.
 pub const DEFAULT_MAX_BLOCKS: u64 = 2000;
@@ -128,26 +136,37 @@ impl ScanState {
         dir.join(STATE_FILE)
     }
 
-    /// The saved state, or `None` (no file, or one this build can't read).
+    /// The saved state of the network's own program, or `None` (no file, or one this build
+    /// can't read).
     pub fn load(dir: &Path) -> Option<Self> {
-        let bytes = std::fs::read(Self::path(dir)).ok()?;
+        Self::load_from(dir, STATE_FILE)
+    }
+
+    /// The saved state in `name` (in `dir`), or `None`.
+    pub fn load_from(dir: &Path, name: &str) -> Option<Self> {
+        let bytes = std::fs::read(dir.join(name)).ok()?;
         let state: Self = serde_json::from_slice(&bytes).ok()?;
         (state.format == FORMAT).then_some(state)
     }
 
-    /// Written to a temporary name, synced, then renamed: never half a file.
+    /// Save as the network's own program's state ([`STATE_FILE`]).
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        self.save_to(dir, STATE_FILE)
+    }
+
+    /// Written to a temporary name, synced, then renamed to `name`: never half a file.
+    pub fn save_to(&self, dir: &Path, name: &str) -> Result<(), String> {
         use std::io::Write as _;
         std::fs::create_dir_all(dir).map_err(|e| format!("could not save the scan: {e}"))?;
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        let tmp = dir.join(format!("{name}.tmp"));
         let mut file =
             std::fs::File::create(&tmp).map_err(|e| format!("could not save the scan: {e}"))?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("could not save the scan: {e}"))?;
         drop(file);
-        std::fs::rename(&tmp, Self::path(dir)).map_err(|e| format!("could not save the scan: {e}"))
+        std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("could not save the scan: {e}"))
     }
 
     /// The first block the next call reads, or `None` after block `u64::MAX`.

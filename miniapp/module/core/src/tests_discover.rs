@@ -1673,3 +1673,180 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
         "Vest only accepts tokens made with the network's token program."
     );
 }
+
+// ── Two deployments: the network's own Vest program and an earlier one ───────────────
+
+/// The new testnet Vest program; the real fixtures' program (`PROGRAM`) is its earlier one.
+const NEW_PROGRAM: &str = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+const OLD_TOKEN: &str = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
+
+/// The scripted chain's network file naming `NEW_PROGRAM` (first block `own_floor`) and the
+/// real fixtures' `PROGRAM` as its earlier deployment (first block `earlier_floor`).
+fn two_deployments_file(dir: &Path, own_floor: u64, earlier_floor: u64) -> PathBuf {
+    let file = dir.join("two.json");
+    std::fs::write(
+        &file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Scripted",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": NEW_PROGRAM, "floor_block": own_floor },
+                "vesting_legacy": [
+                    { "id": PROGRAM, "floor_block": earlier_floor, "token": OLD_TOKEN }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    file
+}
+
+/// Switch `module` to the two-deployments network file (the readers of both point at `rpc`).
+fn use_two_deployments(module: &mut Module, rpc: &Arc<MockRpc>, own_floor: u64, earlier_floor: u64) {
+    let file = two_deployments_file(&module.dir, own_floor, earlier_floor);
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    module.set_earlier_chain_client(RpcClient::new(rpc.clone()));
+    let answer = parse(
+        module.configure(
+            &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
+        ),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+#[test]
+fn discover_reads_both_deployments_and_finds_the_earlier_one_s_schedules() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+    // The chain id and the tip once; the block once for each program; the earlier program's
+    // touched accounts and its import.
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776()); // the network's own program: nothing of it
+    rpc.push_ok("getBlockRange", block_2776()); // the earlier program: S1 and its creator
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s1()); // the import's own check
+    let found = parse(module.discover(""));
+    assert_eq!(found["ok"], true, "{found}");
+    assert_eq!(found["done"], true);
+    assert_eq!(found["from_block"], BLOCK_CREATE1);
+    assert_eq!(found["to_block"], BLOCK_CREATE1);
+    assert_eq!(found["found"], json!([d.s1]));
+    assert_eq!(found["new"][0]["id"], EARLIER_ID_BASE);
+    assert_eq!(found["new"][0]["number"], 0);
+    assert_eq!(found["new"][0]["earlier"], true);
+    assert_eq!(found["new"][0]["program"], PROGRAM);
+    assert_eq!(found["incoming"], 1);
+    assert_eq!(found["known"], 1);
+    assert_eq!(found["earlier"][0]["program"], PROGRAM);
+    assert_eq!(found["earlier"][0]["to_block"], BLOCK_CREATE1);
+    assert_eq!(found["earlier"][0]["done"], true);
+    assert_eq!(calls(&rpc, "getChannelId").len(), 1);
+    assert_eq!(calls(&rpc, "getLastBlockId").len(), 1);
+    assert_eq!(
+        calls(&rpc, "getBlockRange"),
+        vec![
+            json!([BLOCK_CREATE1, BLOCK_CREATE1]),
+            json!([BLOCK_CREATE1, BLOCK_CREATE1])
+        ]
+    );
+    assert_eq!(
+        viewed(&rpc),
+        vec![d.s1.clone(), d.creator.clone(), d.s1.clone()]
+    );
+    assert!(calls(&rpc, "getAccountView")
+        .iter()
+        .all(|p| p[0]["program_account_id"] == PROGRAM));
+    // Each program has its own scan state.
+    assert_eq!(
+        discover::ScanState::load(&module.dir).unwrap().program,
+        NEW_PROGRAM
+    );
+    let earlier_file = discover::earlier_state_file(&id(PROGRAM));
+    assert_eq!(
+        discover::ScanState::load_from(&module.dir, &earlier_file)
+            .unwrap()
+            .program,
+        PROGRAM
+    );
+
+    // list(): the schedule, with the program it lives in and its own token program.
+    rpc.push_ok("getAccountView", clock(1796268400000));
+    rpc.push_ok("getAccountView", view_s1());
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let row = &listed["schedules"][0];
+    assert_eq!(row["id"], EARLIER_ID_BASE);
+    assert_eq!(row["number"], 0);
+    assert_eq!(row["earlier"], true);
+    assert_eq!(row["program"], PROGRAM);
+    assert_eq!(row["token_program"], OLD_TOKEN);
+    assert_eq!(row["address"], hex::encode(id(&d.s1)));
+    assert_eq!(row["mine"]["beneficiary"], true);
+
+    // incoming(): from both scans, no network read.
+    let before = rpc.calls().len();
+    let mine = parse(module.incoming(&json!([d.payee]).to_string()));
+    assert_eq!(mine["ok"], true, "{mine}");
+    assert_eq!(mine["schedules"][0]["address_base58"], d.s1);
+    assert_eq!(mine["schedules"][0]["earlier"], true);
+    assert_eq!(mine["schedules"][0]["program"], PROGRAM);
+    assert_eq!(mine["schedules"][0]["status"], "claimable");
+    assert_eq!(rpc.calls().len(), before);
+
+    // At the tip: nothing read, nothing announced twice.
+    start(&rpc, BLOCK_CREATE1);
+    let again = parse(module.discover(""));
+    assert_eq!(again["done"], true, "{again}");
+    assert_eq!(again["found"], json!([]));
+    assert_eq!(again["incoming"], 1);
+    assert_eq!(calls(&rpc, "getBlockRange").len(), 2);
+}
+
+#[test]
+fn the_first_deployment_s_scan_and_ids_carry_over_when_it_becomes_the_earlier_one() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    // Before: PROGRAM is the network's own program; S1 is found and imported as schedule 0.
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s1());
+    let first = parse(module.discover(""));
+    assert_eq!(first["found"], json!([d.s1]), "{first}");
+    assert_eq!(first["new"][0]["id"], 0);
+
+    // After: the profile names NEW_PROGRAM and keeps PROGRAM as the earlier deployment.
+    use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776()); // only the new program starts from its floor
+    let after = parse(module.discover(""));
+    assert_eq!(after["ok"], true, "{after}");
+    assert_eq!(after["done"], true);
+    // The earlier program's scan carried over: nothing read again, nothing announced again.
+    assert_eq!(after["found"], json!([]));
+    assert_eq!(after["incoming"], 1);
+    assert_eq!(after["earlier"][0]["to_block"], BLOCK_CREATE1);
+    assert_eq!(calls(&rpc, "getBlockRange").len(), 2);
+    assert_eq!(viewed(&rpc).len(), 3);
+
+    // The schedule keeps its place in the earlier program's id map: listed as its id there.
+    rpc.push_ok("getAccountView", clock(1796268400000));
+    rpc.push_ok("getAccountView", view_s1());
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["schedules"][0]["id"], EARLIER_ID_BASE);
+    assert_eq!(listed["schedules"][0]["number"], 0);
+    assert_eq!(listed["schedules"][0]["program"], PROGRAM);
+}

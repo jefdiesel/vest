@@ -2748,3 +2748,218 @@ fn check_token_accepts_only_the_canonical_program_s_definitions() {
         "{typo}"
     );
 }
+
+// ── Two deployments: the network's own Vest program and an earlier one ───────────────
+
+/// A module signing with Names Wallet on a scripted chain whose network file names Vest
+/// `0x99…` (token program `0x55…`) and an earlier deployment `0x66…` on its own token program
+/// `0x61…` (`programs.vesting_legacy`), as the testnet profile names Ag79c/FWX7CE and
+/// H4BEP7/DtFUN7.
+fn two_deployments_module(rpc: Arc<MockRpc>) -> Module {
+    let mut module = fresh(0, 0);
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    module.set_earlier_chain_client(RpcClient::new(rpc));
+    let file = module.dir.join("two.json");
+    std::fs::write(
+        &file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Two deployments",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": hex_id(0x99) },
+                "token": hex_id(0x55),
+                "vesting_legacy": [{ "id": hex_id(0x66), "token": hex_id(0x61) }],
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let answer = parse(
+        module.configure(
+            &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
+        ),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    module
+}
+
+#[test]
+fn an_earlier_deployment_is_listed_claimed_and_cancelled_with_its_own_program_and_token() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = two_deployments_module(rpc.clone());
+    let (own, old) = ([0x99u8; 32], [0x66u8; 32]);
+    let (own_token, old_token) = ([0x55u8; 32], [0x61u8; 32]);
+    let tok_def = [0x62u8; 32];
+    let settings = parse(module.settings());
+    assert_eq!(settings["network"]["program"], names::base58(&own));
+    assert_eq!(settings["network"]["token_program"], names::base58(&own_token));
+    assert_eq!(
+        settings["network"]["earlier"],
+        json!([{ "program": names::base58(&old), "token_program": names::base58(&old_token), "floor_block": Value::Null }])
+    );
+
+    // A token schedule of the earlier deployment, on its own token program.
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(old_token),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let params = vesting_core::CreateParams::linear([1; 32], [2; 32], tok_def, 1_000, 0, 1_000);
+    let schedule = vesting_core::create(params, 0).unwrap().0;
+    let s = [0x4cu8; 32];
+    let sb = names::base58(&s);
+    let earlier_answer = || schedule_answer(&old, &schedule, asset);
+    parse(module.set_accounts(&json!([
+        { "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" },
+        { "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public", "balance": "10000000" },
+    ]).to_string()));
+
+    // "Add a schedule by code": the network's own program has nothing there, the earlier one
+    // has it (its config pins its own token program, 0x61…, which is the one it checks).
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", config_answer(&old, &old_token));
+    let imported = parse(module.import_schedule(&sb));
+    assert_eq!(imported["ok"], true, "{imported}");
+    let id = imported["id"].as_u64().unwrap();
+    assert_eq!(id, EARLIER_ID_BASE);
+    assert_eq!(imported["number"], 0);
+    assert_eq!(imported["earlier"], true);
+    assert_eq!(imported["program"], names::base58(&old));
+    let viewed: Vec<String> = rpc
+        .calls()
+        .iter()
+        .filter(|c| c.method == "getAccountView")
+        .map(|c| c.params[0]["program_account_id"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        viewed,
+        vec![names::base58(&own), names::base58(&old), names::base58(&old)]
+    );
+
+    // list(): the clock, then the earlier deployment's schedule and its token's name, read
+    // under its own token program. The row says where it lives.
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", token_definition_answer(&old_token, "VESTTEST"));
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let row = &listed["schedules"][0];
+    assert_eq!(row["id"], EARLIER_ID_BASE, "{listed}");
+    assert_eq!(row["number"], 0);
+    assert_eq!(row["earlier"], true);
+    assert_eq!(row["program"], names::base58(&old));
+    assert_eq!(row["token_program"], names::base58(&old_token));
+    assert_eq!(row["token_name"], "VESTTEST");
+    assert_eq!(row["address_base58"], sb);
+    assert_eq!(row["mine"]["beneficiary"], true);
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+
+    // Claim: built for the earlier program, reaching its own token program's holdings.
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&old_token, tok_def, 5),
+    );
+    let claim = parse(module.claim_call(id));
+    assert_eq!(claim["ok"], true, "{claim}");
+    assert_eq!(claim["program"], names::base58(&old));
+    assert_eq!(claim["token_program"], names::base58(&old_token));
+    assert_eq!(claim["amount"], "400");
+    assert_eq!(claim["amount_display"], "400 VESTTEST");
+    let tpb = names::base58(&old_token);
+    let cfg_b58 = names::base58(
+        &vesting_program::config_address(&lee_core::account::AccountId::new(old)).into_value(),
+    );
+    let accounts: Value = serde_json::from_str(claim["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        accounts,
+        json!([sb, { "account": sb, "program": tpb }, cfg_b58, { "account": "signer", "program": tpb }])
+    );
+
+    // Cancel: the earlier program too; the unvested 600 goes back to the creator's holding.
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", earlier_answer());
+    rpc.push_ok("getAccountView", clock_answer(400));
+    let cancel = parse(module.cancel_call(id));
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    assert_eq!(cancel["program"], names::base58(&old));
+    assert_eq!(cancel["amount"], "600");
+    let accounts: Value = serde_json::from_str(cancel["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(accounts[1], json!({ "account": sb, "program": tpb }));
+
+    // The same local number in the network's own program is another schedule (none here).
+    let own_zero = parse(module.claim_call(0));
+    assert_eq!(own_zero["ok"], false, "{own_zero}");
+    // An id for an earlier deployment the network doesn't list is refused in words.
+    let unknown = parse(module.cancel_call(2 * EARLIER_ID_BASE));
+    assert_eq!(unknown["ok"], false);
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("earlier Vest deployment"),
+        "{unknown}"
+    );
+
+    // A new schedule goes to the network's own program, never the earlier one.
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let created = parse(module.create_call(&create_row("1000", linear(500, 1_500))));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["program"], names::base58(&own));
+    assert_eq!(created["programs"], json!([names::base58(&own)]));
+}
+
+#[test]
+fn settings_pointing_at_an_earlier_deployment_refuse_new_schedules() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = two_deployments_module(rpc.clone());
+    let answer = parse(module.configure(&json!({ "program": hex_id(0x66) }).to_string()));
+    assert_eq!(answer["ok"], true, "{answer}");
+    // Its own token program, pinned, and the program new schedules go to.
+    assert_eq!(answer["network"]["program"], names::base58(&[0x66; 32]));
+    assert_eq!(
+        answer["network"]["token_program"],
+        names::base58(&[0x61; 32])
+    );
+    assert_eq!(answer["network"]["token_program_pinned"], true);
+    assert_eq!(answer["network"]["earlier_than"], names::base58(&[0x99; 32]));
+    parse(module.set_accounts(&json!([{ "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" }]).to_string()));
+    let refused = parse(module.create_call(&create_row("1000", linear(500, 1_500))));
+    assert_eq!(refused["ok"], false);
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("earlier Vest deployment"), "{error}");
+    assert!(error.contains(&names::base58(&[0x99; 32])), "{error}");
+    // Nothing was read for it.
+    assert_eq!(rpc.calls().len(), 0);
+}
+
+#[test]
+fn the_json_ledger_has_one_deployment_even_with_the_built_in_earlier_one() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    // The built-in profile lists the first testnet deployment as an earlier one...
+    let settings = parse(module.settings());
+    assert_eq!(
+        settings["network"]["earlier"][0]["program"],
+        "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+    );
+    assert_eq!(
+        settings["network"]["earlier"][0]["token_program"],
+        "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+    );
+    // ... but the JSON test ledger has one deployment: its list is its own schedules only.
+    let created = parse(module.create(&create_row("1000", linear(0, 1_000))));
+    assert_eq!(created["ok"], true, "{created}");
+    let listed = parse(module.list());
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["schedules"][0]["id"], 0);
+    assert_eq!(listed["schedules"][0]["earlier"], false);
+    // An earlier deployment's id is refused there.
+    let refused = parse(module.cancel(EARLIER_ID_BASE));
+    assert_eq!(refused["ok"], false, "{refused}");
+}

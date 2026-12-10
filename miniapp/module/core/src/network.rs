@@ -3,7 +3,9 @@
 //! testnet (`https://testnet.lez.logos.co`).
 //!
 //! The file names the channel id, the zone id, the RPC and the program ids (`programs.vesting`,
-//! `programs.token`, `programs.registry` / `programs.lns_registry`; base58 or hex). Settings may
+//! `programs.token`, `programs.registry` / `programs.lns_registry`; base58 or hex), and earlier
+//! Vest deployments (`programs.vesting_legacy`: `[{id, floor_block, token}]`) whose schedules are
+//! still read, claimed and cancelled with their own token program. Settings may
 //! override single fields; a non-loopback RPC is always checked against the pinned channel id
 //! (`getChannelId`) and zone id (`getZoneId`) before anything is read or sent.
 
@@ -35,8 +37,46 @@ pub struct Network {
     /// No Vest transaction before this block (`programs.vesting.floor_block`): where `discover`
     /// starts reading. Only for the file's own chain and program; `None` reads from block 0.
     pub vesting_floor: Option<u64>,
+    /// Earlier Vest deployments (`programs.vesting_legacy`), in the file's order. Their
+    /// schedules are listed, claimed and cancelled; no new schedule is made there.
+    pub legacy: Vec<Legacy>,
+    /// Set when `program` is an earlier deployment: the program new schedules go to instead
+    /// (create is refused here).
+    pub earlier_than: Option<AccountId>,
     /// "built-in" or the file it came from.
     pub source: String,
+}
+
+/// One earlier Vest deployment (`programs.vesting_legacy[]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Legacy {
+    /// Its Vest program (`id`).
+    pub program: AccountId,
+    /// No transaction of it before this block (`floor_block`).
+    pub floor: Option<u64>,
+    /// The token program its write-once config pins (`token`).
+    pub token_program: Option<AccountId>,
+}
+
+impl Network {
+    /// This network as its earlier deployment `program` sees it: that program, its own token
+    /// program (pinned), its own first block, no earlier deployments of its own, and
+    /// `earlier_than` naming the program new schedules go to. `None` when `program` is not one
+    /// of `legacy` (the network's own program never is).
+    pub fn earlier(&self, program: &AccountId) -> Option<Network> {
+        if self.program.as_ref() == Some(program) {
+            return None;
+        }
+        let entry = self.legacy.iter().find(|l| &l.program == program)?;
+        let mut net = self.clone();
+        net.program = Some(entry.program);
+        net.token_program = entry.token_program;
+        net.token_program_pinned = entry.token_program.is_some();
+        net.vesting_floor = entry.floor;
+        net.legacy = Vec::new();
+        net.earlier_than = self.earlier_than.or(self.program);
+        Some(net)
+    }
 }
 
 fn program(file: &Value, role: &str) -> Result<Option<AccountId>, String> {
@@ -59,6 +99,43 @@ fn program(file: &Value, role: &str) -> Result<Option<AccountId>, String> {
             .map(Some)
             .ok_or_else(|| format!("programs.{role} '{id}' is not a 32-byte account")),
     }
+}
+
+/// `programs.vesting_legacy`: `[{id, floor_block?, token?}]`, ids base58 or hex.
+fn legacy(file: &Value) -> Result<Vec<Legacy>, String> {
+    let list = match file.pointer("/programs/vesting_legacy") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("programs.vesting_legacy must be a list".into()),
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        if !entry.is_object() {
+            return Err(format!("programs.vesting_legacy[{index}] must be an object"));
+        }
+        let field = |key: &str| -> Result<Option<AccountId>, String> {
+            match entry.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+                Some(Value::String(text)) => parse_address(text.trim()).map(Some).ok_or_else(|| {
+                    format!(
+                        "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
+                        text.trim()
+                    )
+                }),
+                Some(_) => Err(format!(
+                    "programs.vesting_legacy[{index}].{key} must be a string"
+                )),
+            }
+        };
+        out.push(Legacy {
+            program: field("id")?
+                .ok_or_else(|| format!("programs.vesting_legacy[{index}] needs an id"))?,
+            floor: entry.get("floor_block").and_then(Value::as_u64),
+            token_program: field("token")?,
+        });
+    }
+    Ok(out)
 }
 
 fn hex_field(file: &Value, key: &str) -> String {
@@ -153,6 +230,14 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         }
     };
     let token_program = program(&file, "token")?;
+    let vesting = program(&file, "vesting")?;
+    // The network's own program is never also an earlier one; each earlier one once.
+    let mut earlier: Vec<Legacy> = Vec::new();
+    for entry in legacy(&file)? {
+        if Some(entry.program) != vesting && !earlier.iter().any(|e| e.program == entry.program) {
+            earlier.push(entry);
+        }
+    }
     Ok(Network {
         name: text_field("name"),
         lez_version: resolved_version,
@@ -160,13 +245,15 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         chain_id,
         zone_id,
         rpc: text_field("rpc"),
-        program: program(&file, "vesting")?,
+        program: vesting,
         token_program,
         token_program_pinned: token_program.is_some(),
         lns_registry,
         vesting_floor: file
             .pointer("/programs/vesting/floor_block")
             .and_then(Value::as_u64),
+        legacy: earlier,
+        earlier_than: None,
         source: source.to_string(),
     })
 }
@@ -295,6 +382,73 @@ mod tests {
             parse_address("7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U")
         );
         assert_eq!(net.vesting_floor, Some(12604));
+    }
+
+    #[test]
+    fn the_built_in_profile_keeps_the_first_deployment_as_an_earlier_one() {
+        let net = built_in();
+        let old = parse_address("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN").unwrap();
+        let old_token = parse_address("DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD");
+        assert_eq!(
+            net.legacy,
+            vec![Legacy {
+                program: old,
+                floor: Some(2690),
+                token_program: old_token,
+            }]
+        );
+        assert_eq!(net.earlier_than, None);
+        // As the earlier deployment sees it: its program, DtFUN7 pinned, block 2690 first, and
+        // new schedules go to Ag79c.
+        let earlier = net.earlier(&old).unwrap();
+        assert_eq!(earlier.program, Some(old));
+        assert_eq!(earlier.token_program, old_token);
+        assert!(earlier.token_program_pinned);
+        assert_eq!(earlier.vesting_floor, Some(2690));
+        assert!(earlier.legacy.is_empty());
+        assert_eq!(earlier.earlier_than, net.program);
+        assert_eq!(earlier.rpc, net.rpc);
+        assert_eq!(earlier.zone_id, net.zone_id);
+        // The network's own program, or one it doesn't list, is not an earlier deployment.
+        assert_eq!(net.earlier(&net.program.unwrap()), None);
+        assert_eq!(net.earlier(&[9u8; 32]), None);
+    }
+
+    #[test]
+    fn vesting_legacy_entries_and_refusals() {
+        let own = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+        let old = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN";
+        let file = serde_json::json!({
+            "name": "x", "lez_version": "0.4.1", "rpc": "https://x/",
+            "programs": {
+                "vesting": { "id": own, "floor_block": 5 },
+                "vesting_legacy": [
+                    { "id": old, "floor_block": 2 },
+                    { "id": own },
+                    { "id": old, "floor_block": 3 },
+                ],
+            },
+        });
+        let net = parse(&file.to_string(), "x.json").unwrap();
+        // The network's own program and a repeat are dropped; a missing token is None.
+        assert_eq!(net.legacy.len(), 1);
+        assert_eq!(net.legacy[0].floor, Some(2));
+        assert_eq!(net.legacy[0].token_program, None);
+        assert!(!net.earlier(&parse_address(old).unwrap()).unwrap().token_program_pinned);
+
+        let refuse = |legacy: serde_json::Value| {
+            let file = serde_json::json!({
+                "name": "x", "lez_version": "0.4.1", "rpc": "https://x/",
+                "programs": { "vesting_legacy": legacy },
+            });
+            parse(&file.to_string(), "x.json").unwrap_err()
+        };
+        assert!(refuse(serde_json::json!({ "id": old })).contains("must be a list"));
+        assert!(refuse(serde_json::json!(["x"])).contains("must be an object"));
+        assert!(refuse(serde_json::json!([{ "floor_block": 1 }])).contains("needs an id"));
+        assert!(refuse(serde_json::json!([{ "id": old, "token": "nope" }]))
+            .contains("not a 32-byte account"));
+        assert!(refuse(serde_json::json!([{ "id": 7 }])).contains("must be a string"));
     }
 
     #[test]
