@@ -2122,7 +2122,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("0.9.3: no property has two on<Prop>Changed handlers in Main.qml's root", handlers.filter((h, i) => handlers.indexOf(h) !== i && ["onRecipientIdChanged", "onTabChanged", "onClaimDestChanged", "onConnectedChanged", "onTokenHoldingsChanged"].indexOf(h) >= 0), []);
 }
 
-// ── Two deployments (Vest 0.10): the current Vest and the earlier one, in one list ────────
+// ── Two deployments: the current Vest and the earlier one, in one list ────────
 {
   const OLD = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN", OLD_TOKEN = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
   const NEW = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", NEW_TOKEN = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";

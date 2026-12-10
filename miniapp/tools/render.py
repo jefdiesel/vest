@@ -102,7 +102,7 @@ INCOMING = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedu
 ]}
 SCAN_DONE = {"ok": True, "chain_id": SETTINGS["network"]["chain_id"], "from_block": 45884, "to_block": 45883, "tip": 45883, "done": True, "found": [], "new": [], "incoming": 4, "known": 20, "pending": 0}
 SCAN_NEW = dict(SCAN_DONE, found=["7Ue2Wx…"], new=[{"id": 3, "address": "66" * 32, "creator": BOB}])
-# Two deployments (Vest 0.10): the current Vest's schedule 0 and the earlier deployment's own 0
+# Two deployments: the current Vest's schedule 0 and the earlier deployment's own 0
 # (id 1000000000, a VESTTEST token schedule on its own token program), in one list.
 EARLIER = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedules": [
     schedule(0, {"type": "linear", "start": NOW - 30 * DAY, "end": NOW + 330 * DAY}, "1000000", "52000", "31333",

@@ -2803,7 +2803,8 @@ impl Module {
 fn mark_deployment(row: &mut Value, net: &Network, earlier_local: Option<u64>) {
     row["program"] = json!(net.program.map(|p| b58(&p)));
     row["token_program"] = json!(net.token_program.map(|p| b58(&p)));
-    row["earlier"] = json!(earlier_local.is_some());
+    // Settings naming an earlier deployment make it the one open: its rows are earlier too.
+    row["earlier"] = json!(earlier_local.is_some() || net.earlier_than.is_some());
     if let Some(local) = earlier_local {
         row["number"] = json!(local);
     }

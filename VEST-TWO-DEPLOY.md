@@ -104,6 +104,12 @@ method's calls in order). `names_module` overrides the RPC, which clears the leg
 
 - `node --test miniapp/logic.test.mjs`: **336 pass, 0 fail** (325 before; 11 new).
 - `node --test web/viewer/test/logic.test.mjs`: **15 pass, 0 fail** (14 before; 1 new).
+- `viewer.mjs` `run()` was also driven once in node, with a stubbed `fetch` and DOM (a throwaway
+  script, not committed). Four cases:
+  - an address only under H4BEP7: one card marked "Earlier Vest (VESTTEST)", in the status too
+  - an address only under Ag79c: one card, "Current Vest"
+  - an address under neither: "No schedule found…"
+  - a creator + label with a schedule in both: two cards
 
 ## Unsure / for Jef
 
@@ -125,11 +131,22 @@ method's calls in order). `names_module` overrides the RPC, which clears the leg
      it are skipped silently by `list`, so use a separate `--lez-map` per program.
    - `init-config` on H4BEP7 is not refused.
 5. **Settings `program`.** If it names an earlier deployment, that deployment's token program (pinned)
-   and floor apply, and `create_call` is refused, naming the current program. Any other override
-   drops the earlier list.
+   and floor apply, its rows come back `earlier: true`, and `create_call` is refused, naming the
+   current program. Any other override drops the earlier list. The earlier-rows marking in this
+   case has no test of its own.
 6. **Not changed.**
    - `README.md`'s deployment table still names H4BEP7/DtFUN7 as "the" program.
    - `tools/indexer/query-vest-events.py` hard-codes H4BEP7.
    - `docs/`, `deploy/` and `lezreg/` history.
 7. **QML render** was not run (no Qt here). `render.py two-deployments two-deployments-detail` on
    the Mini shows the mark.
+8. **Not tested here.**
+   - Only the Names Wallet signer is tested with two deployments. The wallet-folder signer (`lez`)
+     opens a second `LezBackend` on the same wallet folder for the earlier program. That has no
+     test.
+   - The CLI tests cover the refusal and the token resolution only. An actual claim or cancel with
+     `--program H4BEP7…` needs the `lez` build and a wallet.
+9. **Mark wording.** An earlier native-LEZ schedule is marked "Earlier Vest", with no
+   "(VESTTEST)", because it has no token name. The viewer uses its profile label,
+   "Earlier Vest (VESTTEST)", for every earlier schedule.
+10. **Version.** Nothing was bumped (module, app, metadata). Pick the numbers when you release.

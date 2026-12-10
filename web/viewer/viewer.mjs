@@ -216,7 +216,7 @@ export async function run({ rpcUrl, program, tokenProgram = '', deployments = nu
     }
     const history = await readEvents(client, deployment.program, account);
     showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals, canonicalTokenProgram, showWhere ? deployment : null);
-    lines.push(`Account ${account} · program ${deployment.program}${deployment.earlier ? ` (${deployment.label})` : ''}`);
+    lines.push(`Account ${account} · program ${deployment.program}${deployment.earlier ? ` · ${deployment.label}` : ''}`);
   }
   status.textContent = lines.join(' · ');
   status.className = failures ? 'err' : '';

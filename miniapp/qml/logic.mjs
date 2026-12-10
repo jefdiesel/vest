@@ -865,7 +865,7 @@ export function scheduleCodeShort(sOrAddr) {
     return short(base58Of(raw))
 }
 
-// ── Two deployments (Vest 0.10) ──────────────────────────────────────────────────────
+// ── Two deployments ──────────────────────────────────────────────────────
 // New schedules go to Vest's current program. Schedules of the earlier deployment (the first
 // testnet Vest, on its own token program) are still listed, claimed and cancelled: the module
 // marks their rows `earlier: true` with `program`, `token_program` and their own deployment's
