@@ -1,0 +1,135 @@
+# Vest: two deployments
+
+Branch `vest-two-deploy`, from f54e459. Not pushed. Not compiled here: no cargo or nix was run on
+the laptop. Only the two `node` test files were run.
+
+New schedules go to Vest `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (floor 12604) on Logos's
+token program `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`. The first deployment,
+`H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (floor 2690), on `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD`,
+stays readable: its schedules can be listed, claimed and cancelled, and no new schedule is made there.
+
+## Commits
+
+| Commit | What it changes |
+|---|---|
+| c4481f6 | Profiles. `networks/lez-testnet.json` and `miniapp/module/core/network/lez-testnet.json` are identical (checked with `cmp`): `programs.vesting = {Ag79c…, floor_block 12604}`, and `vesting_legacy` is kept. `web/viewer/network.json` sets `programs.vesting` to Ag79c and `programs.token` to FWX7CE, and adds `programs.vesting_legacy` with a `label` ("Earlier Vest (VESTTEST)"). The tests that pinned the old default are updated: the SDK default-profile test, the module `network.rs` built-in test, the `tests.rs` settings test and the viewer profile test. |
+| 1169a5a | SDK. Parses `programs.vesting_legacy` into `NetworkProfile.vesting_legacy`, and resolves the token program per Vest program. |
+| 15b07aa | CLI. `--program H4BEP7…` reads, claims and cancels with DtFUN7. `create` and `create-batch` on it are refused with a plain sentence that names Ag79c. With no `--program` the CLI uses the new program, also on the official RPC without `--profile`. |
+| f6f71f8 | Vest module (`miniapp/module/core`). `list`, `discover`, `incoming` and `import_schedule` cover both deployments. Every by-id call reaches the schedule's own program and token program. Create goes to the new program only. |
+| 8e561b6 | Vest app (`miniapp/qml`). Schedules from both deployments are in one list, and the earlier one's are marked "Earlier Vest (VESTTEST)". Claim, cancel and the other changes send the schedule's own id. A built call whose `program` is not the row's is refused, and nothing is sent. No new colours. |
+| d7a00af | Web viewer. A schedule is looked up in both deployments, each checked against its own token program. A schedule found in the earlier deployment is marked. |
+| 0031fcd | `miniapp/README.md`: a section on the two deployments. |
+| 328843c | `miniapp/tools/render.py`: two render scenarios, `two-deployments` and `two-deployments-detail`, for the Mini. |
+
+## How it works
+
+- **Profile shape.** `programs.vesting_legacy` is `[{id, floor_block, token}]`. An entry that
+  repeats `programs.vesting` is dropped.
+- **SDK** (`sdk/src/network.rs`).
+  - A legacy program resolves to its entry's `token`. The new program, no program, or an
+    unlisted program resolves to `programs.token`.
+  - On the official RPC without a profile, the built-in profile's legacy list still applies, so
+    `--network <official> --program H4BEP7` gets DtFUN7.
+- **Module ids.** An earlier deployment's schedule has id `1_000_000_000 × (its place in
+  vesting_legacy, from 1) + its own id map's id` (`EARLIER_ID_BASE`). Ids stay JSON numbers below
+  2^53.
+  - Every by-id method (15 of them) is a wrapper: `self.routed(id, |m, id| m.<name>_here(…))`.
+    Ids below the base run exactly as before.
+  - For an id at or above the base, the earlier deployment's own client and `Network` stand in for
+    the module's while the call runs (`on_earlier`).
+  - `rust-lib` and the trait are unchanged, so no `.lidl` change is needed.
+- **Earlier deployments and their files.**
+  - An earlier deployment uses its existing id map (the path hash is zone, chain and program, as
+    before). Schedules an existing install already imported under H4BEP7 therefore show up at once.
+  - Discover state: `vesting-discover.json` stays the current program's file. An earlier
+    deployment uses `vesting-discover-<program base58>.json`.
+  - On the first `discover`, an old `vesting-discover.json` that belongs to H4BEP7 is copied to
+    H4BEP7's file, so its progress, imports and announcements carry over. The new program then
+    starts from block 12604.
+- **One discover call.**
+  - Chain id, zone id and tip are read once per call.
+  - When an earlier deployment exists, the current scan gets 2/3 of the time budget and the
+    earlier one gets the rest. Its blocks are read again for the earlier program, starting at its
+    own floor.
+  - The answer's `from_block`, `to_block` and `floor` belong to the current scan. `done` covers
+    all scans, `known`, `pending` and `incoming` are sums, and `earlier: [...]` gives each earlier
+    scan's progress.
+- **JSON test ledger** (no `lez`, signer "wallet"). It has one deployment and never opens an
+  earlier one.
+
+## Rust files and functions to compile
+
+Build both cfg arms of the module: `cargo test -p vesting-module-core` (without `lez`; the tests
+are compiled only there) and `cargo build -p vesting-module-core --features lez`. Also run:
+
+- `cargo test -p vesting-sdk --features names` (`network.rs` is behind `names`)
+- `cargo test -p vesting-cli`, and `cargo build -p vesting-cli --features lez`
+- the module's `rust-lib` and the nix packages as usual
+
+Files and functions:
+
+- `sdk/src/network.rs`
+  - `NetworkProfile.vesting_legacy`, new `LegacyVesting`, `NetworkProfile::{legacy, is_legacy, token_for}`
+  - new `parse_legacy`, and `parse_profile` changed
+  - `resolve_token_program` now delegates to the new `resolve_token_program_for(…, program)`
+  - tests: `default_profile_lists_the_first_deployment_as_legacy`, `vesting_legacy_parses_and_refuses_bad_entries`, `token_program_is_resolved_per_vest_program`
+- `cli/src/main.rs`
+  - `resolve_token_program_for_cli` has a new `program` argument
+  - new `same_rpc`, `deployments_profile`, `default_vesting_program`, `refuse_new_schedules_on_legacy`
+  - `execute_with`: default program, the refusal, and the token program per program
+  - the test `NetworkProfile` literal gains `vesting_legacy`
+  - tests: `the_earlier_deployment_refuses_new_schedules_and_names_the_current_program`, `the_earlier_deployment_uses_its_own_token_program`, `with_no_program_the_default_is_the_new_deployment`
+- `miniapp/module/core/src/network.rs`
+  - `Network.{legacy, earlier_than}`, new `Legacy`, `Network::earlier`
+  - new `legacy()`, and `parse` changed
+  - tests: `the_built_in_profile_keeps_the_first_deployment_as_an_earlier_one`, `vesting_legacy_entries_and_refusals`
+- `miniapp/module/core/src/discover.rs`: `earlier_state_file`, and `ScanState::{load_from, save_to}` (`load` and `save` delegate to them).
+- `miniapp/module/core/src/lib.rs`
+  - **New items.**
+    - `EARLIER_ID_BASE`, `earlier_id`
+    - `Module` fields `earlier` and `earlier_chain_client`, plus `set_earlier_chain_client`
+    - `open_client` (taken out of `open`), `earlier_networks`, `earlier_of`, `on_earlier`, `refuse_create_on_earlier`, `routed`
+    - `list_here`, `mark_deployment`
+    - `adopt_earlier_scans`, `scan_deployment`, structs `ScanChain` and `DeploymentScan`
+  - **Changed.** `effective_network`, `open`, `settings` (`network.earlier`, `network.earlier_than`), `configure`, `list`, `set_accounts`, `import_schedule`, `create`, `create_batch`, `create_call`, `discover` (its body moved into `scan_deployment`), `incoming`.
+  - **Split into a routed wrapper plus `*_here`.** `pre_claim_summary`, `claim_public`, `claim_private`, `cancel`, `make_irrevocable`, `signal_milestone`, `transfer_beneficiary`, `claim_call`, `claim_call_to`, `private_claim_call`, `private_claim_check`, `cancel_call`, `irrevocable_call`, `signal_call`, `transfer_call`.
+- `miniapp/module/core/src/tests.rs`: `two_deployments_module`, `an_earlier_deployment_is_listed_claimed_and_cancelled_with_its_own_program_and_token`, `settings_pointing_at_an_earlier_deployment_refuse_new_schedules`, `the_json_ledger_has_one_deployment_even_with_the_built_in_earlier_one`.
+- `miniapp/module/core/src/tests_discover.rs`: `two_deployments_file`, `use_two_deployments`, `discover_reads_both_deployments_and_finds_the_earlier_one_s_schedules`, `the_first_deployment_s_scan_and_ids_carry_over_when_it_becomes_the_earlier_one`. These use the real H4BEP7 fixtures as the earlier program.
+
+The existing module tests should be unaffected. Their network files have no `vesting_legacy`, so
+`discover`, `list` and `open` make the same RPC calls in the same order (MockRpc answers each
+method's calls in order). `names_module` overrides the RPC, which clears the legacy list.
+
+## JS tests (run here)
+
+- `node --test miniapp/logic.test.mjs`: **336 pass, 0 fail** (325 before; 11 new).
+- `node --test web/viewer/test/logic.test.mjs`: **15 pass, 0 fail** (14 before; 1 new).
+
+## Unsure / for Jef
+
+1. **"UI passes the schedule's program."** The program travels inside the schedule id (an earlier
+   deployment's ids are 1,000,000,000 and up), not as an extra argument. The reasons are no change
+   to the module's call signatures or the `.lidl`, unique ids in the list, and JSON numbers that
+   QML keeps exact. The app also checks the built call's `program` against the row's `program`
+   before it asks Names Wallet, and refuses on a mismatch. If you want an explicit program
+   argument instead, it is a trait change in `rust-lib`.
+2. **Transfer, make irrevocable and signal milestone** also work on earlier schedules (they change
+   an existing schedule, they don't make one). Only create is refused there.
+3. **The first `discover` after the update.** The new program is scanned from 12604 to the tip,
+   with about 2/3 of each 10 s call. On a high tip that takes several minutes of the app's
+   discover loop before `done`. Schedules already imported under H4BEP7 show at once.
+4. **CLI.**
+   - `--network https://testnet.lez.logos.co` with no `--profile` and no `--program` used to be an
+     error. It now uses Ag79c.
+   - `--lez-map` is one file for whatever `--program` is given. Schedules of the other program in
+     it are skipped silently by `list`, so use a separate `--lez-map` per program.
+   - `init-config` on H4BEP7 is not refused.
+5. **Settings `program`.** If it names an earlier deployment, that deployment's token program (pinned)
+   and floor apply, and `create_call` is refused, naming the current program. Any other override
+   drops the earlier list.
+6. **Not changed.**
+   - `README.md`'s deployment table still names H4BEP7/DtFUN7 as "the" program.
+   - `tools/indexer/query-vest-events.py` hard-codes H4BEP7.
+   - `docs/`, `deploy/` and `lezreg/` history.
+7. **QML render** was not run (no Qt here). `render.py two-deployments two-deployments-detail` on
+   the Mini shows the mark.
