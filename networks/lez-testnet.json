@@ -1,6 +1,6 @@
 {
   "name": "lez-testnet",
-  "about": "The public LEZ testnet (Logos), LEZ v0.4.1: RPC, channel and zone read from https://testnet.lez.logos.co. Vest program and its 0.4 token program deployed 2026-12-02 (deploy/RUNBOOK.md); no Vest transaction before floor_block.",
+  "about": "The public LEZ testnet (Logos), LEZ v0.4.1: RPC, channel and zone read from https://testnet.lez.logos.co. Vest uses Logos's official token program FWX7CE (2026-12-10). The first Vest deployment (H4BEP7, on our token copy DtFUN7) stays in vesting_legacy: its schedules are read, claimed and cancelled, and no new one is made there. No Vest transaction before floor_block.",
   "lez_version": "0.4.1",
   "native_decimals": 0,
   "rpc": "https://testnet.lez.logos.co",
@@ -11,7 +11,14 @@
       "id": "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN",
       "floor_block": 2690
     },
-    "token": "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD",
+    "token": "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y",
+    "vesting_legacy": [
+      {
+        "id": "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN",
+        "floor_block": 2690,
+        "token": "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+      }
+    ],
     "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
     "nft": "7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po"
   },

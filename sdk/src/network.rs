@@ -308,8 +308,10 @@ mod tests {
             Some("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN".to_string())
         );
         assert_eq!(
+            // Logos's official token program since 2026-12-10 (the first deployment, on DtFUN7,
+            // is in programs.vesting_legacy).
             p.token.map(|id| crate::names::base58(&id)),
-            Some("DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD".to_string())
+            Some("FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y".to_string())
         );
         assert_eq!(
             p.lns_registry.map(|id| crate::names::base58(&id)),
