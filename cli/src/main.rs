@@ -947,6 +947,7 @@ mod tests {
             lns_registry: None,
             nft: None,
             vesting_floor: None,
+            vesting_legacy: Vec::new(),
             source: "custom.json".into(),
         };
         let cli = Cli::parse_from(["vesting", "--network", "https://rpc.example", "list"]);

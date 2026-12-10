@@ -31,10 +31,48 @@ pub struct NetworkProfile {
     pub lns_registry: Option<AccountId>,
     pub nft: Option<AccountId>,
     pub vesting_floor: Option<u64>,
+    /// Earlier Vest deployments (`programs.vesting_legacy`): their schedules are read, claimed and
+    /// cancelled with their own token program, and no new schedule is made there.
+    pub vesting_legacy: Vec<LegacyVesting>,
     pub source: String,
 }
 
+/// One earlier Vest deployment of a network (`programs.vesting_legacy[]`:
+/// `{id, floor_block, token}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyVesting {
+    /// The Vest program.
+    pub id: AccountId,
+    /// No transaction of this program before this block (`floor_block`).
+    pub floor: Option<u64>,
+    /// The token program its write-once config pins (`token`).
+    pub token: Option<AccountId>,
+}
+
 impl NetworkProfile {
+    /// The earlier deployment whose Vest program is `program`, if `program` is one.
+    pub fn legacy(&self, program: &AccountId) -> Option<&LegacyVesting> {
+        if self.vesting.as_ref() == Some(program) {
+            return None;
+        }
+        self.vesting_legacy.iter().find(|l| &l.id == program)
+    }
+
+    /// True when `program` is one of this network's earlier Vest deployments.
+    pub fn is_legacy(&self, program: &AccountId) -> bool {
+        self.legacy(program).is_some()
+    }
+
+    /// The token program of the Vest program in use: an earlier deployment's own (`token` of its
+    /// `vesting_legacy` entry), else the network's `programs.token`. `None` (no program given)
+    /// is the default deployment.
+    pub fn token_for(&self, program: Option<&AccountId>) -> Option<AccountId> {
+        match program.and_then(|p| self.legacy(p)) {
+            Some(legacy) => legacy.token,
+            None => self.token,
+        }
+    }
+
     /// Parse `zone_id` as 32 bytes when pinned, or `None` if empty.
     pub fn zone_id_bytes(&self) -> Result<Option<[u8; 32]>, String> {
         if self.zone_id.is_empty() {
@@ -74,6 +112,44 @@ fn parse_program_entry(file: &Value, role: &str) -> Result<Option<AccountId>, St
     parse_address(raw)
         .map(Some)
         .ok_or_else(|| format!("programs.{role} '{raw}' is not a 32-byte account"))
+}
+
+/// `programs.vesting_legacy`: a list of `{id, floor_block?, token?}` (ids base58 or hex).
+fn parse_legacy(file: &Value) -> Result<Vec<LegacyVesting>, String> {
+    let list = match file.pointer("/programs/vesting_legacy") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("programs.vesting_legacy must be a list".into()),
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        let field = |key: &str| -> Result<Option<AccountId>, String> {
+            match entry.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+                Some(Value::String(text)) => parse_address(text.trim()).map(Some).ok_or_else(|| {
+                    format!(
+                        "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
+                        text.trim()
+                    )
+                }),
+                Some(_) => Err(format!(
+                    "programs.vesting_legacy[{index}].{key} must be a string"
+                )),
+            }
+        };
+        if !entry.is_object() {
+            return Err(format!("programs.vesting_legacy[{index}] must be an object"));
+        }
+        let id = field("id")?
+            .ok_or_else(|| format!("programs.vesting_legacy[{index}] needs an id"))?;
+        out.push(LegacyVesting {
+            id,
+            floor: entry.get("floor_block").and_then(Value::as_u64),
+            token: field("token")?,
+        });
+    }
+    Ok(out)
 }
 
 /// Parse a network profile JSON document (`lez-testnet.json` or `names-network/1` / `/2`).
@@ -147,6 +223,13 @@ pub fn parse_profile(text: &str, source: &str) -> Result<NetworkProfile, String>
         },
     };
 
+    let vesting = parse_program_entry(&file, "vesting")?;
+    // The default deployment is never also an earlier one.
+    let vesting_legacy: Vec<LegacyVesting> = parse_legacy(&file)?
+        .into_iter()
+        .filter(|l| Some(l.id) != vesting)
+        .collect();
+
     Ok(NetworkProfile {
         name: text_field("name"),
         lez_version: if lez_version.is_empty() {
@@ -157,13 +240,14 @@ pub fn parse_profile(text: &str, source: &str) -> Result<NetworkProfile, String>
         rpc: text_field("rpc"),
         channel_id,
         zone_id,
-        vesting: parse_program_entry(&file, "vesting")?,
+        vesting,
         token: parse_program_entry(&file, "token")?,
         lns_registry,
         nft: parse_program_entry(&file, "nft")?,
         vesting_floor: file
             .pointer("/programs/vesting/floor_block")
             .and_then(Value::as_u64),
+        vesting_legacy,
         source: source.to_string(),
     })
 }
@@ -250,8 +334,21 @@ pub fn resolve_token_program(
     rpc: Option<&str>,
     rpc_overridden: bool,
 ) -> Result<Option<AccountId>, String> {
+    resolve_token_program_for(explicit, profile, rpc, rpc_overridden, None)
+}
+
+/// [`resolve_token_program`] for the Vest program in use (`None`: the default deployment). An
+/// earlier deployment listed in `programs.vesting_legacy` pins its own token program (the
+/// first Vest deployment on the testnet: DtFUN7), and an override is checked against that one.
+pub fn resolve_token_program_for(
+    explicit: Option<AccountId>,
+    profile: Option<&NetworkProfile>,
+    rpc: Option<&str>,
+    rpc_overridden: bool,
+    program: Option<&AccountId>,
+) -> Result<Option<AccountId>, String> {
     let pinned = if rpc.is_some_and(is_official_testnet_rpc) {
-        default_profile().token
+        default_profile().token_for(program)
     } else if let Some(p) = profile {
         let same_rpc = !rpc_overridden
             || rpc.is_some_and(|r| {
@@ -260,7 +357,7 @@ pub fn resolve_token_program(
                     .eq_ignore_ascii_case(p.rpc.trim().trim_end_matches('/'))
             });
         if same_rpc {
-            p.token
+            p.token_for(program)
         } else {
             None
         }
@@ -318,6 +415,140 @@ mod tests {
         assert_eq!(
             p.lns_registry.map(|id| crate::names::base58(&id)),
             Some("7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U".to_string())
+        );
+    }
+
+    const NEW_VEST: &str = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+    const OLD_VEST: &str = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN";
+    const OFFICIAL_TOKEN: &str = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";
+    const OLD_TOKEN: &str = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
+
+    fn id(text: &str) -> AccountId {
+        parse_address(text).unwrap()
+    }
+
+    #[test]
+    fn default_profile_lists_the_first_deployment_as_legacy() {
+        let p = default_profile();
+        assert_eq!(
+            p.vesting_legacy,
+            vec![LegacyVesting {
+                id: id(OLD_VEST),
+                floor: Some(2690),
+                token: Some(id(OLD_TOKEN)),
+            }]
+        );
+        assert!(p.is_legacy(&id(OLD_VEST)));
+        assert!(!p.is_legacy(&id(NEW_VEST)));
+        // Token resolution is per program: the old deployment keeps DtFUN7, the new one and the
+        // default use FWX7CE.
+        assert_eq!(p.token_for(Some(&id(OLD_VEST))), Some(id(OLD_TOKEN)));
+        assert_eq!(p.token_for(Some(&id(NEW_VEST))), Some(id(OFFICIAL_TOKEN)));
+        assert_eq!(p.token_for(None), Some(id(OFFICIAL_TOKEN)));
+        // A program the profile doesn't list falls back to programs.token.
+        assert_eq!(p.token_for(Some(&[0x42u8; 32])), Some(id(OFFICIAL_TOKEN)));
+    }
+
+    #[test]
+    fn vesting_legacy_parses_and_refuses_bad_entries() {
+        let text = format!(
+            r#"{{"name":"x","lez_version":"0.4.1","rpc":"https://x",
+                "programs":{{"vesting":{{"id":"{NEW_VEST}","floor_block":5}},"token":"{OFFICIAL_TOKEN}",
+                "vesting_legacy":[{{"id":"{OLD_VEST}","floor_block":2,"token":"{OLD_TOKEN}"}},
+                                  {{"id":"{NEW_VEST}","floor_block":9}}]}}}}"#
+        );
+        let p = parse_profile(&text, "t").unwrap();
+        // The default deployment listed again under vesting_legacy is dropped from it.
+        assert_eq!(p.vesting_legacy.len(), 1);
+        assert_eq!(p.vesting_legacy[0].id, id(OLD_VEST));
+        assert_eq!(p.vesting_legacy[0].floor, Some(2));
+        assert_eq!(p.vesting_floor, Some(5));
+
+        // No vesting_legacy: none.
+        let plain = r#"{"name":"x","lez_version":"0.4.1","rpc":"https://x"}"#;
+        assert!(parse_profile(plain, "p").unwrap().vesting_legacy.is_empty());
+
+        let not_list = r#"{"lez_version":"0.4.1","programs":{"vesting_legacy":{"id":"x"}}}"#;
+        assert!(parse_profile(not_list, "n")
+            .unwrap_err()
+            .contains("must be a list"));
+        let no_id = r#"{"lez_version":"0.4.1","programs":{"vesting_legacy":[{"floor_block":1}]}}"#;
+        assert!(parse_profile(no_id, "n").unwrap_err().contains("needs an id"));
+        let bad_token = format!(
+            r#"{{"lez_version":"0.4.1","programs":{{"vesting_legacy":[{{"id":"{OLD_VEST}","token":"nope"}}]}}}}"#
+        );
+        assert!(parse_profile(&bad_token, "n")
+            .unwrap_err()
+            .contains("not a 32-byte account"));
+    }
+
+    #[test]
+    fn token_program_is_resolved_per_vest_program() {
+        let def = default_profile();
+        let (old_vest, new_vest) = (id(OLD_VEST), id(NEW_VEST));
+        let (old_token, official) = (id(OLD_TOKEN), id(OFFICIAL_TOKEN));
+
+        // The pinned profile: the legacy program uses its own token program.
+        assert_eq!(
+            resolve_token_program_for(None, Some(&def), Some(&def.rpc), false, Some(&old_vest))
+                .unwrap(),
+            Some(old_token)
+        );
+        assert_eq!(
+            resolve_token_program_for(None, Some(&def), Some(&def.rpc), false, Some(&new_vest))
+                .unwrap(),
+            Some(official)
+        );
+        assert_eq!(
+            resolve_token_program_for(None, Some(&def), Some(&def.rpc), false, None).unwrap(),
+            Some(official)
+        );
+        // The pinned check compares against the legacy program's own token program.
+        assert_eq!(
+            resolve_token_program_for(
+                Some(old_token),
+                Some(&def),
+                Some(&def.rpc),
+                false,
+                Some(&old_vest)
+            )
+            .unwrap(),
+            Some(old_token)
+        );
+        let err = resolve_token_program_for(
+            Some(official),
+            Some(&def),
+            Some(&def.rpc),
+            false,
+            Some(&old_vest),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+        let err = resolve_token_program_for(
+            Some(old_token),
+            Some(&def),
+            Some(&def.rpc),
+            false,
+            Some(&new_vest),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+
+        // The official RPC without a profile: the built-in profile's legacy list still applies.
+        assert_eq!(
+            resolve_token_program_for(
+                None,
+                None,
+                Some("https://testnet.lez.logos.co/"),
+                true,
+                Some(&old_vest)
+            )
+            .unwrap(),
+            Some(old_token)
+        );
+        assert_eq!(
+            resolve_token_program(None, None, Some("https://testnet.lez.logos.co"), true).unwrap(),
+            Some(official)
         );
     }
 
