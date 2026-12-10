@@ -30,6 +30,19 @@ The module's calls (`module/rust-lib/src/lib.rs`; each answers JSON `{"ok":true,
 | `claim_call_to(id, to)` | The same public claim paid to `to`, another public account Names granted ("Public/<id>"); the beneficiary still signs, and a token holding `to` lacks is set up by `to` first (module 0.8.2). |
 | `create_call(params)`, `cancel_call(id)`, `irrevocable_call(id)`, `signal_call(id, index)`, `transfer_call(id, new_beneficiary)` | Names Wallet 0.18+ mode: the same change built as a Names `propose_call` (`{program, accounts_json, instruction_hex, summary, caller}`); the person approves it in Names, choosing `caller`. |
 
+**Two deployments (2026-12-10).** New schedules go to the network's Vest program
+(`programs.vesting`: Ag79c on Logos's token program FWX7CE on the testnet). An earlier deployment
+listed in `programs.vesting_legacy` (H4BEP7, on its own token program DtFUN7) keeps its schedules:
+`list()`, `discover()`, `incoming()` and `import_schedule()` read both, and every call that takes a
+schedule id reaches the right program. An earlier deployment's schedules have ids from
+1,000,000,000 up (`EARLIER_ID_BASE` × its place in the list + its own id), and their rows carry
+`earlier: true`, `number` (its own id), `program` and `token_program` (every row carries the last
+two). Each deployment has its own id map and its own scan state (`vesting-discover.json` for the
+network's own program, `vesting-discover-<program>.json` for an earlier one; the first deployment's
+old scan is kept as its earlier one's). `create_call` builds for the network's own program only; if
+Settings name an earlier program, it is refused in words that name the current one. The app marks
+those rows "Earlier Vest (VESTTEST)" and refuses a built call whose `program` isn't the row's.
+
 The app talks to the person's wallet only through the **Names Wallet SDK** 1.0.0:
 `qml/NamesWallet.qml` and `qml/NamesWalletSDK.mjs`, copied unchanged from the Names repository's
 `sdk/qml/` (as the kit is copied; `logic.test.mjs` checks their hashes, so a new copy is a
