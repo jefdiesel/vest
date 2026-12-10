@@ -207,18 +207,88 @@ fn resolve_zone_id(
     Ok(None)
 }
 
+/// The token program for `program` (`None`: the default deployment): an earlier Vest deployment
+/// (`programs.vesting_legacy`) keeps its own, and `--token-program` is checked against it.
 #[cfg_attr(not(feature = "lez"), allow(dead_code))]
 fn resolve_token_program_for_cli(
     cli: &Cli,
     profile: Option<&NetworkProfile>,
     rpc: Option<&str>,
     ctx: &mut NamesCtx,
+    program: Option<&vesting_core::AccountId>,
 ) -> Result<Option<vesting_core::AccountId>, String> {
     let explicit = match &cli.token_program {
         Some(account) => Some(ctx.resolve(account)?),
         None => None,
     };
-    net_profile::resolve_token_program(explicit, profile, rpc, cli.network.is_some())
+    net_profile::resolve_token_program_for(explicit, profile, rpc, cli.network.is_some(), program)
+}
+
+fn same_rpc(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+}
+
+/// The profile that names `rpc`'s Vest deployments: `--profile` when it is for `rpc`, else the
+/// built-in one when `rpc` is the official testnet.
+fn deployments_profile(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    rpc: &str,
+) -> Option<NetworkProfile> {
+    if let Some(p) = profile {
+        if cli.network.as_deref().map_or(true, |n| same_rpc(n, &p.rpc)) {
+            return Some(p.clone());
+        }
+    }
+    net_profile::is_official_testnet_rpc(rpc).then(net_profile::default_profile)
+}
+
+/// The Vest program to use when `--program` is not given: the profile's, or the built-in
+/// profile's on the official testnet. This is always the current deployment, never an earlier
+/// one.
+fn default_vesting_program(
+    profile: Option<&NetworkProfile>,
+    rpc: &str,
+) -> Option<vesting_core::AccountId> {
+    profile.and_then(|p| p.vesting).or_else(|| {
+        net_profile::is_official_testnet_rpc(rpc)
+            .then(|| net_profile::default_profile().vesting)
+            .flatten()
+    })
+}
+
+/// An earlier Vest deployment (`programs.vesting_legacy`) keeps its schedules: they can be read,
+/// claimed and cancelled. No new schedule is made there: `create` and `create-batch` are refused
+/// with the program to use instead.
+fn refuse_new_schedules_on_legacy(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    rpc: &str,
+    program: &vesting_core::AccountId,
+) -> Result<(), String> {
+    if !matches!(
+        cli.command,
+        Command::Create { .. } | Command::CreateBatch { .. }
+    ) {
+        return Ok(());
+    }
+    let Some(deployments) = deployments_profile(cli, profile, rpc) else {
+        return Ok(());
+    };
+    if !deployments.is_legacy(program) {
+        return Ok(());
+    }
+    let current = deployments
+        .vesting
+        .map(|id| names::base58(&id))
+        .unwrap_or_else(|| "the network's current Vest program".to_string());
+    Err(format!(
+        "{} is an earlier Vest deployment: its schedules can still be read, claimed and cancelled, but no new schedule is made there. Create it on Vest's current program, {}, by leaving out --program.",
+        names::base58(program),
+        current
+    ))
 }
 
 #[cfg(feature = "lez")]
@@ -292,7 +362,7 @@ fn execute_with(
             let network = network_url.expect("checked is_some");
             let program = match &cli.program {
                 Some(account) => ctx.resolve(account)?,
-                None => profile.and_then(|p| p.vesting).ok_or(
+                None => default_vesting_program(profile, network).ok_or(
                     "--program <account> is required with --network (not yet set in profile)",
                 )?,
             };
@@ -333,7 +403,7 @@ fn execute_with(
         );
         let program = match &cli.program {
             Some(account) => ctx.resolve(account)?,
-            None => match profile.and_then(|p| p.vesting) {
+            None => match default_vesting_program(profile, network) {
                 Some(id) => id,
                 None if !needs_program => [0u8; 32],
                 None => {
@@ -344,6 +414,7 @@ fn execute_with(
                 }
             },
         };
+        refuse_new_schedules_on_legacy(cli, profile, network, &program)?;
         #[cfg(feature = "lez")]
         {
             let mut backend = LezBackend::open(
@@ -357,7 +428,13 @@ fn execute_with(
             if let Some(zone_id) = zone_id {
                 backend.set_zone_id(zone_id);
             }
-            let token_program = resolve_token_program_for_cli(cli, profile, Some(network), ctx)?;
+            let token_program = resolve_token_program_for_cli(
+                cli,
+                profile,
+                Some(network),
+                ctx,
+                (program != [0u8; 32]).then_some(&program),
+            )?;
             if let Some(token_program) = token_program {
                 backend.set_token_program(token_program);
             }
@@ -1089,6 +1166,217 @@ mod tests {
         assert!(execute(&ok_claim).is_ok());
     }
 
+    const NEW_VEST: &str = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+    const OLD_VEST: &str = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN";
+    const OFFICIAL_TOKEN: &str = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";
+    const OLD_TOKEN: &str = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
+    const OFFICIAL_RPC: &str = "https://testnet.lez.logos.co";
+
+    fn account(text: &str) -> vesting_core::AccountId {
+        names::parse_address(text).unwrap()
+    }
+
+    #[test]
+    fn the_earlier_deployment_refuses_new_schedules_and_names_the_current_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let wallet = dir.path().join("wallet");
+        let pub_a = format!("Public/{}", names::base58(&[1u8; 32]));
+        let pub_b = format!("Public/{}", names::base58(&[2u8; 32]));
+        let zero = hex::encode([0u8; 32]);
+        let create = |program: &str, chain: [&str; 2]| {
+            Cli::parse_from([
+                "vesting",
+                "--names",
+                names_path.to_str().unwrap(),
+                chain[0],
+                chain[1],
+                "--wallet",
+                wallet.to_str().unwrap(),
+                "--program",
+                program,
+                "create",
+                "--creator",
+                &pub_a,
+                "--beneficiary",
+                &pub_b,
+                "--token",
+                &zero,
+                "--total",
+                "1000",
+                "--kind",
+                "linear",
+                "--start",
+                "0",
+                "--end",
+                "1000",
+            ])
+        };
+
+        // On the official testnet RPC, and with the built-in profile: refused, in a plain
+        // sentence that names the program to use instead. Nothing is opened or sent.
+        for chain in [["--network", OFFICIAL_RPC], ["--profile", "lez-testnet"]] {
+            let err = execute(&create(OLD_VEST, chain)).unwrap_err();
+            assert!(err.contains("earlier Vest deployment"), "{err}");
+            assert!(err.contains("no new schedule is made there"), "{err}");
+            assert!(err.contains(NEW_VEST), "{err}");
+            assert!(err.contains("leaving out --program"), "{err}");
+        }
+
+        // create-batch too (refused before the file is read).
+        let batch = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--network",
+            OFFICIAL_RPC,
+            "--wallet",
+            wallet.to_str().unwrap(),
+            "--program",
+            OLD_VEST,
+            "create-batch",
+            dir.path().join("missing.json").to_str().unwrap(),
+        ]);
+        let err = execute(&batch).unwrap_err();
+        assert!(err.contains("earlier Vest deployment"), "{err}");
+
+        // The current program is not refused here (it goes on to open the wallet, or says the
+        // build has no `lez`).
+        let err = execute(&create(NEW_VEST, ["--network", OFFICIAL_RPC])).unwrap_err();
+        assert!(!err.contains("earlier Vest deployment"), "{err}");
+
+        // Reading, claiming and cancelling on the earlier deployment are not refused.
+        for command in [
+            vec!["show", "0"],
+            vec!["list"],
+            vec!["claim", "0"],
+            vec!["cancel", "0"],
+        ] {
+            let mut args = vec![
+                "vesting",
+                "--names",
+                names_path.to_str().unwrap(),
+                "--network",
+                OFFICIAL_RPC,
+                "--wallet",
+                wallet.to_str().unwrap(),
+                "--program",
+                OLD_VEST,
+            ];
+            args.extend(command.iter().copied());
+            let err = execute(&Cli::parse_from(args)).unwrap_err();
+            assert!(!err.contains("earlier Vest deployment"), "{command:?}: {err}");
+        }
+
+        // A local chain with no profile has no earlier deployments: nothing to refuse.
+        let local = Cli::parse_from(["vesting", "--network", "http://127.0.0.1:18080", "list"]);
+        assert!(refuse_new_schedules_on_legacy(
+            &local,
+            None,
+            "http://127.0.0.1:18080",
+            &account(OLD_VEST)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn the_earlier_deployment_uses_its_own_token_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let profile = net_profile::default_profile();
+        let plain = Cli::parse_from(["vesting", "--names", names_path.to_str().unwrap(), "list"]);
+        let mut ctx = NamesCtx::from_cli(&plain, Some(&profile)).unwrap();
+        let (old_vest, new_vest) = (account(OLD_VEST), account(NEW_VEST));
+
+        // --program H4BEP7…: DtFUN7. The new program, or none: FWX7CE.
+        let token = |cli: &Cli, ctx: &mut NamesCtx, program: Option<&vesting_core::AccountId>| {
+            resolve_token_program_for_cli(cli, Some(&profile), Some(&profile.rpc), ctx, program)
+        };
+        assert_eq!(
+            token(&plain, &mut ctx, Some(&old_vest)).unwrap(),
+            Some(account(OLD_TOKEN))
+        );
+        assert_eq!(
+            token(&plain, &mut ctx, Some(&new_vest)).unwrap(),
+            Some(account(OFFICIAL_TOKEN))
+        );
+        assert_eq!(
+            token(&plain, &mut ctx, None).unwrap(),
+            Some(account(OFFICIAL_TOKEN))
+        );
+
+        // The pinned check compares against the earlier deployment's own token program.
+        let with_official = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--token-program",
+            OFFICIAL_TOKEN,
+            "list",
+        ]);
+        let err = token(&with_official, &mut ctx, Some(&old_vest)).unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+        assert_eq!(
+            token(&with_official, &mut ctx, Some(&new_vest)).unwrap(),
+            Some(account(OFFICIAL_TOKEN))
+        );
+        let with_old = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--token-program",
+            OLD_TOKEN,
+            "list",
+        ]);
+        assert_eq!(
+            token(&with_old, &mut ctx, Some(&old_vest)).unwrap(),
+            Some(account(OLD_TOKEN))
+        );
+        let err = token(&with_old, &mut ctx, Some(&new_vest)).unwrap_err();
+        assert!(err.contains("cannot override --token-program"), "{err}");
+
+        // The official RPC without --profile still knows the earlier deployment's token.
+        let network_only = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--network",
+            OFFICIAL_RPC,
+            "list",
+        ]);
+        assert_eq!(
+            resolve_token_program_for_cli(
+                &network_only,
+                None,
+                Some(OFFICIAL_RPC),
+                &mut ctx,
+                Some(&old_vest)
+            )
+            .unwrap(),
+            Some(account(OLD_TOKEN))
+        );
+    }
+
+    #[test]
+    fn with_no_program_the_default_is_the_new_deployment() {
+        let profile = net_profile::default_profile();
+        assert_eq!(
+            default_vesting_program(Some(&profile), OFFICIAL_RPC),
+            Some(account(NEW_VEST))
+        );
+        // The official RPC without --profile: the built-in profile's program.
+        assert_eq!(
+            default_vesting_program(None, OFFICIAL_RPC),
+            Some(account(NEW_VEST))
+        );
+        assert_eq!(
+            default_vesting_program(None, "https://testnet.lez.logos.co/"),
+            Some(account(NEW_VEST))
+        );
+        // Another chain without a profile names no program.
+        assert_eq!(default_vesting_program(None, "http://127.0.0.1:18080"), None);
+    }
+
     #[test]
     fn init_config_and_show_config_parse_and_respect_pinned_token_program() {
         let dir = tempfile::tempdir().unwrap();
@@ -1125,9 +1413,14 @@ mod tests {
         // Pin enforcement: overriding --token-program against the built-in profile is refused.
         let profile = net_profile::default_profile();
         let mut ctx = NamesCtx::from_cli(&parsed, Some(&profile)).unwrap();
-        let err =
-            resolve_token_program_for_cli(&parsed, Some(&profile), Some(&profile.rpc), &mut ctx)
-                .unwrap_err();
+        let err = resolve_token_program_for_cli(
+            &parsed,
+            Some(&profile),
+            Some(&profile.rpc),
+            &mut ctx,
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("cannot override --token-program"), "{err}");
 
         // Overriding against a local loopback RPC succeeds.
@@ -1146,6 +1439,7 @@ mod tests {
             None,
             Some("http://127.0.0.1:18080"),
             &mut ctx,
+            None,
         )
         .unwrap();
         assert_eq!(resolved, Some([0x55u8; 32]));
