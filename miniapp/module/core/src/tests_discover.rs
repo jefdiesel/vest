@@ -1703,15 +1703,18 @@ fn two_deployments_file(dir: &Path, own_floor: u64, earlier_floor: u64) -> PathB
 }
 
 /// Switch `module` to the two-deployments network file (the readers of both point at `rpc`).
-fn use_two_deployments(module: &mut Module, rpc: &Arc<MockRpc>, own_floor: u64, earlier_floor: u64) {
+fn use_two_deployments(
+    module: &mut Module,
+    rpc: &Arc<MockRpc>,
+    own_floor: u64,
+    earlier_floor: u64,
+) {
     let file = two_deployments_file(&module.dir, own_floor, earlier_floor);
     module.set_chain_client(RpcClient::new(rpc.clone()));
     module.set_earlier_chain_client(RpcClient::new(rpc.clone()));
-    let answer = parse(
-        module.configure(
-            &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
-        ),
-    );
+    let answer = parse(module.configure(
+        &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
+    ));
     assert_eq!(answer["ok"], true, "{answer}");
 }
 

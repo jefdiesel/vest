@@ -679,7 +679,9 @@ impl Module {
             .checked_sub(1)
             .and_then(|index| earlier.into_iter().nth(index))
             .ok_or_else(|| {
-                format!("schedule {id} belongs to an earlier Vest deployment this network doesn't list")
+                format!(
+                    "schedule {id} belongs to an earlier Vest deployment this network doesn't list"
+                )
             })?;
         Ok((found, id % EARLIER_ID_BASE))
     }
@@ -2766,8 +2768,7 @@ impl Module {
                             skipped_non_canonical.push(json!(address));
                             continue;
                         }
-                        let cached_name =
-                            self.token_names.get(&schedule.token).map(String::as_str);
+                        let cached_name = self.token_names.get(&schedule.token).map(String::as_str);
                         if let Some(mut row) =
                             discover::incoming_row_named(&account, known, now, cached_name)
                         {

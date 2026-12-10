@@ -2774,11 +2774,9 @@ fn two_deployments_module(rpc: Arc<MockRpc>) -> Module {
         .to_string(),
     )
     .unwrap();
-    let answer = parse(
-        module.configure(
-            &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
-        ),
-    );
+    let answer = parse(module.configure(
+        &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string(),
+    ));
     assert_eq!(answer["ok"], true, "{answer}");
     module
 }
@@ -2793,7 +2791,10 @@ fn an_earlier_deployment_is_listed_claimed_and_cancelled_with_its_own_program_an
     let tok_def = [0x62u8; 32];
     let settings = parse(module.settings());
     assert_eq!(settings["network"]["program"], names::base58(&own));
-    assert_eq!(settings["network"]["token_program"], names::base58(&own_token));
+    assert_eq!(
+        settings["network"]["token_program"],
+        names::base58(&own_token)
+    );
     assert_eq!(
         settings["network"]["earlier"],
         json!([{ "program": names::base58(&old), "token_program": names::base58(&old_token), "floor_block": Value::Null }])
@@ -2830,18 +2831,30 @@ fn an_earlier_deployment_is_listed_claimed_and_cancelled_with_its_own_program_an
         .calls()
         .iter()
         .filter(|c| c.method == "getAccountView")
-        .map(|c| c.params[0]["program_account_id"].as_str().unwrap_or("").to_string())
+        .map(|c| {
+            c.params[0]["program_account_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
         .collect();
     assert_eq!(
         viewed,
-        vec![names::base58(&own), names::base58(&old), names::base58(&old)]
+        vec![
+            names::base58(&own),
+            names::base58(&old),
+            names::base58(&old)
+        ]
     );
 
     // list(): the clock, then the earlier deployment's schedule and its token's name, read
     // under its own token program. The row says where it lives.
     rpc.push_ok("getAccountView", clock_answer(400));
     rpc.push_ok("getAccountView", earlier_answer());
-    rpc.push_ok("getAccountView", token_definition_answer(&old_token, "VESTTEST"));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&old_token, "VESTTEST"),
+    );
     let listed = parse(module.list());
     assert_eq!(listed["ok"], true, "{listed}");
     let row = &listed["schedules"][0];
@@ -2927,7 +2940,10 @@ fn settings_pointing_at_an_earlier_deployment_refuse_new_schedules() {
         names::base58(&[0x61; 32])
     );
     assert_eq!(answer["network"]["token_program_pinned"], true);
-    assert_eq!(answer["network"]["earlier_than"], names::base58(&[0x99; 32]));
+    assert_eq!(
+        answer["network"]["earlier_than"],
+        names::base58(&[0x99; 32])
+    );
     parse(module.set_accounts(&json!([{ "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" }]).to_string()));
     let refused = parse(module.create_call(&create_row("1000", linear(500, 1_500))));
     assert_eq!(refused["ok"], false);

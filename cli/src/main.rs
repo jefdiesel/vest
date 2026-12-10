@@ -1265,7 +1265,10 @@ mod tests {
             ];
             args.extend(command.iter().copied());
             let err = execute(&Cli::parse_from(args)).unwrap_err();
-            assert!(!err.contains("earlier Vest deployment"), "{command:?}: {err}");
+            assert!(
+                !err.contains("earlier Vest deployment"),
+                "{command:?}: {err}"
+            );
         }
 
         // A local chain with no profile has no earlier deployments: nothing to refuse.
@@ -1374,7 +1377,10 @@ mod tests {
             Some(account(NEW_VEST))
         );
         // Another chain without a profile names no program.
-        assert_eq!(default_vesting_program(None, "http://127.0.0.1:18080"), None);
+        assert_eq!(
+            default_vesting_program(None, "http://127.0.0.1:18080"),
+            None
+        );
     }
 
     #[test]

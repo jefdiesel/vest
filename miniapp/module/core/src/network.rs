@@ -111,18 +111,22 @@ fn legacy(file: &Value) -> Result<Vec<Legacy>, String> {
     let mut out = Vec::with_capacity(list.len());
     for (index, entry) in list.iter().enumerate() {
         if !entry.is_object() {
-            return Err(format!("programs.vesting_legacy[{index}] must be an object"));
+            return Err(format!(
+                "programs.vesting_legacy[{index}] must be an object"
+            ));
         }
         let field = |key: &str| -> Result<Option<AccountId>, String> {
             match entry.get(key) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
-                Some(Value::String(text)) => parse_address(text.trim()).map(Some).ok_or_else(|| {
-                    format!(
-                        "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
-                        text.trim()
-                    )
-                }),
+                Some(Value::String(text)) => {
+                    parse_address(text.trim()).map(Some).ok_or_else(|| {
+                        format!(
+                            "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
+                            text.trim()
+                        )
+                    })
+                }
                 Some(_) => Err(format!(
                     "programs.vesting_legacy[{index}].{key} must be a string"
                 )),
@@ -434,7 +438,11 @@ mod tests {
         assert_eq!(net.legacy.len(), 1);
         assert_eq!(net.legacy[0].floor, Some(2));
         assert_eq!(net.legacy[0].token_program, None);
-        assert!(!net.earlier(&parse_address(old).unwrap()).unwrap().token_program_pinned);
+        assert!(
+            !net.earlier(&parse_address(old).unwrap())
+                .unwrap()
+                .token_program_pinned
+        );
 
         let refuse = |legacy: serde_json::Value| {
             let file = serde_json::json!({

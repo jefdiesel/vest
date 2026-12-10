@@ -127,22 +127,26 @@ fn parse_legacy(file: &Value) -> Result<Vec<LegacyVesting>, String> {
             match entry.get(key) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
-                Some(Value::String(text)) => parse_address(text.trim()).map(Some).ok_or_else(|| {
-                    format!(
-                        "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
-                        text.trim()
-                    )
-                }),
+                Some(Value::String(text)) => {
+                    parse_address(text.trim()).map(Some).ok_or_else(|| {
+                        format!(
+                            "programs.vesting_legacy[{index}].{key} '{}' is not a 32-byte account",
+                            text.trim()
+                        )
+                    })
+                }
                 Some(_) => Err(format!(
                     "programs.vesting_legacy[{index}].{key} must be a string"
                 )),
             }
         };
         if !entry.is_object() {
-            return Err(format!("programs.vesting_legacy[{index}] must be an object"));
+            return Err(format!(
+                "programs.vesting_legacy[{index}] must be an object"
+            ));
         }
-        let id = field("id")?
-            .ok_or_else(|| format!("programs.vesting_legacy[{index}] needs an id"))?;
+        let id =
+            field("id")?.ok_or_else(|| format!("programs.vesting_legacy[{index}] needs an id"))?;
         out.push(LegacyVesting {
             id,
             floor: entry.get("floor_block").and_then(Value::as_u64),
@@ -473,7 +477,9 @@ mod tests {
             .unwrap_err()
             .contains("must be a list"));
         let no_id = r#"{"lez_version":"0.4.1","programs":{"vesting_legacy":[{"floor_block":1}]}}"#;
-        assert!(parse_profile(no_id, "n").unwrap_err().contains("needs an id"));
+        assert!(parse_profile(no_id, "n")
+            .unwrap_err()
+            .contains("needs an id"));
         let bad_token = format!(
             r#"{{"lez_version":"0.4.1","programs":{{"vesting_legacy":[{{"id":"{OLD_VEST}","token":"nope"}}]}}}}"#
         );
