@@ -1012,6 +1012,20 @@ export function nothingToCancel(s, now) {
 /// The line in place of Cancel when nothing is locked.
 export const NOTHING_TO_CANCEL = "Everything in this schedule has unlocked: nothing is locked, so there is nothing to cancel. What is unlocked stays theirs to claim."
 
+/// Vest 0.10.2 (vt2 item 6): the line in place of Make it permanent when nothing is locked (it
+/// would cost a fee and change nothing), and the one line when both buttons are hidden.
+export const NOTHING_TO_MAKE_PERMANENT = "Everything in this schedule has unlocked: nothing is locked, so making it permanent would change nothing. What is unlocked stays theirs to claim."
+export const NOTHING_LOCKED = "Everything in this schedule has unlocked: nothing is locked, so there is nothing to cancel or make permanent. What is unlocked stays theirs to claim."
+
+/// The one line under a schedule whose Cancel and/or Make it permanent are hidden because nothing
+/// is locked: `canCancel`, `canMakePermanent` say which of the two the person would have had.
+export function nothingLockedLine(canCancel, canMakePermanent) {
+    if (canCancel && canMakePermanent) return NOTHING_LOCKED
+    if (canCancel) return NOTHING_TO_CANCEL
+    if (canMakePermanent) return NOTHING_TO_MAKE_PERMANENT
+    return ""
+}
+
 /// The confirm sheet's words for a step that can't be undone.
 export function confirmText(kind, s, names) {
     s = s || {}

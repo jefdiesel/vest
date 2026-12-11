@@ -559,7 +559,7 @@ Item {
             if (l.time) setChainTime(l.time)
             if (sheet !== null) {
                 var freshSheet = findById(schedules, sheet.schedule.id)
-                if (freshSheet && !Logic.isClosed(freshSheet) && !(sheet.kind === "cancel" && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = { kind: sheet.kind, schedule: freshSheet }
+                if (freshSheet && !Logic.isClosed(freshSheet) && !((sheet.kind === "cancel" || sheet.kind === "irrevocable") && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = { kind: sheet.kind, schedule: freshSheet }
                 else sheet = null
             }
             if (pendingAction !== null && pendingAction.snapshot) {
@@ -1601,7 +1601,7 @@ Item {
 
     function askGrave(kind, s) {
         sheet = { kind: kind, schedule: s }
-        if (kind === "cancel") readChain()
+        readChain()
     }
 
     function doGrave() {
@@ -1610,8 +1610,8 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         sheet = null
-        // Vt1 item 6: everything unlocked while the sheet was open: nothing to send.
-        if (k === "cancel" && Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(Logic.NOTHING_TO_CANCEL); return }
+        // Vt1 item 6 (cancel), vt2 item 6 (permanent): everything unlocked while the sheet was open: nothing to send.
+        if (Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT); return }
         if (k === "cancel")
             namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
@@ -2813,7 +2813,8 @@ Item {
                             Action {
                                 objectName: "vest.makePermanent-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
-                                visible: managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator)
+                                // Vt2 item 6: not offered when nothing is locked (it would change nothing; only a fee).
+                                visible: managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator) && !Logic.nothingToCancel(managed.modelData, root.viewTime())
                                 label: "Make it permanent"; busyLabel: "Updating…"; working: root.workingOn === "irrevocable:" + managed.modelData.id
                                 onPressed: root.askGrave("irrevocable", managed.modelData)
                             }
@@ -2832,9 +2833,10 @@ Item {
                         }
                         Body {
                             objectName: "vest.nothingToCancel-" + managed.modelData.id
-                            visible: root.canWrite && !Logic.isClosed(managed.modelData) && managed.modelData.cancelable && managed.modelData.mine.cancel_authority
+                            visible: root.canWrite && !Logic.isClosed(managed.modelData) && managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator)
                                 && Logic.nothingToCancel(managed.modelData, root.viewTime())
-                            text: Logic.NOTHING_TO_CANCEL
+                            // One line for whichever of Cancel and Make it permanent is hidden.
+                            text: Logic.nothingLockedLine(!!managed.modelData.mine.cancel_authority, !!(managed.modelData.mine.cancel_authority || managed.modelData.mine.creator))
                         }
                         Sheet {
                             visible: root.sheet !== null && String(root.sheet.schedule.id) === String(managed.modelData.id)

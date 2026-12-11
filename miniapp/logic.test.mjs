@@ -1079,7 +1079,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const askGraveBlock = qml.slice(qml.indexOf("function askGrave("), qml.indexOf("function doGrave()"));
   check("P11: Main.qml shows claim drift note and refreshes chain on Check claim and Cancel", [
     qml.includes('"vest.claimDriftNote"'),
-    askGraveBlock.includes('if (kind === "cancel") readChain()'),
+    askGraveBlock.includes("readChain()"),  // vt2 item 6: before Make it permanent too
     beginClaimBlock.includes("readChain()"),
     beginPrivateBlock.includes("readChain()")
   ], [true, true, true, true]);
@@ -2333,8 +2333,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, false, true, true, false, false, false, false]);
   check("vt1 item 6: Main.qml hides Cancel, says why, closes an open sheet and refuses at the last step", [
     qml.includes("managed.modelData.mine.cancel_authority && !Logic.nothingToCancel(managed.modelData, root.viewTime())"),
-    qml.includes("text: Logic.NOTHING_TO_CANCEL"),
-    qml.includes('!(sheet.kind === "cancel" && Logic.nothingToCancel(freshSheet, viewTime()))'),
+    qml.includes("text: Logic.nothingLockedLine(!!managed.modelData.mine.cancel_authority,"),
+    qml.includes('!((sheet.kind === "cancel" || sheet.kind === "irrevocable") && Logic.nothingToCancel(freshSheet, viewTime()))'),
     between("function doGrave()", "function doSignal(").indexOf("Logic.nothingToCancel(") < between("function doGrave()", "function doSignal(").indexOf('namesWrite("cancel:"'),
   ], [true, true, true, true]);
 
@@ -2424,4 +2424,17 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     importBlock.indexOf("console.log(") > importBlock.indexOf("Logic.importWrongKind(r.error)"),
     importBlock.indexOf('lastDetail = ""', importBlock.indexOf("console.log(")) < importBlock.indexOf("say(Logic.importProblem(importField.text, r.error), true)"),
   ], [true, true, true]);
+
+  // Item 6: Make it permanent is hidden on a fully unlocked schedule, with one line saying why.
+  check("vt2 item 6: one line for whichever button is hidden", [
+    L.nothingLockedLine(true, true), L.nothingLockedLine(true, false), L.nothingLockedLine(false, true), L.nothingLockedLine(false, false),
+  ], [L.NOTHING_LOCKED, L.NOTHING_TO_CANCEL, L.NOTHING_TO_MAKE_PERMANENT, ""]);
+  const permBlock = between('objectName: "vest.makePermanent-"', 'label: "Make it permanent"; busyLabel');
+  const graveBlock = between("function doGrave()", "function doSignal(");
+  check("vt2 item 6: Main.qml hides Make it permanent, closes an open sheet, refuses at the last step", [
+    permBlock.includes("&& !Logic.nothingToCancel(managed.modelData, root.viewTime())"),
+    graveBlock.indexOf("Logic.nothingToCancel(") < graveBlock.indexOf('namesWrite("irrevocable:"'),
+    graveBlock.includes('say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT)'),
+    between("function askGrave(", "function doGrave()").includes("readChain()") && !between("function askGrave(", "function doGrave()").includes('if (kind === "cancel") readChain()'),
+  ], [true, true, true, true]);
 }
