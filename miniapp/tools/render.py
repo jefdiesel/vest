@@ -118,6 +118,23 @@ EARLIER = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedul
              total_display="1,000 VESTTEST", claimed_display="0 VESTTEST", claimable_display="166 VESTTEST", locked_display="834 VESTTEST", address="77" * 32),
 ]}
 
+# Vest 0.10.3 (vt3): a TKNA schedule (18 decimals) as the module 0.9.2 sends it: whole TKNA with
+# the symbol, `symbol` and `decimals` on the row; and the payer's TKNA holding for Create.
+E18 = 10 ** 18
+TKNA_B58 = "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb"
+TKNA_HEX = "044b4d1cae0af8fc3ab2adf709be6159f40e01bd2ebb04ffd6befb509fc537a8"
+TKNA_LIST = {"ok": True, "time": NOW, "names": {ME: "alice", BOB: "bob"}, "schedules": [
+    schedule(2, {"type": "linear", "start": NOW - 60 * DAY, "end": NOW + 300 * DAY}, str(100 * E18), "0", str(16666666666666666666),
+             {"beneficiary": True, "creator": False, "cancel_authority": False, "milestone_authority": False}, creator=BOB, cancel_authority=BOB, milestone_authority=BOB,
+             program="Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", token_program="FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y",
+             token=TKNA_HEX, token_base58=TKNA_B58, token_name="TKNA", symbol="TKNA", decimals=18, is_token=True,
+             total_display="100 TKNA", claimed_display="0 TKNA", claimable_display="16.666666666666666666 TKNA",
+             locked=str(100 * E18 - 16666666666666666666), locked_display="83.333333333333333334 TKNA", address="78" * 32),
+]}
+TKNA_HOLDINGS = {"ok": True, "token_program": "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y", "holdings": [
+    {"account": ME, "account_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "definition": TKNA_B58, "definition_hex": TKNA_HEX,
+     "name": "Token A", "symbol": "TKNA", "decimals": 18, "balance": str(250 * E18), "balance_display": "250 TKNA", "total_supply": None}]}
+
 # The app calls discover again until it is done: three answers not done, then the one that finds
 # a schedule. Only the fourth answer names bob, so the line shows only if the loop went on.
 SCAN_LOOP = [dict(SCAN_DONE, done=False, to_block=b, from_block=b - 1999) for b in (40699, 42699, 44699)] + [SCAN_NEW]
@@ -189,6 +206,11 @@ SCENARIOS = {
     "settings-earlier-390": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "root.width = 390; root.tab = 'settings'; networkDetails.open = true",
                              "page.contentY = Math.max(0, networkDetails.mapToItem(page.contentItem, 0, 0).y - 16)"),
     "settings-earlier-390-boxes": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "root.width = 390; root.tab = 'settings'; networkDetails.open = true; scroll.start()"),
+    # Vest 0.10.3 (vt3): TKNA in whole tokens at 390 px: the claim detail, and Create with "1.5" typed.
+    "tkna-detail-390": ({"settings": DONE_GUIDE, "list": TKNA_LIST, "token_holdings": TKNA_HOLDINGS}, WALLET_ON, "root.width = 390", "root.recipientId = 2"),
+    "tkna-create-390": ({"settings": DONE_GUIDE, "list": {"ok": True, "time": NOW, "names": {}, "schedules": []}, "token_holdings": TKNA_HOLDINGS}, WALLET_ON,
+                        "root.width = 390; root.tab = 'pay'; root.cKind = 'linear'",
+                        "root.cAssetMode = 'holding'; root.cTokenDef = '" + TKNA_B58 + "'; amountField.text = '1.5'; page.contentY = Math.max(0, amountField.mapToItem(page.contentItem, 0, 0).y - 200)"),
     "unvested-empty": ({"settings": DONE_GUIDE, "list": {"ok": True, "time": NOW, "names": {}, "schedules": []}}, WALLET_ON, "", "root.tab = 'unvested'"),
     "scanning": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.scan = { ok: true, from_block: 38700, to_block: 40699, tip: 45883, done: false }"),
     "new-schedule": ({"settings": DONE_GUIDE, "list": INCOMING, "discover": SCAN_NEW}, WALLET_ON, ""),
