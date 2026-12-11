@@ -9,8 +9,15 @@ In the 2026-12-10 tests, a claim's sheet in Names Wallet opened on the main acco
   - a cancel: the cancel authority; making a schedule permanent: the cancel authority or creator;
   - a new schedule: the creator account the person chose;
   - a milestone unlock: the milestone authority; a transfer: the beneficiary.
-- The account is the one the `vesting` module already chose (`caller` on the built call; `to` for a holding set-up), so the module is unchanged (still 0.9.2).
+- The account is the one the `vesting` module already chose (`caller` on the built call; `to` for a holding set-up), so the module needed no change for it (0.9.3 is for the review fix above).
 - Only a public account written `Public/<base58>` (32 bytes) is passed. Names refuses a call whose `prefer` is private or malformed, so anything else is left out and the person picks, as before. Private claims (`proposePrivateCall`) are unchanged.
+
+## Fixes from an independent review (module 0.9.3)
+- **The app loads again.** 0.10.4's payout box put its handlers on one line joined by `;` after a `{ }` block, which Qt refuses: the whole app failed to load. Each handler is on its own line; all 50 render scenarios load.
+- **Moving a schedule to an LNS name shows the address it points to**, on Names Wallet's approval ("… to a new beneficiary, alice (7vU4…)") and under the transfer box before the move, which can't be undone. The box looks a name up only on Enter or leaving it, never a part of what is being typed, like the payout box.
+- **A token holding set-up that is waiting offers "Withdraw the request"**, not "Don't claim", which left the request approvable in Names Wallet and said nothing was sent.
+- **Web viewer:** a cancelled schedule locks nothing (it showed the refunded amount as "Locked").
+- Checked and not a bug: removing the first of three milestones keeps the other two amounts in their fields (render scenario `milestone-remove`).
 
 ## Names Wallet SDK
 - `miniapp/qml/NamesWalletSDK.mjs` is Names' copy from `names-swap-tokens` `d7ee6977`. It differs from Vest's 0.10.4 copy only in `proposeCall`, which takes `options.prefer`. With Names Wallet 0.22 (`call_prefer` in `get_config().features`) it calls `propose_call_with`; with an older wallet it calls `propose_call`, as before. `NamesWallet.qml` is unchanged (Names' copy differs only in how a comment is wrapped).
