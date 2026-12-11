@@ -12,7 +12,7 @@
 // Every module argument is text: Basecamp's call checker refuses a QML number for an integer.
 // Plain ES module for Node tests and Qt's V4 engine: var and plain functions only.
 
-export const VERSION = "1.0.0"
+export const VERSION = "1.1.0"
 export const MODULE = "vesting"
 
 function isObject(x) { return x !== null && typeof x === "object" }
@@ -50,6 +50,15 @@ export function reply(raw) {
     if (typeof parsed === "string" && MISSING.test(parsed))
         return fail("module_missing", parsed)
     return fail("no_answer", "No answer from the Vesting module. It may still be busy; try again.")
+}
+
+/// The wallet options for a built call (1.1.0, Vest 0.10.5): `{prefer: "Public/<id>"}`, the
+/// account the module chose to sign (`caller`), so Names Wallet 0.22 (`call_prefer`) ticks it on
+/// the sheet. Only a well-formed "Public/<base58>": Names refuses a call whose prefer is private or
+/// malformed, so anything else gives `{}` and the person picks, as before.
+export function callOptions(account) {
+    var a = text(account).trim()
+    return /^Public\/[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a) ? { prefer: a } : {}
 }
 
 /// A private destination cannot be signed by Names Wallet yet.
@@ -120,7 +129,7 @@ export function createVest(host, wallet) {
                     failed: function(r) {
                         done(callback, fail("wallet_failed", text(r && r.error ? r.error : "Names Wallet refused the request.")))
                     }
-                })
+                }, callOptions(b.caller))
             } catch (error) {
                 done(callback, fail("wallet_error", text(error && error.message ? error.message : error)))
             }

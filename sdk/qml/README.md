@@ -69,10 +69,13 @@ Error codes: `module_missing`, `module_error`, `no_answer`, `no_bridge`, `bad_ca
 
 For a write, the module's built call carries `program`, `accounts_json`, `instruction_hex` and
 `summary`; the SDK passes them to `wallet.proposeCall` and reports the request's final state.
+Since 1.1.0 (Vest 0.10.5) it also passes the built call's `caller` as `{prefer: "Public/<id>"}`
+(only a public account), so Names Wallet 0.22 ticks the account that has to sign; older wallets
+ignore it and the person picks.
 `create` does not import the new schedule: call `addSchedule(built.schedule_address, ...)` once the
 request is done, as Vest does.
 
 ## Tests
 
-`node --test sdk/qml/VestSDK.test.mjs` (17 tests): every call, the private-claim refusal, a wallet
+`node --test sdk/qml/VestSDK.test.mjs` (22 tests): every call, the private-claim refusal, the signer passed as `prefer`, a wallet
 rejection, module errors, and a guard that the file uses no BigInt literal or QML-reserved name.

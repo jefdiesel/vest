@@ -1074,6 +1074,16 @@ export function callProgramProblem(built, s) {
         + " lives in, so nothing was sent. Refresh and try again."
 }
 
+/// The options Vest gives the SDK's `proposeCall` (Vest 0.10.5): `{prefer: "Public/<id>"}`, the
+/// account that has to sign (a claim's beneficiary, a cancel's authority, a schedule's creator,
+/// a holding set-up's owner), so Names Wallet 0.22 (`call_prefer`) ticks it on the sheet. Only a
+/// well-formed "Public/<base58>" is passed: Names refuses the whole call on a private or malformed
+/// prefer, so anything else gives `{}` and the person picks, as before 0.10.5.
+export function callOptions(account) {
+    var a = String(account || "").trim()
+    return a.indexOf("Public/") === 0 && base58Length(a.slice(7)) === 32 ? { prefer: a } : {}
+}
+
 /// "Earlier schedule 3" for a schedule of the earlier deployment, "Schedule 3" for the current
 /// one: both deployments number from 0, so the word tells them apart (journey round vt1, item 2).
 export function scheduleName(s) {

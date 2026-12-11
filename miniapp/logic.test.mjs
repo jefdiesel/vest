@@ -1920,7 +1920,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.4: app version (payee look-ups never send partial input; module 0.9.2, >=0.9.2)", meta.version, "0.10.4");
+  check("0.10.5: app version (the signer is ticked in Names Wallet 0.22; module 0.9.2, >=0.9.2)", meta.version, "0.10.5");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2728,4 +2728,55 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     (qml.match(/checkPayee\(\)/g) || []).length,
     field.includes("signal editingFinished()") && field.includes("onEditingFinished: field.editingFinished()"),
   ], [true, true, true, true, 0, true]);
+}
+
+// ── Vest 0.10.5: Names Wallet is told which account signs (prefer, Names 0.22) ─────────
+{
+  const FULL = "FLBC4VrQ12UDpbG2ArnRgcwrZTz5cabKbT9oY1M7BE2Z"; // 32 bytes
+  const PUB = "Public/" + FULL;
+  check("callOptions: a public 32-byte base58 account is the prefer", [L.callOptions(PUB), L.callOptions("  " + PUB + " ")], [{ prefer: PUB }, { prefer: PUB }]);
+  check("callOptions: private, hex, bare, short, junk and empty are left out (Names would refuse the call)", [
+    L.callOptions("Private/" + FULL), L.callOptions("Public/" + "ab".repeat(32)), L.callOptions(FULL),
+    L.callOptions("Public/" + FULL.slice(0, 40)), L.callOptions("Public/0OIl"), L.callOptions(""), L.callOptions(null), L.callOptions(undefined),
+  ], [{}, {}, {}, {}, {}, {}, {}, {}]);
+
+  // The Names Wallet SDK copy is Names' own (names-swap-tokens d7ee6977): proposeCall takes options.prefer.
+  const sdkFor = (features) => {
+    const seen = [];
+    const w = SDK.create({
+      call: (mod, method, args, cb) => { seen.push([method, args]); cb(JSON.stringify({ success: true, value: { request: "r1", state: "pending" } })); return true; },
+      later: () => {},
+      open: () => {},
+    });
+    w.current = { module: "names", display_name: "Names", app: "names_ui", sdk_version: "1.1" };
+    w.features = features;
+    return { w, seen };
+  };
+  const prop = (features, options) => {
+    const x = sdkFor(features);
+    x.w.proposeCall("Prog", "[]", "00", "Claim", {}, options);
+    return x.seen;
+  };
+  check("prefer is sent with propose_call_with when Names has call_prefer", prop(["call_prefer"], L.callOptions(PUB)),
+    [["propose_call_with", ["Prog", "[]", "00", "Claim", JSON.stringify({ prefer: PUB })]]]);
+  check("without call_prefer (Names before 0.22) the call is propose_call, as before", prop(["sent_state"], L.callOptions(PUB)),
+    [["propose_call", ["Prog", "[]", "00", "Claim"]]]);
+  check("a private account is never sent as prefer: propose_call even with call_prefer", prop(["call_prefer"], L.callOptions("Private/" + FULL)),
+    [["propose_call", ["Prog", "[]", "00", "Claim"]]]);
+  check("no account known: propose_call", prop(["call_prefer"], L.callOptions("")), [["propose_call", ["Prog", "[]", "00", "Claim"]]]);
+
+  // Main.qml: each public proposeCall names its signer; the private claim is untouched.
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (from, to) => qml.slice(qml.indexOf(from), qml.indexOf(to, qml.indexOf(from)));
+  const setup = between("function setupHolding()", "function confirmClaim()");
+  const claim = between("function confirmClaim()", "function cancelClaim()");
+  const write = between("function namesWrite(", "// ── ");
+  check("Main.qml: the holding set-up prefers its owner (the claim's destination), the claim its beneficiary, every other change the module's caller", [
+    /wallet\.proposeCall\(c\.setup\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.to\)\)\s*\}\s*$/.test(setup),
+    /wallet\.proposeCall\(c\.names\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.caller\)\)\s*\}\s*$/.test(claim),
+    /wallet\.proposeCall\(r\.program[\s\S]*\}, Logic\.callOptions\(r\.caller\)\)\s*\}, 120000\)/.test(write),
+    (qml.match(/wallet\.proposeCall\(/g) || []).length,
+    (qml.match(/Logic\.callOptions\(/g) || []).length,
+    /proposePrivateCall\([^\n]*callOptions/.test(qml),
+  ], [true, true, true, 3, 3, false]);
 }

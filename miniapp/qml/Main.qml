@@ -1290,6 +1290,8 @@ Item {
         workingOn = "setup"
         setupDone = null
         var token = Logic.setupTokenName(c.names)
+        // Vest 0.10.5: the holding's owner approves the set-up (the claim's destination), so Names
+        // Wallet 0.22 ticks that account on its sheet.
         wallet.proposeCall(c.setup.program, c.setup.accounts_json, c.setup.instruction_hex, c.setup.summary, {
             sent: function(v, watch) { root.claimWatch = watch; root.claimRequest = v },
             update: function(v) { root.claimRequest = v },
@@ -1325,7 +1327,7 @@ Item {
                 root.lastDetail = m.detail
                 root.say(m.line, true)
             }
-        })
+        }, Logic.callOptions(c.names.to))
     }
 
     function confirmClaim() {
@@ -1338,6 +1340,7 @@ Item {
         busy = true
         workingOn = "claim"
         var shown = function(v) { v.amountDisplay = c.amountDisplay; root.claimRequest = v }
+        // Vest 0.10.5: the beneficiary signs (the "fee paid from" account); Names Wallet 0.22 ticks it.
         wallet.proposeCall(c.names.program, c.names.accounts_json, c.names.instruction_hex, c.names.summary, {
             sent: function(v, watch) { root.claimWatch = watch; shown(v) },
             update: shown,
@@ -1376,7 +1379,7 @@ Item {
                 lastDetail = m.detail
                 say(m.line, true)
             }
-        })
+        }, Logic.callOptions(c.names.caller))
     }
 
     function cancelClaim() {
@@ -1465,6 +1468,8 @@ Item {
             var thing = Logic.writeWhat(what)
             // The summary Names shows is Vest's own words: say the LNS name the person typed, not only an address.
             var summary = summaryFor ? summaryFor(r) : r.summary
+            // Vest 0.10.5: the account the module chose to sign (creator, cancel or milestone
+            // authority, beneficiary) is ticked on Names Wallet 0.22's sheet.
             wallet.proposeCall(r.program, r.accounts_json, r.instruction_hex, summary, {
                 sent: function(v) {
                     root.writeRequest = { request: v.request, built: r, done: done, what: thing }
@@ -1503,7 +1508,7 @@ Item {
                     root.lastDetail = m.detail
                     root.say(m.line, true)
                 }
-            })
+            }, Logic.callOptions(r.caller))
         }, 120000)
     }
 

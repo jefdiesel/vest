@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createVest, reply, isPrivate, VERSION, MODULE } from './VestSDK.mjs';
+import { createVest, reply, isPrivate, callOptions, VERSION, MODULE } from './VestSDK.mjs';
+import * as Names from '../../miniapp/qml/NamesWalletSDK.mjs';
 
 const BUILT = {
     program: 'Prog111111111111111111111111111111111',
@@ -31,10 +32,13 @@ function hostFor(answers, options) {
 function walletFor(options) {
     const o = options || {};
     const proposed = [];
+    const given = [];
     return {
         proposed: proposed,
-        proposeCall: function (program, accounts, hex, summary, handlers) {
+        options: given,
+        proposeCall: function (program, accounts, hex, summary, handlers, opts) {
             proposed.push({ program: program, accounts: accounts, hex: hex, summary: summary });
+            given.push(opts);
             if (o.throws) throw new Error('wallet is gone');
             if (o.proposeFailed) { handlers.failed({ error: 'Names Wallet refused the request.' }); return; }
             handlers.sent({ request: 'r1' });
@@ -47,7 +51,7 @@ function walletFor(options) {
 }
 
 test('exports and the module name', () => {
-    assert.equal(VERSION, '1.0.0');
+    assert.equal(VERSION, '1.1.0');
     assert.equal(MODULE, 'vesting');
 });
 
@@ -210,6 +214,61 @@ test('an incomplete built call is refused before the wallet is asked', async () 
     assert.equal(r.ok, false);
     assert.equal(r.code, 'bad_call');
     assert.equal(w.proposed.length, 0);
+});
+
+// 1.1.0 (Vest 0.10.5): the account the module chose to sign is passed as the wallet's prefer.
+const SIGNER = 'Public/' + '2'.repeat(44);
+test('callOptions: a public base58 account only; private, hex, malformed and empty give {}', () => {
+    assert.deepEqual(callOptions(SIGNER), { prefer: SIGNER });
+    assert.deepEqual(callOptions('  ' + SIGNER + ' '), { prefer: SIGNER });
+    assert.deepEqual(callOptions('Private/' + '2'.repeat(44)), {});
+    assert.deepEqual(callOptions('Public/' + 'ab'.repeat(32)), {});
+    assert.deepEqual(callOptions('2'.repeat(44)), {});
+    assert.deepEqual(callOptions('Public/0OIl' + '2'.repeat(40)), {});
+    assert.deepEqual([callOptions(''), callOptions(null), callOptions(undefined)], [{}, {}, {}]);
+});
+
+test('claim, create and cancel pass the built caller as prefer; none when the module gave none', async () => {
+    const built = Object.assign({}, BUILT, { caller: SIGNER, caller_hex: '22'.repeat(32) });
+    const h = hostFor({ claim_call: built, create_call: built, cancel_call: built, signal_call: BUILT });
+    const w = walletFor();
+    const v = createVest(h, w);
+    await ask((done) => v.claim(3, SIGNER, done));
+    await ask((done) => v.create({ kind: 'linear' }, done));
+    await ask((done) => v.cancel(3, done));
+    await ask((done) => v.unlockMilestone(3, 0, done));
+    assert.deepEqual(w.options, [{ prefer: SIGNER }, { prefer: SIGNER }, { prefer: SIGNER }, {}]);
+});
+
+test('a private caller is never sent as prefer', async () => {
+    const built = Object.assign({}, BUILT, { caller: 'Private/' + '2'.repeat(44) });
+    const w = walletFor();
+    await ask((done) => createVest(hostFor({ cancel_call: built }), w).cancel(3, done));
+    assert.deepEqual(w.options, [{}]);
+});
+
+// With the real Names Wallet SDK: propose_call_with when Names has call_prefer, else propose_call.
+function namesWallet(features) {
+    const seen = [];
+    const w = Names.create({
+        call: (mod, method, args, cb) => { seen.push([method, args]); cb(JSON.stringify({ success: true, value: { request: 'r1', state: 'pending' } })); return true; },
+        later: () => {},
+        open: () => {}
+    });
+    w.current = { module: 'names', display_name: 'Names', app: 'names_ui', sdk_version: '1.1' };
+    w.features = features;
+    return { w: w, seen: seen };
+}
+test('through the Names Wallet SDK: prefer goes in propose_call_with with call_prefer, else propose_call', () => {
+    const built = Object.assign({}, BUILT, { caller: SIGNER });
+    const answers = { cancel_call: built };
+    const newer = namesWallet(['call_prefer']);
+    createVest(hostFor(answers), newer.w).cancel(3, () => {});
+    const older = namesWallet([]);
+    createVest(hostFor(answers), older.w).cancel(3, () => {});
+    const first = (x) => x.seen.filter((c) => c[0].indexOf('propose_call') === 0)[0];
+    assert.deepEqual(first(newer), ['propose_call_with', [BUILT.program, BUILT.accounts_json, BUILT.instruction_hex, BUILT.summary, JSON.stringify({ prefer: SIGNER })]]);
+    assert.deepEqual(first(older), ['propose_call', [BUILT.program, BUILT.accounts_json, BUILT.instruction_hex, BUILT.summary]]);
 });
 
 test('the file is QML-engine safe: no BigInt literals or reserved names', () => {
