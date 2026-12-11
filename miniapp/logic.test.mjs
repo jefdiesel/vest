@@ -1213,7 +1213,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     definition_hex: DEF2,
     name: null,
     balance: "100",
-    balance_display: "100 units"
+    balance_display: "100 base units"
   };
 
   check("holdingsForAccount and findHolding match hex or base58 accounts and definitions", [
@@ -1246,11 +1246,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "MTK",
     "Acme · " + L.short(DEF1_B58),
     "Token · " + L.short(DEF2_B58),
-    "Acme",
-    "units",
+    "base units of Acme",
+    "base units",
     "1,000,000 Acme",
-    "1,000,000 units",
-    "1,000,000 units",
+    "1,000,000 base units",
+    "1,000,000 base units",
     "Acme · " + L.short(DEF1_B58),
     L.short(DEF1_B58)
   ]);
@@ -1288,7 +1288,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.tokenAmountProblem("abc", "Amount", ""),
     L.shortOfTokenFunds("5000", "5000", null, "Acme"),
     L.shortOfTokenFunds("5000", "6000", null, "Acme"),
-    L.shortOfTokenFunds("5000", "0", ["3000", "3000"], "units"),
+    L.shortOfTokenFunds("5000", "0", ["3000", "3000"], "base units"),
     L.shortOfTokenFunds(null, "6000", null, "Acme")
   ], [
     "",
@@ -1296,10 +1296,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Token amounts come in whole units: 1000, not 0.5.",
     "Amount must be more than 0 Acme.",
     "Amount: enter how many Acme.",
-    "Enter a whole number of units, for example 1000.",
+    "Enter a whole number of base units, for example 1000.",
     "",
     "This schedule needs 6,000 Acme, and the paying account holds 5,000 Acme. Lower the amount, or add more Acme to the account first.",
-    "This schedule needs 6,000 units, and the paying account holds 5,000 units. Lower the amount, or add more units to the account first.",
+    "This schedule needs 6,000 base units, and the paying account holds 5,000 base units. Lower the amount, or add more base units to the account first.",
     ""
   ]);
 
@@ -1398,7 +1398,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     token_base58: DEF1_B58,
     token_name: null,
     total: "1000",
-    total_display: "1,000 units",
+    total_display: "1,000 base units",
     claimed: "0",
     claimable: "0",
     creator: HEX1,
@@ -1417,11 +1417,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Acme",
     L.short(DEF1_B58),
     "Schedule 7 · evenly · 1,000 Acme",
-    "Schedule 8 · evenly · 1,000 units (" + L.short(DEF1_B58) + ")",
+    "Schedule 8 · evenly · 1,000 base units (" + L.short(DEF1_B58) + ")",
     "Schedule 7 · 1,000 Acme from alice",
-    "Schedule 8 · 1,000 units (" + L.short(DEF1_B58) + ") from alice",
-    "0 Acme to claim",
-    "0 units to claim"
+    "Schedule 8 · 1,000 base units (" + L.short(DEF1_B58) + ") from alice",
+    "0 base units of Acme to claim",
+    "0 base units to claim"
   ]);
 
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
@@ -2357,7 +2357,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("vt1 item 7: Main.qml says which, for public and private claims", [
     qml.includes("isToken: !Logic.isNative(s.token), vestsOverTime"),
     qml.includes("native: c.isToken === false"),
-    qml.includes('Logic.nextLine("claim", { isPrivate: true, native: !isToken })'),
+    qml.includes('Logic.nextLine("claim", { isPrivate: true, native: !isToken,'),
   ], [true, true, true]);
 
   // Item 8

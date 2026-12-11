@@ -90,6 +90,7 @@ Item {
         Qt.callLater(root.pickWorkingDest)
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
+    property var setupDone: null               // Vest 0.10.3: {id, line} once a holding set-up has landed
     property string claimDest: "public"        // "public" or "Private/<base58>"
     // Vt2 item 1: true while Vest itself moves the selection or the destination (a read, a tab
     // switch); only a change the person makes drops the last claim's result.
@@ -232,7 +233,11 @@ Item {
     readonly property string activeTokenDef: cAssetMode === "holding"
         ? cTokenDef
         : (cAssetMode === "custom" ? customTokenField.text.trim() : "LEZ")
-    readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnitLabel(selectedHolding, activeTokenDef) : "LEZ"
+    // Vest 0.10.3: the token Create pays, with its decimals: from the holding, else the typed
+    // address's check (null until that has answered; Create waits for it).
+    readonly property var activeToken: isTokenCreate ? Logic.createTokenInfo(selectedHolding, customTokenCheck, customTokenField.text) : null
+    readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnit(activeToken) : "LEZ"
+    readonly property int activeTokenDecimals: activeToken ? activeToken.decimals : 0
     readonly property bool privateSupported: Logic.privateClaimSupported(wallet.features)
     readonly property bool privateReady: Logic.privateClaimReady(wallet.features, accounts)
     readonly property string networkName: info && info.network && info.network.name ? info.network.name : ""
@@ -600,7 +605,7 @@ Item {
                     pendingPollTimer.stop()
                     resultAt = pa.at
                     resultFor = pa.scheduleId
-                    say(Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx), false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate }), false, pa.tx)
+                    say(Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx), false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate, allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending) }), false, pa.tx)
                 } else if (connected && pendingAction.tries < 36 && !pendingPollTimer.running) {
                     pendingPollTimer.restart()
                 }
@@ -1062,7 +1067,7 @@ Item {
                     root.resultAt = "claim"
                     root.resultFor = sid
                     root.failedAction = null
-                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken }), false, tx)
+                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken, allClaimed: Logic.claimTakesTheRest(root.findById(root.schedules, sid)) }), false, tx)
                     root.refresh()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
@@ -1206,6 +1211,7 @@ Item {
                 return
             }
             confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), vestsOverTime: Logic.vestsOverTime(s),
+                        allClaimed: Logic.claimTakesTheRest(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
                         destAccount: dest, to: to, approveAs: to !== "" ? (r.caller_hex || s.beneficiary) : "",
                         feePayer: r.caller_hex || s.beneficiary,
@@ -1279,6 +1285,7 @@ Item {
         lastDetail = ""
         busy = true
         workingOn = "setup"
+        setupDone = null
         var token = Logic.setupTokenName(c.names)
         wallet.proposeCall(c.setup.program, c.setup.accounts_json, c.setup.instruction_hex, c.setup.summary, {
             sent: function(v, watch) { root.claimWatch = watch; root.claimRequest = v },
@@ -1293,6 +1300,8 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.confirm = null
+                    // Vest 0.10.3: said before the claim card that follows.
+                    root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }
                     root.say((c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx)
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
                 } else if (Logic.isSentWaiting(v)) {
@@ -1341,7 +1350,7 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.failedAction = null
-                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false }), false, tx)
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx)
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
@@ -1415,7 +1424,7 @@ Item {
     }
 
     function amountOf(text) {
-        return Logic.toBase(text, root.isTokenCreate ? 0 : root.nativeDecimals)
+        return Logic.toBase(text, root.isTokenCreate ? root.activeTokenDecimals : root.nativeDecimals)
     }
 
     function sharedParams() {
@@ -1541,6 +1550,8 @@ Item {
         if (isTok) {
             var tokErr = Logic.tokenAddressProblem(p.token)
             if (tokErr !== "") { say(tokErr, true); return }
+            // Vest 0.10.3: the token's decimals must be known before an amount is read.
+            if (root.activeToken === null) { say(Logic.TOKEN_NOT_CHECKED, true); return }
         }
         p.beneficiary = beneficiaryField.text.trim()
         // A name Names Wallet looked up: the schedule is for the account it found.
@@ -1550,13 +1561,13 @@ Item {
         if (benProblem !== "") { say("Who receives it: " + benProblem, true); return }
         if (cKind !== "milestone") {
             var amtProblem = isTok
-                ? Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit)
+                ? Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit, root.activeTokenDecimals)
                 : Logic.amountProblem(amountField.text, "Amount", root.nativeDecimals)
             if (amtProblem !== "") { say(amtProblem, true); return }
         } else {
             for (var i = 0; i < cTranches.length; i++) {
                 var trProblem = isTok
-                    ? Logic.tokenAmountProblem(cTranches[i], "Milestone " + (i + 1), tokUnit)
+                    ? Logic.tokenAmountProblem(cTranches[i], "Milestone " + (i + 1), tokUnit, root.activeTokenDecimals)
                     : Logic.amountProblem(cTranches[i], "Milestone " + (i + 1), root.nativeDecimals)
                 if (trProblem !== "") { say(trProblem, true); return }
             }
@@ -1577,7 +1588,7 @@ Item {
         } else {
             var holding = root.selectedHolding
             if (holding) {
-                var notEnoughTok = Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit)
+                var notEnoughTok = Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit, root.activeTokenDecimals)
                 if (notEnoughTok !== "") { say(notEnoughTok, true); return }
             }
             if (root.cSponsorOn) {
@@ -2120,7 +2131,8 @@ Item {
                         enabled: root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: "My public account"
-                        detail: root.publicTokenClaimBlocked ? "Needs Names Wallet 0.21.0" : root.selected ? Logic.labelled(root.selected.beneficiary, root.names) + (root.slotTakenText !== "" ? " · holds another token" : "") : ""
+                        // Vest 0.10.3: says, like the other rows, when it needs a holding of the token first.
+                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && root.slotTakenText === ""
                         opacity: root.publicTokenClaimBlocked || root.slotTakenText !== "" ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -2202,6 +2214,15 @@ Item {
                     }
                 }
 
+                // Vest 0.10.3: the holding set-up has landed; the claim card follows.
+                Body {
+                    objectName: "vest.setupDoneLine"
+                    visible: root.setupDone !== null && root.confirm !== null && !root.confirm.needsHolding
+                        && !!root.selected && String(root.confirm.id) === String(root.selected.id) && root.setupDone.id === String(root.confirm.id)
+                    text: root.setupDone ? root.setupDone.line : ""
+                    color: look.ink
+                    font.weight: Font.Medium
+                }
                 Sheet {
                     id: claimSheet
                     // Vt1 item 3: only under the schedule it is for.
@@ -2484,7 +2505,7 @@ Item {
                         objectName: "vest.assetHolding-" + index
                         Layout.fillWidth: true
                         label: Logic.holdingLabel(modelData)
-                        detail: modelData.balance_display || Logic.tokenAmountText(modelData.balance, Logic.tokenNameOf(modelData))
+                        detail: modelData.balance_display || Logic.tokenAmountOf(modelData.balance, modelData)
                         chosen: root.cAssetMode === "holding" && root.cTokenDef === modelData.definition
                         onPressed: { root.cAssetMode = "holding"; root.cTokenDef = modelData.definition }
                     }
@@ -2627,7 +2648,7 @@ Item {
                         wrapMode: Text.Wrap
                     }
                     Label { visible: root.cKind !== "milestone"; text: root.isTokenCreate ? "How much (" + root.activeTokenUnit + ")" : "How much" }
-                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: root.isTokenCreate ? root.activeTokenUnit + ", e.g. 1000" : "LEZ, e.g. 1000"; onTextChanged: root.clearCreateError() }
+                    Field { id: amountField; objectName: "vest.amountField"; look: root.look; visible: root.cKind !== "milestone"; Layout.fillWidth: true; hint: root.isTokenCreate ? Logic.tokenAmountHint(root.activeTokenUnit, root.activeTokenDecimals) : "LEZ, e.g. 1000"; onTextChanged: root.clearCreateError() }
                     Repeater {
                         model: root.cKind === "milestone" ? root.trancheCount : 0
                         delegate: ColumnLayout {
@@ -2655,7 +2676,7 @@ Item {
                         visible: root.cKind === "milestone"
                         color: look.ink
                         text: (root.trancheEdits, "Total: " + (root.isTokenCreate
-                            ? Logic.tokenAmountText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, 0) }).filter(function(v) { return v !== "" }).concat(["0"])), root.activeTokenUnit)
+                            ? Logic.tokenAmountText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.activeTokenDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.activeTokenUnit, root.activeTokenDecimals)
                             : Logic.lezText(Logic.sumAmounts(root.cTranches.map(function(t) { return Logic.toBase(t, root.nativeDecimals) }).filter(function(v) { return v !== "" }).concat(["0"])), root.nativeDecimals)))
                     }
                     Action { objectName: "vest.addMilestoneButton"; look: root.look; visible: root.cKind === "milestone"; label: "Add a milestone"; onPressed: { root.cTranches.push(""); root.trancheCount = root.cTranches.length; root.trancheEdits += 1; root.clearCreateError() } }

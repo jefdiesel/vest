@@ -461,11 +461,11 @@ export function fromModule(row) {
     out.signalled = row.signalled || []
     out.mine = row.mine || {}
     out.tokenBase58 = isNative(row.token) ? "" : (row.token_base58 || base58Of(row.token))
+    // Vest 0.10.3: a listed token by its symbol (the module also sends it as token_name).
+    var tokenWord = isNative(row.token) ? "" : tokenInfo(row).name
     out.tokenLabel = isNative(row.token)
         ? TOKEN
-        : (row.token_name && String(row.token_name).trim().toUpperCase() !== TOKEN
-            ? clean(row.token_name)
-            : short(out.tokenBase58 || row.token))
+        : (tokenWord !== "" ? tokenWord : short(out.tokenBase58 || row.token))
     return out
 }
 
@@ -889,6 +889,14 @@ export function isClosed(s) {
     return !!s.cancelled || isFullyClaimed(s)
 }
 
+/// Vest 0.10.3: a claim of schedule `s` takes everything left: nothing is locked any more (all
+/// vested, or cancelled), so after it the schedule is fully claimed and nothing more unlocks.
+export function claimTakesTheRest(s) {
+    if (!s) return false
+    if (s.cancelled || isFullyClaimed(s)) return true
+    return s.locked !== undefined && s.locked !== null && String(s.locked) !== "" && !above(String(s.locked), "0")
+}
+
 /// Nothing left to do for anyone: closed, and nothing claimable.
 export function isFinished(s) {
     s = s || {}
@@ -909,7 +917,7 @@ export function rowState(s) {
     s = s || {}
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
-    var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountText("0", s.token_name || "units")
+    var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountOf("0", s)
     return (s.claimable_display || fallback) + " to claim"
 }
 
@@ -1301,7 +1309,11 @@ export const NON_CANONICAL_TOKEN = "Vest only accepts tokens made with the netwo
 
 export function tokenCheckResult(text, r) {
     var x = r || {}
-    if (x.ok) return { text: String(text), checking: false, ok: true, error: "", name: clean(x.name || "") }
+    // Vest 0.10.3: a listed token's symbol and decimals come with it (amounts in whole tokens).
+    if (x.ok) {
+        var t = tokenInfo(x)
+        return { text: String(text), checking: false, ok: true, error: "", name: t.name, symbol: t.symbol, decimals: t.decimals }
+    }
     var said = x.earlier_token_program ? earlierTokenRefusal(x) : ""
     return { text: String(text), checking: false, ok: false, error: said || clean(x.error || NON_CANONICAL_TOKEN), name: "" }
 }
@@ -1585,7 +1597,10 @@ export function nextLine(action, info) {
     if (action === "claim") {
         // Journey round vt1, item 7: a native schedule pays LEZ, not tokens.
         var what = info.native === true ? "The " + TOKEN + " is in " : "The tokens are in "
-        return what + (info.isPrivate ? "your private account." : info.toLabel ? info.toLabel + "." : "your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
+        var where = what + (info.isPrivate ? "your private account." : info.toLabel ? info.toLabel + "." : "your account.")
+        // Vest 0.10.3: the claim took the rest; nothing more unlocks.
+        if (info.allClaimed) return where + " Everything is claimed."
+        return where + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
     }
     if (action === "cancel") return "Nothing more unlocks. What had already unlocked stays theirs to claim."
     if (action === "irrevocable") return "Nobody can cancel it any more; it runs to the end."
@@ -1601,12 +1616,63 @@ export function nextLine(action, info) {
 /// Base units as "1,111 LEZ" (0 decimals) or "1,111.5 LEZ" when `decimals` > 0.
 export function lezText(base, decimals) {
     var dec = (decimals === undefined || decimals === null) ? DECIMALS : Number(decimals)
+    return fromBase(base, dec) + " LEZ"
+}
+
+/// Vest 0.10.3: base units as whole tokens of `decimals` places, grouped, trailing zeros
+/// dropped: ("1500000000000000000", 18) → "1.5", ("100000000000000000000", 18) → "100". Exact:
+/// works on the digits, never on floats (100 TKNA is 10^20 base units, past 2^53). The module's
+/// Rust formatter (display::whole_tokens) gives the same text.
+export function fromBase(base, decimals) {
+    var dec = decimalsOf(decimals)
     var d = norm(base)
-    if (dec <= 0) return grouped(d) + " LEZ"
+    if (dec <= 0) return grouped(d)
     while (d.length <= dec) d = "0" + d
     var whole = d.slice(0, d.length - dec), frac = d.slice(d.length - dec).replace(/0+$/, "")
-    return grouped(whole) + (frac ? "." + frac : "") + " LEZ"
+    return grouped(whole) + (frac ? "." + frac : "")
 }
+
+/// A token's decimals as the module gives them (`decimals` on a schedule, holding or token
+/// check): a whole number 0..38, else 0 (an unlisted token, or a row from an older module).
+export function decimalsOf(value) {
+    var n = Number(value)
+    return isFinite(n) && n >= 0 && n <= 38 && Math.floor(n) === n ? n : 0
+}
+
+/// Vest 0.10.3: what Vest knows of a token from a module row (a schedule, a holding or a
+/// `check_token` answer). A token the network profile lists has a `symbol` and `decimals`: its
+/// amounts are typed and shown in whole tokens ("1.5 TKNA"). Any other token: base units of its
+/// name, decimals 0. `{listed, symbol, name, decimals}`; never "LEZ".
+export function tokenInfo(x) {
+    x = x || {}
+    var sym = clean(x.symbol || "").trim()
+    if (sym.toUpperCase() === TOKEN) sym = ""
+    var name = clean(x.token_name || x.name || "").trim()
+    if (name.toUpperCase() === TOKEN) name = ""
+    return { listed: sym !== "", symbol: sym, name: sym || name, decimals: sym ? decimalsOf(x.decimals) : 0 }
+}
+
+/// The unit word for a token's amounts: "TKNA" for a listed token, "base units of Acme" for
+/// another named one, "base units" when nothing is known.
+export function tokenUnit(info) {
+    var t = info || {}
+    if (t.listed && t.symbol) return t.symbol
+    return t.name ? "base units of " + t.name : "base units"
+}
+
+/// The token Create pays (Vest 0.10.3): from the paying account's holding when it has one, else
+/// from the typed address's check once it has answered for that text. null while not known (the
+/// check hasn't answered): Create waits, so "100" is never sent as base units of an 18-decimal
+/// token.
+export function createTokenInfo(holding, check, typed) {
+    if (holding) return tokenInfo(holding)
+    if (check && check.ok && !check.checking && String(check.text) === String(typed == null ? "" : typed).trim())
+        return tokenInfo(check)
+    return null
+}
+
+/// Create pressed before the typed token's check has answered.
+export const TOKEN_NOT_CHECKED = "Vest is still checking the token. Try again in a moment."
 
 export function shortOfFunds(balance, amount, tranches, decimals) {
     if (balance === null || balance === undefined || balance === "") return ""
@@ -1667,18 +1733,32 @@ export function holdingLabel(holding) {
     return (nm || "Token") + (defB58 ? " · " + short(defB58) : "")
 }
 
-/// Unit word for token amount inputs and errors: the token's name/symbol, else "units".
+/// Unit word for token amount inputs and errors (Vest 0.10.3): a listed token's symbol, else
+/// "base units of <name>", else "base units".
 export function tokenUnitLabel(holding, definition) {
-    var nm = tokenNameOf(holding)
-    if (nm) return nm
-    return "units"
+    return tokenUnit(tokenInfo(holding))
 }
 
-/// Format a base-unit token amount with its unit (never "LEZ").
-export function tokenAmountText(amount, unit) {
+/// Format a base-unit token amount with its unit (never "LEZ"), in whole tokens of `decimals`
+/// places (0, or left out: base units as they are).
+export function tokenAmountText(amount, unit, decimals) {
     var u = clean(unit || "").trim()
-    if (!u || u.toUpperCase() === TOKEN) u = "units"
-    return grouped(norm(amount)) + " " + u
+    if (!u || u.toUpperCase() === TOKEN) u = "base units"
+    return fromBase(amount, decimals) + " " + u
+}
+
+/// The amount field's hint for a token (Vest 0.10.3): "TKNA, e.g. 1.5" for a token with
+/// decimals, "base units of Acme, e.g. 1000" for whole base units.
+export function tokenAmountHint(unit, decimals) {
+    var u = clean(unit || "").trim() || "base units"
+    return u + (decimalsOf(decimals) > 0 ? ", e.g. 1.5" : ", e.g. 1000")
+}
+
+/// A schedule's (or holding's) token amount in base units, as Vest shows it: "1.5 TKNA",
+/// "1,000 base units of Acme".
+export function tokenAmountOf(amount, x) {
+    var t = tokenInfo(x)
+    return tokenAmountText(amount, tokenUnit(t), t.decimals)
 }
 
 /// Label for the Token row on a schedule detail card.
@@ -1710,7 +1790,7 @@ export function customTokenStatus(text, creatorHoldings, holdingsLoaded, check) 
     if (tokenCheckProblem(check, text) !== "") return ""
     var found = findHolding(creatorHoldings, text)
     if (found) {
-        var shown = found.balance_display || tokenAmountText(found.balance, tokenNameOf(found))
+        var shown = found.balance_display || tokenAmountOf(found.balance, found)
         return "Paying account holds " + shown + "."
     }
     if (holdingsLoaded)
@@ -1718,17 +1798,31 @@ export function customTokenStatus(text, creatorHoldings, holdingsLoaded, check) 
     return "Token definition address looks valid."
 }
 
-/// Why `text` isn't a valid positive whole-unit token amount, or "".
-export function tokenAmountProblem(text, what, unit) {
-    if (toBase(text, 0) !== "") return ""
+/// Why `text` isn't a valid positive token amount, or "". `decimals` (Vest 0.10.3): the token's
+/// decimals; a listed token is typed in whole tokens ("1.5" of TKNA), never with more decimals
+/// than it has. 0 or left out: base units, whole numbers only.
+export function tokenAmountProblem(text, what, unit, decimals) {
+    var d = decimalsOf(decimals)
+    if (toBase(text, d) !== "") return ""
     var label = what || "Amount"
     var u = clean(unit || "").trim()
-    if (!u || u.toUpperCase() === TOKEN) u = "units"
+    if (!u || u.toUpperCase() === TOKEN) u = "base units"
     var raw = String(text == null ? "" : text).trim()
     if (raw === "") return label + ": enter how many " + u + "."
     var point = raw.indexOf(".")
     var whole0 = point < 0 ? raw : raw.slice(0, point)
     var commas0 = whole0.indexOf(",") < 0 || /^\d{1,3}(,\d{3})+$/.test(whole0)
+    if (d > 0) {
+        if (/^\d+,\d{1,2}$/.test(raw) || (point >= 0 && raw.slice(point).indexOf(",") >= 0))
+            return label + ": use a dot for decimals (1.5, not 1,5)."
+        var m = commas0 ? /^(\d*)(?:\.(\d*))?$/.exec(raw.replace(/,/g, "")) : null
+        if (m && (m[1] !== "" || (m[2] || "") !== "")) {
+            if ((m[2] || "").length > d)
+                return label + ": " + u + " has at most " + d + " decimal places. Use fewer digits after the dot."
+            return label + " must be more than 0 " + u + "."
+        }
+        return label + ": enter an amount of " + u + ", for example 1.5."
+    }
     if (point >= 0 && commas0 && raw.slice(point).indexOf(",") < 0) {
         var s0 = raw.replace(/,/g, "")
         var m0 = /^(\d*)\.(\d*)$/.exec(s0)
@@ -1743,13 +1837,13 @@ export function tokenAmountProblem(text, what, unit) {
 }
 
 /// "" when the paying account's token holding covers the schedule, else what to say.
-export function shortOfTokenFunds(balance, amount, tranches, unit) {
+export function shortOfTokenFunds(balance, amount, tranches, unit, decimals) {
     if (balance === null || balance === undefined || balance === "") return ""
     var need = tranches && tranches.length ? sumAmounts(tranches.map(function(t) { return String(t || "0") })) : String(amount || "0")
     if (!above(need, String(balance))) return ""
     var u = clean(unit || "").trim()
-    if (!u || u.toUpperCase() === TOKEN) u = "units"
-    return "This schedule needs " + tokenAmountText(need, u) + ", and the paying account holds " + tokenAmountText(String(balance), u) + ". Lower the amount, or add more " + u + " to the account first."
+    if (!u || u.toUpperCase() === TOKEN) u = "base units"
+    return "This schedule needs " + tokenAmountText(need, u, decimals) + ", and the paying account holds " + tokenAmountText(String(balance), u, decimals) + ". Lower the amount, or add more " + u + " to the account first."
 }
 
 /// Plain hint explaining the measured claim cost when sponsoring private token claims.
@@ -2192,7 +2286,7 @@ export function scheduleTokenName(s) {
 
 /// The name of the token in a holding row, else "token <short id>".
 function holdingTokenName(h) {
-    var name = clean((h && h.name) || "").trim()
+    var name = tokenInfo(h).name
     return name !== "" ? name : "token " + short(String((h && (h.definition || h.definition_hex)) || ""))
 }
 
@@ -2240,6 +2334,27 @@ export function slotTakenLine(s, holdings) {
     var token = scheduleTokenName(s)
     return "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(h)
         + ", so it can't receive " + token + ". Claim to another of your accounts, or privately."
+}
+
+/// Vest 0.10.3: the detail of the "My public account" choice (the beneficiary's own account),
+/// said like the other rows: "4J7bxx…abcd · needs a TKNA holding first" when it holds nothing
+/// of the token yet, "· holds TKNA" when it does, "· holds another token" when it holds another.
+/// Native LEZ, or holdings not read yet: the account alone.
+export function ownDestinationDetail(s, holdings, loaded, blocked, names) {
+    if (!s) return ""
+    if (blocked) return "Needs Names Wallet 0.21.0"
+    var label = labelled(s.beneficiary, names)
+    if (isNative(s.token) || !loaded) return label
+    var mine = holdingsForAccount(holdings, s.beneficiary)
+    var token = scheduleTokenName(s)
+    if (!mine.length) return label + " · needs a " + token + " holding first"
+    if (findHolding(mine, s.token) || (s.token_base58 && findHolding(mine, s.token_base58))) return label + " · holds " + token
+    return label + " · holds another token"
+}
+
+/// Vest 0.10.3: said before the claim card once a holding set-up has landed.
+export function setupDoneLine(account, token) {
+    return "Set up: " + (account || "your account") + " can now receive " + (token || "the token") + "."
 }
 
 /// Item 3: "Another of my accounts" for a claim: the shared public accounts other than the
