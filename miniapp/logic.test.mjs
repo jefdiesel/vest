@@ -1920,7 +1920,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.1: app version (journey round vt1 fixes)", meta.version, "0.10.1");
+  check("0.10.2: app version (vt2 recheck fixes; module unchanged, >=0.9.1)", meta.version, "0.10.2");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────

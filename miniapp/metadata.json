@@ -2,7 +2,7 @@
   "name": "vesting_ui",
   "display_name": "Vest",
   "author": "lns:names",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "type": "ui_qml",
   "category": "finance",
   "description": "Pay tokens out over time, or claim what has vested to you; signs through your Names Wallet",
