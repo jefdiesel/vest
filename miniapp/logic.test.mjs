@@ -2408,4 +2408,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     inZone("UTC", () => L.dateText(END)),
     inZone("Asia/Tokyo", () => L.dateText(Date.UTC(2026, 11, 10, 20, 0))),
   ], ["Fully unlocked on 2026-12-10 — in 45 s.", "2026-12-10", "2026-12-11", "2026-12-11"]);
+
+  // Item 4: a code of another kind of account.
+  const raw = "backend data is corrupt: not a vesting schedule: Unexpected variant tag: 201";
+  check("vt2 item 4: a wrong schedule code says so in plain words, without the raw decode error", [
+    L.importProblem("3AZ2rjYYxxxxxxxxxxxxxxxxxxxxxxxxxxxABds1", raw),
+    L.importProblem("3AZ2rjYY", "Backend data is corrupt: not a vesting schedule: Unexpected variant tag: 201"),
+    /corrupt|variant|201/.test(L.importProblem("x", raw)),
+    L.importWrongKind(raw), L.importWrongKind("x is not a schedule of this Vest program"), L.importWrongKind(""),
+    L.importProblem("BawxwquWtPEVcrwSFftD6jS3XFxZNv4qYrV8pkyo9mu7", "BawxwquWtPEVcrwSFftD6jS3XFxZNv4qYrV8pkyo9mu7 is not a schedule of this Vest program").startsWith("That address isn't a Vest schedule."),
+  ], [L.NOT_A_VEST_SCHEDULE, L.NOT_A_VEST_SCHEDULE, false, true, false, false, true]);
+  const importBlock = between("function doImport()", "// ── Claiming");
+  check("vt2 item 4: Main.qml logs the raw error and keeps it out of the Detail row", [
+    importBlock.indexOf("Logic.importWrongKind(r.error)") > 0,
+    importBlock.indexOf("console.log(") > importBlock.indexOf("Logic.importWrongKind(r.error)"),
+    importBlock.indexOf('lastDetail = ""', importBlock.indexOf("console.log(")) < importBlock.indexOf("say(Logic.importProblem(importField.text, r.error), true)"),
+  ], [true, true, true]);
 }

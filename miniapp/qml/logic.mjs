@@ -1735,10 +1735,21 @@ export function createSummary(built, typed) {
     return "Create a Vest schedule" + codePart + ": " + ((built && built.amount_display) || "") + " from this account, to " + clean(name) + (built && built.beneficiary_base58 ? " (" + short(built.beneficiary_base58) + ")" : "") + floatPart
 }
 
+/// Vest 0.10.2 (vt2 item 4): the code names an account that isn't a schedule (another kind of
+/// account, so the module's decode fails: "backend data is corrupt: not a vesting schedule: …").
+export const NOT_A_VEST_SCHEDULE = "That code isn't a Vest schedule (it's another kind of account). Check the code and paste it again."
+
+/// Whether Add schedule's error is the module's decode failure for another kind of account (its
+/// raw words go to the console only).
+export function importWrongKind(error) {
+    return /not a vesting schedule|unexpected variant tag/i.test(String(error || ""))
+}
+
 /// What to say when Add schedule was given something that isn't a schedule.
 export function importProblem(typed, error) {
     var t = String(typed == null ? "" : typed).trim()
     var e = String(error || "")
+    if (importWrongKind(e)) return NOT_A_VEST_SCHEDULE
     if (/is not a schedule of this Vest program/.test(e))
         return accountKind(t) === "name"
             ? clean(t) + " is a person's LNS name, not a schedule. Ask them for the schedule code (Vest shows it after they create it) and paste that here."

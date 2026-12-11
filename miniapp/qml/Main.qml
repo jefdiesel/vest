@@ -866,7 +866,15 @@ Item {
             busy = false
             workingOn = ""
             resultAt = "import"
-            if (!r.ok) { say(Logic.importProblem(importField.text, r.error), true); return }
+            if (!r.ok) {
+                // Vt2 item 4: another kind of account: plain words; the raw decode error only in the console.
+                if (Logic.importWrongKind(r.error)) {
+                    console.log("vest: import_schedule: " + r.error + (lastDetail ? " · " + lastDetail : ""))
+                    lastDetail = ""
+                }
+                say(Logic.importProblem(importField.text, r.error), true)
+                return
+            }
             importField.text = ""
             recipientId = r.id
             var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
