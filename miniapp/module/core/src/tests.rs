@@ -999,8 +999,8 @@ fn a_token_schedule_is_not_shown_as_lez() {
     module.create(&create_row("1000000", linear(0, 1000)));
     let listed = parse(module.list());
     let token = &listed["schedules"][0];
-    assert_eq!(token["total_display"], "1,000,000 units");
-    assert_eq!(token["claimable_display"], "500,000 units");
+    assert_eq!(token["total_display"], "1,000,000 base units");
+    assert_eq!(token["claimable_display"], "500,000 base units");
     assert_eq!(listed["schedules"][1]["total_display"], "1,000,000 LEZ");
 }
 
@@ -1182,7 +1182,7 @@ fn names_wallet_builds_a_token_private_claim_call() {
             .to_string(),
         ),
     );
-    // Unsponsored token schedule (float = 0), with no token definition state -> falls back to "units".
+    // Unsponsored token schedule (float = 0), with no token definition state -> falls back to "base units".
     rpc.push_ok(
         "getAccountView",
         schedule_answer(&program, &schedule, asset),
@@ -1200,7 +1200,7 @@ fn names_wallet_builds_a_token_private_claim_call() {
     let built = parse(module.private_claim_call(0, &priv_text));
     assert_eq!(built["ok"], true, "{built}");
     assert_eq!(built["is_token"], true);
-    assert_eq!(built["amount_display"], "400 units");
+    assert_eq!(built["amount_display"], "400 base units");
     let call = &built["call"];
     let sb = names::base58(&s);
     let pb = names::base58(&program);
@@ -1249,11 +1249,11 @@ fn names_wallet_builds_a_token_private_claim_call() {
     let sponsored = parse(module.private_claim_call(0, &priv_text));
     assert_eq!(sponsored["ok"], true, "{sponsored}");
     assert_eq!(sponsored["token_name"], "VESTTEST");
-    assert_eq!(sponsored["amount_display"], "400 VESTTEST");
+    assert_eq!(sponsored["amount_display"], "400 base units of VESTTEST");
     assert!(sponsored["summary"]
         .as_str()
         .unwrap()
-        .contains("400 VESTTEST"));
+        .contains("400 base units of VESTTEST"));
     assert_eq!(
         sponsored["call"]["accounts"]
             .as_array()
@@ -1558,10 +1558,10 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
     assert_eq!(listed["ok"], true, "{listed}");
     let row = &listed["schedules"][0];
     assert_eq!(row["token_name"], "VESTTEST");
-    assert_eq!(row["total_display"], "50,000,000 VESTTEST");
-    assert_eq!(row["claimable_display"], "25,000,000 VESTTEST");
-    assert_eq!(row["locked_display"], "25,000,000 VESTTEST");
-    assert_eq!(row["claimed_display"], "0 VESTTEST");
+    assert_eq!(row["total_display"], "50,000,000 base units of VESTTEST");
+    assert_eq!(row["claimable_display"], "25,000,000 base units of VESTTEST");
+    assert_eq!(row["locked_display"], "25,000,000 base units of VESTTEST");
+    assert_eq!(row["claimed_display"], "0 base units of VESTTEST");
 
     // Second list(): token name is cached, so only clock + schedule are read (no 3rd RPC call).
     let views_before = rpc.call_count("getAccountView");
@@ -1574,7 +1574,7 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
     assert_eq!(again["ok"], true, "{again}");
     assert_eq!(
         again["schedules"][0]["total_display"],
-        "50,000,000 VESTTEST"
+        "50,000,000 base units of VESTTEST"
     );
     assert_eq!(rpc.call_count("getAccountView"), views_before + 2);
 }
@@ -1660,7 +1660,7 @@ fn token_holdings_reads_public_holdings_and_definitions() {
     assert_eq!(rows[0]["definition_hex"], hex_id(0x62));
     assert_eq!(rows[0]["name"], "Acme");
     assert_eq!(rows[0]["balance"], "1000000");
-    assert_eq!(rows[0]["balance_display"], "1,000,000 Acme");
+    assert_eq!(rows[0]["balance_display"], "1,000,000 base units of Acme");
     assert_eq!(rows[0]["total_supply"], "5000000");
 
     // Schedules of that token in list() now show the learned token name, never "LEZ".
@@ -1687,8 +1687,8 @@ fn token_holdings_reads_public_holdings_and_definitions() {
     assert_eq!(row["is_token"], true);
     assert_eq!(row["token_name"], "Acme");
     assert_eq!(row["token_base58"], names::base58(&tok_def));
-    assert_eq!(row["total_display"], "1,000 Acme");
-    assert_eq!(row["claimable_display"], "400 Acme");
+    assert_eq!(row["total_display"], "1,000 base units of Acme");
+    assert_eq!(row["claimable_display"], "400 base units of Acme");
 }
 
 #[test]
@@ -1758,7 +1758,7 @@ fn names_wallet_builds_a_token_create_call_matching_the_cli() {
     assert_eq!(call["token_name"], "Acme");
     assert_eq!(call["token_program"], tpb);
     assert_eq!(call["amount"], "1000000");
-    assert_eq!(call["amount_display"], "1,000,000 Acme");
+    assert_eq!(call["amount_display"], "1,000,000 base units of Acme");
     assert_eq!(call["sponsor_deposit"], Value::Null);
     assert_eq!(call["sponsor_per_claim"], Value::Null);
 
@@ -1868,7 +1868,7 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
     assert_eq!(call["sponsor_deposit_display"], "12,000,000 LEZ");
     assert_eq!(call["sponsor_per_claim_display"], "6,000,000 LEZ");
     let summary = call["summary"].as_str().unwrap();
-    assert!(summary.contains("1,000,000 Acme"), "{summary}");
+    assert!(summary.contains("1,000,000 base units of Acme"), "{summary}");
     assert!(summary.contains("12,000,000 LEZ fee float"), "{summary}");
 
     let bytes = hex::decode(call["instruction_hex"].as_str().unwrap()).unwrap();
@@ -1994,7 +1994,7 @@ fn names_wallet_token_create_call_refusals() {
     assert_eq!(r["ok"], false, "{r}");
     let err = r["error"].as_str().unwrap();
     assert!(
-        err.contains("1,000 units") && err.contains("500 units"),
+        err.contains("1,000 base units") && err.contains("500 base units"),
         "{r}"
     );
     assert!(!err.contains("LEZ"), "{r}");
@@ -2441,12 +2441,12 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
     );
     assert_eq!(call["program"], names::base58(&program));
     assert_eq!(call["amount"], "400");
-    assert_eq!(call["amount_display"], "400 VESTTEST");
+    assert_eq!(call["amount_display"], "400 base units of VESTTEST");
     assert!(
         call["summary"]
             .as_str()
             .unwrap()
-            .contains("Claim 400 VESTTEST from Vest schedule"),
+            .contains("Claim 400 base units of VESTTEST from Vest schedule"),
         "{call}"
     );
     let expected = vesting_program::Instruction::ClaimAsOf {
@@ -2881,7 +2881,7 @@ fn an_earlier_deployment_is_listed_claimed_and_cancelled_with_its_own_program_an
     assert_eq!(claim["program"], names::base58(&old));
     assert_eq!(claim["token_program"], names::base58(&old_token));
     assert_eq!(claim["amount"], "400");
-    assert_eq!(claim["amount_display"], "400 VESTTEST");
+    assert_eq!(claim["amount_display"], "400 base units of VESTTEST");
     let tpb = names::base58(&old_token);
     let cfg_b58 = names::base58(
         &vesting_program::config_address(&lee_core::account::AccountId::new(old)).into_value(),

@@ -349,6 +349,8 @@ pub fn incoming_row_named(
 ) -> Option<Value> {
     let s = known.decoded()?;
     let claimable = s.claimable_at(now);
+    let is_token = s.token != [0u8; 32];
+    let listed = if is_token { crate::display::listed(&s.token) } else { None };
     Some(json!({
         "address": hex::encode(address),
         "address_base58": base58(address),
@@ -357,7 +359,9 @@ pub fn incoming_row_named(
         "beneficiary": hex::encode(s.beneficiary),
         "beneficiary_base58": base58(&s.beneficiary),
         "native": known.native,
-        "token_name": if s.token == [0u8; 32] { None } else { token_name },
+        "token_name": if is_token { crate::display::token_label(&s.token, token_name) } else { None },
+        "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+        "decimals": if is_token { listed.as_ref().map_or(0, |t| t.decimals) } else { crate::display::decimals() },
         "total": s.total.to_string(),
         "total_display": crate::display::amount_of_named(s.total, &s.token, token_name),
         "claimed": s.claimed.to_string(),

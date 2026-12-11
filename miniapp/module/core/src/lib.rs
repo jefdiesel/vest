@@ -390,11 +390,13 @@ impl Module {
                 // deployments.
                 net.vesting_floor = None;
                 net.legacy = Vec::new();
+                net.tokens = Vec::new();
                 if network::is_official_testnet(&net.rpc) {
                     let official = network::built_in();
                     net.token_program = official.token_program;
                     net.token_program_pinned = official.token_program.is_some();
                     net.legacy = official.legacy;
+                    net.tokens = official.tokens;
                 } else {
                     net.token_program_pinned = false;
                 }
@@ -551,6 +553,7 @@ impl Module {
     fn open(&mut self) -> Result<(), String> {
         let net = self.effective_network()?;
         display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
+        display::set_tokens(&net.tokens);
         if self.names_mode() || cfg!(feature = "lez") {
             self.check_chain(&net)?;
         }
@@ -868,8 +871,9 @@ impl Module {
         self.client()?.show(id).map_err(|e| e.message())
     }
 
-    /// Read and cache a non-native token definition's on-chain name (`TokenState::Definition`),
-    /// returning `None` for native LEZ or when the definition can't be read (falls back to "units").
+    /// What to call a non-native token: the profile's symbol for a token it lists (no read),
+    /// else its definition's on-chain name (`TokenState::Definition`), read once and cached.
+    /// `None` for native LEZ or when the definition can't be read (falls back to "base units").
     fn token_name(
         &mut self,
         token: &AccountId,
@@ -877,6 +881,9 @@ impl Module {
     ) -> Option<String> {
         if *token == [0u8; 32] {
             return None;
+        }
+        if let Some(listed) = display::listed(token) {
+            return Some(listed.symbol);
         }
         if let Some(name) = self.token_names.get(token) {
             return Some(name.clone());
@@ -1054,7 +1061,14 @@ impl Module {
             if let Some(name) = &name {
                 self.token_names.insert(id, name.clone());
             }
-            Ok(ok(json!({ "definition": b58(&id), "name": name })))
+            // A token the profile lists: its symbol and decimals, so amounts are typed in whole
+            // tokens (Vest 0.10.3). Any other token: base units (decimals 0, no symbol).
+            let listed = display::listed(&id);
+            Ok(ok(json!({
+                "definition": b58(&id), "name": name,
+                "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+                "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+            })))
         })
     }
 
@@ -1169,13 +1183,17 @@ impl Module {
             .iter()
             .map(|h| {
                 let shown = display::amount_of_named(h.balance, &h.definition, h.name.as_deref());
+                let listed = display::listed(&h.definition);
                 json!({
                     "account": hex::encode(h.account),
                     "account_base58": b58(&h.account),
                     "definition": b58(&h.definition),
                     "definition_hex": hex::encode(h.definition),
                     "name": h.name,
-                    "symbol": Value::Null,
+                    // The profile's symbol and decimals for a token it lists (Vest 0.10.3);
+                    // otherwise no symbol and 0: the balance is in base units.
+                    "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
                     "balance": h.balance.to_string(),
                     "balance_display": shown,
                     "total_supply": h.total_supply.map(|s| s.to_string()),
@@ -2107,6 +2125,10 @@ impl Module {
                 self.token_names.insert(token, name.clone());
             }
             let shown = display::amount_of_named(total, &token, token_name.as_deref());
+            if call["is_token"] == true {
+                // The profile's symbol for a token it lists ("TKNA", not "Token A").
+                call["token_name"] = json!(display::token_label(&token, token_name.as_deref()));
+            }
             let to = resolved
                 .iter()
                 .find(|r| r["account"] == hex::encode(beneficiary))
@@ -2820,6 +2842,7 @@ impl Module {
                 .as_millis() as u64;
             let net = self.effective_network()?;
             display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
+            display::set_tokens(&net.tokens);
             let mut deployments: Vec<(Network, String, bool)> =
                 vec![(net.clone(), discover::STATE_FILE.to_string(), false)];
             for earlier in self.earlier_networks(&net) {

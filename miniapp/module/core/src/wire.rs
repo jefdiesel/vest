@@ -146,8 +146,10 @@ pub fn schedule_json_named(
     let claimable = s.claimable_at(now);
     let locked = s.total.saturating_sub(s.vested_at(now));
     let is_token = s.token != [0u8; 32];
+    // A token the profile lists is called by its symbol and shown in whole tokens (Vest 0.10.3).
+    let listed = if is_token { display::listed(&s.token) } else { None };
     let clean_name = if is_token {
-        token_name.and_then(display::clean_token_name)
+        display::token_label(&s.token, token_name)
     } else {
         None
     };
@@ -180,6 +182,10 @@ pub fn schedule_json_named(
         "is_token": is_token,
         "token_base58": token_base58,
         "token_name": clean_name,
+        // The listed token's symbol and decimals; an unlisted token's amounts are base units
+        // (decimals 0, no symbol). Native LEZ: the network's decimals.
+        "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+        "decimals": if is_token { listed.as_ref().map_or(0, |t| t.decimals) } else { display::decimals() },
         "total": s.total.to_string(),
         "total_display": fmt(s.total),
         "claimed": s.claimed.to_string(),

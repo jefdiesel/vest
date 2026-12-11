@@ -4,11 +4,52 @@
 //! returned formatted with the token's decimals (`"claimable_display": "94,138,000 LEZ"`).
 //! Native LEZ is whole units (0 decimals) by default; the network profile's `native_decimals`
 //! or the `decimals` setting overrides it.
+//!
+//! A token the network profile lists (`tokens: [{symbol, name, definitionId, decimals}]`, the
+//! shape of Logos's AMM registry and Names Wallet 0.22) shows in whole tokens with its symbol:
+//! "100 TKNA" for 10^20 base units of an 18-decimal token. Any other token shows its base units
+//! as they are, "1,000 base units of Acme" (Vest 0.10.3).
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::RwLock;
 
 static DECIMALS: AtomicU8 = AtomicU8::new(0);
 const SYMBOL: &str = "LEZ";
+
+/// A token the network profile lists: its definition, symbol and decimals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub definition: [u8; 32],
+    pub symbol: String,
+    pub decimals: u8,
+}
+
+/// The open network's listed tokens (set with the native decimals, when the network opens).
+static TOKENS: RwLock<Vec<Listed>> = RwLock::new(Vec::new());
+
+pub fn set_tokens(list: &[Listed]) {
+    if let Ok(mut tokens) = TOKENS.write() {
+        *tokens = list.to_vec();
+    }
+}
+
+/// The profile's entry for `token`, when it lists it.
+pub fn listed(token: &[u8; 32]) -> Option<Listed> {
+    TOKENS
+        .read()
+        .ok()?
+        .iter()
+        .find(|t| &t.definition == token)
+        .cloned()
+}
+
+/// What to call a token: its listed symbol, else its cleaned on-chain name.
+pub fn token_label(token: &[u8; 32], name: Option<&str>) -> Option<String> {
+    match listed(token) {
+        Some(t) => Some(t.symbol),
+        None => name.and_then(clean_token_name),
+    }
+}
 
 pub fn set_decimals(value: u8) {
     DECIMALS.store(value.min(18), Ordering::Relaxed)
@@ -29,29 +70,30 @@ fn group(digits: &str) -> String {
     out
 }
 
+/// Base units as whole tokens of `decimals` places, grouped, trailing zeros dropped:
+/// (1_500, 3) -> "1.5"; (10^20, 18) -> "100"; (5, 18) -> "0.000000000000000005".
+pub fn whole_tokens(value: u128, decimals: u8) -> String {
+    let decimals = decimals as usize;
+    let mut digits = value.to_string();
+    if decimals == 0 {
+        return group(&digits);
+    }
+    while digits.len() <= decimals {
+        digits.insert(0, '0');
+    }
+    let (whole, fraction) = digits.split_at(digits.len() - decimals);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        group(whole)
+    } else {
+        format!("{}.{fraction}", group(whole))
+    }
+}
+
 /// Format a native LEZ base-unit amount with `decimals` fractional places.
 /// "1000" (0 decimals) -> "1,000 LEZ"; "94138000" (9 decimals) -> "0.094138 LEZ".
 pub fn amount_with_decimals(value: u128, decimals: u8) -> String {
-    let decimals = decimals.min(18) as usize;
-    if decimals == 0 {
-        return format!("{} {SYMBOL}", group(&value.to_string()));
-    }
-    let base = 10u128.pow(decimals as u32);
-    let whole = value / base;
-    let fraction = value % base;
-    let mut out = group(&whole.to_string());
-    if fraction > 0 {
-        let mut digits = fraction.to_string();
-        while digits.len() < decimals {
-            digits.insert(0, '0');
-        }
-        let trimmed = digits.trim_end_matches('0');
-        out.push('.');
-        out.push_str(trimmed);
-    }
-    out.push(' ');
-    out.push_str(SYMBOL);
-    out
+    format!("{} {SYMBOL}", whole_tokens(value, decimals.min(18)))
 }
 
 /// Format a native LEZ amount using the active display decimals (0 by default).
@@ -101,22 +143,37 @@ pub fn decode_token_name(bytes: &[u8]) -> Option<String> {
     clean_token_name(&name)
 }
 
-/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
-/// base units grouped, using its name when known (never "LEZ") or "units" otherwise.
+/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; a token the
+/// profile lists in whole tokens with its symbol ("100 TKNA"); any other token's base units
+/// grouped, "base units of <name>" when its name is known (never "LEZ"), else "base units".
 pub fn amount_of_named(value: u128, token: &[u8; 32], token_name: Option<&str>) -> String {
+    amount_of_token(value, token, token_name, listed(token).as_ref())
+}
+
+/// [`amount_of_named`] with the profile's entry given (`listed`, used only when it is `token`'s).
+pub fn amount_of_token(
+    value: u128,
+    token: &[u8; 32],
+    token_name: Option<&str>,
+    listed: Option<&Listed>,
+) -> String {
     if *token == [0u8; 32] {
         return amount(value);
     }
+    if let Some(t) = listed.filter(|t| &t.definition == token) {
+        return format!("{} {}", whole_tokens(value, t.decimals), t.symbol);
+    }
     match token_name.and_then(clean_token_name) {
         Some(name) if !name.eq_ignore_ascii_case(SYMBOL) => {
-            format!("{} {name}", group(&value.to_string()))
+            format!("{} base units of {name}", group(&value.to_string()))
         }
-        _ => format!("{} units", group(&value.to_string())),
+        _ => format!("{} base units", group(&value.to_string())),
     }
 }
 
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
-/// base units grouped, as "1,000,000 units" (when no token name was read).
+/// as [`amount_of_named`] with no name read ("1,000,000 base units" when the profile doesn't
+/// list it).
 pub fn amount_of(value: u128, token: &[u8; 32]) -> String {
     amount_of_named(value, token, None)
 }
@@ -140,14 +197,14 @@ mod tests {
         assert_eq!(amount_with_decimals(1_000, 2), "10 LEZ");
         assert_eq!(amount_with_decimals(94_138_000, 9), "0.094138 LEZ");
         assert_eq!(amount_with_decimals(1_000_000_000, 9), "1 LEZ");
-        assert_eq!(amount_of(1_000_000, &[7u8; 32]), "1,000,000 units");
+        assert_eq!(amount_of(1_000_000, &[7u8; 32]), "1,000,000 base units");
         assert_eq!(
             amount_of_named(50_000_000, &[7u8; 32], Some("VESTTEST")),
-            "50,000,000 VESTTEST"
+            "50,000,000 base units of VESTTEST"
         );
         assert_eq!(
             amount_of_named(50_000_000, &[7u8; 32], Some("   ")),
-            "50,000,000 units"
+            "50,000,000 base units"
         );
         assert_eq!(
             amount_of_named(50_000_000, &[0u8; 32], Some("VESTTEST")),
@@ -155,14 +212,44 @@ mod tests {
         );
         assert_eq!(
             amount_of_named(1_000_000, &[7u8; 32], Some("Acme")),
-            "1,000,000 Acme"
+            "1,000,000 base units of Acme"
         );
         assert_eq!(
             amount_of_named(1_000_000, &[7u8; 32], Some("LEZ")),
-            "1,000,000 units"
+            "1,000,000 base units"
         );
         assert_eq!(clean_token_name("  \u{202e}Acme\x07 "), Some("Acme".into()));
         assert_eq!(clean_token_name("   "), None);
+    }
+
+    /// Vest 0.10.3: a listed token in whole tokens with its symbol (the pure function, so no
+    /// other test's network can race on the module-wide list).
+    #[test]
+    fn listed_tokens_show_whole_tokens_with_their_symbol() {
+        let tkna = Listed {
+            definition: [4u8; 32],
+            symbol: "TKNA".into(),
+            decimals: 18,
+        };
+        let e18: u128 = 1_000_000_000_000_000_000;
+        let token = [4u8; 32];
+        assert_eq!(amount_of_token(100 * e18, &token, Some("Token A"), Some(&tkna)), "100 TKNA");
+        assert_eq!(amount_of_token(e18 + e18 / 2, &token, None, Some(&tkna)), "1.5 TKNA");
+        assert_eq!(amount_of_token(1_234_567 * e18, &token, None, Some(&tkna)), "1,234,567 TKNA");
+        assert_eq!(amount_of_token(5, &token, None, Some(&tkna)), "0.000000000000000005 TKNA");
+        assert_eq!(amount_of_token(0, &token, None, Some(&tkna)), "0 TKNA");
+        // The entry is another token's: base units, with the name.
+        assert_eq!(amount_of_token(100, &[5u8; 32], Some("Token B"), Some(&tkna)), "100 base units of Token B");
+        // Native LEZ is never a listed token.
+        assert_eq!(amount_of_token(1_000, &[0u8; 32], None, Some(&tkna)), amount(1_000));
+        let vesttest = Listed {
+            definition: [6u8; 32],
+            symbol: "VESTTEST".into(),
+            decimals: 0,
+        };
+        assert_eq!(amount_of_token(50_000_000, &[6u8; 32], None, Some(&vesttest)), "50,000,000 VESTTEST");
+        assert_eq!(whole_tokens(1_500, 3), "1.5");
+        assert_eq!(whole_tokens(u128::MAX, 38), "3.40282366920938463463374607431768211455");
     }
 
     #[test]

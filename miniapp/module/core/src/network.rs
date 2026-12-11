@@ -5,10 +5,12 @@
 //! The file names the channel id, the zone id, the RPC and the program ids (`programs.vesting`,
 //! `programs.token`, `programs.registry` / `programs.lns_registry`; base58 or hex), and earlier
 //! Vest deployments (`programs.vesting_legacy`: `[{id, floor_block, token}]`) whose schedules are
-//! still read, claimed and cancelled with their own token program. Settings may
+//! still read, claimed and cancelled with their own token program, and the tokens it knows
+//! (`tokens: [{symbol, name, definitionId, decimals}]`, shown in whole tokens). Settings may
 //! override single fields; a non-loopback RPC is always checked against the pinned channel id
 //! (`getChannelId`) and zone id (`getZoneId`) before anything is read or sent.
 
+use crate::display::Listed;
 use serde_json::Value;
 use vesting_core::AccountId;
 use vesting_sdk::names::parse_address;
@@ -43,6 +45,9 @@ pub struct Network {
     /// Set when `program` is an earlier deployment: the program new schedules go to instead
     /// (create is refused here).
     pub earlier_than: Option<AccountId>,
+    /// The tokens the profile lists (`tokens`): amounts of these show in whole tokens with the
+    /// symbol; any other token's in base units.
+    pub tokens: Vec<Listed>,
     /// "built-in" or the file it came from.
     pub source: String,
 }
@@ -138,6 +143,48 @@ fn legacy(file: &Value) -> Result<Vec<Legacy>, String> {
             floor: entry.get("floor_block").and_then(Value::as_u64),
             token_program: field("token")?,
         });
+    }
+    Ok(out)
+}
+
+/// `tokens`: `[{symbol, name?, definitionId, decimals, token_program?}]` (Logos's AMM registry
+/// shape, as Names Wallet 0.22 reads it). `definitionId` base58 or hex, `symbol` a plain word
+/// that isn't "LEZ", `decimals` 0..=38 (a u128 has 39 digits). A repeated definition keeps its
+/// first entry.
+fn tokens(file: &Value) -> Result<Vec<Listed>, String> {
+    let list = match file.get("tokens") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("tokens must be a list".into()),
+    };
+    let mut out: Vec<Listed> = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        let id = entry
+            .get("definitionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| format!("tokens[{index}] needs a definitionId"))?;
+        let definition = parse_address(id)
+            .ok_or_else(|| format!("tokens[{index}].definitionId '{id}' is not a 32-byte account"))?;
+        let symbol = entry
+            .get("symbol")
+            .and_then(Value::as_str)
+            .and_then(crate::display::clean_token_name)
+            .filter(|s| !s.eq_ignore_ascii_case("LEZ"))
+            .ok_or_else(|| format!("tokens[{index}] needs a symbol (not LEZ)"))?;
+        let decimals = entry
+            .get("decimals")
+            .and_then(Value::as_u64)
+            .filter(|&d| d <= 38)
+            .ok_or_else(|| format!("tokens[{index}].decimals must be an integer 0..=38"))?
+            as u8;
+        if !out.iter().any(|t| t.definition == definition) {
+            out.push(Listed {
+                definition,
+                symbol,
+                decimals,
+            });
+        }
     }
     Ok(out)
 }
@@ -258,6 +305,7 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
             .and_then(Value::as_u64),
         legacy: earlier,
         earlier_than: None,
+        tokens: tokens(&file)?,
         source: source.to_string(),
     })
 }
@@ -416,6 +464,73 @@ mod tests {
         // The network's own program, or one it doesn't list, is not an earlier deployment.
         assert_eq!(net.earlier(&net.program.unwrap()), None);
         assert_eq!(net.earlier(&[9u8; 32]), None);
+    }
+
+    /// Vest 0.10.3: the testnet's tokens with their decimals, as Names Wallet 0.22 lists them.
+    #[test]
+    fn the_built_in_profile_lists_the_testnet_tokens_with_their_decimals() {
+        let net = built_in();
+        let shown: Vec<(String, u8)> = net
+            .tokens
+            .iter()
+            .map(|t| (t.symbol.clone(), t.decimals))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("TKNA".to_string(), 18),
+                ("TKNB".to_string(), 18),
+                ("COLLATERAL".to_string(), 18),
+                ("VESTTEST".to_string(), 0),
+            ]
+        );
+        assert_eq!(
+            Some(net.tokens[0].definition),
+            parse_address("HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb")
+        );
+        assert_eq!(
+            Some(net.tokens[3].definition),
+            parse_address("A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm")
+        );
+        // An earlier deployment's view keeps the list (tokens are by definition).
+        let old = parse_address("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN").unwrap();
+        assert_eq!(net.earlier(&old).unwrap().tokens, net.tokens);
+    }
+
+    #[test]
+    fn token_entries_and_refusals() {
+        let def = "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb";
+        let with = |tokens: serde_json::Value| {
+            let file = serde_json::json!({
+                "name": "x", "lez_version": "0.4.1", "rpc": "https://x/", "tokens": tokens,
+            });
+            parse(&file.to_string(), "x.json")
+        };
+        let net = with(serde_json::json!([
+            { "symbol": "TKNA", "name": "Token A", "definitionId": def, "decimals": 18 },
+            { "symbol": "AGAIN", "definitionId": def, "decimals": 2 },
+        ]))
+        .unwrap();
+        assert_eq!(net.tokens.len(), 1);
+        assert_eq!(net.tokens[0].symbol, "TKNA");
+        assert!(with(serde_json::json!({})).unwrap_err().contains("must be a list"));
+        assert!(with(serde_json::json!([{ "symbol": "T", "decimals": 1 }]))
+            .unwrap_err()
+            .contains("needs a definitionId"));
+        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": "nope", "decimals": 1 }]))
+            .unwrap_err()
+            .contains("not a 32-byte account"));
+        assert!(with(serde_json::json!([{ "symbol": "LEZ", "definitionId": def, "decimals": 1 }]))
+            .unwrap_err()
+            .contains("needs a symbol"));
+        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": def }]))
+            .unwrap_err()
+            .contains("0..=38"));
+        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": def, "decimals": 39 }]))
+            .unwrap_err()
+            .contains("0..=38"));
+        // No list: no tokens.
+        assert!(with(serde_json::Value::Null).unwrap().tokens.is_empty());
     }
 
     #[test]
