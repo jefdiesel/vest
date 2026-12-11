@@ -3096,7 +3096,10 @@ fn check_token_names_the_earlier_token_program_for_an_earlier_token() {
         error.starts_with("VESTTEST is a token of the earlier token program ("),
         "{error}"
     );
-    assert!(error.ends_with("choose a token made there, or pay in LEZ."), "{error}");
+    assert!(
+        error.ends_with("choose a token made there, or pay in LEZ."),
+        "{error}"
+    );
 
     // Neither program's token: the plain refusal (the config is cached by now).
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));

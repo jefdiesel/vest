@@ -1135,7 +1135,10 @@ impl Module {
                     "program": net.program.map(|p| b58(&p)),
                     "token_program": net.token_program.map(|p| b58(&p)),
                 });
-                match self.on_earlier(net, |m| m.holdings_here()).and_then(|read| read) {
+                match self
+                    .on_earlier(net, |m| m.holdings_here())
+                    .and_then(|read| read)
+                {
                     Ok((_, rows)) => entry["holdings"] = json!(rows),
                     Err(error) => {
                         entry["holdings"] = Value::Null;
