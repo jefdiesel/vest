@@ -2667,7 +2667,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
     qml.includes("allClaimed: !!c.allClaimed"),
     qml.includes('allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending)'),
-  ], [true, true, true, true, true, true, 0, true, true, true, true, true, true]);
+    qml.includes("onConfirmChanged: if (confirm === null) setupDone = null"),
+    qml.indexOf("root.confirm = null\n                    // Vest 0.10.3: said before the claim card that follows.\n                    root.setupDone = {") >= 0,
+  ], [true, true, true, true, true, true, 0, true, true, true, true, true, true, true, true]);
 
   // The profile's tokens: the same list in the SDK profile, the module's built-in copy and the
   // web viewer's profile.

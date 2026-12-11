@@ -91,6 +91,9 @@ Item {
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
     property var setupDone: null               // Vest 0.10.3: {id, line} once a holding set-up has landed
+    // The "Set up:" line belongs to the one claim card after the set-up: it goes with that card
+    // (sent, cancelled or left), never back on a later card of the same schedule.
+    onConfirmChanged: if (confirm === null) setupDone = null
     property string claimDest: "public"        // "public" or "Private/<base58>"
     // Vt2 item 1: true while Vest itself moves the selection or the destination (a read, a tab
     // switch); only a change the person makes drops the last claim's result.
