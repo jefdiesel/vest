@@ -180,3 +180,29 @@ here.
 - Result lines (cancel, transfer, permanent, milestone, wrong program) still say "Schedule N" for an earlier schedule. Only the rows and headings say "Earlier schedule N", and the cancel sheet says "in Earlier Vest (VESTTEST)".
 - The cancel sheet needed no change for item 3: it is set at the press and drawn under its own row's id.
 - The countdown adds at most 5 min of local time and stops at "in 1 s" until a read shows the unlock.
+
+## 0.10.2: fixes from the 0.10.1 recheck (vt2)
+
+App 0.10.2. The module is unchanged (0.9.1), so the dependency stays `>=0.9.1`. No Rust changed.
+Nothing was compiled or rendered here.
+
+| Commit | What it changes |
+|---|---|
+| 50c024e | Item 3. `dateText` gives the local date (it was the UTC date), like the form. This changes the Next line, "Cancelled on …", the Unvested rows' "until …" and the Network time row. `parseDate` and the web viewer's ISO times are unchanged. |
+| 93d7524 | Item 4. A code of another kind of account says "That code isn't a Vest schedule (it's another kind of account). Check the code and paste it again." The raw decode error goes only to the console, not to the Detail row. |
+| 414c2b5 | Item 6. "Make it permanent" is hidden when nothing is locked, using the same test as Cancel. One line says why, whichever button is hidden. An open sheet closes once a read shows nothing locked, `doGrave` refuses at the last step, and `askGrave` reads the chain before either sheet. |
+| 469006d | Item 7. Once the current Vest is at the tip and an entry of discover's `earlier` list isn't done, the scan line says "Still looking for schedules on the chain… in the earlier Vest (block X of Y)". |
+| 367a23d | Item 5. Every Copy link (Settings, detail, receipt, managed rows) changes to "… copied" itself, for example "Program copied". `copy()` no longer writes a line at the page's bottom. |
+| 99bcf45 | Item 1. A send's result (claim, cancel, permanent, milestone, create, transfer: `Logic.resultKept`) stays across tab switches until another action or Close, a new link under the line. It shows in its own section, or at the page's end when that section isn't on screen; create was added to the page-end case. A destination or selection change that Vest makes by itself (`pickQuietly`) no longer drops the claim's line. |
+| 4958d91 | Item 2. A timer reads the chain time (`now`) every 60 s while all of these hold: a schedule on screen still has a start, cliff or end ahead; Vest is connected; and it is visible (`root.visible`, application not hidden or suspended). It also reads once on becoming visible again. When a read passes such a moment, the schedules are read again. `readChain`'s own `now` goes through the same `readClock`. |
+| cb3935a | App 0.10.2, version test. |
+
+**JS tests:**
+- `miniapp/logic.test.mjs`: 367 pass (355 before). It also passes under `TZ=UTC`, `America/New_York` and `Pacific/Kiritimati`.
+- `web/viewer/test/logic.test.mjs`: 15 pass.
+
+**Open points:**
+- Whether `root.visible` turns false when Basecamp shows another app, and what `Qt.application.state` reports for a minimised window, can't be checked here. If neither changes, the 60 s `now` read also runs while Vest is in the background, but only while something on screen is still unlocking.
+- A kept claim result shows at the page's end on another tab, or when the claimed schedule left Claimable (fully claimed). That end can be below the fold on a long page.
+- Result lines still say "Schedule N" for an earlier schedule (from 0.10.1).
+- QML not rendered. Worth a look on the Mini: the Close link and "… copied" links at 390 px, the scan card during the earlier Vest scan, and a managed row of a fully unlocked schedule (no buttons, one line).
