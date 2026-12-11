@@ -196,7 +196,7 @@ Nothing was compiled or rendered here.
 | 99bcf45 | Item 1. A send's result (claim, cancel, permanent, milestone, create, transfer: `Logic.resultKept`) stays across tab switches until another action or Close, a new link under the line. It shows in its own section, or at the page's end when that section isn't on screen; create was added to the page-end case. A destination or selection change that Vest makes by itself (`pickQuietly`) no longer drops the claim's line. |
 | 4958d91 | Item 2. A timer reads the chain time (`now`) every 60 s while all of these hold: a schedule on screen still has a start, cliff or end ahead; Vest is connected; and it is visible (`root.visible`, application not hidden or suspended). It also reads once on becoming visible again. When a read passes such a moment, the schedules are read again. `readChain`'s own `now` goes through the same `readClock`. |
 | cb3935a | App 0.10.2, version test. |
-| (next) | Item 1, narrowed. A red line about a press that sent nothing goes on a tab switch, as in 0.10.1 (for example "Choose which of your accounts pays."). A failed send is kept: `failedAction` is set. |
+| 4197a0d | Item 1, narrowed. A red line about a press that sent nothing goes on a tab switch, as in 0.10.1 (for example "Choose which of your accounts pays."). A failed send is kept: `failedAction` is set. |
 
 **JS tests:**
 - `miniapp/logic.test.mjs`: 367 pass (355 before). It also passes under `TZ=UTC`, `America/New_York` and `Pacific/Kiritimati`.
