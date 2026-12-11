@@ -1,6 +1,6 @@
 {
   "name": "lez-testnet",
-  "about": "The public LEZ testnet (Logos), LEZ v0.4.1: RPC, channel and zone read from https://testnet.lez.logos.co. Vest (Ag79c, config 3AZ2rj) uses Logos's official token program FWX7CE (2026-12-10); every new schedule goes there. The first Vest deployment (H4BEP7, on our token copy DtFUN7) stays in vesting_legacy: its schedules are read, claimed and cancelled, and no new one is made there. No Vest transaction before floor_block.",
+  "about": "The public LEZ testnet (Logos), LEZ v0.4.1: RPC, channel and zone read from https://testnet.lez.logos.co. Vest (Ag79c, config 3AZ2rj) uses Logos's official token program FWX7CE (2026-12-10); every new schedule goes there. The first Vest deployment (H4BEP7, on our token copy DtFUN7) stays in vesting_legacy: its schedules are read, claimed and cancelled, and no new one is made there. No Vest transaction before floor_block. tokens: the tokens Vest shows in whole tokens with their symbol and decimals (Logos's AMM registry shape, as Names Wallet 0.22); VESTTEST lives on the earlier token program DtFUN7 (token_program). Any other token is shown in base units.",
   "lez_version": "0.4.1",
   "native_decimals": 0,
   "rpc": "https://testnet.lez.logos.co",
@@ -22,6 +22,33 @@
     "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
     "nft": "7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po"
   },
+  "tokens": [
+    {
+      "symbol": "TKNA",
+      "name": "Token A",
+      "definitionId": "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb",
+      "decimals": 18
+    },
+    {
+      "symbol": "TKNB",
+      "name": "Token B",
+      "definitionId": "88Zf33VCtg8PGFwgEbdWWtLUcPeb5K5tSz7voB5HmRs9",
+      "decimals": 18
+    },
+    {
+      "symbol": "COLLATERAL",
+      "name": "Collateral",
+      "definitionId": "FRWmosWX4dgKNio1cK4LD1s2D6GU1qMfyMkFRMMtgvhg",
+      "decimals": 18
+    },
+    {
+      "symbol": "VESTTEST",
+      "name": "VESTTEST",
+      "definitionId": "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm",
+      "decimals": 0,
+      "token_program": "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+    }
+  ],
   "web": {
     "rpc": "https://testnet.lez.logos.co",
     "label": "LEZ testnet"
