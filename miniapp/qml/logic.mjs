@@ -350,6 +350,26 @@ export function nextUnlock(s, now, iDecide) {
     return { at: 0, text: "Fully unlocked — nothing left to unlock." }
 }
 
+/// Journey round vt1, item 9: nextUnlock whose "in 45 s" counts down between blocks.
+/// `chainNow`: the chain's time from the last read (the amounts' time); `localNow`: that time
+/// plus the seconds this computer counted since (countdownTime). The words never pass the event
+/// before the chain does: they stay at "in 1 s" until a read shows it.
+export function nextUnlockLive(s, chainNow, localNow) {
+    var n = nextUnlock(s, chainNow)
+    if (!(n.at > 0) || !(num(localNow) > num(chainNow))) return n
+    return nextUnlock(s, Math.min(num(localNow), n.at - 1))
+}
+
+/// The time countdowns use: the chain's time `chainTime` (read at local time `readAt`) plus the
+/// local time since (at most 5 min, so a stalled read doesn't run on). `localNow` alone when the
+/// chain's time isn't known.
+export function countdownTime(chainTime, readAt, localNow) {
+    var c = num(chainTime), at = num(readAt), n = num(localNow)
+    if (!(c > 0)) return n
+    if (!(at > 0) || n <= at) return c
+    return c + Math.min(n - at, 5 * MINUTE)
+}
+
 // ── Module replies ───────────────────────────────────────────────────────────────────
 
 /// A reply of `logos.callModule(Async)("vesting", ...)` as `{ok, error, ...}`. The host may hand
@@ -899,10 +919,52 @@ export function deploymentLabel(s) {
     return unit ? EARLIER_VEST + " (" + unit + ")" : EARLIER_VEST
 }
 
+/// Journey round vt1, item 4: Settings' line for each earlier deployment (`network.earlier` of the
+/// module's `settings`: [{program, token_program, floor_block}]): "Earlier Vest: H4BEP7…UeDN,
+/// token program DtFUN7…8BzD (VESTTEST). Its schedules can still be claimed and cancelled; new
+/// schedules go to Ag79cV…z4WE." The token's name comes from an earlier schedule in the list
+/// (`schedules`) on that token program; with none, no name is said (the profile has none).
+export function earlierVestLines(network, schedules) {
+    var net = network || {}
+    var current = net.program ? short(net.program) : ""
+    return (net.earlier || []).filter(function(e) { return e && e.program }).map(function(e) {
+        var name = ""
+        ;(schedules || []).forEach(function(s) {
+            if (name !== "" || !isEarlier(s) || isNative(s.token)) return
+            if (String(s.program || "") !== String(e.program) && String(s.token_program || "") !== String(e.token_program || "")) return
+            var n = clean(s.token_name || "").trim()
+            if (n !== "" && n.toUpperCase() !== TOKEN) name = n
+        })
+        var tokenPart = e.token_program ? ", token program " + short(e.token_program) + (name ? " (" + name + ")" : "") : ""
+        return {
+            program: String(e.program),
+            token_program: e.token_program ? String(e.token_program) : "",
+            line: EARLIER_VEST + ": " + short(e.program) + tokenPart + ". Its schedules can still be claimed and cancelled; "
+                + (current ? "new schedules go to " + current + "." : "no new schedule is made there.")
+        }
+    })
+}
+
+/// Journey round vt1, item 4: a Settings box's hint, "Now: Ag79cV…z4WE": a long id is shortened so
+/// the hint fits a 390 px window (the full value is in the facts above). "" for no value.
+export function nowHint(value) {
+    var v = String(value == null ? "" : value).trim()
+    if (v === "") return ""
+    return "Now: " + (/^[0-9A-Za-z]{32,}$/.test(v) ? short(v) : v)
+}
+
 /// The schedule id the view sends the module for a claim or a cancel: the row's own id, which
 /// names its deployment (see above), as text (Basecamp refuses a number for a text argument).
 export function scheduleArg(s) {
     return s && s.id !== undefined && s.id !== null ? String(s.id) : ""
+}
+
+/// Journey round vt1, item 3: whether an answer built for schedule `s` still belongs on screen:
+/// the same schedule is selected (`selected`) and a receiving tab shows it (`receiving`). A claim
+/// checked while the person switched rows or tabs is dropped, never shown under another schedule.
+export function sameSelection(s, selected, receiving) {
+    if (!s || !selected || receiving === false) return false
+    return String(s.id) === String(selected.id)
 }
 
 /// A built claim or change must be for the Vest program the schedule lives in (`program` on its
@@ -916,17 +978,35 @@ export function callProgramProblem(built, s) {
         + " lives in, so nothing was sent. Refresh and try again."
 }
 
-/// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5"; a schedule of
-/// the earlier deployment ends with its mark, "· Earlier Vest (VESTTEST)".
+/// "Earlier schedule 3" for a schedule of the earlier deployment, "Schedule 3" for the current
+/// one: both deployments number from 0, so the word tells them apart (journey round vt1, item 2).
+export function scheduleName(s) {
+    var num = scheduleNumber(s)
+    var word = isEarlier(s) ? "Earlier schedule" : "Schedule"
+    return num !== undefined && num !== null && num !== "" ? word + " " + num : word
+}
+
+/// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5"; "Earlier
+/// schedule 5 · …" for the earlier deployment. Its mark (deploymentLabel) is not part of it: rows
+/// and the detail page show the mark on a line of its own, so a narrow window never cuts it.
 export function scheduleHeading(s) {
     s = s || {}
     var code = scheduleCodeShort(s)
-    var num = scheduleNumber(s)
-    var numPart = num !== undefined && num !== null && num !== "" ? "Schedule " + num : "Schedule"
-    var head = code ? numPart + " · " + code : numPart
-    var mark = deploymentLabel(s)
-    return mark ? head + " · " + mark : head
+    var name = scheduleName(s)
+    return code ? name + " · " + code : name
 }
+
+/// Journey round vt1, item 6: a cancel would return nothing: everything has unlocked at `now`
+/// (the chain's time), so the locked amount is 0 and a cancel only costs a fee. False for a
+/// cancelled schedule, or a row without its total.
+export function nothingToCancel(s, now) {
+    if (!s || s.cancelled) return false
+    if (s.total === undefined || s.total === null || String(s.total) === "") return false
+    return !above(locked(s, now), "0")
+}
+
+/// The line in place of Cancel when nothing is locked.
+export const NOTHING_TO_CANCEL = "Everything in this schedule has unlocked: nothing is locked, so there is nothing to cancel. What is unlocked stays theirs to claim."
 
 /// The confirm sheet's words for a step that can't be undone.
 export function confirmText(kind, s, names) {
@@ -1160,7 +1240,20 @@ export const NON_CANONICAL_TOKEN = "Vest only accepts tokens made with the netwo
 export function tokenCheckResult(text, r) {
     var x = r || {}
     if (x.ok) return { text: String(text), checking: false, ok: true, error: "", name: clean(x.name || "") }
-    return { text: String(text), checking: false, ok: false, error: clean(x.error || NON_CANONICAL_TOKEN), name: "" }
+    var said = x.earlier_token_program ? earlierTokenRefusal(x) : ""
+    return { text: String(text), checking: false, ok: false, error: said || clean(x.error || NON_CANONICAL_TOKEN), name: "" }
+}
+
+/// Journey round vt1, item 5: the refusal for a token of the earlier token program
+/// (`check_token`'s answer with `earlier_token_program`): it names the token (its name, else its
+/// short definition), that program and the network's, all as the module read them.
+export function earlierTokenRefusal(r) {
+    var x = r || {}
+    if (!x.earlier_token_program) return ""
+    var name = clean(x.name || "").trim()
+    var token = name !== "" ? name : (x.definition ? short(base58Of(x.definition)) : "This token")
+    var current = x.token_program ? "the network's token program " + short(x.token_program) : "the network's token program"
+    return token + " is a token of the earlier token program (" + short(x.earlier_token_program) + "). New schedules use " + current + ": choose a token made there, or pay in LEZ."
 }
 
 /// R5-5: the line under the token address field ("" when there is nothing to say).
@@ -1427,7 +1520,11 @@ export function nextLine(action, info) {
         return who + " is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below)."
     }
     if (action === "batch") return "The schedules are live. Send each person their schedule code, or your LNS name."
-    if (action === "claim") return (info.isPrivate ? "The tokens are in your private account." : info.toLabel ? "The tokens are in " + info.toLabel + "." : "The tokens are in your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
+    if (action === "claim") {
+        // Journey round vt1, item 7: a native schedule pays LEZ, not tokens.
+        var what = info.native === true ? "The " + TOKEN + " is in " : "The tokens are in "
+        return what + (info.isPrivate ? "your private account." : info.toLabel ? info.toLabel + "." : "your account.") + " Come back when more unlocks" + (info.next ? " (" + info.next + ")" : "") + "."
+    }
     if (action === "cancel") return "Nothing more unlocks. What had already unlocked stays theirs to claim."
     if (action === "irrevocable") return "Nobody can cancel it any more; it runs to the end."
     if (action === "signal") return "They can claim that part now."
@@ -1824,10 +1921,7 @@ export function claimWithdrawShown(workingOn, request, isPrivate) {
     return isPrivate ? privateCanWithdraw(request) : request.state === "pending"
 }
 
-/// "New: 1 schedule from alice" for the schedules a scan just found (`[{creator}]`, hex).
-export function newLine(found, names) {
-    found = found || []
-    if (!found.length) return ""
+function fromPeople(found, names) {
     var from = []
     found.forEach(function(f) {
         var who = nameOf(f.creator, names) || short(base58Of(f.creator || ""))
@@ -1836,7 +1930,22 @@ export function newLine(found, names) {
     var people = from.length === 1 ? from[0]
         : from.length <= 3 ? from.slice(0, -1).join(", ") + " and " + from[from.length - 1]
         : from.slice(0, 2).join(", ") + " and " + (from.length - 2) + " others"
-    return "New: " + found.length + " schedule" + (found.length === 1 ? "" : "s") + " from " + clean(people)
+    return clean(people)
+}
+
+/// "New: 1 schedule from alice" for the schedules a scan just found (`[{creator, earlier}]`,
+/// hex). Schedules of the earlier deployment are not new: the first scan after the update finds
+/// the ones the person already had there, so they are "Found 12 earlier schedules from bob"
+/// (journey round vt1, item 8).
+export function newLine(found, names) {
+    found = (found || []).filter(function(f) { return !!f })
+    if (!found.length) return ""
+    var fresh = found.filter(function(f) { return f.earlier !== true })
+    var older = found.filter(function(f) { return f.earlier === true })
+    var parts = []
+    if (fresh.length) parts.push("New: " + fresh.length + " schedule" + (fresh.length === 1 ? "" : "s") + " from " + fromPeople(fresh, names))
+    if (older.length) parts.push("Found " + older.length + " earlier schedule" + (older.length === 1 ? "" : "s") + " from " + fromPeople(older, names))
+    return parts.join(" · ")
 }
 
 /// Whether a `discover` reply changed or added any schedule involving the wallet's accounts.
@@ -1974,7 +2083,10 @@ export function createAllowed(canCall, tokenProblem, assetMode, tokenRefusal) {
 /// it can).
 export function createRefusedLine(assetMode, tokenRefusal) {
     if (assetMode !== "custom" || !tokenRefusal) return ""
-    return "Create is off: " + clean(tokenRefusal).replace(/[.\s]+$/, "") + ". Choose another token, or pay in LEZ."
+    var said = clean(tokenRefusal).replace(/[.\s]+$/, "")
+    // A refusal that already says what to do (the earlier token program's) isn't told twice.
+    if (/or pay in LEZ$/.test(said)) return "Create is off: " + said + "."
+    return "Create is off: " + said + ". Choose another token, or pay in LEZ."
 }
 
 /// The token a schedule pays, as the claim card names it: its name, else a short id.
@@ -1990,6 +2102,25 @@ export function scheduleTokenName(s) {
 function holdingTokenName(h) {
     var name = clean((h && h.name) || "").trim()
     return name !== "" ? name : "token " + short(String((h && (h.definition || h.definition_hex)) || ""))
+}
+
+/// Journey round vt1, item 1: the `token_holdings` rows that matter for schedule `s`. An earlier
+/// schedule's claim lands in a holding of its own deployment's token program (VESTTEST on
+/// DtFUN7), so its rows are that deployment's entry in `earlier` (matched by Vest program, else
+/// token program); the others' are the network's (`current`). null when they aren't known: not
+/// read yet, or that deployment's read failed (then the claim check decides, never "Free").
+export function holdingsForSchedule(s, current, earlier, loaded) {
+    if (!loaded) return null
+    if (!isEarlier(s)) return current || []
+    var list = earlier || []
+    var pick = function(test) {
+        for (var i = 0; i < list.length; i++) if (list[i] && test(list[i])) return list[i]
+        return null
+    }
+    var entry = (s.program ? pick(function(e) { return String(e.program || "") === String(s.program) }) : null)
+        || (s.token_program ? pick(function(e) { return String(e.token_program || "") === String(s.token_program) }) : null)
+    if (!entry || entry.error || !Array.isArray(entry.holdings)) return null
+    return entry.holdings
 }
 
 /// Item 4: the beneficiary's own public account holds a DIFFERENT token of the token program, so

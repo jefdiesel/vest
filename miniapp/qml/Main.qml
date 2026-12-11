@@ -32,6 +32,7 @@ Item {
     property var accounts: []                  // the accounts Vest may use (`accounts`)
     property var info: null                    // `settings`: network, connection, signer
     property real effectiveTime: 0             // `now`: the network's clock
+    property real effectiveTimeAt: 0           // this computer's time when effectiveTime was read (countdowns)
     readonly property bool bridgeReady: typeof logos !== "undefined" && !!logos.callModule
     readonly property bool chainOpen: info !== null && info.connected === true
 
@@ -124,6 +125,7 @@ Item {
     property bool openingNames: false
     property bool justCreated: false
     property bool fromFull: false             // the From row shows the whole address
+    property bool earlierFull: false          // Settings shows the earlier Vest's whole ids (vt1 item 4)
     property var receipt: null                 // the last create's receipt (Logic.receiptOf input)
     onReceiptChanged: {
         if (receipt !== null) Qt.callLater(function() {
@@ -160,14 +162,19 @@ Item {
     property bool accountsSent: false          // set_accounts finished for the current connection
 
     // ── Forms ───────────────────────────────────────────────────────────────────────
-    property var tokenHoldings: []             // `token_holdings` rows
+    property var tokenHoldings: []             // `token_holdings` rows (the network's token program)
+    property var tokenHoldingsEarlier: []      // `token_holdings` `earlier`: each earlier deployment's, under its own token program
     property bool tokenHoldingsLoading: false
     property string tokenHoldingsError: ""
     property bool tokenHoldingsLoaded: false
     property string cCreator: ""
     onCCreatorChanged: clearCreateError()
     property string cAssetMode: "lez"          // "lez" | "holding" | "custom"
-    onCAssetModeChanged: { clearCreateError(); clearCreateResult(); customTokenCheck = null }
+    onCAssetModeChanged: {
+        clearCreateError(); clearCreateResult(); customTokenCheck = null
+        // Vt1 item 5: back to a typed token: check what is still in the box again.
+        if (cAssetMode === "custom" && customTokenField.text.trim() !== "") tokenCheckTimer.restart()
+    }
     property string cTokenDef: ""              // definition base58 when cAssetMode === "holding"
     onCTokenDefChanged: { clearCreateError(); clearCreateResult() }
     property bool cSponsorOn: false            // pay beneficiary's claim fees from a LEZ float
@@ -232,8 +239,10 @@ Item {
     readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)
     // 0.9.3: where a claim can go besides the beneficiary's own account, and whether that account
     // already holds another token (then it can't receive this schedule's token).
-    readonly property var otherDestinations: Logic.claimDestinations(selected, accounts, tokenHoldings, tokenHoldingsLoaded, publicTokenClaimBlocked, names)
-    readonly property string slotTakenText: Logic.slotTakenLine(selected, tokenHoldings)
+    // Vt1 item 1: an earlier schedule's holdings are its own token program's (null: not known yet).
+    readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded)
+    readonly property var otherDestinations: Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
+    readonly property string slotTakenText: Logic.slotTakenLine(selected, selectedHoldings || [])
     readonly property bool destChoicesShown: privateReady || otherDestinations.length > 0
     readonly property var chosenOther: claimDest.indexOf("Public/") === 0
         ? (otherDestinations.filter(function(d) { return d.id === claimDest })[0] || null) : null
@@ -247,6 +256,8 @@ Item {
     readonly property int payAt: Logic.payStep({ connected: connected, justCreated: justCreated, manages: mySchedules.length > 0 })
 
     function viewTime() { return root.effectiveTime > 0 ? root.effectiveTime : root.tick }
+    // Vt1 item 9: the time "in 45 s" counts down with between blocks (amounts stay on viewTime).
+    function countdownNow() { return Logic.countdownTime(root.effectiveTime, root.effectiveTimeAt, root.tick) }
 
     function findById(list, id) {
         for (var i = 0; i < list.length; i++) if (String(list[i].id) === String(id)) return list[i]
@@ -351,6 +362,7 @@ Item {
             }
             tokenHoldingsLoaded = true
             tokenHoldings = r.holdings || []
+            tokenHoldingsEarlier = r.earlier || []
             syncSelectedToken()
             Qt.callLater(root.pickWorkingDest)
         }, 60000)
@@ -522,7 +534,7 @@ Item {
         readTokenHoldings()
         var gen = connGen
         var current = function() { return Logic.answerCurrent(gen, root.connGen, root.namesState === "connected") }
-        call("now", [], function(n) { if (n.ok && current()) effectiveTime = n.time })
+        call("now", [], function(n) { if (n.ok && current()) { effectiveTime = n.time; effectiveTimeAt = Date.now() } })
         call("list", [], function(l) {
             loading = false
             listPending = false
@@ -535,10 +547,10 @@ Item {
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
             learnNames()
-            if (l.time) effectiveTime = l.time
+            if (l.time) { effectiveTime = l.time; effectiveTimeAt = Date.now() }
             if (sheet !== null) {
                 var freshSheet = findById(schedules, sheet.schedule.id)
-                if (freshSheet && !Logic.isClosed(freshSheet)) sheet = { kind: sheet.kind, schedule: freshSheet }
+                if (freshSheet && !Logic.isClosed(freshSheet) && !(sheet.kind === "cancel" && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = { kind: sheet.kind, schedule: freshSheet }
                 else sheet = null
             }
             if (pendingAction !== null && pendingAction.snapshot) {
@@ -667,6 +679,7 @@ Item {
         accounts = []
         cCreator = ""
         tokenHoldings = []
+        tokenHoldingsEarlier = []
         tokenHoldingsLoading = false
         tokenHoldingsError = ""
         tokenHoldingsLoaded = false
@@ -992,7 +1005,7 @@ Item {
                     root.resultAt = "claim"
                     root.resultFor = sid
                     root.failedAction = null
-                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true }), false, tx)
+                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken }), false, tx)
                     root.refresh()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
@@ -1119,6 +1132,8 @@ Item {
         var built = function(r) {
             busy = false
             workingOn = ""
+            // Vt1 item 3: another row or tab was chosen meanwhile: this answer isn't shown under it.
+            if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
             // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
             var otherProgram = Logic.callProgramProblem(r, s)
@@ -1133,7 +1148,7 @@ Item {
                             fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
                 return
             }
-            confirm = { id: String(s.id), isPrivate: false, vestsOverTime: Logic.vestsOverTime(s),
+            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), vestsOverTime: Logic.vestsOverTime(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
                         destAccount: dest, to: to, approveAs: to !== "" ? (r.caller_hex || s.beneficiary) : "",
                         feePayer: r.caller_hex || s.beneficiary,
@@ -1162,6 +1177,8 @@ Item {
             busy = false
             workingOn = ""
             if (gen !== root.privateClaimGen) return
+            // Vt1 item 3: dropped before anything is asked of Names Wallet when the selection moved.
+            if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
@@ -1267,7 +1284,7 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.failedAction = null
-                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", c.to ? { toLabel: Logic.labelled(c.destAccount || c.to, root.names) } : {}), false, tx)
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false }), false, tx)
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
@@ -1575,6 +1592,8 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         sheet = null
+        // Vt1 item 6: everything unlocked while the sheet was open: nothing to send.
+        if (k === "cancel" && Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(Logic.NOTHING_TO_CANCEL); return }
         if (k === "cancel")
             namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
@@ -1914,6 +1933,7 @@ Item {
                         objectName: "vest.claimableRow-" + modelData.id
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
+                        mark: Logic.deploymentLabel(modelData)
                         detail: Logic.rowState(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
@@ -1934,6 +1954,7 @@ Item {
                         Layout.fillWidth: true
                         label: row.label
                         detail: row.detail
+                        mark: Logic.deploymentLabel(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
@@ -1951,6 +1972,7 @@ Item {
                         objectName: "vest.closedRow-" + modelData.id
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
+                        mark: Logic.deploymentLabel(modelData)
                         detail: Logic.rowState(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
@@ -1961,6 +1983,7 @@ Item {
             Card {
                 visible: root.receiving && root.selected !== null
                 Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : "" }
+                Body { objectName: "vest.detailMark"; visible: !!root.selected && Logic.deploymentLabel(root.selected) !== ""; text: root.selected ? Logic.deploymentLabel(root.selected) : "" }
                 Body { visible: !!root.selected && Logic.isClosed(root.selected); text: root.selected ? Logic.statusLine(root.selected) : ""; color: look.ink }
                 Body {
                     visible: !!root.selected && Logic.receiveCategory(root.selected) === "unvested"
@@ -1982,7 +2005,7 @@ Item {
                 }
                 FactRow { look: root.look; key: "Claimed"; value: root.selected ? root.selected.claimed_display + (root.selected.cancelled ? "" : " of " + root.selected.total_display) : "" }
                 FactRow { look: root.look; key: "Still locked"; visible: !!root.selected && !Logic.isClosed(root.selected); value: root.selected ? root.selected.locked_display : "" }
-                FactRow { look: root.look; key: "Next"; visible: !!root.selected && !Logic.isClosed(root.selected); value: root.selected ? Logic.nextUnlock(root.selected, root.viewTime()).text : "" }
+                FactRow { look: root.look; key: "Next"; visible: !!root.selected && !Logic.isClosed(root.selected); value: root.selected ? Logic.nextUnlockLive(root.selected, root.viewTime(), root.countdownNow()).text : "" }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 4
@@ -2124,7 +2147,8 @@ Item {
 
                 Sheet {
                     id: claimSheet
-                    visible: root.confirm !== null
+                    // Vt1 item 3: only under the schedule it is for.
+                    visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)
                     readonly property var feeNotes: root.confirm && root.confirm.isPrivate && root.confirm.checkResult
                         ? Logic.privateFeeNotes(root.confirm.checkResult, {
                             isToken: root.confirm.isToken,
@@ -2749,6 +2773,7 @@ Item {
                         spacing: 6
                         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: look.line }
                         Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; text: Logic.scheduleTitle(managed.modelData); color: look.ink; font.family: look.sans; font.pixelSize: look.px(16); font.weight: Font.DemiBold }
+                        Body { visible: Logic.deploymentLabel(managed.modelData) !== ""; text: Logic.deploymentLabel(managed.modelData) }
                         Body {
                             text: "Receives " + Logic.labelled(managed.modelData.beneficiary, root.names) + " · claimed " + managed.modelData.claimed_display
                                 + (managed.modelData.cancelled ? " · cancelled" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
@@ -2762,7 +2787,8 @@ Item {
                             Action {
                                 objectName: "vest.cancelSchedule-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
-                                visible: managed.modelData.cancelable && managed.modelData.mine.cancel_authority
+                                // Vt1 item 6: not offered when nothing is locked (the refund would be 0; only a fee).
+                                visible: managed.modelData.cancelable && managed.modelData.mine.cancel_authority && !Logic.nothingToCancel(managed.modelData, root.viewTime())
                                 label: "Cancel schedule"; busyLabel: "Cancelling…"; working: root.workingOn === "cancel:" + managed.modelData.id
                                 onPressed: root.askGrave("cancel", managed.modelData)
                             }
@@ -2785,6 +2811,12 @@ Item {
                                     onPressed: root.doSignal(managed.modelData, index)
                                 }
                             }
+                        }
+                        Body {
+                            objectName: "vest.nothingToCancel-" + managed.modelData.id
+                            visible: root.canWrite && !Logic.isClosed(managed.modelData) && managed.modelData.cancelable && managed.modelData.mine.cancel_authority
+                                && Logic.nothingToCancel(managed.modelData, root.viewTime())
+                            text: Logic.NOTHING_TO_CANCEL
                         }
                         Sheet {
                             visible: root.sheet !== null && String(root.sheet.schedule.id) === String(managed.modelData.id)
@@ -2827,6 +2859,7 @@ Item {
             }
 
             TechDetails {
+                id: networkDetails
                 objectName: "vest.networkDetails"
                 visible: root.tab === "settings"
                 open: !root.chainOpen || root.namesState === "otherZone"
@@ -2839,28 +2872,49 @@ Item {
                 FactRow { look: root.look; key: "Zone"; value: root.info && root.info.network ? root.info.network.zone_id || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Vest program"; value: root.info && root.info.network ? root.info.network.program || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Token program"; value: root.info && root.info.network ? root.info.network.token_program || "" : ""; monospace: true }
+                // Vt1 item 4: the earlier deployment, whose schedules are still listed, claimed and cancelled.
+                Repeater {
+                    model: Logic.earlierVestLines(root.info ? root.info.network : null, root.schedules)
+                    delegate: ColumnLayout {
+                        id: earlierVest
+                        required property var modelData
+                        objectName: "vest.earlierVest"
+                        Layout.fillWidth: true
+                        spacing: 4
+                        Body { text: earlierVest.modelData.line; color: look.ink }
+                        FactRow { look: root.look; visible: root.earlierFull; key: "Earlier Vest"; value: earlierVest.modelData.program; monospace: true }
+                        FactRow { look: root.look; visible: root.earlierFull && earlierVest.modelData.token_program !== ""; key: "Its token program"; value: earlierVest.modelData.token_program; monospace: true }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Link { look: root.look; text: root.earlierFull ? "Hide" : "Show"; onPressed: root.earlierFull = !root.earlierFull }
+                            Link { look: root.look; text: "Copy program"; onPressed: root.copy(earlierVest.modelData.program, "Earlier Vest program") }
+                            Link { look: root.look; visible: earlierVest.modelData.token_program !== ""; text: "Copy token program"; onPressed: root.copy(earlierVest.modelData.token_program, "Earlier token program") }
+                        }
+                    }
+                }
                 FactRow { look: root.look; key: "LNS registry"; value: root.info && root.info.network ? root.info.network.lns_registry || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Data folder"; value: root.info ? root.info.data_dir || "" : ""; monospace: true }
                 Body { text: "To use another network, give its network file, or change single values below. An empty box keeps the value shown above." }
                 Label { text: "Network file" }
                 Field { id: networkFileField; objectName: "vest.networkFileField"; look: root.look; Layout.fillWidth: true; code: true; hint: "Empty: the built-in network" }
                 Label { text: "RPC" }
-                Field { id: rpcField; objectName: "vest.rpcField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.rpc ? "Now: " + root.info.network.rpc : "" }
+                Field { id: rpcField; objectName: "vest.rpcField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.rpc) : "" }
                 Label { text: "Chain id" }
-                Field { id: chainField; objectName: "vest.chainField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.chain_id ? "Now: " + root.info.network.chain_id : "" }
+                Field { id: chainField; objectName: "vest.chainField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.chain_id) : "" }
                 Label { text: "Zone id" }
-                Field { id: zoneField; objectName: "vest.zoneField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.zone_id ? "Now: " + root.info.network.zone_id : "" }
+                Field { id: zoneField; objectName: "vest.zoneField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.zone_id) : "" }
                 Label { text: "Vest program" }
-                Field { id: programField; objectName: "vest.programField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.program ? "Now: " + root.info.network.program : "" }
+                Field { id: programField; objectName: "vest.programField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.program) : "" }
                 Label { text: "Token program" }
-                Field { id: tokenProgramField; objectName: "vest.tokenProgramField"; look: root.look; Layout.fillWidth: true; code: true; readOnly: root.tokenProgramLocked; hint: root.info && root.info.network && root.info.network.token_program ? "Now: " + root.info.network.token_program : "" }
+                Field { id: tokenProgramField; objectName: "vest.tokenProgramField"; look: root.look; Layout.fillWidth: true; code: true; readOnly: root.tokenProgramLocked; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.token_program) : "" }
                 Body {
                     objectName: "vest.tokenProgramPinnedNote"
                     visible: root.tokenProgramLocked
                     text: "Pinned by this network. Switch to a local or custom RPC to use another token program."
                 }
                 Label { text: "LNS registry" }
-                Field { id: lnsField; objectName: "vest.lnsField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network && root.info.network.lns_registry ? "Now: " + root.info.network.lns_registry : "" }
+                Field { id: lnsField; objectName: "vest.lnsField"; look: root.look; Layout.fillWidth: true; code: true; hint: root.info && root.info.network ? Logic.nowHint(root.info.network.lns_registry) : "" }
                 Label { text: "Clock program file (only if the network doesn't serve it)" }
                 Field { id: clockField; objectName: "vest.clockField"; look: root.look; Layout.fillWidth: true; code: true; hint: "Empty: the network serves it" }
                 Action { objectName: "vest.saveNetworkButton"; look: root.look; label: "Save network settings"; busyLabel: "Saving…"; working: root.workingOn === "settings"; changes: true; busy: root.busy; onPressed: root.saveNetwork() }
@@ -3077,6 +3131,7 @@ Item {
         id: choice
         property string label: ""
         property string detail: ""
+        property string mark: ""                // vt1 item 2: "Earlier Vest (VESTTEST)", on a line of its own
         property bool chosen: false
         readonly property bool narrow: choice.width < 420
         signal pressed()
@@ -3105,16 +3160,33 @@ Item {
                 border.width: 1
                 border.color: choice.chosen ? root.look.brass : root.look.dim
             }
-            Text {
-                textFormat: Text.PlainText
+            ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                text: choice.label
-                color: root.look.ink
-                font.family: root.look.sans
-                font.pixelSize: root.look.px(15)
-                wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
-                elide: choice.narrow ? Text.ElideNone : Text.ElideRight
+                spacing: 2
+                Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: choice.label
+                    color: root.look.ink
+                    font.family: root.look.sans
+                    font.pixelSize: root.look.px(15)
+                    wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
+                    elide: choice.narrow ? Text.ElideNone : Text.ElideRight
+                }
+                Text {
+                    objectName: "vest.choiceMark"
+                    visible: choice.mark !== ""
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    text: choice.mark
+                    color: root.look.dim
+                    font.family: root.look.sans
+                    font.pixelSize: root.look.px(14)
+                    wrapMode: Text.Wrap
+                }
             }
             Text {
                 visible: choice.detail !== ""

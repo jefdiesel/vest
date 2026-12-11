@@ -1960,7 +1960,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
     readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
     holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
-    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) effectiveTime = n.time"),
+    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) { effectiveTime = n.time"),
     readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
     readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
@@ -2145,16 +2145,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("two deployments: a person sees each deployment's own number", [current, older, olderNative].map(L.scheduleNumber), [0, 0, 1]);
   check("two deployments: the earlier one is marked plainly, with its token", [L.deploymentLabel(current), L.deploymentLabel(older), L.deploymentLabel(olderNative)],
     ["", "Earlier Vest (VESTTEST)", "Earlier Vest"]);
-  check("two deployments: headings and titles carry the mark; the current one's are unchanged", [
+  check("two deployments (vt1 item 2): an earlier schedule is \"Earlier schedule N\"; its mark is a line of its own; the current one's are unchanged", [
     L.scheduleHeading(current),
     L.scheduleHeading(older),
     L.scheduleTitle(older),
     L.scheduleTitle({ id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }),
+    L.scheduleName(olderNative),
+    L.scheduleName({}),
   ], [
     "Schedule 0 · 4gqTip…xwND",
-    "Schedule 0 · 4gqTip…xwND · Earlier Vest (VESTTEST)",
-    "Schedule 0 · 4gqTip…xwND · Earlier Vest (VESTTEST) · evenly · 1,000 VESTTEST",
+    "Earlier schedule 0 · 4gqTip…xwND",
+    "Earlier schedule 0 · 4gqTip…xwND · evenly · 1,000 VESTTEST",
     "Schedule 3 · cliff, then evenly · 1.5 LEZ",
+    "Earlier schedule 1",
+    "Schedule",
   ]);
   check("two deployments: the cancel sheet names the earlier deployment", [
     /^Cancel schedule 0 \(4gqTip…xwND\) in Earlier Vest \(VESTTEST\)\? /.test(L.confirmText("cancel", { ...older, locked_display: "600 VESTTEST", mine: { creator: true } })),
@@ -2197,4 +2201,178 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true, true]);
   // New schedules: the create call is the module's, which builds it for the current program only.
   check("two deployments: the view never names a program when it creates", /create_call", \[[^\]]*program/.test(qml), false);
+}
+
+// ── Vest 0.10.1: fixes from the journey round (vt1) ───────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (a, b) => qml.slice(qml.indexOf(a), qml.indexOf(b));
+  const OLD = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN", OLD_TOKEN = "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD";
+  const NEW = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", NEW_TOKEN = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";
+  const BEN = "22".repeat(32), OTHER = "33".repeat(32), DEF = "62".repeat(32);
+  const b = (h) => L.base58Of(h);
+  const holding = (acct, def, name) => ({ account: acct, account_base58: b(acct), definition: b(def), definition_hex: def, name: name, balance: "5" });
+  const older = L.fromModule({ id: 1000000003, number: 3, beneficiary: BEN, token: DEF, token_base58: b(DEF), token_name: "VESTTEST", kind: { type: "linear" },
+    program: OLD, token_program: OLD_TOKEN, earlier: true });
+  const current = L.fromModule({ id: 3, beneficiary: BEN, token: DEF, token_base58: b(DEF), token_name: "VESTTEST", kind: { type: "linear" },
+    program: NEW, token_program: NEW_TOKEN, earlier: false });
+  const accounts = [{ id: BEN, base58: b(BEN), name: "alice", "private": false }, { id: OTHER, base58: b(OTHER), name: null, "private": false }];
+
+  // Item 1
+  const earlierHoldings = [{ program: OLD, token_program: OLD_TOKEN, holdings: [holding(OTHER, DEF, "VESTTEST")] }];
+  check("vt1 item 1: an earlier schedule's holdings are its own token program's; a current one's the network's; unknown until read", [
+    L.holdingsForSchedule(older, [], earlierHoldings, true),
+    L.holdingsForSchedule(current, [holding(BEN, DEF, "VESTTEST")], earlierHoldings, true),
+    L.holdingsForSchedule(older, [], earlierHoldings, false),
+    L.holdingsForSchedule(older, [], [{ program: OLD, token_program: OLD_TOKEN, holdings: null, error: "busy" }], true),
+    L.holdingsForSchedule(older, [], [], true),
+    L.holdingsForSchedule({ ...older, program: "" }, [], earlierHoldings, true),
+  ], [[holding(OTHER, DEF, "VESTTEST")], [holding(BEN, DEF, "VESTTEST")], null, null, null, [holding(OTHER, DEF, "VESTTEST")]]);
+  const dests = (h) => L.claimDestinations(older, accounts, h || [], h !== null, false, {});
+  check("vt1 item 1: \"Another of my accounts\" says an account holding VESTTEST on the earlier token program holds it (not \"Free\")", [
+    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].status,
+    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].detail,
+    dests(L.holdingsForSchedule(older, [], [{ program: OLD, error: "busy" }], true))[0].status,
+    L.slotTakenLine(older, L.holdingsForSchedule(older, [holding(BEN, "63".repeat(32), "GOLD")], [{ program: OLD, token_program: OLD_TOKEN, holdings: [] }], true)),
+  ], ["holds", "Holds VESTTEST", "unknown", ""]);
+  check("vt1 item 1: Main.qml keeps the earlier holdings and picks them per schedule", [
+    between("function readTokenHoldings()", "function scheduleBalanceRetry(").includes("tokenHoldingsEarlier = r.earlier || []"),
+    qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded)"),
+    qml.includes("Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null,"),
+    qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [])"),
+    between("function onDisconnected()", "function discoverOnce()").includes("tokenHoldingsEarlier = []"),
+  ], [true, true, true, true, true]);
+
+  // Item 2
+  check("vt1 item 2: every schedule row and the detail page show the mark on a line of its own", [
+    (qml.match(/mark: Logic\.deploymentLabel\(modelData\)/g) || []).length,
+    qml.includes('objectName: "vest.choiceMark"'),
+    qml.includes('objectName: "vest.detailMark"'),
+    between("component Choice: Rectangle", "component ChoiceInline").includes("wrapMode: Text.Wrap\n"),
+  ], [3, true, true, true]);
+
+  // Item 3
+  check("vt1 item 3: an answer belongs on screen only while its schedule is selected on a receiving tab", [
+    L.sameSelection(older, older, true),
+    L.sameSelection(older, { id: 1000000003 }, true),
+    L.sameSelection(older, current, true),
+    L.sameSelection(older, older, false),
+    L.sameSelection(older, null, true),
+  ], [true, true, false, false, false]);
+  const claimBlock = between("function beginClaim()", "function beginPrivateClaim(");
+  const privateBlock = between("function beginPrivateClaim(", "function openPrivateClaim()");
+  check("vt1 item 3: Main.qml drops a claim answer when the selection moved (after Checking… ends, before Names is asked)", [
+    claimBlock.indexOf("workingOn = \"\"") < claimBlock.indexOf("Logic.sameSelection(s, root.selected, root.receiving)"),
+    claimBlock.indexOf("Logic.sameSelection(s, root.selected, root.receiving)") < claimBlock.indexOf("confirm = {"),
+    privateBlock.indexOf("Logic.sameSelection(s, root.selected, root.receiving)") > 0,
+    privateBlock.indexOf("Logic.sameSelection(s, root.selected, root.receiving)") < privateBlock.indexOf("wallet.proposePrivateCall("),
+    qml.includes("visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)"),
+  ], [true, true, true, true, true]);
+
+  // Item 4
+  const network = { program: NEW, earlier: [{ program: OLD, token_program: OLD_TOKEN, floor_block: 2690 }] };
+  check("vt1 item 4: Settings say what the earlier Vest is, naming its token only when a schedule shows it", [
+    L.earlierVestLines(network, [older]),
+    L.earlierVestLines(network, [])[0].line,
+    L.earlierVestLines({ program: NEW }, [older]),
+    L.earlierVestLines(null, null),
+  ], [
+    [{ program: OLD, token_program: OLD_TOKEN, line: "Earlier Vest: H4BEP7…UeDN, token program DtFUN7…8BzD (VESTTEST). Its schedules can still be claimed and cancelled; new schedules go to Ag79cV…z4WE." }],
+    "Earlier Vest: H4BEP7…UeDN, token program DtFUN7…8BzD. Its schedules can still be claimed and cancelled; new schedules go to Ag79cV…z4WE.",
+    [], [],
+  ]);
+  check("vt1 item 4: the boxes' hints are short enough for 390 px", [
+    L.nowHint(NEW), L.nowHint("04".repeat(32)), L.nowHint("https://testnet.lez.logos.co"), L.nowHint(""), L.nowHint(null),
+  ], ["Now: Ag79cV…z4WE", "Now: 040404…0404", "Now: https://testnet.lez.logos.co", "", ""]);
+  const netBlock = between('objectName: "vest.networkDetails"', 'objectName: "vest.saveNetworkButton"');
+  check("vt1 item 4: Main.qml shows the earlier Vest with Show and Copy, and no hint shows a whole id", [
+    netBlock.includes("Logic.earlierVestLines(root.info ? root.info.network : null, root.schedules)"),
+    netBlock.includes('text: root.earlierFull ? "Hide" : "Show"'),
+    netBlock.includes('root.copy(earlierVest.modelData.program, "Earlier Vest program")'),
+    netBlock.includes('"Now: " + root.info'),
+    (netBlock.match(/Logic\.nowHint\(root\.info\.network\./g) || []).length,
+  ], [true, true, true, false, 6]);
+
+  // Item 5
+  const earlierRefusal = { ok: false, error: "x", definition: b(DEF), name: "VESTTEST", earlier_token_program: OLD_TOKEN, token_program: NEW_TOKEN };
+  const said = "VESTTEST is a token of the earlier token program (DtFUN7…8BzD). New schedules use the network's token program FWX7CE…aK2Y: choose a token made there, or pay in LEZ.";
+  check("vt1 item 5: a token of the earlier token program is refused in words that name both programs", [
+    L.tokenCheckResult(b(DEF), earlierRefusal).error,
+    L.earlierTokenRefusal({ ...earlierRefusal, name: null }).startsWith(L.short(b(DEF)) + " is a token of the earlier token program"),
+    L.tokenCheckResult("x", { ok: false, error: L.NON_CANONICAL_TOKEN }).error,
+    L.createRefusedLine("custom", said),
+    L.createRefusedLine("custom", L.NON_CANONICAL_TOKEN),
+  ], [said, true, L.NON_CANONICAL_TOKEN,
+    "Create is off: " + said,
+    "Create is off: Vest only accepts tokens made with the network's token program. Choose another token, or pay in LEZ."]);
+  const assetChanged = qml.slice(qml.indexOf("onCAssetModeChanged:"), qml.indexOf("property string cTokenDef"));
+  check("vt1 item 5: switching back to a typed token checks it again", [
+    assetChanged.includes("customTokenCheck = null"),
+    assetChanged.includes('if (cAssetMode === "custom" && customTokenField.text.trim() !== "") tokenCheckTimer.restart()'),
+  ], [true, true]);
+
+  // Item 6
+  const T = 1000000;
+  const unlocked = L.fromModule({ id: 9, kind: { type: "linear", start: T - 10, end: T - 1 }, total: "1000", claimed: "0" });
+  const running = L.fromModule({ id: 10, kind: { type: "linear", start: T - 10, end: T + 10 }, total: "1000", claimed: "0" });
+  const allSignalled = L.fromModule({ id: 11, kind: { type: "milestone", tranches: ["5", "5"] }, total: "10", claimed: "0", signalled: [true, true] });
+  check("vt1 item 6: nothing to cancel once everything has unlocked (at the chain's time)", [
+    L.nothingToCancel(unlocked, T), L.nothingToCancel(running, T), L.nothingToCancel(running, T + 10),
+    L.nothingToCancel(allSignalled, T), L.nothingToCancel({ ...allSignalled, signalled: [true, false] }, T),
+    L.nothingToCancel({ ...unlocked, cancelled: true }, T), L.nothingToCancel({ id: 1 }, T), L.nothingToCancel(null, T),
+  ], [true, false, true, true, false, false, false, false]);
+  check("vt1 item 6: Main.qml hides Cancel, says why, closes an open sheet and refuses at the last step", [
+    qml.includes("managed.modelData.mine.cancel_authority && !Logic.nothingToCancel(managed.modelData, root.viewTime())"),
+    qml.includes("text: Logic.NOTHING_TO_CANCEL"),
+    qml.includes('!(sheet.kind === "cancel" && Logic.nothingToCancel(freshSheet, viewTime()))'),
+    between("function doGrave()", "function doSignal(").indexOf("Logic.nothingToCancel(") < between("function doGrave()", "function doSignal(").indexOf('namesWrite("cancel:"'),
+  ], [true, true, true, true]);
+
+  // Item 7
+  check("vt1 item 7: after a LEZ claim the LEZ is in the account; tokens keep their words", [
+    L.nextLine("claim", { native: true }),
+    L.nextLine("claim", { native: true, isPrivate: true }),
+    L.nextLine("claim", { native: true, toLabel: "bob" }),
+    L.nextLine("claim", { native: false }),
+    L.nextLine("claim", { toLabel: "" }),
+  ], [
+    "The LEZ is in your account. Come back when more unlocks.",
+    "The LEZ is in your private account. Come back when more unlocks.",
+    "The LEZ is in bob. Come back when more unlocks.",
+    "The tokens are in your account. Come back when more unlocks.",
+    "The tokens are in your account. Come back when more unlocks.",
+  ]);
+  check("vt1 item 7: Main.qml says which, for public and private claims", [
+    qml.includes("isToken: !Logic.isNative(s.token), vestsOverTime"),
+    qml.includes("native: c.isToken === false"),
+    qml.includes('Logic.nextLine("claim", { isPrivate: true, native: !isToken })'),
+  ], [true, true, true]);
+
+  // Item 8
+  const BOB = "55".repeat(32);
+  check("vt1 item 8: earlier schedules a scan finds are \"found\", not new", [
+    L.newLine([{ creator: BOB, earlier: true }, { creator: BOB, earlier: true }], { [BOB]: "bob" }),
+    L.newLine([{ creator: BOB }], { [BOB]: "bob" }),
+    L.newLine([{ creator: BOB }, { creator: BOB, earlier: true }], { [BOB]: "bob" }),
+    L.newLine([], {}),
+  ], ["Found 2 earlier schedules from bob", "New: 1 schedule from bob", "New: 1 schedule from bob · Found 1 earlier schedule from bob", ""]);
+
+  // Item 9
+  const NOWC = 1795200000000;
+  const soon = L.fromModule({ id: 12, kind: { type: "linear", start: NOWC - 1000, end: NOWC + 45000 }, total: "10", claimed: "0" });
+  check("vt1 item 9: the countdown runs on this computer's clock between blocks, never past the event", [
+    L.countdownTime(NOWC, 5000, 15000),
+    L.countdownTime(NOWC, 5000, 4000),
+    L.countdownTime(NOWC, 5000, 5000 + 3600000),
+    L.countdownTime(0, 0, 777),
+    /in 45 s\.$/.test(L.nextUnlockLive(soon, NOWC, NOWC).text),
+    /in 35 s\.$/.test(L.nextUnlockLive(soon, NOWC, NOWC + 10000).text),
+    /in 1 s\.$/.test(L.nextUnlockLive(soon, NOWC, NOWC + 90000).text),
+    L.nextUnlockLive(soon, NOWC + 46000, NOWC + 47000).text,
+  ], [NOWC + 10000, NOWC, NOWC + 300000, 777, true, true, true, "Fully unlocked — nothing left to unlock."]);
+  check("vt1 item 9: Main.qml counts the Next line down with its 1 s tick", [
+    qml.includes("Logic.nextUnlockLive(root.selected, root.viewTime(), root.countdownNow()).text"),
+    qml.includes("function countdownNow() { return Logic.countdownTime(root.effectiveTime, root.effectiveTimeAt, root.tick) }"),
+    (qml.match(/effectiveTimeAt = Date\.now\(\)/g) || []).length,
+  ], [true, true, 2]);
 }
