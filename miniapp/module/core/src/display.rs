@@ -233,23 +233,47 @@ mod tests {
         };
         let e18: u128 = 1_000_000_000_000_000_000;
         let token = [4u8; 32];
-        assert_eq!(amount_of_token(100 * e18, &token, Some("Token A"), Some(&tkna)), "100 TKNA");
-        assert_eq!(amount_of_token(e18 + e18 / 2, &token, None, Some(&tkna)), "1.5 TKNA");
-        assert_eq!(amount_of_token(1_234_567 * e18, &token, None, Some(&tkna)), "1,234,567 TKNA");
-        assert_eq!(amount_of_token(5, &token, None, Some(&tkna)), "0.000000000000000005 TKNA");
+        assert_eq!(
+            amount_of_token(100 * e18, &token, Some("Token A"), Some(&tkna)),
+            "100 TKNA"
+        );
+        assert_eq!(
+            amount_of_token(e18 + e18 / 2, &token, None, Some(&tkna)),
+            "1.5 TKNA"
+        );
+        assert_eq!(
+            amount_of_token(1_234_567 * e18, &token, None, Some(&tkna)),
+            "1,234,567 TKNA"
+        );
+        assert_eq!(
+            amount_of_token(5, &token, None, Some(&tkna)),
+            "0.000000000000000005 TKNA"
+        );
         assert_eq!(amount_of_token(0, &token, None, Some(&tkna)), "0 TKNA");
         // The entry is another token's: base units, with the name.
-        assert_eq!(amount_of_token(100, &[5u8; 32], Some("Token B"), Some(&tkna)), "100 base units of Token B");
+        assert_eq!(
+            amount_of_token(100, &[5u8; 32], Some("Token B"), Some(&tkna)),
+            "100 base units of Token B"
+        );
         // Native LEZ is never a listed token.
-        assert_eq!(amount_of_token(1_000, &[0u8; 32], None, Some(&tkna)), amount(1_000));
+        assert_eq!(
+            amount_of_token(1_000, &[0u8; 32], None, Some(&tkna)),
+            amount(1_000)
+        );
         let vesttest = Listed {
             definition: [6u8; 32],
             symbol: "VESTTEST".into(),
             decimals: 0,
         };
-        assert_eq!(amount_of_token(50_000_000, &[6u8; 32], None, Some(&vesttest)), "50,000,000 VESTTEST");
+        assert_eq!(
+            amount_of_token(50_000_000, &[6u8; 32], None, Some(&vesttest)),
+            "50,000,000 VESTTEST"
+        );
         assert_eq!(whole_tokens(1_500, 3), "1.5");
-        assert_eq!(whole_tokens(u128::MAX, 38), "3.40282366920938463463374607431768211455");
+        assert_eq!(
+            whole_tokens(u128::MAX, 38),
+            "3.40282366920938463463374607431768211455"
+        );
     }
 
     #[test]

@@ -350,7 +350,11 @@ pub fn incoming_row_named(
     let s = known.decoded()?;
     let claimable = s.claimable_at(now);
     let is_token = s.token != [0u8; 32];
-    let listed = if is_token { crate::display::listed(&s.token) } else { None };
+    let listed = if is_token {
+        crate::display::listed(&s.token)
+    } else {
+        None
+    };
     Some(json!({
         "address": hex::encode(address),
         "address_base58": base58(address),

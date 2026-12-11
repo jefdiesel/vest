@@ -1559,7 +1559,10 @@ fn token_schedules_in_list_show_the_definition_name_and_cache_it() {
     let row = &listed["schedules"][0];
     assert_eq!(row["token_name"], "VESTTEST");
     assert_eq!(row["total_display"], "50,000,000 base units of VESTTEST");
-    assert_eq!(row["claimable_display"], "25,000,000 base units of VESTTEST");
+    assert_eq!(
+        row["claimable_display"],
+        "25,000,000 base units of VESTTEST"
+    );
     assert_eq!(row["locked_display"], "25,000,000 base units of VESTTEST");
     assert_eq!(row["claimed_display"], "0 base units of VESTTEST");
 
@@ -1868,7 +1871,10 @@ fn names_wallet_builds_a_sponsored_token_create_call_matching_the_cli() {
     assert_eq!(call["sponsor_deposit_display"], "12,000,000 LEZ");
     assert_eq!(call["sponsor_per_claim_display"], "6,000,000 LEZ");
     let summary = call["summary"].as_str().unwrap();
-    assert!(summary.contains("1,000,000 base units of Acme"), "{summary}");
+    assert!(
+        summary.contains("1,000,000 base units of Acme"),
+        "{summary}"
+    );
     assert!(summary.contains("12,000,000 LEZ fee float"), "{summary}");
 
     let bytes = hex::decode(call["instruction_hex"].as_str().unwrap()).unwrap();

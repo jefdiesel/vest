@@ -164,8 +164,9 @@ fn tokens(file: &Value) -> Result<Vec<Listed>, String> {
             .and_then(Value::as_str)
             .map(str::trim)
             .ok_or_else(|| format!("tokens[{index}] needs a definitionId"))?;
-        let definition = parse_address(id)
-            .ok_or_else(|| format!("tokens[{index}].definitionId '{id}' is not a 32-byte account"))?;
+        let definition = parse_address(id).ok_or_else(|| {
+            format!("tokens[{index}].definitionId '{id}' is not a 32-byte account")
+        })?;
         let symbol = entry
             .get("symbol")
             .and_then(Value::as_str)
@@ -513,22 +514,32 @@ mod tests {
         .unwrap();
         assert_eq!(net.tokens.len(), 1);
         assert_eq!(net.tokens[0].symbol, "TKNA");
-        assert!(with(serde_json::json!({})).unwrap_err().contains("must be a list"));
+        assert!(with(serde_json::json!({}))
+            .unwrap_err()
+            .contains("must be a list"));
         assert!(with(serde_json::json!([{ "symbol": "T", "decimals": 1 }]))
             .unwrap_err()
             .contains("needs a definitionId"));
-        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": "nope", "decimals": 1 }]))
-            .unwrap_err()
-            .contains("not a 32-byte account"));
-        assert!(with(serde_json::json!([{ "symbol": "LEZ", "definitionId": def, "decimals": 1 }]))
-            .unwrap_err()
-            .contains("needs a symbol"));
-        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": def }]))
-            .unwrap_err()
-            .contains("0..=38"));
-        assert!(with(serde_json::json!([{ "symbol": "T", "definitionId": def, "decimals": 39 }]))
-            .unwrap_err()
-            .contains("0..=38"));
+        assert!(with(
+            serde_json::json!([{ "symbol": "T", "definitionId": "nope", "decimals": 1 }])
+        )
+        .unwrap_err()
+        .contains("not a 32-byte account"));
+        assert!(
+            with(serde_json::json!([{ "symbol": "LEZ", "definitionId": def, "decimals": 1 }]))
+                .unwrap_err()
+                .contains("needs a symbol")
+        );
+        assert!(
+            with(serde_json::json!([{ "symbol": "T", "definitionId": def }]))
+                .unwrap_err()
+                .contains("0..=38")
+        );
+        assert!(
+            with(serde_json::json!([{ "symbol": "T", "definitionId": def, "decimals": 39 }]))
+                .unwrap_err()
+                .contains("0..=38")
+        );
         // No list: no tokens.
         assert!(with(serde_json::Value::Null).unwrap().tokens.is_empty());
     }

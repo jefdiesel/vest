@@ -147,7 +147,11 @@ pub fn schedule_json_named(
     let locked = s.total.saturating_sub(s.vested_at(now));
     let is_token = s.token != [0u8; 32];
     // A token the profile lists is called by its symbol and shown in whole tokens (Vest 0.10.3).
-    let listed = if is_token { display::listed(&s.token) } else { None };
+    let listed = if is_token {
+        display::listed(&s.token)
+    } else {
+        None
+    };
     let clean_name = if is_token {
         display::token_label(&s.token, token_name)
     } else {
