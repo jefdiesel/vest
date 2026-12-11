@@ -1547,15 +1547,18 @@ Item {
 
     Timer { id: payeeTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkPayee("typing") }
 
-    // The transfer box shows who a name points to before the (irreversible) move.
-    function checkTransferTo() {
+    // The transfer box shows who a name points to before the (irreversible) move. As the payout
+    // box: a whole name only on Enter or leaving the box, never a part of what is being typed.
+    function checkTransferTo(when) {
         var t = transferField.text.trim()
         if (t === "") { transferTo = null; return }
-        transferTo = { ok: false, checking: true, text: "Checking " + t + "…" }
-        call("resolve_name", [t], function(r) { if (transferField.text.trim() === t) transferTo = Logic.transferToLine(t, r) }, 30000)
+        if (!Logic.payeeLookupNow(t, when)) return
+        if (transferTo !== null && transferTo.typed === t && (transferTo.checking || transferTo.ok)) return
+        transferTo = { ok: false, checking: true, typed: t, text: "Checking " + t + "…" }
+        call("resolve_name", [t], function(r) { if (transferField.text.trim() === t) transferTo = Object.assign({ typed: t }, Logic.transferToLine(t, r)) }, 30000)
     }
 
-    Timer { id: transferTimer; interval: 700; onTriggered: root.checkTransferTo() }
+    Timer { id: transferTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkTransferTo("typing") }
 
     function doCreate() {
         receipt = null
@@ -2429,7 +2432,12 @@ Item {
                 Heading { text: "Hand this schedule to someone else" }
                 Body { text: "This schedule was made transferable: what is still locked can go to another account." }
                 Label { text: "Who receives it" }
-                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.transferTo = null; transferTimer.restart() } }
+                Field {
+                    id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"
+                    onTextChanged: { root.transferTo = null; transferTimer.restart() }
+                    onAccepted: { transferTimer.stop(); root.checkTransferTo("done") }
+                    onEditingFinished: { transferTimer.stop(); root.checkTransferTo("done") }
+                }
                 Text {
                     objectName: "vest.transferToLine"
                     textFormat: Text.PlainText
@@ -2670,7 +2678,12 @@ Item {
                     Layout.fillWidth: true
                     spacing: 6
                     Label { text: "Who receives it" }
-                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart(); root.clearCreateError() }; onAccepted: { payeeTimer.stop(); root.checkPayee("done") }; onEditingFinished: { payeeTimer.stop(); root.checkPayee("done") } }
+                    Field {
+                        id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"
+                        onTextChanged: { root.payee = null; payeeTimer.restart(); root.clearCreateError() }
+                        onAccepted: { payeeTimer.stop(); root.checkPayee("done") }
+                        onEditingFinished: { payeeTimer.stop(); root.checkPayee("done") }
+                    }
                     Text {
                         objectName: "vest.payeeLine"
                         textFormat: Text.PlainText

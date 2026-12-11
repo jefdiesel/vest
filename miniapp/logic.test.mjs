@@ -1554,7 +1554,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("N5: Main.qml clears bad create error on kind change and create field edits", [
     /function clearCreateError\(\)\s*\{\s*if \(resultAt === "create" && resultBad\) say\(""\)\s*\}/.test(qml),
     qml.includes("onCKindChanged: { clearCreateError(); clearCreateResult() }"),
-    /id: beneficiaryField;[^\n]*root\.clearCreateError\(\)/.test(qml),
+    /id: beneficiaryField;[^\n]*\n\s*onTextChanged: \{[^\n]*root\.clearCreateError\(\)/.test(qml),
     /id: amountField;[^\n]*onTextChanged: root\.clearCreateError\(\)/.test(qml)
   ], [true, true, true, true]);
 
@@ -1786,7 +1786,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.transferToLine("alice", { ok: true, base58: "7vU4ESabcdefghijkx3po", name: "alice" }).text.startsWith("Goes to alice · "),
     L.transferToLine("alise", { ok: false, error: "unknown LNS name" }).ok,
     qml.includes("text: root.transferTo ? root.transferTo.text"),
-  ], [true, false, true]);
+    qml.includes("if (!Logic.payeeLookupNow(t, when)) return\n        if (transferTo !== null"),
+  ], [true, false, true, true]);
   check("a pending token holding set-up offers 'Withdraw the request', not 'Don't claim'",
     [both("setup", pending, false), both("setup", pending, true)], [[false, true], [false, true]]);
   check("R6-7: 'Don't claim' and 'Withdraw the request' never show together", [
@@ -1927,7 +1928,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.5: app version (the signer is ticked in Names Wallet 0.22; module 0.9.2, >=0.9.2)", meta.version, "0.10.5");
+  check("0.10.5: app version (the signer is ticked in Names Wallet 0.22; review fixes; module 0.9.3, >=0.9.3)", meta.version, "0.10.5");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2064,7 +2065,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.9.2", ">=0.9.2"]);
+  ], [true, "0.9.3", ">=0.9.3"]);
 
   // Item 4: the beneficiary's slot is taken
   check("slot taken: said before any press when the beneficiary's account holds another token", [
