@@ -682,8 +682,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // Finding #6: schedule code copy uses base58 consistently across detail and managed schedules.
   check("Main.qml copies base58 schedule codes consistently", [
-    qml.includes('root.copy(Logic.base58Of(root.selected.address), "Schedule code")'),
-    qml.includes('root.copy(Logic.base58Of(managed.modelData.address), "Schedule code")')
+    qml.includes('root.copy(Logic.base58Of(root.selected.address), "code:" + root.selected.id)'),
+    qml.includes('root.copy(Logic.base58Of(managed.modelData.address), "managedCode:" + managed.modelData.id)')
   ], [true, true]);
 
   // Finding #14: labelled strips Public/ and resolves hex names; createSummary includes beneficiary_base58.
@@ -2298,7 +2298,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("vt1 item 4: Main.qml shows the earlier Vest with Show and Copy, and no hint shows a whole id", [
     netBlock.includes("Logic.earlierVestLines(root.info ? root.info.network : null, root.schedules)"),
     netBlock.includes('text: root.earlierFull ? "Hide" : "Show"'),
-    netBlock.includes('root.copy(earlierVest.modelData.program, "Earlier Vest program")'),
+    netBlock.includes('root.copy(earlierVest.modelData.program, "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('"Now: " + root.info'),
     (netBlock.match(/Logic\.nowHint\(root\.info\.network\./g) || []).length,
   ], [true, true, true, false, 6]);
@@ -2457,4 +2457,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "",
     "Still looking for schedules on the chain… block 12,000 of 345,678",
   ]);
+
+  // Item 5: every Copy says it copied next to the link pressed, not at the page's bottom.
+  check("vt2 item 5: a Copy link names what it copied once pressed", [
+    L.copyLinkText("Copy program", "Program", true), L.copyLinkText("Copy program", "Program", false), L.copyLinkText("Copy", "", true),
+  ], ["Program copied", "Copy program", "Text copied"]);
+  const copyFn = between("function copy(text, key)", "/// The person has seen the guide");
+  const netBlock = between('objectName: "vest.networkDetails"', 'objectName: "vest.saveNetworkButton"');
+  const copyLinks = qml.match(/onPressed: root\.copy\([^\n]*/g) || [];
+  check("vt2 item 5: Main.qml copies without the page-bottom line; every Copy link shows its own state", [
+    copyFn.includes("say("), copyFn.includes("resultAt"), copyFn.includes("copiedKey = key"),
+    copyLinks.length,
+    (qml.match(/text: Logic\.copyLinkText\(/g) || []).length,
+    netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
+    netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
+    between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
+  ], [false, false, true, 7, 7, true, true, true]);
 }

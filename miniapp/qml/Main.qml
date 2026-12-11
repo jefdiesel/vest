@@ -126,8 +126,10 @@ Item {
     property bool justCreated: false
     property bool fromFull: false             // the From row shows the whole address
     property bool earlierFull: false          // Settings shows the earlier Vest's whole ids (vt1 item 4)
+    property string copiedKey: ""             // vt2 item 5: the Copy link pressed last says "… copied"
     property var receipt: null                 // the last create's receipt (Logic.receiptOf input)
     onReceiptChanged: {
+        copiedKey = ""
         if (receipt !== null) Qt.callLater(function() {
             if (!receiptCard.visible) return
             var top = column.y + receiptCard.y
@@ -806,11 +808,11 @@ Item {
         clipboard.copy()
     }
 
-    function copy(text, what) {
+    /// Vt2 item 5: the pressed link itself says "… copied" (Logic.copyLinkText with `key`); no
+    /// line at the page's bottom, and a result kept from a send stays.
+    function copy(text, key) {
         copySilent(text)
-        resultAt = ""
-        resultFor = ""
-        say(what + " copied.")
+        copiedKey = key
     }
 
     /// The person has seen the guide: fold it away for this wallet from now on.
@@ -895,6 +897,7 @@ Item {
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
         if (!claimRequest) confirm = null
         if (tab !== "pay") sheet = null
+        copiedKey = ""
         Qt.callLater(root.pickWorkingDest)
         if (!autoTabSwitching) {
             say("")
@@ -2032,7 +2035,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 12
                         Link { look: root.look; visible: !!root.selected; text: root.fromFull ? "Hide" : "Show"; onPressed: root.fromFull = !root.fromFull }
-                        Link { look: root.look; visible: !!root.selected; text: "Copy"; onPressed: root.copy(Logic.base58Of(root.selected.creator), "Address") }
+                        Link { look: root.look; visible: !!root.selected; text: Logic.copyLinkText("Copy", "Address", !!root.selected && root.copiedKey === "creator:" + root.selected.id); onPressed: root.copy(Logic.base58Of(root.selected.creator), "creator:" + root.selected.id) }
                         Link { look: root.look; visible: !!root.selected && root.connected; text: "Open in Names"; onPressed: wallet.show(Logic.nameOf(root.selected.creator, root.names) || Logic.base58Of(root.selected.creator), function(r) { if (!r || !r.ok) { root.resultAt = ""; root.say("Names Wallet couldn't open it" + (r && r.error ? ": " + r.error : "") + ".", true) } }) }
                     }
                 }
@@ -2049,7 +2052,7 @@ Item {
                     Flow {
                         Layout.fillWidth: true
                         spacing: 12
-                        Link { objectName: "vest.copyScheduleCodeLink"; look: root.look; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(root.selected.address), "Schedule code") }
+                        Link { objectName: "vest.copyScheduleCodeLink"; look: root.look; text: Logic.copyLinkText("Copy schedule code", "Schedule code", !!root.selected && root.copiedKey === "code:" + root.selected.id); onPressed: root.copy(Logic.base58Of(root.selected.address), "code:" + root.selected.id) }
                     }
                 }
                 Action {
@@ -2759,7 +2762,7 @@ Item {
                             Layout.fillWidth: true
                             spacing: 12
                             Link { look: root.look; text: root.shownAddr[index] ? "Hide" : "Show"; onPressed: { var m = Object.assign({}, root.shownAddr); m[index] = !m[index]; root.shownAddr = m } }
-                            Link { look: root.look; text: "Copy"; onPressed: root.copy(modelData.addr, modelData.key) }
+                            Link { look: root.look; text: Logic.copyLinkText("Copy", modelData.key, root.copiedKey === "receipt:" + index); onPressed: root.copy(modelData.addr, "receipt:" + index) }
                         }
                     }
                 }
@@ -2768,7 +2771,7 @@ Item {
                     Layout.fillWidth: true
                     spacing: 20
                     Action { objectName: "vest.receiptDoneButton"; look: root.look; label: "Done"; onPressed: root.receipt = null }
-                    Link { objectName: "vest.receiptCopyCodeLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !!(root.receipt && root.receipt.code); text: "Copy schedule code"; onPressed: root.copy(root.receipt.code, "Schedule code") }
+                    Link { objectName: "vest.receiptCopyCodeLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !!(root.receipt && root.receipt.code); text: Logic.copyLinkText("Copy schedule code", "Schedule code", root.copiedKey === "receiptCode"); onPressed: root.copy(root.receipt.code, "receiptCode") }
                 }
             }
 
@@ -2796,7 +2799,7 @@ Item {
                             text: "Receives " + Logic.labelled(managed.modelData.beneficiary, root.names) + " · claimed " + managed.modelData.claimed_display
                                 + (managed.modelData.cancelled ? " · cancelled" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
                         }
-                        Link { objectName: "vest.managedCopyCode-" + managed.modelData.id; look: root.look; visible: !!managed.modelData.address; text: "Copy schedule code"; onPressed: root.copy(Logic.base58Of(managed.modelData.address), "Schedule code") }
+                        Link { objectName: "vest.managedCopyCode-" + managed.modelData.id; look: root.look; visible: !!managed.modelData.address; text: Logic.copyLinkText("Copy schedule code", "Schedule code", root.copiedKey === "managedCode:" + managed.modelData.id); onPressed: root.copy(Logic.base58Of(managed.modelData.address), "managedCode:" + managed.modelData.id) }
 
                         Flow {
                             visible: root.canWrite && !Logic.isClosed(managed.modelData)
@@ -2908,8 +2911,8 @@ Item {
                             Layout.fillWidth: true
                             spacing: 12
                             Link { look: root.look; text: root.earlierFull ? "Hide" : "Show"; onPressed: root.earlierFull = !root.earlierFull }
-                            Link { look: root.look; text: "Copy program"; onPressed: root.copy(earlierVest.modelData.program, "Earlier Vest program") }
-                            Link { look: root.look; visible: earlierVest.modelData.token_program !== ""; text: "Copy token program"; onPressed: root.copy(earlierVest.modelData.token_program, "Earlier token program") }
+                            Link { objectName: "vest.copyEarlierProgram"; look: root.look; text: Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program); onPressed: root.copy(earlierVest.modelData.program, "earlier:" + earlierVest.modelData.program) }
+                            Link { objectName: "vest.copyEarlierTokenProgram"; look: root.look; visible: earlierVest.modelData.token_program !== ""; text: Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program); onPressed: root.copy(earlierVest.modelData.token_program, "earlierToken:" + earlierVest.modelData.token_program) }
                         }
                     }
                 }

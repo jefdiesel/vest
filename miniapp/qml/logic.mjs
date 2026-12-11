@@ -48,6 +48,12 @@ export function short(text) {
     return s.length <= 14 ? s : s.substr(0, 6) + "…" + s.substr(s.length - 4)
 }
 
+/// Vest 0.10.2 (vt2 item 5): a Copy link says itself that it copied ("Program copied"), next to
+/// where it was pressed; the old line at the page's bottom could be off-screen.
+export function copyLinkText(label, what, copied) {
+    return copied ? String(what || "Text") + " copied" : label
+}
+
 /// Epoch ms → "2026-11-23", the date on this computer (the person's own time, like the form's
 /// dates; Vest 0.10.2, vt2 item 3: it was the UTC date, a day off in the evening west of UTC).
 export function dateText(ms) {
