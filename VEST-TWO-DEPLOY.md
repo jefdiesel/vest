@@ -230,6 +230,7 @@ schedule of 100 base units and the app called it "100 Token A".
 | 3d05b79 | Web viewer. `tokensOf(profile)`; `amountText` and `describeSchedule` show listed tokens in whole tokens, and other tokens in base units. The tokens are used only on the profile's own node. |
 | 3c1f9a3 | Versions (app 0.10.3, module 0.9.2, dependency >=0.9.2), the JS tests, and README's "app 0.10.3". |
 | 9c6373a | `render.py`: `tkna-detail-390` and `tkna-create-390`. |
+| fc55243 | App. The "Set up:" line is cleared with its claim card (`onConfirmChanged`), so it never comes back on a later card of the same schedule. |
 
 **Rust to compile** (`cargo test -p vesting-module-core`, `cargo build -p vesting-module-core --features lez`):
 - `miniapp/module/core/src/display.rs`:
@@ -260,4 +261,7 @@ schedule of 100 base units and the app called it "100 Token A".
 - A typed token address that is listed but has no holding in the paying account gets its decimals from `check_token`. Until that answers, Create says "Vest is still checking the token."
 - A token the profile doesn't list is shown in base units of its on-chain name, and its amounts are typed in base units (as before 0.10.3).
 - Settings doesn't show the token list.
+- "Set up: … can now receive TKNA." shows only when the set-up's request ends `done`. One that ends "sent, waiting for a block" says so, as before, and the later claim card has no "Set up:" line.
+- "Everything is claimed." for a public claim is judged from the row at Check claim (nothing locked then). The private and the pending-poll paths judge it from the row when the claim lands.
+- Tranche amounts are not shown anywhere in the app (only "Unlock milestone N"), so they needed no change.
 - QML not rendered. On the Mini: `render.py … tkna-detail-390 tkna-create-390`, and a TKNA claim that needs a holding set-up, to see the "Set up:" line above the card.
