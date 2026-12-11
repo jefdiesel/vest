@@ -213,3 +213,51 @@ Nothing was compiled or rendered here.
 - QML not rendered. Worth a look on the Mini:
   - The item 1 flow itself, which no node test covers: claim, switch to Pay while it lands, come back, and check the line is in the claim card. Run it once with "Another of my accounts" as the destination.
   - The Close link and "… copied" links at 390 px, the scan card during the earlier Vest scan, and a managed row of a fully unlocked schedule (no buttons, one line).
+
+## 0.10.3: token decimals and names (vt3)
+
+Vest module 0.9.2 and app 0.10.3, which needs module >=0.9.2. Nothing was compiled or rendered
+here.
+
+TKNA (`HmECYn…`) has 18 decimals. Vest read every token amount as base units, so "100" made a
+schedule of 100 base units and the app called it "100 Token A".
+
+| Commit | What it changes |
+|---|---|
+| 41573e9 | Profiles. Top-level `tokens: [{symbol, name, definitionId, decimals}]`, Logos's AMM registry shape as Names Wallet 0.22 reads it, in `networks/lez-testnet.json`, its module copy (still identical) and `web/viewer/network.json`. TKNA, TKNB and COLLATERAL have 18 decimals. VESTTEST has 0, with `token_program` DtFUN7 to mark the earlier token program. |
+| d9eb12f | Module. `display.rs` keeps the open network's token list, set next to the native decimals in `open` and `discover`. `amount_of_named` shows a listed token in whole tokens with its symbol ("100 TKNA"). Any other token shows as "N base units of <name>", or "N base units" when the name is unknown. Every `*_display` and every summary sent to Names goes through it: create, claim, holding set-up, cancel and the others, the private claim, and the "needs / holds" refusal. Schedule rows, `incoming` rows, holdings and `check_token` carry `symbol` and `decimals`. `token_name` is the listed symbol. |
+| e771143 | App. Create asks "How much (TKNA)" and reads "1.5" with `toBase(text, decimals)`. More decimals than the token has are refused in plain words. The decimals come from the payer's holding, else from the typed address's `check_token`, and Create waits until that check has answered. `fromBase`, `tokenInfo`, `tokenUnit` and `tokenAmountOf` format token amounts, and `lezText` is now `fromBase` plus "LEZ". Small items: the beneficiary's own claim row says "needs a TKNA holding first"; "Set up: <acct> can now receive TKNA." shows above the claim card after a set-up lands; a claim that takes the rest says "Everything is claimed.". |
+| 3d05b79 | Web viewer. `tokensOf(profile)`; `amountText` and `describeSchedule` show listed tokens in whole tokens, and other tokens in base units. The tokens are used only on the profile's own node. |
+| 3c1f9a3 | Versions (app 0.10.3, module 0.9.2, dependency >=0.9.2), the JS tests, and README's "app 0.10.3". |
+| 9c6373a | `render.py`: `tkna-detail-390` and `tkna-create-390`. |
+
+**Rust to compile** (`cargo test -p vesting-module-core`, `cargo build -p vesting-module-core --features lez`):
+- `miniapp/module/core/src/display.rs`:
+  - **New:** `Listed`, `TOKENS`, `set_tokens`, `listed`, `token_label`, `whole_tokens`, `amount_of_token`.
+  - **Changed:** `amount_with_decimals` (uses `whole_tokens`) and `amount_of_named`. The unlisted wording is now "base units".
+  - **New test:** `listed_tokens_show_whole_tokens_with_their_symbol`.
+- `miniapp/module/core/src/network.rs`:
+  - `Network.tokens` and new `tokens()`; `parse` sets it.
+  - **New tests:** `the_built_in_profile_lists_the_testnet_tokens_with_their_decimals` and `token_entries_and_refusals`.
+- `miniapp/module/core/src/lib.rs`:
+  - `effective_network`: another RPC drops the list, and the official RPC gets the built-in one.
+  - `open` and `discover` call `set_tokens`.
+  - `token_name` returns the listed symbol first, with no read.
+  - `check_token` and `holdings_here` gain `symbol` and `decimals`.
+  - `create_call`'s `token_name` is the label.
+- `miniapp/module/core/src/wire.rs`: `schedule_json_named` (`symbol`, `decimals`, `token_name` as the label).
+- `miniapp/module/core/src/discover.rs`: `incoming_row_named`, same as `schedule_json_named`.
+- **Test assertions changed** only for the unlisted wording, in `tests.rs` ("units" → "base units", "N Acme"/"N VESTTEST" → "N base units of Acme/VESTTEST" for the tests' made-up token ids): lines 1002, 1003, 1203, 1252, 1256, 1561–1564, 1577, 1663, 1690, 1691, 1761, 1871, 1997, 2444, 2449, 2884. Five more are in `display.rs`'s `formats_whole_lez_decimals_and_tokens`.
+- Run `cargo fmt`. The new code wasn't formatted.
+
+**JS tests:**
+- `miniapp/logic.test.mjs`: 377 pass (367 before). It also passes under `TZ=UTC`, `America/New_York` and `Pacific/Kiritimati`.
+- `web/viewer/test/logic.test.mjs`: 16 pass (15 before).
+- All three files together: 411 pass.
+
+**Open points:**
+- The token list is module-wide (like the native decimals), so a cargo test that opens another network can replace it while another runs. For that reason the listed-token formatting is tested only through the pure `amount_of_token`, not through a module call. No module test shows a TKNA row or summary end to end.
+- A typed token address that is listed but has no holding in the paying account gets its decimals from `check_token`. Until that answers, Create says "Vest is still checking the token."
+- A token the profile doesn't list is shown in base units of its on-chain name, and its amounts are typed in base units (as before 0.10.3).
+- Settings doesn't show the token list.
+- QML not rendered. On the Mini: `render.py … tkna-detail-390 tkna-create-390`, and a TKNA claim that needs a holding set-up, to see the "Set up:" line above the card.
