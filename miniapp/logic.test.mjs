@@ -1960,7 +1960,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
     readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
     holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
-    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) { effectiveTime = n.time"),
+    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) setChainTime(n.time)"),
     readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
     readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
@@ -2227,7 +2227,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.holdingsForSchedule(older, [], [{ program: OLD, token_program: OLD_TOKEN, holdings: null, error: "busy" }], true),
     L.holdingsForSchedule(older, [], [], true),
     L.holdingsForSchedule({ ...older, program: "" }, [], earlierHoldings, true),
-  ], [[holding(OTHER, DEF, "VESTTEST")], [holding(BEN, DEF, "VESTTEST")], null, null, null, [holding(OTHER, DEF, "VESTTEST")]]);
+    // Settings name the earlier program: no `earlier` list, and the top-level holdings are its token program's.
+    L.holdingsForSchedule(older, [holding(OTHER, DEF, "VESTTEST")], [], true, OLD_TOKEN),
+    L.holdingsForSchedule(older, [holding(OTHER, DEF, "VESTTEST")], [], true, NEW_TOKEN),
+  ], [[holding(OTHER, DEF, "VESTTEST")], [holding(BEN, DEF, "VESTTEST")], null, null, null, [holding(OTHER, DEF, "VESTTEST")],
+    [holding(OTHER, DEF, "VESTTEST")], null]);
   const dests = (h) => L.claimDestinations(older, accounts, h || [], h !== null, false, {});
   check("vt1 item 1: \"Another of my accounts\" says an account holding VESTTEST on the earlier token program holds it (not \"Free\")", [
     dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].status,
@@ -2237,7 +2241,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], ["holds", "Holds VESTTEST", "unknown", ""]);
   check("vt1 item 1: Main.qml keeps the earlier holdings and picks them per schedule", [
     between("function readTokenHoldings()", "function scheduleBalanceRetry(").includes("tokenHoldingsEarlier = r.earlier || []"),
-    qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded)"),
+    qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)"),
     qml.includes("Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null,"),
     qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [])"),
     between("function onDisconnected()", "function discoverOnce()").includes("tokenHoldingsEarlier = []"),
@@ -2268,6 +2272,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     privateBlock.indexOf("Logic.sameSelection(s, root.selected, root.receiving)") < privateBlock.indexOf("wallet.proposePrivateCall("),
     qml.includes("visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)"),
   ], [true, true, true, true, true]);
+
+  check("vt1 item 3: a card left for another schedule (nothing waiting in Names) doesn't hide this one's Check claim", [
+    qml.includes('(root.confirm === null || (!root.claimRequest && String(root.confirm.id) !== String(root.selected.id)))'),
+  ], [true]);
 
   // Item 4
   const network = { program: NEW, earlier: [{ program: OLD, token_program: OLD_TOKEN, floor_block: 2690 }] };
@@ -2374,5 +2382,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.nextUnlockLive(root.selected, root.viewTime(), root.countdownNow()).text"),
     qml.includes("function countdownNow() { return Logic.countdownTime(root.effectiveTime, root.effectiveTimeAt, root.tick) }"),
     (qml.match(/effectiveTimeAt = Date\.now\(\)/g) || []).length,
-  ], [true, true, 2]);
+    (qml.match(/setChainTime\((n|l)\.time\)/g) || []).length,
+    qml.slice(qml.indexOf("function setChainTime(t)"), qml.indexOf("function setChainTime(t)") + 200).includes("if (Number(t) === Number(effectiveTime)) return"),
+  ], [true, true, 1, 2, true]);
 }

@@ -2107,9 +2107,12 @@ function holdingTokenName(h) {
 /// Journey round vt1, item 1: the `token_holdings` rows that matter for schedule `s`. An earlier
 /// schedule's claim lands in a holding of its own deployment's token program (VESTTEST on
 /// DtFUN7), so its rows are that deployment's entry in `earlier` (matched by Vest program, else
-/// token program); the others' are the network's (`current`). null when they aren't known: not
-/// read yet, or that deployment's read failed (then the claim check decides, never "Free").
-export function holdingsForSchedule(s, current, earlier, loaded) {
+/// token program); the others' are the network's (`current`, under `currentProgram`). An earlier
+/// schedule with no entry uses `current` when that is its token program (Settings naming the
+/// earlier program: the module then reads that program's holdings as its own). null when they
+/// aren't known: not read yet, or that deployment's read failed (then the claim check decides,
+/// never "Free").
+export function holdingsForSchedule(s, current, earlier, loaded, currentProgram) {
     if (!loaded) return null
     if (!isEarlier(s)) return current || []
     var list = earlier || []
@@ -2119,7 +2122,11 @@ export function holdingsForSchedule(s, current, earlier, loaded) {
     }
     var entry = (s.program ? pick(function(e) { return String(e.program || "") === String(s.program) }) : null)
         || (s.token_program ? pick(function(e) { return String(e.token_program || "") === String(s.token_program) }) : null)
-    if (!entry || entry.error || !Array.isArray(entry.holdings)) return null
+    if (!entry) {
+        var same = currentProgram && s.token_program && String(currentProgram) === String(s.token_program)
+        return same ? (current || []) : null
+    }
+    if (entry.error || !Array.isArray(entry.holdings)) return null
     return entry.holdings
 }
 

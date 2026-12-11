@@ -164,6 +164,7 @@ Item {
     // ── Forms ───────────────────────────────────────────────────────────────────────
     property var tokenHoldings: []             // `token_holdings` rows (the network's token program)
     property var tokenHoldingsEarlier: []      // `token_holdings` `earlier`: each earlier deployment's, under its own token program
+    property string tokenHoldingsProgram: ""   // `token_holdings` `token_program`: the one `tokenHoldings` are under
     property bool tokenHoldingsLoading: false
     property string tokenHoldingsError: ""
     property bool tokenHoldingsLoaded: false
@@ -240,7 +241,7 @@ Item {
     // 0.9.3: where a claim can go besides the beneficiary's own account, and whether that account
     // already holds another token (then it can't receive this schedule's token).
     // Vt1 item 1: an earlier schedule's holdings are its own token program's (null: not known yet).
-    readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded)
+    readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
     readonly property var otherDestinations: Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
     readonly property string slotTakenText: Logic.slotTakenLine(selected, selectedHoldings || [])
     readonly property bool destChoicesShown: privateReady || otherDestinations.length > 0
@@ -258,6 +259,13 @@ Item {
     function viewTime() { return root.effectiveTime > 0 ? root.effectiveTime : root.tick }
     // Vt1 item 9: the time "in 45 s" counts down with between blocks (amounts stay on viewTime).
     function countdownNow() { return Logic.countdownTime(root.effectiveTime, root.effectiveTimeAt, root.tick) }
+    // The chain's time from a read; the countdown's anchor moves only when that time does, so a
+    // read between blocks doesn't put "in 37 s" back to "in 45 s".
+    function setChainTime(t) {
+        if (Number(t) === Number(effectiveTime)) return
+        effectiveTime = t
+        effectiveTimeAt = Date.now()
+    }
 
     function findById(list, id) {
         for (var i = 0; i < list.length; i++) if (String(list[i].id) === String(id)) return list[i]
@@ -363,6 +371,7 @@ Item {
             tokenHoldingsLoaded = true
             tokenHoldings = r.holdings || []
             tokenHoldingsEarlier = r.earlier || []
+            tokenHoldingsProgram = r.token_program || ""
             syncSelectedToken()
             Qt.callLater(root.pickWorkingDest)
         }, 60000)
@@ -534,7 +543,7 @@ Item {
         readTokenHoldings()
         var gen = connGen
         var current = function() { return Logic.answerCurrent(gen, root.connGen, root.namesState === "connected") }
-        call("now", [], function(n) { if (n.ok && current()) { effectiveTime = n.time; effectiveTimeAt = Date.now() } })
+        call("now", [], function(n) { if (n.ok && current()) setChainTime(n.time) })
         call("list", [], function(l) {
             loading = false
             listPending = false
@@ -547,7 +556,7 @@ Item {
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
             learnNames()
-            if (l.time) { effectiveTime = l.time; effectiveTimeAt = Date.now() }
+            if (l.time) setChainTime(l.time)
             if (sheet !== null) {
                 var freshSheet = findById(schedules, sheet.schedule.id)
                 if (freshSheet && !Logic.isClosed(freshSheet) && !(sheet.kind === "cancel" && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = { kind: sheet.kind, schedule: freshSheet }
@@ -680,6 +689,7 @@ Item {
         cCreator = ""
         tokenHoldings = []
         tokenHoldingsEarlier = []
+        tokenHoldingsProgram = ""
         tokenHoldingsLoading = false
         tokenHoldingsError = ""
         tokenHoldingsLoaded = false
@@ -2044,7 +2054,7 @@ Item {
 
                 // Claim: where to, then the confirmation.
                 ColumnLayout {
-                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable" && root.confirm === null
+                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable" && (root.confirm === null || (!root.claimRequest && String(root.confirm.id) !== String(root.selected.id)))
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     spacing: 10
