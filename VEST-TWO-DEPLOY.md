@@ -150,3 +150,31 @@ method's calls in order). `names_module` overrides the RPC, which clears the leg
    "(VESTTEST)", because it has no token name. The viewer uses its profile label,
    "Earlier Vest (VESTTEST)", for every earlier schedule.
 10. **Version.** Nothing was bumped (module, app, metadata). Pick the numbers when you release.
+
+## 0.10.1: fixes from the journey round (vt1)
+
+Vest module 0.9.1 and app 0.10.1, which needs module >=0.9.1. Nothing was compiled or rendered
+here.
+
+| Commit | What it changes |
+|---|---|
+| 295704f | Module. `token_holdings` adds `earlier: [{program, token_program, holdings, error}]`, each earlier deployment's holdings under its own token program; a failed read is that entry's `error`. `check_token` names the earlier token program for one of its tokens (fields `earlier_token_program`, `token_program`, `name`, `definition`). No trait or `.lidl` change. |
+| 1894324 | App, items 1–9. Holdings per schedule. "Earlier schedule N", with the mark on a line of its own. A claim answer is dropped when the selection moved. Settings name the earlier Vest, with short hints. The token check runs again and names the earlier program. Cancel is hidden when nothing is locked. "The LEZ is in your account". "Found N earlier schedules". The Next line counts down. |
+| 039ece6 | `render.py`: `settings-earlier-390` and `settings-earlier-390-boxes`. The stand-in `settings` carries `network.earlier`. |
+| c873bee | Versions and the version tests. |
+
+**Rust to compile:**
+- `miniapp/module/core/src/lib.rs`: `token_holdings` (changed), new `holdings_here`, `check_token` (changed), new `earlier_token_refusal`.
+- `miniapp/module/core/src/tests.rs`: `token_holdings_also_reads_each_earlier_deployment_s_own_token_program`, `check_token_names_the_earlier_token_program_for_an_earlier_token`.
+- Run `cargo fmt`; the new code wasn't formatted.
+
+**JS tests:** `miniapp/logic.test.mjs` 354 pass (336 before), `web/viewer/test/logic.test.mjs` 15 pass.
+
+**Open points:**
+- Item 8 is fixed in the app's wording only: the module still reports an adopted earlier schedule in `new`. The app now says "Found 12 earlier schedules from …" for those rows. The cause in `scan_deployment` was not traced.
+- `token_holdings` now makes, for each earlier deployment, one config read plus one read per shared public account and per token definition, on every `readChain`.
+- Settings name the earlier token (VESTTEST) only from an earlier token schedule in the list, since the profile has no name.
+- "Make it permanent" is still offered on a fully unlocked schedule.
+- While a private claim of schedule A waits in Names, choosing schedule B shows neither A's card nor B's Check claim until A is chosen again.
+- The cancel sheet needed no change for item 3: it is set at the press and drawn under its own row's id.
+- The countdown adds at most 5 min of local time and stops at "in 1 s" until a read shows the unlock.
