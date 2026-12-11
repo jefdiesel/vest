@@ -1962,7 +1962,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
     readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
     holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
-    readChainBlock.includes(guard) && readChainBlock.includes("if (n.ok && current()) setChainTime(n.time)"),
+    // vt2 item 2: the `now` read moved to readClock, with the same guard.
+    readChainBlock.includes(guard) && readChainBlock.includes("readClock(false)")
+      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + guard + ') return'),
     readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
     readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
@@ -2494,4 +2496,25 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
     qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt) && root.resultLine !== \"\" && !root.busy"),
   ], [true, true, true, true, 2, 0, true, true, true, true]);
+
+  // Item 2: the chain's time is read every minute while a schedule on screen still unlocks.
+  const T2 = 1795200000000;
+  const ahead = L.fromModule({ id: 20, kind: { type: "cliff-linear", start: T2 - 1000, cliff: T2 + 60000, end: T2 + 120000 }, total: "10", claimed: "0" });
+  const pastAll = L.fromModule({ id: 21, kind: { type: "linear", start: T2 - 2000, end: T2 - 1000 }, total: "10", claimed: "0" });
+  const mile = L.fromModule({ id: 22, kind: { type: "milestone", tranches: ["5", "5"] }, total: "10", claimed: "0", signalled: [false, false] });
+  check("vt2 item 2: the next dated moment, whether one is ahead, and whether a read passed one", [
+    L.nextDatedEvent(ahead, T2), L.nextDatedEvent(ahead, T2 + 60000), L.nextDatedEvent(ahead, T2 + 120000),
+    L.nextDatedEvent(pastAll, T2), L.nextDatedEvent(mile, T2), L.nextDatedEvent({ ...ahead, cancelled: true }, T2),
+    L.anyUnlocking([pastAll, mile], T2), L.anyUnlocking([pastAll, ahead], T2), L.anyUnlocking([], T2), L.anyUnlocking(null, T2),
+    L.unlockPassed([ahead], T2, T2 + 59000), L.unlockPassed([ahead], T2, T2 + 60000), L.unlockPassed([ahead], 0, T2 + 60000), L.unlockPassed([ahead], T2, T2),
+  ], [T2 + 60000, T2 + 120000, 0, 0, 0, 0, false, true, false, false, false, true, false, false]);
+  const clockBlock = between("readonly property var timedSchedules", "function findById(");
+  check("vt2 item 2: Main.qml reads `now` every 60 s only while connected, visible and something unlocks", [
+    clockBlock.includes('readonly property var timedSchedules: tab === "pay" ? mySchedules : shownSchedules'),
+    clockBlock.includes("readonly property bool clockWanted: connected && appShown && Logic.anyUnlocking(timedSchedules, viewTime())"),
+    clockBlock.includes("root.visible && Qt.application.state !== Qt.ApplicationHidden"),
+    clockBlock.includes("Timer { id: clockTimer; interval: 60000; repeat: true; running: root.clockWanted; onTriggered: root.readClock(true) }"),
+    clockBlock.includes("if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()"),
+    (qml.match(/call\("now"/g) || []).length,
+  ], [true, true, true, true, true, 1]);
 }

@@ -274,6 +274,29 @@ Item {
         effectiveTimeAt = Date.now()
     }
 
+    // Vt2 item 2: while a schedule on screen still unlocks at a date, and Vest is open and visible,
+    // the chain's time is read every minute (the countdown runs at most 5 min past a read).
+    readonly property var timedSchedules: tab === "pay" ? mySchedules : shownSchedules
+    readonly property bool appShown: root.visible && Qt.application.state !== Qt.ApplicationHidden
+        && Qt.application.state !== Qt.ApplicationSuspended
+    readonly property bool clockWanted: connected && appShown && Logic.anyUnlocking(timedSchedules, viewTime())
+    property real clockReadAt: 0               // this computer's time of the last `now` asked
+    onClockWantedChanged: if (clockWanted && Date.now() - clockReadAt > 30000) readClock(true)
+    Timer { id: clockTimer; interval: 60000; repeat: true; running: root.clockWanted; onTriggered: root.readClock(true) }
+
+    /// The chain's time (`now`). `refresh`: when it passed a dated moment of a schedule on screen,
+    /// read the schedules again (readChain asks with false: its own list follows).
+    function readClock(refresh) {
+        var gen = connGen
+        var before = effectiveTime
+        clockReadAt = Date.now()
+        call("now", [], function(n) {
+            if (!n.ok || !Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
+            setChainTime(n.time)
+            if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()
+        })
+    }
+
     function findById(list, id) {
         for (var i = 0; i < list.length; i++) if (String(list[i].id) === String(id)) return list[i]
         return null
@@ -550,7 +573,7 @@ Item {
         readTokenHoldings()
         var gen = connGen
         var current = function() { return Logic.answerCurrent(gen, root.connGen, root.namesState === "connected") }
-        call("now", [], function(n) { if (n.ok && current()) setChainTime(n.time) })
+        readClock(false)
         call("list", [], function(l) {
             loading = false
             listPending = false

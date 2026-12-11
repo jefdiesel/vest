@@ -389,6 +389,33 @@ export function countdownTime(chainTime, readAt, localNow) {
     return c + Math.min(n - at, 5 * MINUTE)
 }
 
+/// Vest 0.10.2 (vt2 item 2): the next dated moment (start, cliff or end) still ahead of `now` in a
+/// schedule, or 0 (milestones, closed schedules, or all dates passed).
+export function nextDatedEvent(s, now) {
+    if (!s || s.kind === "milestone" || isClosed(s)) return 0
+    var n = num(now), best = 0
+    var dates = [s.start, s.cliff, s.end]
+    for (var i = 0; i < dates.length; i++) {
+        var t = num(dates[i])
+        if (t > n && (best === 0 || t < best)) best = t
+    }
+    return best
+}
+
+/// Whether any schedule on screen still unlocks at a date: then Vest reads the chain's time every
+/// minute while it is visible, so the countdown keeps going (it runs at most 5 min past a read).
+export function anyUnlocking(list, now) {
+    return (list || []).some(function(s) { return nextDatedEvent(s, now) > 0 })
+}
+
+/// Whether the chain's time passed a schedule's dated moment between two reads (`before`,
+/// `after`): then the schedules are read again, so the amounts and tabs follow the Next line.
+export function unlockPassed(list, before, after) {
+    var b = num(before), a = num(after)
+    if (!(b > 0) || !(a > b)) return false
+    return (list || []).some(function(s) { var e = nextDatedEvent(s, b); return e > 0 && e <= a })
+}
+
 // ── Module replies ───────────────────────────────────────────────────────────────────
 
 /// A reply of `logos.callModule(Async)("vesting", ...)` as `{ok, error, ...}`. The host may hand
