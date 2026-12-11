@@ -1920,7 +1920,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.3: app version (vt3 token decimals; module 0.9.2, >=0.9.2)", meta.version, "0.10.3");
+  check("0.10.4: app version (payee look-ups never send partial input; module 0.9.2, >=0.9.2)", meta.version, "0.10.4");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2687,4 +2687,45 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     ["COLLATERAL", "FRWmosWX4dgKNio1cK4LD1s2D6GU1qMfyMkFRMMtgvhg", 18],
     ["VESTTEST", "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm", 0],
   ]]);
+}
+
+// ── Vest 0.10.4: the payout box never sends partial input ─────────────────────────────
+{
+  const FULL = "FLBC4VrQ12UDpbG2ArnRgcwrZTz5cabKbT9oY1M7BE2Z"; // 32 bytes
+  check("base58Length: a whole account is 32 bytes, its start is not, junk is -1", [
+    L.base58Length(FULL), L.base58Length(FULL.slice(0, 40)), L.base58Length(FULL.slice(0, 34)),
+    L.base58Length("11111111111111111111111111111111"), L.base58Length("0OIl"), L.base58Length(""),
+  ], [32, 30, 25, 32, -1, -1]);
+  check("base58Length agrees with base58Of for 64-hex accounts", [
+    L.base58Length(L.base58Of("00".repeat(32))), L.base58Length(L.base58Of("ff".repeat(32))), L.base58Length(L.base58Of("0a".repeat(32))),
+  ], [32, 32, 32]);
+  check("payeeLookupNow while typing: only a complete address", [
+    L.payeeLookupNow(FULL, "typing"), L.payeeLookupNow("Public/" + FULL, "typing"), L.payeeLookupNow("ab".repeat(32), "typing"),
+    L.payeeLookupNow(FULL.slice(0, 40), "typing"), L.payeeLookupNow(FULL.slice(0, 33), "typing"),
+    L.payeeLookupNow("alice", "typing"), L.payeeLookupNow("ali", "typing"), L.payeeLookupNow("a", "typing"),
+    L.payeeLookupNow("", "typing"), L.payeeLookupNow("  ", "typing"), L.payeeLookupNow("not a name!", "typing"),
+  ], [true, true, true, false, false, false, false, false, false, false, false]);
+  check("payeeLookupNow on Enter or leaving the box: a whole name or a complete address, never junk or a part of an address", [
+    L.payeeLookupNow("alice", "done"), L.payeeLookupNow(" alice ", "done"), L.payeeLookupNow(FULL, "done"),
+    L.payeeLookupNow(FULL.slice(0, 40), "done"), L.payeeLookupNow("not a name!", "done"), L.payeeLookupNow("", "done"),
+  ], [true, true, true, false, false, false]);
+  // Typing "alice" key by key sends nothing; only Enter (or leaving the box) asks, once.
+  const typed = ["a", "al", "ali", "alic", "alice"];
+  check("no request per keystroke: typing a name asks nothing", typed.filter((t) => L.payeeLookupNow(t, "typing")).length, 0);
+  // An address is read on this computer (the module parses it; no network). Base58 has no
+  // checksum, so the last two lengths of a 44-character id both decode to 32 bytes; nothing
+  // shorter is ever asked, so no start of an address is taken for a name and sent.
+  check("no request per keystroke: typing an address asks nothing until it is 32 bytes long",
+    Array.from({ length: FULL.length }, (_, i) => FULL.slice(0, i + 1)).filter((t) => L.payeeLookupNow(t, "typing")), [FULL.slice(0, 43), FULL]);
+  check("the pause before an address is looked up is longer than the old 700 ms", L.PAYEE_PAUSE_MS >= 1000, true);
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const field = readFileSync(new URL("./qml/kit/Field.qml", import.meta.url), "utf8");
+  check("Main.qml: the payout box asks only through payeeLookupNow, on a pause, Enter or leaving the box", [
+    /function checkPayee\(when\)[\s\S]{0,400}if \(!Logic\.payeeLookupNow\(t, when\)\) return/.test(qml),
+    qml.includes('Timer { id: payeeTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkPayee("typing") }'),
+    qml.includes('onAccepted: { payeeTimer.stop(); root.checkPayee("done") }'),
+    qml.includes('onEditingFinished: { payeeTimer.stop(); root.checkPayee("done") }'),
+    (qml.match(/checkPayee\(\)/g) || []).length,
+    field.includes("signal editingFinished()") && field.includes("onEditingFinished: field.editingFinished()"),
+  ], [true, true, true, true, 0, true]);
 }

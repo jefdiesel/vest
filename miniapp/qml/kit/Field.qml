@@ -11,6 +11,8 @@ Rectangle {
     property string glyph: ""
     property int size: 17
     signal accepted()
+    // Enter, or the box losing focus (TextInput.editingFinished).
+    signal editingFinished()
     implicitHeight: size + 21
     radius: 6
     color: look.slate
@@ -31,6 +33,7 @@ Rectangle {
         clip: true
         selectByMouse: true
         onAccepted: field.accepted()
+        onEditingFinished: field.editingFinished()
         onTextChanged: if (!activeFocus) cursorPosition = 0
     }
     Text {

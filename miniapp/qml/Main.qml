@@ -1510,10 +1510,15 @@ Item {
     /// Look up what was typed in the payout box (an LNS name or an address) and say who it is.
     /// A name goes to Names Wallet's own lookup when it is connected (the schedule is then made
     /// for the account Names found); otherwise, and for an address, to the vesting module.
-    function checkPayee() {
+    function checkPayee(when) {
         var t = beneficiaryField.text.trim()
         if (t === "") { payee = null; return }
-        payee = { ok: false, checking: true, text: "Checking " + t + "…" }
+        // Vest 0.10.4: only a complete address after a pause, a whole name only on Enter or
+        // leaving the box; never a part of what is being typed (Logic.payeeLookupNow).
+        if (!Logic.payeeLookupNow(t, when)) return
+        // Already found or being looked up for exactly this text: not asked again.
+        if (payee !== null && payee.typed === t && (payee.checking || payee.ok)) return
+        payee = { ok: false, checking: true, typed: t, text: "Checking " + t + "…" }
         // Ask Names Wallet and Vest's own lookup (it reads the chain directly) at once; the first
         // account found wins, so a busy Names Wallet (catching up with the chain) never leaves this
         // spinning, and a failure of one waits for the other (Logic.payeePick).
@@ -1527,14 +1532,14 @@ Item {
             var pick = Logic.payeePick(v, out > 0, earlier)
             if (pick === null) { earlier = v; return }
             answered = true
-            payee = pick
+            payee = Object.assign({ typed: t }, pick)
         }
         if (askNames)
             wallet.resolve(t, function(r) { settle(Logic.payeeFromNames(t, r)) })
         call("resolve_name", [t], function(r) { settle(Logic.payeeLine(t, r)) }, 30000)
     }
 
-    Timer { id: payeeTimer; interval: 700; onTriggered: root.checkPayee() }
+    Timer { id: payeeTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkPayee("typing") }
 
     function doCreate() {
         receipt = null
@@ -2637,7 +2642,7 @@ Item {
                     Layout.fillWidth: true
                     spacing: 6
                     Label { text: "Who receives it" }
-                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart(); root.clearCreateError() } }
+                    Field { id: beneficiaryField; objectName: "vest.beneficiaryField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.payee = null; payeeTimer.restart(); root.clearCreateError() }; onAccepted: { payeeTimer.stop(); root.checkPayee("done") }; onEditingFinished: { payeeTimer.stop(); root.checkPayee("done") } }
                     Text {
                         objectName: "vest.payeeLine"
                         textFormat: Text.PlainText

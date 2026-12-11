@@ -573,6 +573,46 @@ export function base58Of(account) {
     return out
 }
 
+/// How many bytes base58 `s` decodes to, or -1 when it isn't base58. No BigInt (QML has none).
+export function base58Length(s) {
+    var text = String(s == null ? "" : s)
+    if (text === "") return -1
+    var bytes = []
+    for (var i = 0; i < text.length; i++) {
+        var carry = B58.indexOf(text.charAt(i))
+        if (carry < 0) return -1
+        for (var j = 0; j < bytes.length; j++) { carry += bytes[j] * 58; bytes[j] = carry & 255; carry = Math.floor(carry / 256) }
+        while (carry > 0) { bytes.push(carry & 255); carry = Math.floor(carry / 256) }
+    }
+    var zeros = 0
+    while (zeros < text.length && text.charAt(zeros) === "1") zeros++
+    return zeros + bytes.length
+}
+
+/// How long the payout box waits after the last key before a complete address is looked up (ms).
+export const PAYEE_PAUSE_MS = 1200
+
+/// Whether what was typed in the payout box may be looked up now (Vest 0.10.4). Each look-up
+/// goes to the sequencer from this computer, so partial input is never sent:
+///   - `when` "typing" (a pause after a key): only a complete address, 64 hex or base58 of
+///     exactly 32 bytes (with or without Public/), which the module reads on this computer.
+///     A shorter base58 text is never sent: the module would take it for a name and look it up.
+///     A name is never looked up while typing: every start of a name ("ali" of "alice") is
+///     itself a valid name, so a pause can't tell.
+///   - `when` "done" (Enter, leaving the box, or Create): a complete address or a whole name.
+/// Anything that isn't an address or a name shape is never sent.
+export function payeeLookupNow(text, when) {
+    var s = String(text == null ? "" : text).trim()
+    var kind = accountKind(s)
+    if (kind === "hex") return true
+    if (kind === "base58") {
+        var bare = s.replace(/^(Public|Private)\//, "")
+        return base58Length(bare) === 32
+    }
+    if (kind === "name") return when === "done"
+    return false
+}
+
 /// What the user typed, checked for shape only: {ok, account, error}. The module resolves
 /// names through the LNS registry and says what each one resolved to.
 export function accountInput(text) {
