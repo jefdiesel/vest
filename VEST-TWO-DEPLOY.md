@@ -196,13 +196,20 @@ Nothing was compiled or rendered here.
 | 99bcf45 | Item 1. A send's result (claim, cancel, permanent, milestone, create, transfer: `Logic.resultKept`) stays across tab switches until another action or Close, a new link under the line. It shows in its own section, or at the page's end when that section isn't on screen; create was added to the page-end case. A destination or selection change that Vest makes by itself (`pickQuietly`) no longer drops the claim's line. |
 | 4958d91 | Item 2. A timer reads the chain time (`now`) every 60 s while all of these hold: a schedule on screen still has a start, cliff or end ahead; Vest is connected; and it is visible (`root.visible`, application not hidden or suspended). It also reads once on becoming visible again. When a read passes such a moment, the schedules are read again. `readChain`'s own `now` goes through the same `readClock`. |
 | cb3935a | App 0.10.2, version test. |
+| (next) | Item 1, narrowed. A red line about a press that sent nothing goes on a tab switch, as in 0.10.1 (for example "Choose which of your accounts pays."). A failed send is kept: `failedAction` is set. |
 
 **JS tests:**
 - `miniapp/logic.test.mjs`: 367 pass (355 before). It also passes under `TZ=UTC`, `America/New_York` and `Pacific/Kiritimati`.
+- The item 3 test sets `process.env.TZ` while it runs. Node applies that at run time (checked on v24; CI uses v22). The CI command (`node --test` on all three files) gives 383 pass.
 - `web/viewer/test/logic.test.mjs`: 15 pass.
 
 **Open points:**
 - Whether `root.visible` turns false when Basecamp shows another app, and what `Qt.application.state` reports for a minimised window, can't be checked here. If neither changes, the 60 s `now` read also runs while Vest is in the background, but only while something on screen is still unlocking.
+- After an unlock, the Next line can stay at "in 1 s" for up to a minute, until the next 60 s read.
+- A failed holding set-up (before a token claim) doesn't set `failedAction`, so its red line still goes on a tab switch.
+- The root `README.md` still says "Vest app 0.10.1" (lines 22 and 279).
 - A kept claim result shows at the page's end on another tab, or when the claimed schedule left Claimable (fully claimed). That end can be below the fold on a long page.
 - Result lines still say "Schedule N" for an earlier schedule (from 0.10.1).
-- QML not rendered. Worth a look on the Mini: the Close link and "… copied" links at 390 px, the scan card during the earlier Vest scan, and a managed row of a fully unlocked schedule (no buttons, one line).
+- QML not rendered. Worth a look on the Mini:
+  - The item 1 flow itself, which no node test covers: claim, switch to Pay while it lands, come back, and check the line is in the claim card. Run it once with "Another of my accounts" as the destination.
+  - The Close link and "… copied" links at 390 px, the scan card during the earlier Vest scan, and a managed row of a fully unlocked schedule (no buttons, one line).

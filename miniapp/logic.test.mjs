@@ -2477,15 +2477,18 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [false, false, true, 7, 7, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
-  check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept", [
-    ["claim", "manage", "create", "transfer"].map(L.resultKept),
-    ["", "settings", "import", null, undefined].map(L.resultKept),
-  ], [[true, true, true, true], [false, false, false, false, false]]);
+  check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
+    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, false, false)),
+    ["", "settings", "import", null, undefined].map((at) => L.resultKept(at, false, false)),
+    ["claim", "create"].map((at) => L.resultKept(at, true, false)),
+    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, true, true)),
+    L.resultKept("settings", true, true),
+  ], [[true, true, true, true], [false, false, false, false, false], [false, false], [true, true, true, true], false]);
   const tabBlock = between("onTabChanged: {", "/// Re-open Names Wallet");
   const pickBlock = between("function pickWorkingDest()", "function readTokenHoldings()");
   const pageBlock = between('objectName: "vest.pageResult"', "// ── Parts of this screen");
   check("vt2 item 1: Main.qml keeps a send's result on a tab switch, and only the person's own picks drop it", [
-    tabBlock.includes("if (!autoTabSwitching && !Logic.resultKept(resultAt)) {"),
+    tabBlock.includes("if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null)) {"),
     tabBlock.includes("function closeResult()"),
     qml.slice(qml.indexOf("onClaimDestChanged:"), qml.indexOf("onClaimDestChanged:") + 80).includes("if (autoPick) return"),
     qml.slice(qml.indexOf("onRecipientIdChanged:"), qml.indexOf("onRecipientIdChanged:") + 120).includes('!autoPick && (resultAt === "claim" || resultAt === "transfer")'),
@@ -2494,7 +2497,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })"),
     pageBlock.includes('(root.resultAt === "create" && !(root.tab === "pay" && root.connected))'),
     qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
-    qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt) && root.resultLine !== \"\" && !root.busy"),
+    qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null) && root.resultLine !== \"\" && !root.busy"),
   ], [true, true, true, true, 2, 0, true, true, true, true]);
 
   // Item 2: the chain's time is read every minute while a schedule on screen still unlocks.

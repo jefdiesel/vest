@@ -51,10 +51,12 @@ export function short(text) {
 /// Vest 0.10.2 (vt2 item 1): the result of a send (claim; cancel, permanent and milestone are
 /// "manage"; create; transfer) stays across a tab switch until the person starts another action
 /// or closes it. A claim that lands while the person is on another tab is then still there when
-/// they come back. Other lines (settings, import, page lines) go on a tab switch, as before.
+/// they come back. Other lines (settings, import, page lines) go on a tab switch, as before, and so
+/// does a red line about a press that sent nothing (`bad` without `sendFailed`, e.g. "Choose which
+/// of your accounts pays."). `sendFailed`: a send failed (Main.qml's failedAction is set).
 export const KEPT_RESULTS = ["claim", "manage", "create", "transfer"]
-export function resultKept(at) {
-    return KEPT_RESULTS.indexOf(String(at || "")) >= 0
+export function resultKept(at, bad, sendFailed) {
+    return KEPT_RESULTS.indexOf(String(at || "")) >= 0 && (!bad || !!sendFailed)
 }
 
 /// Vest 0.10.2 (vt2 item 5): a Copy link says itself that it copied ("Program copied"), next to

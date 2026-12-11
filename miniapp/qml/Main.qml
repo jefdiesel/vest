@@ -928,7 +928,7 @@ Item {
         copiedKey = ""
         Qt.callLater(root.pickWorkingDest)
         // Vt2 item 1: a send's result stays (Logic.resultKept) until another action or Close.
-        if (!autoTabSwitching && !Logic.resultKept(resultAt)) {
+        if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null)) {
             say("")
             resultAt = ""
             resultFor = ""
@@ -2998,7 +2998,7 @@ Item {
         id: rl
         property bool active: false
         property bool copiedTx: false
-        readonly property bool closable: Logic.resultKept(root.resultAt) && root.resultLine !== "" && !root.busy
+        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null) && root.resultLine !== "" && !root.busy
         Connections {
             target: root
             function onResultTxChanged() { rl.copiedTx = false }
