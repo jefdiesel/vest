@@ -48,11 +48,15 @@ export function short(text) {
     return s.length <= 14 ? s : s.substr(0, 6) + "…" + s.substr(s.length - 4)
 }
 
-/// Epoch ms → "2026-11-23" (UTC).
+/// Epoch ms → "2026-11-23", the date on this computer (the person's own time, like the form's
+/// dates; Vest 0.10.2, vt2 item 3: it was the UTC date, a day off in the evening west of UTC).
 export function dateText(ms) {
     if (ms === null || ms === undefined || ms === "" || !isFinite(Number(ms))) return ""
     var d = new Date(Number(ms))
-    return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10)
+    if (isNaN(d.getTime())) return ""
+    function two(n) { return (n < 10 ? "0" : "") + n }
+    var y = d.getFullYear()
+    return (y < 1000 ? ("000" + y).slice(-4) : String(y)) + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate())
 }
 
 /// "yyyy-mm-dd" → epoch ms (UTC), or NaN.

@@ -14,13 +14,15 @@ const DAY = 86400000;
 const ID = "Baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 34 base58 chars
 const CLIFF = { id: "A", kind: "cliff-linear", total: "2000000", claimed: "0", start: NOW - 180 * DAY, cliff: NOW + 3 * DAY, end: NOW + 730 * DAY };
 const LINEAR = { id: "B", kind: "linear", total: "1000000", claimed: "200000", start: NOW - 100 * DAY, cliff: 0, end: NOW + 264 * DAY };
+// The date on this computer (dateText is local since 0.10.2), written another way for the checks.
+const ymd = (ms) => { const d = new Date(ms); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-"); };
 const MILE = { id: "C", kind: "milestone", total: "400000", claimed: "100000", tranches: ["100000", "100000", "100000", "100000"], signalled: [true, true, false, false] };
 
 // ── Formatting ────────────────────────────────────────────────────────────────────────
 check("grouped", [L.grouped("2000000"), L.grouped("12"), L.grouped("x")], ["2,000,000", "12", "x"]);
 check("amountText", L.amountText("1000000", "LEZ"), "1,000,000 LEZ");
 check("short", [L.short("ABCDEF1234567890WXYZ"), L.short("short")], ["ABCDEF…WXYZ", "short"]);
-check("dateText", L.dateText(NOW), "2026-11-20");
+check("dateText", L.dateText(NOW), ymd(NOW));
 check("parseDate", L.parseDate("2026-11-23"), Date.UTC(2026, 10, 23));
 check("inText", [L.inText(0, NOW), L.inText(3 * DAY, NOW), L.inText(5 * 3600000, NOW), L.inText(90000, NOW)], ["now", "in 3 days", "in 5 h", "in 2 min"]);
 
@@ -62,7 +64,7 @@ check("BigInt path == QML limb fallback", triples.map(x => L.mulDivFloorString(.
 
 // ── Next unlock ───────────────────────────────────────────────────────────────────────
 const nu = L.nextUnlock(CLIFF, NOW);
-check("next unlock: date + in 3 days", [nu.at, L.dateText(nu.at), /in 3 days/.test(nu.text), /Cliff on/.test(nu.text)], [CLIFF.cliff, "2026-11-23", true, true]);
+check("next unlock: date + in 3 days", [nu.at, L.dateText(nu.at), /in 3 days/.test(nu.text), /Cliff on/.test(nu.text)], [CLIFF.cliff, ymd(CLIFF.cliff), true, true]);
 check("next unlock: milestone has no date", [/milestone 3/.test(L.nextUnlock(MILE, NOW).text), L.nextUnlock(MILE, NOW).at], [true, 0]);
 check("next unlock: all unlocked", L.nextUnlock({ ...MILE, signalled: [true, true, true, true] }, NOW).text, "All milestones unlocked.");
 
@@ -138,7 +140,7 @@ check("isFinished", [L.isFinished({ total: "10", claimed: "10", claimable: "0" }
 // CancelRecord.vested_at_cancel); nothing is locked and nothing more vests.
 const CANCELLED = { id: 0, total: "1000000", claimed: "652652", claimable: "231", claimable_display: "0.000000231 LEZ", cancelled: true, cancelled_at: Date.UTC(2026, 10, 20, 21, 5), refund: "347117", refund_display: "0.000347117 LEZ" };
 check("cancelled: status line, row, still claimable", [L.statusLine(CANCELLED), L.rowState(CANCELLED), L.isClosed(CANCELLED), L.isFinished(CANCELLED)],
-  ["Cancelled on 2026-11-20. 0.000347117 LEZ went back to the creator.", "Cancelled · 0.000000231 LEZ to claim", true, false]);
+  ["Cancelled on " + ymd(CANCELLED.cancelled_at) + ". 0.000347117 LEZ went back to the creator.", "Cancelled · 0.000000231 LEZ to claim", true, false]);
 check("cancelled and claimed out", [L.rowState({ ...CANCELLED, claimable: "0" }), L.isFinished({ ...CANCELLED, claimable: "0" })], ["Cancelled", true]);
 const DONE = { id: 1, total: "500", claimed: "500", claimable: "0", claimable_display: "0 LEZ" };
 check("fully claimed: status line and row", [L.statusLine(DONE), L.rowState(DONE), L.isClosed(DONE), L.isFinished(DONE)], ["Fully claimed.", "Fully claimed", true, true]);
@@ -361,7 +363,7 @@ check("inText: zero, seconds, minutes, a day and a half", [
   L.inText(-5, NOW), L.inText(1, NOW), L.inText(59999, NOW), L.inText(60000, NOW),
   L.inText(3600000 - 1, NOW), L.inText(DAY, NOW), L.inText(DAY + 12 * 3600000, NOW)
 ], ["now", "in 1 s", "in 1 min", "in 1 min", "in 1 h", "in 1 day", "in 1 day 12 h"]);
-check("dateText: epoch and a normal date", [L.dateText(0), L.dateText(NOW)], ["1970-01-01", "2026-11-20"]);
+check("dateText: epoch and a normal date (local)", [L.dateText(new Date(1970, 0, 1, 12).getTime()), L.dateText(new Date(2026, 10, 20, 0, 0).getTime()), L.dateText(new Date(2026, 10, 20, 23, 59).getTime())], ["1970-01-01", "2026-11-20", "2026-11-20"]);
 // Fixed (found by these tests):
 check("dateText: an invalid date should be empty", [L.dateText("not a date"), L.dateText(undefined), L.dateText(null)], ["", "", ""]);
 // Fixed (found by these tests):
@@ -2385,4 +2387,25 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     (qml.match(/setChainTime\((n|l)\.time\)/g) || []).length,
     qml.slice(qml.indexOf("function setChainTime(t)"), qml.indexOf("function setChainTime(t)") + 200).includes("if (Number(t) === Number(effectiveTime)) return"),
   ], [true, true, 1, 2, true]);
+}
+
+// ── Vest 0.10.2: fixes from the 0.10.1 recheck (vt2) ───────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (a, b) => qml.slice(qml.indexOf(a), qml.indexOf(b));
+
+  // Item 3: the Next line's date is the person's own, like the form's.
+  const inZone = (zone, f) => {
+    const was = process.env.TZ;
+    process.env.TZ = zone;
+    try { return f(); } finally { if (was === undefined) delete process.env.TZ; else process.env.TZ = was; }
+  };
+  const END = Date.UTC(2026, 11, 11, 3, 22), AT = END - 45000;
+  const ending = L.fromModule({ id: 7, kind: { type: "linear", start: END - DAY, end: END }, total: "10", claimed: "0" });
+  check("vt2 item 3: \"Fully unlocked on\" names the local date (22:21 at UTC−5 is still 2026-12-10)", [
+    inZone("America/New_York", () => L.nextUnlock(ending, AT).text),
+    inZone("America/New_York", () => L.dateText(END)),
+    inZone("UTC", () => L.dateText(END)),
+    inZone("Asia/Tokyo", () => L.dateText(Date.UTC(2026, 11, 10, 20, 0))),
+  ], ["Fully unlocked on 2026-12-10 — in 45 s.", "2026-12-10", "2026-12-11", "2026-12-11"]);
 }
