@@ -1895,21 +1895,40 @@ export function unvestedRow(s, names, now) {
     }
 }
 
-/// The quiet line while Vest reads the chain: "Looking for schedules on the chain… block X of Y".
-/// `scan`: the last discover answer (`to_block`, `tip`, `done`) or null. "" once at the tip.
+/// Where a scan stands: {where, at, tip}. `where` is "" for the current Vest, or " in the earlier
+/// Vest" once the current one is at the tip and an earlier deployment (the answer's `earlier`:
+/// [{to_block, from_block, done}]) is still read (Vest 0.10.2, vt2 item 7: the counter showed
+/// "block 12,897 of 12,897" for minutes while the earlier Vest was scanned). `at` is null when the
+/// part being read has no block yet.
+function scanProgress(scan) {
+    var s = scan || {}
+    var blockOf = function(p) { var b = p.to_block === null || p.to_block === undefined ? p.from_block : p.to_block; return b === undefined ? null : b }
+    var at = blockOf(s)
+    var tip = s.tip
+    var ownAtTip = !!tip && at !== null && Number(at) >= Number(tip)
+    var later = (s.earlier || []).filter(function(e) { return e && e.done === false })
+    if (!s.done && ownAtTip && later.length) return { where: " in the earlier Vest", at: blockOf(later[0]), tip: tip }
+    return { where: "", at: at, tip: tip }
+}
+
+function scanWords(lead, scan) {
+    var p = scanProgress(scan)
+    if (p.at === null || !p.tip) return lead + "…" + p.where
+    var blocks = "block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
+    return p.where ? lead + "…" + p.where + " (" + blocks + ")" : lead + "… " + blocks
+}
+
+/// The quiet line while Vest reads the chain: "Looking for schedules on the chain… block X of Y",
+/// or "… in the earlier Vest (block X of Y)". `scan`: the last discover answer (`to_block`, `tip`,
+/// `done`, `earlier`) or null. "" once at the tip.
 export function scanLine(scan) {
     if (!scan || scan.done) return ""
-    var at = scan.to_block === null || scan.to_block === undefined ? scan.from_block : scan.to_block
-    if (at === undefined || at === null || !scan.tip) return "Looking for schedules on the chain…"
-    return "Looking for schedules on the chain… block " + grouped(String(at)) + " of " + grouped(String(scan.tip))
+    return scanWords("Looking for schedules on the chain", scan)
 }
 
 /// R6-8: the card on Claimable or Unvested while the first scan of this connection still runs.
 export function scanWaitLine(scan) {
-    var s = scan || {}
-    var at = s.to_block === null || s.to_block === undefined ? s.from_block : s.to_block
-    if (at === undefined || at === null || !s.tip) return "Still looking for schedules on the chain…"
-    return "Still looking for schedules on the chain… block " + grouped(String(at)) + " of " + grouped(String(s.tip))
+    return scanWords("Still looking for schedules on the chain", scan)
 }
 
 /// R6-8: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for (`accounts` rows:

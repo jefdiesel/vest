@@ -2437,4 +2437,24 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     graveBlock.includes('say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT)'),
     between("function askGrave(", "function doGrave()").includes("readChain()") && !between("function askGrave(", "function doGrave()").includes('if (kind === "cancel") readChain()'),
   ], [true, true, true, true]);
+
+  // Item 7: the earlier Vest is said while it is scanned after the current one reached the tip.
+  const earlierScan = { done: false, from_block: 12897, to_block: 12897, tip: 12897, earlier: [{ program: "H4", from_block: 5000, to_block: 6200, floor: 2690, done: false }] };
+  check("vt2 item 7: \"in the earlier Vest (block X of Y)\" once the current Vest is at the tip", [
+    L.scanWaitLine(earlierScan),
+    L.scanLine(earlierScan),
+    L.scanWaitLine({ ...earlierScan, earlier: [{ from_block: null, to_block: null, done: false }] }),
+    L.scanWaitLine({ ...earlierScan, to_block: 9000 }),
+    L.scanWaitLine({ ...earlierScan, earlier: [{ to_block: 12897, done: true }] }),
+    L.scanLine({ ...earlierScan, done: true }),
+    L.scanWaitLine({ done: false, from_block: 0, to_block: 12000, tip: 345678 }),
+  ], [
+    "Still looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
+    "Looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
+    "Still looking for schedules on the chain… in the earlier Vest",
+    "Still looking for schedules on the chain… block 9,000 of 12,897",
+    "Still looking for schedules on the chain… block 12,897 of 12,897",
+    "",
+    "Still looking for schedules on the chain… block 12,000 of 345,678",
+  ]);
 }
