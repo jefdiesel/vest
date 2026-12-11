@@ -2979,3 +2979,136 @@ fn the_json_ledger_has_one_deployment_even_with_the_built_in_earlier_one() {
     let refused = parse(module.cancel(EARLIER_ID_BASE));
     assert_eq!(refused["ok"], false, "{refused}");
 }
+
+/// Journey round vt1, item 1: an earlier schedule's claim lands in a holding of that
+/// deployment's own token program, so `token_holdings` also reads each earlier deployment's
+/// holdings under its own token program. The network's own `holdings` stay its program's only.
+#[test]
+fn token_holdings_also_reads_each_earlier_deployment_s_own_token_program() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = two_deployments_module(rpc.clone());
+    let (own, old) = ([0x99u8; 32], [0x66u8; 32]);
+    let (own_token, old_token) = ([0x55u8; 32], [0x61u8; 32]);
+    let tok_def = [0x62u8; 32];
+    parse(module.set_accounts(&json!([
+        { "account": format!("Public/{}", names::base58(&[1; 32])), "account_kind": "public" },
+        { "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public" },
+    ]).to_string()));
+    let empty = || json!({ "data": { "actor_states": {} } });
+    // The network's own token program: its config, then neither account holds anything there.
+    rpc.push_ok("getAccountView", config_answer(&own, &own_token));
+    rpc.push_ok("getAccountView", empty());
+    rpc.push_ok("getAccountView", empty());
+    // The earlier deployment: its config pins its own token program; account 1 holds VESTTEST
+    // there (then its definition is read), account 2 nothing.
+    rpc.push_ok("getAccountView", config_answer(&old, &old_token));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&old_token, tok_def, 1_000),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&old_token, "VESTTEST"),
+    );
+    rpc.push_ok("getAccountView", empty());
+
+    let got = parse(module.token_holdings());
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(got["token_program"], names::base58(&own_token));
+    assert_eq!(got["holdings"], json!([]), "{got}");
+    let earlier = got["earlier"].as_array().expect("an earlier entry");
+    assert_eq!(earlier.len(), 1, "{got}");
+    assert_eq!(earlier[0]["program"], names::base58(&old));
+    assert_eq!(earlier[0]["token_program"], names::base58(&old_token));
+    let rows = earlier[0]["holdings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{got}");
+    assert_eq!(rows[0]["account"], hex_id(1));
+    assert_eq!(rows[0]["definition"], names::base58(&tok_def));
+    assert_eq!(rows[0]["name"], "VESTTEST");
+    assert_eq!(rows[0]["balance"], "1000");
+    // Each read went to the right program: the configs to the Vest programs, the holdings
+    // and the definition to their own token programs.
+    let viewed: Vec<String> = rpc
+        .calls()
+        .iter()
+        .filter(|c| c.method == "getAccountView")
+        .map(|c| {
+            c.params[0]["program_account_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let b = |p: &[u8; 32]| names::base58(p);
+    assert_eq!(
+        viewed,
+        vec![
+            b(&own),
+            b(&own_token),
+            b(&own_token),
+            b(&old),
+            b(&old_token),
+            b(&old_token),
+            b(&old_token),
+        ]
+    );
+
+    // An earlier read that fails is that entry's error; the network's own holdings still come.
+    rpc.push_ok("getAccountView", empty());
+    rpc.push_ok("getAccountView", empty());
+    rpc.push(
+        "getAccountView",
+        Err(vesting_sdk::names::RpcError::Transport(
+            "connection refused".into(),
+        )),
+    );
+    let partly = parse(module.token_holdings());
+    assert_eq!(partly["ok"], true, "{partly}");
+    assert_eq!(partly["holdings"], json!([]));
+    assert_eq!(partly["earlier"][0]["holdings"], Value::Null, "{partly}");
+    assert!(partly["earlier"][0]["error"].is_string(), "{partly}");
+}
+
+/// Journey round vt1, item 5: a typed token of the earlier token program is refused in words
+/// that name both token programs, with the fields the app shows.
+#[test]
+fn check_token_names_the_earlier_token_program_for_an_earlier_token() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = two_deployments_module(rpc.clone());
+    let (own, own_token, old_token) = ([0x99u8; 32], [0x55u8; 32], [0x61u8; 32]);
+    let tok_def = [0x62u8; 32];
+    rpc.push_ok("getAccountView", config_answer(&own, &own_token));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&old_token, "VESTTEST"),
+    );
+    let refused = parse(module.check_token(&names::base58(&tok_def)));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["definition"], names::base58(&tok_def));
+    assert_eq!(refused["name"], "VESTTEST");
+    assert_eq!(refused["earlier_token_program"], names::base58(&old_token));
+    assert_eq!(refused["token_program"], names::base58(&own_token));
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("VESTTEST is a token of the earlier token program ("),
+        "{error}"
+    );
+    assert!(error.ends_with("choose a token made there, or pay in LEZ."), "{error}");
+
+    // Neither program's token: the plain refusal (the config is cached by now).
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let plain = parse(module.check_token(&hex::encode([0x63u8; 32])));
+    assert_eq!(plain["ok"], false);
+    assert!(
+        plain["error"]
+            .as_str()
+            .unwrap()
+            .contains("Vest only accepts tokens made with the network's token program"),
+        "{plain}"
+    );
+    assert!(plain.get("earlier_token_program").is_none(), "{plain}");
+}

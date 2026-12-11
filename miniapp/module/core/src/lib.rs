@@ -1027,14 +1027,11 @@ impl Module {
         })
     }
 
-    /// The token holdings of the shared public accounts under the network's token program:
-    /// `{token_program, holdings: [{account, account_base58, definition, definition_hex, name,
-    /// symbol, balance, balance_display, total_supply}]}`. Also remembers each token's name for
-    /// schedule display in `list()`.
     /// Whether `definition` (base58 or hex) is a token of the network's canonical token program:
     /// one light read of its definition, while the person types it (Vest 0.9.1, round 5).
     /// `{definition, name}`, or the plain refusal "Vest only accepts tokens made with the network's
-    /// token program." (also when the vesting config isn't initialized).
+    /// token program." (also when the vesting config isn't initialized); a token of an earlier
+    /// deployment's token program gets a refusal that names it ([`Self::earlier_token_refusal`]).
     pub fn check_token(&mut self, definition: &str) -> String {
         answer(|| {
             let id = names::parse_address(definition.trim())
@@ -1045,14 +1042,15 @@ impl Module {
                         .into(),
                 );
             }
-            let name = {
+            let def = {
                 let backend = self.names_backend()?;
                 backend.canonical_token_program()?;
-                let def = backend
-                    .token_definition_of(&id)?
-                    .ok_or(names_backend::NON_CANONICAL_TOKEN_MSG)?;
-                display::clean_token_name(&def.name)
+                backend.token_definition_of(&id)?
             };
+            let Some(def) = def else {
+                return Ok(self.earlier_token_refusal(&id));
+            };
+            let name = display::clean_token_name(&def.name);
             if let Some(name) = &name {
                 self.token_names.insert(id, name.clone());
             }
@@ -1060,6 +1058,58 @@ impl Module {
         })
     }
 
+    /// `check_token`'s refusal for `id`, which is no token of the network's token program. When
+    /// it is a token of an earlier deployment's token program (VESTTEST on DtFUN7), the answer
+    /// says so in words and carries `definition`, `name`, `earlier_token_program` and
+    /// `token_program` (the network's), so the app can name both (journey round vt1, item 5).
+    /// Otherwise the plain canonical-token refusal. One more read per earlier deployment.
+    fn earlier_token_refusal(&mut self, id: &AccountId) -> String {
+        let plain = fail(names_backend::NON_CANONICAL_TOKEN_MSG);
+        let Some(own) = self.network.clone() else {
+            return plain;
+        };
+        for net in self.earlier_networks(&own) {
+            let Some(earlier_token) = net.token_program else {
+                continue;
+            };
+            if own.token_program == Some(earlier_token) {
+                continue;
+            }
+            let found = self.on_earlier(net, |m| {
+                m.names_backend()
+                    .and_then(|backend| backend.token_definition_of(id))
+            });
+            let Ok(Ok(Some(def))) = found else {
+                continue;
+            };
+            let name = display::clean_token_name(&def.name);
+            let shown = name.clone().unwrap_or_else(|| short_code(&b58(id)));
+            let current = own
+                .token_program
+                .map(|p| format!("the network's token program {}", short_code(&b58(&p))))
+                .unwrap_or_else(|| "the network's token program".to_string());
+            return json!({
+                "ok": false,
+                "error": format!(
+                    "{shown} is a token of the earlier token program ({}). New schedules use {current}: choose a token made there, or pay in LEZ.",
+                    short_code(&b58(&earlier_token))
+                ),
+                "definition": b58(id),
+                "name": name,
+                "earlier_token_program": b58(&earlier_token),
+                "token_program": own.token_program.map(|p| b58(&p)),
+            })
+            .to_string();
+        }
+        plain
+    }
+
+    /// The token holdings of the shared public accounts under the network's token program:
+    /// `{token_program, holdings: [{account, account_base58, definition, definition_hex, name,
+    /// symbol, balance, balance_display, total_supply}], earlier: [{program, token_program,
+    /// holdings, error}]}`, `earlier` (only when the network lists earlier deployments) giving
+    /// each earlier deployment's holdings under its own token program. Also remembers each
+    /// token's name for schedule display in `list()`.
     pub fn token_holdings(&mut self) -> String {
         answer(|| {
             if !self.names_mode() {
@@ -1069,37 +1119,67 @@ impl Module {
                     "holdings": [],
                 })));
             }
-            let backend = self.names_backend()?;
-            let token_program = backend.token_program();
-            let holdings = backend.token_holdings()?;
-            for h in &holdings {
-                if let Some(name) = &h.name {
-                    self.token_names.insert(h.definition, name.clone());
-                }
-            }
-            let rows: Vec<Value> = holdings
-                .iter()
-                .map(|h| {
-                    let shown =
-                        display::amount_of_named(h.balance, &h.definition, h.name.as_deref());
-                    json!({
-                        "account": hex::encode(h.account),
-                        "account_base58": b58(&h.account),
-                        "definition": b58(&h.definition),
-                        "definition_hex": hex::encode(h.definition),
-                        "name": h.name,
-                        "symbol": Value::Null,
-                        "balance": h.balance.to_string(),
-                        "balance_display": shown,
-                        "total_supply": h.total_supply.map(|s| s.to_string()),
-                    })
-                })
-                .collect();
-            Ok(ok(json!({
+            let (token_program, rows) = self.holdings_here()?;
+            let mut reply = json!({
                 "token_program": token_program.map(|p| b58(&p)),
                 "holdings": rows,
-            })))
+            });
+            // Each earlier deployment's holdings, under its own token program: an earlier
+            // schedule's claim lands in a holding of that program (VESTTEST on DtFUN7), never
+            // the network's (journey round vt1, item 1). A failed read is that entry's `error`
+            // (its `holdings` null), never the whole answer's.
+            let own = self.network.clone().ok_or("not connected")?;
+            let mut earlier = Vec::new();
+            for net in self.earlier_networks(&own) {
+                let mut entry = json!({
+                    "program": net.program.map(|p| b58(&p)),
+                    "token_program": net.token_program.map(|p| b58(&p)),
+                });
+                match self.on_earlier(net, |m| m.holdings_here()).and_then(|read| read) {
+                    Ok((_, rows)) => entry["holdings"] = json!(rows),
+                    Err(error) => {
+                        entry["holdings"] = Value::Null;
+                        entry["error"] = json!(error);
+                    }
+                }
+                earlier.push(entry);
+            }
+            if !earlier.is_empty() {
+                reply["earlier"] = json!(earlier);
+            }
+            Ok(ok(reply))
         })
+    }
+
+    /// The holdings rows of the shared public accounts under the token program of the
+    /// deployment open now (`self.client`), and that token program.
+    fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
+        let backend = self.names_backend()?;
+        let token_program = backend.token_program();
+        let holdings = backend.token_holdings()?;
+        for h in &holdings {
+            if let Some(name) = &h.name {
+                self.token_names.insert(h.definition, name.clone());
+            }
+        }
+        let rows: Vec<Value> = holdings
+            .iter()
+            .map(|h| {
+                let shown = display::amount_of_named(h.balance, &h.definition, h.name.as_deref());
+                json!({
+                    "account": hex::encode(h.account),
+                    "account_base58": b58(&h.account),
+                    "definition": b58(&h.definition),
+                    "definition_hex": hex::encode(h.definition),
+                    "name": h.name,
+                    "symbol": Value::Null,
+                    "balance": h.balance.to_string(),
+                    "balance_display": shown,
+                    "total_supply": h.total_supply.map(|s| s.to_string()),
+                })
+            })
+            .collect();
+        Ok((token_program, rows))
     }
 
     /// `Client::list()`: every schedule this module knows, with which roles the wallet holds,
