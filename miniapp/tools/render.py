@@ -56,7 +56,10 @@ SETTINGS = {"ok": True, "connected": True, "status": "ready", "chain": True, "ha
                         "zone_id": PROFILE.get("zone_id", ""),
                         "program": PROFILE_PROGRAMS.get("vesting") or None,
                         "token_program": PROFILE_PROGRAMS.get("token") or None,
-                        "lns_registry": PROFILE_PROGRAMS.get("registry") or None}}
+                        "lns_registry": PROFILE_PROGRAMS.get("registry") or None,
+                        # As the module's settings answer them: the profile's earlier deployments.
+                        "earlier": [{"program": e.get("id"), "token_program": e.get("token"), "floor_block": e.get("floor_block")}
+                                    for e in PROFILE.get("programs", {}).get("vesting_legacy", [])]}}
 ACCOUNTS = {"ok": True, "accounts": [
     {"id": ME, "base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "private": False, "balance": "28431410", "balance_display": "0.02843141 LEZ", "name": "alice"},
     {"id": PRIV, "base58": "3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR", "private": True, "balance": "0", "balance_display": "0 LEZ", "name": None}]}
@@ -181,6 +184,11 @@ SCENARIOS = {
     "unvested-add-by-code": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.tab = 'unvested'; page.contentY = page.contentHeight - page.height"),
     "two-deployments": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, ""),
     "two-deployments-detail": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "", "root.recipientId = 1000000000"),
+    # Vest 0.10.1 (vt1 item 4): Settings at 390 px name the earlier Vest (its token's name from the
+    # earlier schedule in the list), and the boxes' hints fit.
+    "settings-earlier-390": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "root.width = 390; root.tab = 'settings'; networkDetails.open = true",
+                             "page.contentY = Math.max(0, networkDetails.mapToItem(page.contentItem, 0, 0).y - 16)"),
+    "settings-earlier-390-boxes": ({"settings": DONE_GUIDE, "list": EARLIER}, WALLET_ON, "root.width = 390; root.tab = 'settings'; networkDetails.open = true; scroll.start()"),
     "unvested-empty": ({"settings": DONE_GUIDE, "list": {"ok": True, "time": NOW, "names": {}, "schedules": []}}, WALLET_ON, "", "root.tab = 'unvested'"),
     "scanning": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "", "root.scan = { ok: true, from_block: 38700, to_block: 40699, tip: 45883, done: false }"),
     "new-schedule": ({"settings": DONE_GUIDE, "list": INCOMING, "discover": SCAN_NEW}, WALLET_ON, ""),
