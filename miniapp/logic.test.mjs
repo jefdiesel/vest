@@ -1920,7 +1920,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.2: app version (vt2 recheck fixes; module unchanged, >=0.9.1)", meta.version, "0.10.2");
+  check("0.10.3: app version (vt3 token decimals; module 0.9.2, >=0.9.2)", meta.version, "0.10.3");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2057,7 +2057,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.9.1", ">=0.9.1"]);
+  ], [true, "0.9.2", ">=0.9.2"]);
 
   // Item 4: the beneficiary's slot is taken
   check("slot taken: said before any press when the beneficiary's account holds another token", [
@@ -2520,4 +2520,169 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     clockBlock.includes("if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()"),
     (qml.match(/call\("now"/g) || []).length,
   ], [true, true, true, true, true, 1]);
+}
+
+// ── 0.10.3: token decimals and symbols (vt3: TKNA has 18 decimals) ────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const E18 = "1000000000000000000";
+  check("0.10.3: toBase and fromBase at 18 decimals: 1.5, 100, the smallest unit, too many decimals refused", [
+    L.toBase("1.5", 18), L.toBase("100", 18), L.toBase("0.000000000000000001", 18), L.toBase("1,000.25", 18),
+    L.toBase("1.0000000000000000001", 18), L.toBase("0", 18), L.toBase("1,5", 18),
+    L.fromBase("1500000000000000000", 18), L.fromBase("100" + E18.slice(1), 18), L.fromBase("1", 18),
+    L.fromBase("1234567" + E18.slice(1), 18), L.fromBase("0", 18), L.fromBase("1000000", 0),
+    L.fromBase(L.toBase("98765.4321", 18), 18),
+  ], [
+    "1500000000000000000", "100000000000000000000", "1", "1000250000000000000000",
+    "", "", "",
+    "1.5", "100", "0.000000000000000001",
+    "1,234,567", "0", "1,000,000",
+    "98,765.4321",
+  ]);
+  check("0.10.3: lezText is fromBase plus LEZ, unchanged", [L.lezText("1500", 0), L.lezText("94138000", 9), L.lezText("1000000000", 9)], ["1,500 LEZ", "0.094138 LEZ", "1 LEZ"]);
+
+  const TKNA = { symbol: "TKNA", name: "Token A", decimals: 18, balance: "100" + E18.slice(1) };
+  const ACME = { symbol: null, name: "Acme", decimals: 0, balance: "1000" };
+  check("0.10.3: tokenInfo, tokenUnit and tokenAmountOf: a listed token by its symbol in whole tokens, another in base units", [
+    L.tokenInfo(TKNA), L.tokenInfo(ACME), L.tokenInfo({ symbol: "LEZ", decimals: 18 }), L.tokenInfo({ token_name: "TKNA", symbol: "TKNA", decimals: 18 }),
+    L.tokenUnit(L.tokenInfo(TKNA)), L.tokenUnit(L.tokenInfo(ACME)), L.tokenUnit(null),
+    L.tokenAmountOf(TKNA.balance, TKNA), L.tokenAmountOf("1500000000000000000", TKNA), L.tokenAmountOf("1000", ACME), L.tokenAmountOf("7", {}),
+    L.tokenUnitLabel(TKNA), L.tokenAmountHint("TKNA", 18), L.tokenAmountHint("base units of Acme", 0),
+    L.decimalsOf(18), L.decimalsOf("18"), L.decimalsOf(39), L.decimalsOf(1.5), L.decimalsOf(undefined),
+  ], [
+    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 }, { listed: false, symbol: "", name: "Acme", decimals: 0 },
+    { listed: false, symbol: "", name: "", decimals: 0 }, { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    "TKNA", "base units of Acme", "base units",
+    "100 TKNA", "1.5 TKNA", "1,000 base units of Acme", "7 base units",
+    "TKNA", "TKNA, e.g. 1.5", "base units of Acme, e.g. 1000",
+    18, 18, 0, 0, 0,
+  ]);
+  check("0.10.3: token amounts typed in whole tokens; more decimals than the token has refused in plain words", [
+    L.tokenAmountProblem("1.5", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("100", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("1.0000000000000000001", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("0.5", "Amount", "VESTTEST", 0),
+    L.tokenAmountProblem("1,5", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("0", "Milestone 1", "TKNA", 18),
+    L.tokenAmountProblem("0.000", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("", "Amount", "TKNA", 18),
+    L.tokenAmountProblem("abc", "Amount", "TKNA", 18),
+    L.shortOfTokenFunds("100" + E18.slice(1), "150" + E18.slice(1), null, "TKNA", 18),
+  ], [
+    "", "",
+    "Amount: TKNA has at most 18 decimal places. Use fewer digits after the dot.",
+    "Token amounts come in whole units: 1000, not 0.5.",
+    "Amount: use a dot for decimals (1.5, not 1,5).",
+    "Milestone 1 must be more than 0 TKNA.",
+    "Amount must be more than 0 TKNA.",
+    "Amount: enter how many TKNA.",
+    "Amount: enter an amount of TKNA, for example 1.5.",
+    "This schedule needs 150 TKNA, and the paying account holds 100 TKNA. Lower the amount, or add more TKNA to the account first.",
+  ]);
+
+  const DEF = "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb";
+  const checked = L.tokenCheckResult(DEF, { ok: true, definition: DEF, name: "Token A", symbol: "TKNA", decimals: 18 });
+  check("0.10.3: Create's token: from the holding, else the typed address's check once it answered (null before)", [
+    checked,
+    L.createTokenInfo(TKNA, null, ""),
+    L.createTokenInfo(null, checked, DEF),
+    L.createTokenInfo(null, checked, DEF + "x"),
+    L.createTokenInfo(null, { text: DEF, checking: true, ok: false }, DEF),
+    L.createTokenInfo(null, null, DEF),
+    L.tokenCheckLine(checked),
+  ], [
+    { text: DEF, checking: false, ok: true, error: "", name: "TKNA", symbol: "TKNA", decimals: 18 },
+    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    null, null, null,
+    "Token: TKNA",
+  ]);
+
+  // A TKNA schedule as the module 0.9.2 sends it: token_name is the symbol, amounts ready.
+  const BEN = "22".repeat(32), TOK = "04".repeat(32);
+  const row = L.fromModule({ id: 9, beneficiary: BEN, token: TOK, token_base58: L.base58Of(TOK), token_name: "TKNA", symbol: "TKNA", decimals: 18,
+    total: "100" + E18.slice(1), total_display: "100 TKNA", claimed: "0", claimable: "0", claimable_display: "0 TKNA", locked: "100" + E18.slice(1),
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY }, mine: { beneficiary: true } });
+  check("0.10.3: the descriptions say whole TKNA: list row, title, Names' create summary, claim card", [
+    row.tokenLabel, L.rowState(row), L.scheduleTitle(row), L.scheduleTokenName(row),
+    L.rowState({ ...row, claimable_display: "" }),
+    L.createSummary({ summary: "Create a Vest schedule (AbCdEf…wxyz): 100 TKNA from this account, vesting to 4J7b", amount_display: "100 TKNA", schedule_address: "AbCdEfGh1234567890wxyz", beneficiary_base58: L.base58Of(BEN) }, "alice"),
+    L.createSummary({ summary: "Create a Vest schedule (AbCdEf…wxyz): 100 TKNA from this account, vesting to 4J7b", amount_display: "100 TKNA" }, ""),
+    L.holdingSetupOffer({ token_name: "TKNA", token_base58: DEF }).title,
+  ], [
+    "TKNA", "0 TKNA to claim", "Schedule 9 · evenly · 100 TKNA", "TKNA",
+    "0 TKNA to claim",
+    "Create a Vest schedule (AbCdEf…wxyz): 100 TKNA from this account, to alice (" + L.short(L.base58Of(BEN)) + ")",
+    "Create a Vest schedule (AbCdEf…wxyz): 100 TKNA from this account, vesting to 4J7b",
+    "Set up your TKNA holding first?",
+  ]);
+
+  // vt3 small items.
+  const OTHER = "33".repeat(32), OTOK = "63".repeat(32);
+  const h = (acct, def, extra) => ({ account: acct, account_base58: L.base58Of(acct), definition: L.base58Of(def), definition_hex: def, balance: "5", ...extra });
+  const own = L.short(L.base58Of(BEN));
+  check("0.10.3: the beneficiary's own claim row says when it needs a holding of the token first, like the other rows", [
+    L.ownDestinationDetail(row, [], true, false, {}),
+    L.ownDestinationDetail(row, [h(BEN, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
+    L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}),
+    L.ownDestinationDetail(row, [], false, false, {}),
+    L.ownDestinationDetail(row, [], true, true, {}),
+    L.ownDestinationDetail(L.fromModule({ id: 1, beneficiary: BEN, token: "LEZ" }), [], true, false, {}),
+    L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {})[0].detail,
+  ], [
+    own + " · needs a TKNA holding first",
+    own + " · holds TKNA",
+    own + " · holds another token",
+    own, "Needs Names Wallet 0.21.0", own,
+    "Free: set up its TKNA holding first",
+  ]);
+  check("0.10.3: after a holding set-up lands, and when a claim takes the rest", [
+    L.setupDoneLine("4J7bxx…abcd", "TKNA"),
+    L.nextLine("claim", { allClaimed: true }),
+    L.nextLine("claim", { isPrivate: true, allClaimed: true, native: true }),
+    L.nextLine("claim", { next: "in 3 days" }),
+    L.claimTakesTheRest({ total: "10", claimed: "4", locked: "0" }),
+    L.claimTakesTheRest({ total: "10", claimed: "4", locked: "6" }),
+    L.claimTakesTheRest({ total: "10", claimed: "4", cancelled: true }),
+    L.claimTakesTheRest({ total: "10", claimed: "4" }),
+    L.claimTakesTheRest(null),
+  ], [
+    "Set up: 4J7bxx…abcd can now receive TKNA.",
+    "The tokens are in your account. Everything is claimed.",
+    "The LEZ is in your private account. Everything is claimed.",
+    "The tokens are in your account. Come back when more unlocks (in 3 days).",
+    true, false, true, false, false,
+  ]);
+  check("0.10.3: Main.qml reads the token's decimals for Create and wires the small items", [
+    qml.includes("return Logic.toBase(text, root.isTokenCreate ? root.activeTokenDecimals : root.nativeDecimals)"),
+    qml.includes("Logic.createTokenInfo(selectedHolding, customTokenCheck, customTokenField.text)"),
+    qml.includes("if (root.activeToken === null) { say(Logic.TOKEN_NOT_CHECKED, true); return }"),
+    qml.includes('Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit, root.activeTokenDecimals)'),
+    qml.includes("Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit, root.activeTokenDecimals)"),
+    qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
+    (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)"),
+    qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }"),
+    qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
+    qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
+    qml.includes("allClaimed: !!c.allClaimed"),
+    qml.includes('allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending)'),
+  ], [true, true, true, true, true, true, 0, true, true, true, true, true, true]);
+
+  // The profile's tokens: the same list in the SDK profile, the module's built-in copy and the
+  // web viewer's profile.
+  const prof = (rel) => JSON.parse(readFileSync(new URL(rel, import.meta.url), "utf8"));
+  const sdk = readFileSync(new URL("../networks/lez-testnet.json", import.meta.url), "utf8");
+  const mod = readFileSync(new URL("./module/core/network/lez-testnet.json", import.meta.url), "utf8");
+  const web = prof("../web/viewer/network.json");
+  check("0.10.3: the profiles list the same tokens (the two lez-testnet.json copies are identical)", [
+    sdk === mod,
+    JSON.stringify(web.tokens) === JSON.stringify(JSON.parse(sdk).tokens),
+    JSON.parse(sdk).tokens.map((t) => [t.symbol, t.definitionId, t.decimals]),
+  ], [true, true, [
+    ["TKNA", "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb", 18],
+    ["TKNB", "88Zf33VCtg8PGFwgEbdWWtLUcPeb5K5tSz7voB5HmRs9", 18],
+    ["COLLATERAL", "FRWmosWX4dgKNio1cK4LD1s2D6GU1qMfyMkFRMMtgvhg", 18],
+    ["VESTTEST", "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm", 0],
+  ]]);
 }
