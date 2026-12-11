@@ -1918,7 +1918,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.0: app version (two deployments)", meta.version, "0.10.0");
+  check("0.10.1: app version (journey round vt1 fixes)", meta.version, "0.10.1");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2053,7 +2053,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.9.0", ">=0.9.0"]);
+  ], [true, "0.9.1", ">=0.9.1"]);
 
   // Item 4: the beneficiary's slot is taken
   check("slot taken: said before any press when the beneficiary's account holds another token", [
