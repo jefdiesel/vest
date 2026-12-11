@@ -201,6 +201,7 @@ Item {
     property int trancheCount: 1
     property int trancheEdits: 0
     property var payee: null                   // the payout box, checked: {ok, text} or null
+    property var transferTo: null              // the transfer box, checked: {ok, text} or null
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
     readonly property var recipientSchedules: schedules.filter(function(s) { return s.mine.beneficiary })
@@ -1546,6 +1547,16 @@ Item {
 
     Timer { id: payeeTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkPayee("typing") }
 
+    // The transfer box shows who a name points to before the (irreversible) move.
+    function checkTransferTo() {
+        var t = transferField.text.trim()
+        if (t === "") { transferTo = null; return }
+        transferTo = { ok: false, checking: true, text: "Checking " + t + "…" }
+        call("resolve_name", [t], function(r) { if (transferField.text.trim() === t) transferTo = Logic.transferToLine(t, r) }, 30000)
+    }
+
+    Timer { id: transferTimer; interval: 700; onTriggered: root.checkTransferTo() }
+
     function doCreate() {
         receipt = null
         resultAt = "create"
@@ -2418,7 +2429,19 @@ Item {
                 Heading { text: "Hand this schedule to someone else" }
                 Body { text: "This schedule was made transferable: what is still locked can go to another account." }
                 Label { text: "Who receives it" }
-                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name" }
+                Field { id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"; onTextChanged: { root.transferTo = null; transferTimer.restart() } }
+                Text {
+                    objectName: "vest.transferToLine"
+                    textFormat: Text.PlainText
+                    visible: root.transferTo !== null
+                    Layout.fillWidth: true
+                    text: root.transferTo ? root.transferTo.text : ""
+                    color: !root.transferTo || root.transferTo.checking ? look.dim : root.transferTo.ok ? look.ink : look.alarm
+                    font.family: look.sans
+                    font.pixelSize: look.px(14)
+                    font.weight: root.transferTo && root.transferTo.ok ? Font.DemiBold : Font.Normal
+                    wrapMode: Text.Wrap
+                }
                 Action {
                     objectName: "vest.transferButton"
                     look: root.look; changes: true; busy: root.busy

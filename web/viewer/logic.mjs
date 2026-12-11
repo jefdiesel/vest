@@ -219,6 +219,8 @@ export function claimableAt(schedule, now) {
 }
 
 export function lockedAt(schedule, now) {
+  // A cancelled schedule locks nothing: what hadn't vested went back to the grantor.
+  if (schedule && schedule.cancelled) return 0n;
   const vested = vestedAt(schedule, now);
   return vested < schedule.total ? schedule.total - vested : 0n;
 }

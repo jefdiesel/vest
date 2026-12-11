@@ -1782,6 +1782,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const submitting = { request: "r1", state: "running", phase: "submit" };
   const sent = { request: "r1", state: "sent" };
   const both = (w, r, p) => [L.claimCancelShown(w, r), L.claimWithdrawShown(w, r, p)];
+  check("the transfer box says who a name points to", [
+    L.transferToLine("alice", { ok: true, base58: "7vU4ESabcdefghijkx3po", name: "alice" }).text.startsWith("Goes to alice · "),
+    L.transferToLine("alise", { ok: false, error: "unknown LNS name" }).ok,
+    qml.includes("text: root.transferTo ? root.transferTo.text"),
+  ], [true, false, true]);
+  check("a pending token holding set-up offers 'Withdraw the request', not 'Don't claim'",
+    [both("setup", pending, false), both("setup", pending, true)], [[false, true], [false, true]]);
   check("R6-7: 'Don't claim' and 'Withdraw the request' never show together", [
     both("", null, true),
     both("", pending, true),

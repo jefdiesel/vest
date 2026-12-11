@@ -170,6 +170,14 @@ SCENARIOS = {
     "create-linear": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; root.cKind = 'linear'; page.contentY = 360"),
     "create-cliff": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; root.cKind = 'cliff-linear'; page.contentY = 360"),
     "create-milestone": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; root.cKind = 'milestone'; page.contentY = 360"),
+    # Type 100 / 200 / 300, remove the first: the fields must read 200 / 300 (review finding 1).
+    "milestone-remove": ({"settings": DONE_GUIDE}, WALLET_ON,
+        "root.tab = 'pay'; root.cKind = 'milestone'; root.cTranches = ['', '', '']; root.trancheCount = 3; page.contentY = 360",
+        "var find = function(it, n) { if (it.objectName === n) return it; var c = it.children || []; for (var i = 0; i < c.length; i++) { var r = find(c[i], n); if (r) return r } return null };"
+        " ['100', '200', '300'].forEach(function(v, i) { find(root, 'vest.milestoneField-' + i).text = v });"
+        " root.cTranches.splice(0, 1); root.trancheCount = root.cTranches.length;"
+        " Qt.callLater(function() { var got = [0, 1].map(function(i) { var f = find(root, 'vest.milestoneField-' + i); return f ? f.text : 'none' }).join('/') + (find(root, 'vest.milestoneField-2') ? ' and a third field' : '');"
+        " if (got !== '200/300') console.warn('milestone fields after removing the first: ' + got) })"),
     "payee-address": ({"settings": DONE_GUIDE, "resolve_name": {"ok": True, "account": "11" * 32, "base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"}}, WALLET_ON,
                  "root.tab = 'pay'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; root.checkPayee(); page.contentY = 560"),
     "payee-names": ({"settings": NAMES_SETTINGS}, {"get_config": dict(CONFIG, features=["call_reads_clock"]), "granted_accounts": GRANTED, "account_balances": [],

@@ -1177,6 +1177,13 @@ export function hostOf(url) {
 
 /// What the payout box resolved to, as the line under it: `resolve_name`'s answer `{ok, name,
 /// base58}` or its error. `{ok, text}`; ok false means Vest can't pay what was typed.
+/// The transfer box, checked: the payout box's lookup, in the words of a move.
+export function transferToLine(typed, r) {
+    var p = payeeLine(typed, r)
+    if (p.ok) p.text = p.name ? "Goes to " + clean(p.name) + " · " + short(p.base58) : "Goes to the address " + short(p.base58) + "."
+    return p
+}
+
 export function payeeLine(typed, r) {
     var t = String(typed == null ? "" : typed).trim()
     if (r && r.ok && r.base58) {
@@ -2146,7 +2153,9 @@ export function actingForLine(accounts, names) {
 /// R6-7: whether "Don't claim" is offered on the claim sheet: not while the claim is being sent or
 /// a private request is running or sent (`request`: the Names Wallet request, or null).
 export function claimCancelShown(workingOn, request) {
-    if (workingOn === "claim") return false
+    // A token holding set-up is a request in Names Wallet too: "Withdraw the request" takes it
+    // back; "Don't claim" would leave it approvable and say nothing was sent.
+    if (workingOn === "claim" || workingOn === "setup") return false
     return !(request && (request.state === "running" || request.state === "sent"))
 }
 

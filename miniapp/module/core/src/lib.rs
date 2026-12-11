@@ -2263,7 +2263,12 @@ impl Module {
             Ok(found) => found,
             Err(error) => return fail(error),
         };
-        let shown = name.unwrap_or_else(|| b58(&to));
+        // A name shows the address it points to now: the move can't be undone, and a typo can
+        // land on someone else's registered name.
+        let shown = match name {
+            Some(name) => format!("{name} ({})", b58(&to)),
+            None => b58(&to),
+        };
         self.op_call(
             id,
             names_backend::NamesOp::TransferBeneficiary(to),

@@ -57,6 +57,7 @@ test('cancellation freezes vested tokens', () => {
   assert.equal(cancelled.cancelled.vestedAtCancel, 500n);
   assert.equal(vestedAt(cancelled, 9999), 500n);
   assert.equal(claimableAt(cancelled, 9999), 250n); // 500 vested - 250 claimed
+  assert.equal(lockedAt(cancelled, 9999), 0n); // the unvested rest went back to the grantor
 });
 
 test('next unlock text and time', () => {
