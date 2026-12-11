@@ -14,11 +14,12 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | Field | Value |
 |---|---|
 | RPC | `https://testnet.lez.logos.co` |
-| Vest program id | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (hex `041ce26ec3b0f4075dea37fb67ee99b720240bf4702a5bc4d24586618b6834e9`, updatable) |
-| Canonical 0.4 token program id | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` |
+| Vest program id | `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (updatable; every new schedule) |
+| Token program id | `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` (Logos's official token program) |
+| Earlier Vest (read, claim, cancel only) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on its token program `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` (VESTTEST) |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
-The live testnet program runs Vest 0.9.0, the reproducible build of `657e2f3` (image `1335ec31…`), updated in place on 2026-12-07; its write-once config pins the canonical token program `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)).
+Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app 0.10.1, the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
 
 ### Basecamp mini-app
 
@@ -275,7 +276,8 @@ smoke. Deployments are updatable (the header key stays in the deploying wallet) 
 
 | Chain | Program | Token program | Image | Notes |
 |---|---|---|---|---|
-| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 and 2026-12-07 (Vest 0.9.0) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)), canonical token program pinned to `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)) |
+| **Official LEZ v0.4.1 testnet**, deployed 2026-12-10 on Logos's official token program | `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` | `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; config `3AZ2rjYY…ABds1`; every new schedule (Vest app 0.10.1, [`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)) |
+| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 and 2026-12-07 (Vest 0.9.0) *(earlier: read, claim, cancel only)* | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)), canonical token program pinned to `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)) |
 | Public rc3 demo chain (`lez.nameswallet.app`), 2026-11-20 *(historical)* | `1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d` | `FCvRhHFs…zqz` | `2feaa8d38d50ef1e5ba5269a7bff6f9983928b4fc627c4d0780c2342d6008ab6` | historical pre-0.4.1 demo; native smoke (`docs/live/pub-smoke-program-20261120.txt`) and token / private claim / batch run (`docs/live/pub-full-20261120.txt`) |
 
 Events: every transition emits one `ProgramEvent` (selector = first 8 bytes of
