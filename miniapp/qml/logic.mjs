@@ -48,6 +48,15 @@ export function short(text) {
     return s.length <= 14 ? s : s.substr(0, 6) + "…" + s.substr(s.length - 4)
 }
 
+/// Vest 0.10.2 (vt2 item 1): the result of a send (claim; cancel, permanent and milestone are
+/// "manage"; create; transfer) stays across a tab switch until the person starts another action
+/// or closes it. A claim that lands while the person is on another tab is then still there when
+/// they come back. Other lines (settings, import, page lines) go on a tab switch, as before.
+export const KEPT_RESULTS = ["claim", "manage", "create", "transfer"]
+export function resultKept(at) {
+    return KEPT_RESULTS.indexOf(String(at || "")) >= 0
+}
+
 /// Vest 0.10.2 (vt2 item 5): a Copy link says itself that it copied ("Program copied"), next to
 /// where it was pressed; the old line at the page's bottom could be off-screen.
 export function copyLinkText(label, what, copied) {

@@ -82,7 +82,7 @@ Item {
     property real tick: Date.now()
     property var recipientId: null
     onRecipientIdChanged: {
-        if (resultAt === "claim" || resultAt === "transfer") {
+        if (!autoPick && (resultAt === "claim" || resultAt === "transfer")) {
             say("")
             resultAt = ""
             resultFor = ""
@@ -91,8 +91,13 @@ Item {
     }
     property var confirm: null                 // the claim, before Names Wallet is asked
     property string claimDest: "public"        // "public" or "Private/<base58>"
+    // Vt2 item 1: true while Vest itself moves the selection or the destination (a read, a tab
+    // switch); only a change the person makes drops the last claim's result.
+    property bool autoPick: false
+    function pickQuietly(f) { autoPick = true; try { f() } finally { autoPick = false } }
     // R6-6: a new destination drops the last claim's result ("Nothing was sent." etc.).
     onClaimDestChanged: {
+        if (autoPick) return
         if (resultAt === "claim") {
             say("")
             resultAt = ""
@@ -343,7 +348,7 @@ Item {
             if (accounts.length) creatorWanted = ""
             syncSelectedToken()
             if (!Logic.destinationKept(claimDest, publicAccounts, privateAccountList.map(Logic.privateAccountId)))
-                claimDest = "public"
+                pickQuietly(function() { claimDest = "public" })
             Qt.callLater(root.pickWorkingDest)
         })
     }
@@ -353,10 +358,10 @@ Item {
     function pickWorkingDest() {
         // Another account chosen for an earlier schedule that can't take this one's token: back
         // to the default, then pick again.
-        if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) claimDest = "public"
+        if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) pickQuietly(function() { claimDest = "public" })
         if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return
         var pick = Logic.workingDestination(otherDestinations, privateReady ? privateAccountList.map(Logic.privateAccountId) : [])
-        if (pick !== "") claimDest = pick
+        if (pick !== "") pickQuietly(function() { claimDest = pick })
     }
 
     function readTokenHoldings() {
@@ -603,7 +608,7 @@ Item {
                 }
             }
             if (!findById(recipientSchedules, recipientId))
-                recipientId = recipientSchedules.length ? recipientSchedules[0].id : null
+                pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
             Qt.callLater(root.pickWorkingDest)
             if (!autoTabDone && recipientSchedules.length) {
                 autoTabDone = true
@@ -899,11 +904,19 @@ Item {
         if (tab !== "pay") sheet = null
         copiedKey = ""
         Qt.callLater(root.pickWorkingDest)
-        if (!autoTabSwitching) {
+        // Vt2 item 1: a send's result stays (Logic.resultKept) until another action or Close.
+        if (!autoTabSwitching && !Logic.resultKept(resultAt)) {
             say("")
             resultAt = ""
             resultFor = ""
         }
+    }
+
+    /// Vt2 item 1: Close under a kept result.
+    function closeResult() {
+        resultAt = ""
+        resultFor = ""
+        say("")
     }
 
     /// Re-open Names Wallet's access sheet so the person can also share a private account.
@@ -2951,6 +2964,7 @@ Item {
                     || (root.resultAt === "claim" && !(root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
                     || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
                     || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.some(function(s) { return String(s.id) === root.resultFor })))
+                    || (root.resultAt === "create" && !(root.tab === "pay" && root.connected))
             }
         }
     }
@@ -2961,6 +2975,7 @@ Item {
         id: rl
         property bool active: false
         property bool copiedTx: false
+        readonly property bool closable: Logic.resultKept(root.resultAt) && root.resultLine !== "" && !root.busy
         Connections {
             target: root
             function onResultTxChanged() { rl.copiedTx = false }
@@ -2981,14 +2996,23 @@ Item {
             wrapMode: Text.Wrap
         }
         Flow {
-            visible: !root.resultBad && root.resultTx !== ""
+            visible: (!root.resultBad && root.resultTx !== "") || rl.closable
             Layout.fillWidth: true
             spacing: 12
             Link {
                 objectName: rl.active ? "vest.resultCopyTxLink" : ""
+                visible: !root.resultBad && root.resultTx !== ""
                 look: root.look
                 text: rl.copiedTx ? "Transaction hash copied" : "Copy transaction hash"
                 onPressed: { root.copySilent(root.resultTx); rl.copiedTx = true }
+            }
+            // Vt2 item 1: a send's result stays across tabs; Close puts it away.
+            Link {
+                objectName: rl.active ? "vest.resultCloseLink" : ""
+                visible: rl.closable
+                look: root.look
+                text: "Close"
+                onPressed: root.closeResult()
             }
         }
         Text {

@@ -2081,7 +2081,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('objectName: "vest.slotTakenLine"'),
     qml.includes('enabled: root.slotTakenText === ""'),
     qml.includes('if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return'),
-    qml.includes('if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) claimDest = "public"'),
+    qml.includes('if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) pickQuietly(function() { claimDest = "public" })'),
     qml.includes("enabledNow: root.claimDestUsable"),
   ], [true, true, true, true, true]);
 
@@ -2473,4 +2473,25 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
   ], [false, false, true, 7, 7, true, true, true]);
+
+  // Item 1: a send's result stays across a tab switch until another action or Close.
+  check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept", [
+    ["claim", "manage", "create", "transfer"].map(L.resultKept),
+    ["", "settings", "import", null, undefined].map(L.resultKept),
+  ], [[true, true, true, true], [false, false, false, false, false]]);
+  const tabBlock = between("onTabChanged: {", "/// Re-open Names Wallet");
+  const pickBlock = between("function pickWorkingDest()", "function readTokenHoldings()");
+  const pageBlock = between('objectName: "vest.pageResult"', "// ── Parts of this screen");
+  check("vt2 item 1: Main.qml keeps a send's result on a tab switch, and only the person's own picks drop it", [
+    tabBlock.includes("if (!autoTabSwitching && !Logic.resultKept(resultAt)) {"),
+    tabBlock.includes("function closeResult()"),
+    qml.slice(qml.indexOf("onClaimDestChanged:"), qml.indexOf("onClaimDestChanged:") + 80).includes("if (autoPick) return"),
+    qml.slice(qml.indexOf("onRecipientIdChanged:"), qml.indexOf("onRecipientIdChanged:") + 120).includes('!autoPick && (resultAt === "claim" || resultAt === "transfer")'),
+    (pickBlock.match(/pickQuietly\(function\(\) \{ claimDest = /g) || []).length,
+    (pickBlock.match(/[^.]claimDest = /g) || []).length - (pickBlock.match(/\{ claimDest = /g) || []).length,
+    qml.includes("pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })"),
+    pageBlock.includes('(root.resultAt === "create" && !(root.tab === "pay" && root.connected))'),
+    qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
+    qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt) && root.resultLine !== \"\" && !root.busy"),
+  ], [true, true, true, true, 2, 0, true, true, true, true]);
 }
