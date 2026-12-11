@@ -93,7 +93,7 @@ function table(rows) {
   return element;
 }
 
-function showSchedule(schedule, details, history, container, nativeDecimals, tokenProgram = '', deployment = null) {
+function showSchedule(schedule, details, history, container, nativeDecimals, tokenProgram = '', deployment = null, tokens = []) {
   const card = document.createElement('section');
   card.className = 'card';
   if (deployment) {
@@ -127,7 +127,7 @@ function showSchedule(schedule, details, history, container, nativeDecimals, tok
     const list = document.createElement('ul');
     for (const event of history.events) {
       const item = document.createElement('li');
-      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount, schedule.token, nativeDecimals)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
+      item.textContent = `${event.name} at ${new Date(Number(event.at)).toISOString()}${event.amount !== undefined ? ` · ${amountText(event.amount, schedule.token, nativeDecimals, tokens)}` : ''}${event.toPrivate !== undefined ? ` · ${event.toPrivate ? 'private' : 'public'}` : ''}`;
       list.append(item);
     }
     card.append(list);
@@ -140,7 +140,7 @@ function showSchedule(schedule, details, history, container, nativeDecimals, tok
  * `deploymentsOf`), or from `program` alone. A schedule address lives in one program; a creator
  * and label can name one schedule in each, and every one found is shown.
  */
-export async function run({ rpcUrl, program, tokenProgram = '', deployments = null, lnsProgram, zoneId, channelId, nativeDecimals = 0, input, nonce, status, result }) {
+export async function run({ rpcUrl, program, tokenProgram = '', deployments = null, lnsProgram, zoneId, channelId, nativeDecimals = 0, tokens = [], input, nonce, status, result }) {
   if (!rpcUrl) throw new Error('Enter a node RPC address (or load network.json).');
   const targets = deployments && deployments.length
     ? deployments
@@ -215,7 +215,7 @@ export async function run({ rpcUrl, program, tokenProgram = '', deployments = nu
       canonicalTokenProgram = assetCheck.tokenProgram;
     }
     const history = await readEvents(client, deployment.program, account);
-    showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals), history, result, nativeDecimals, canonicalTokenProgram, showWhere ? deployment : null);
+    showSchedule(state.schedule, describeSchedule(state.schedule, now, nativeDecimals, tokens), history, result, nativeDecimals, canonicalTokenProgram, showWhere ? deployment : null, tokens);
     lines.push(`Account ${account} · program ${deployment.program}${deployment.earlier ? ` · ${deployment.label}` : ''}`);
   }
   status.textContent = lines.join(' · ');

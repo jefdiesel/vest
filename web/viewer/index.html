@@ -30,7 +30,7 @@
 
 <script type="module">
   import { loadProfile, run } from './viewer.mjs';
-  import { deploymentsOf } from './logic.mjs';
+  import { deploymentsOf, tokensOf } from './logic.mjs';
   const rpcInput = document.querySelector('#rpc');
   const programInput = document.querySelector('#program');
   const profileNote = document.querySelector('#profile-note');
@@ -74,6 +74,8 @@
         zoneId: sameRpc ? (profile?.zone_id || '') : '',
         channelId: sameRpc ? (profile?.channel_id || '') : '',
         nativeDecimals: profile?.native_decimals ?? 0,
+        // Vest 0.10.3: listed tokens in whole tokens with their symbol (on the profile's own node).
+        tokens: sameRpc ? tokensOf(profile) : [],
         input: document.querySelector('#input').value.trim(),
         nonce: document.querySelector('#nonce').value.trim(),
         status: document.querySelector('#status'),

@@ -3,7 +3,7 @@
 // No DOM, no chain calls. Node-testable against recorded fixtures.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Reader, base58Decode, base58Encode, fromHex, pad32, sha256, utf8 } from './logos-sdk/util.js';
+import { Reader, base58Decode, base58Encode, fromHex, pad32, sha256, toHex, utf8 } from './logos-sdk/util.js';
 import { isValidName, normalizeName } from './logos-sdk/lns.js';
 
 const SEED_TAG = utf8.encode('/RFP017/vesting/schedule/v1');
@@ -269,23 +269,54 @@ export function grouped(value) {
   return /^\d+$/.test(text) ? text.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : text;
 }
 
-export function amountText(value, token = NATIVE_TOKEN, decimals = LEZ_DECIMALS) {
+/** Base units as whole tokens of `decimals` places, grouped, trailing zeros dropped
+ * ("1500000000000000000", 18 → "1.5"), as the Vest app and module show them. */
+export function fromBase(value, decimals = 0) {
   const amount = typeof value === 'bigint' ? value : BigInt(value);
-  if (!isNativeToken(token)) return `${grouped(amount)} units`;
-  const dec = Number.isInteger(decimals) && decimals >= 0 ? decimals : LEZ_DECIMALS;
-  if (dec === 0) return `${grouped(amount)} LEZ`;
+  const dec = Number.isInteger(decimals) && decimals >= 0 ? decimals : 0;
+  if (dec === 0) return grouped(amount);
   const base = 10n ** BigInt(dec);
   const whole = amount / base;
   const frac = amount % base;
-  if (frac === BigInt(0)) return `${grouped(whole)} LEZ`;
-  const fracStr = frac.toString().padStart(dec, '0').replace(/0+$/, '');
-  return `${grouped(whole)}.${fracStr} LEZ`;
+  if (frac === 0n) return grouped(whole);
+  return `${grouped(whole)}.${frac.toString().padStart(dec, '0').replace(/0+$/, '')}`;
 }
 
-export function describeSchedule(schedule, now, decimals = LEZ_DECIMALS) {
+/**
+ * Vest 0.10.3: the profile's `tokens` (`[{symbol, name, definitionId, decimals}]`, Logos's AMM
+ * registry shape) as `[{symbol, decimals, definition}]`, `definition` 64 lowercase hex (how a
+ * schedule names its token). Entries without a 32-byte definition, a symbol or whole decimals
+ * 0..38 are left out.
+ */
+export function tokensOf(profile) {
+  const out = [];
+  for (const item of Array.isArray(profile?.tokens) ? profile.tokens : []) {
+    const bytes = typeof item?.definitionId === 'string' ? base58Decode(item.definitionId.trim()) : null;
+    const symbol = String(item?.symbol ?? '').trim();
+    const decimals = item?.decimals;
+    if (!bytes || bytes.length !== 32 || !symbol || symbol.toUpperCase() === 'LEZ') continue;
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38) continue;
+    out.push({ symbol, decimals, definition: toHex(bytes) });
+  }
+  return out;
+}
+
+/** An amount of `token`: native LEZ with the network's decimals; a token the profile lists in
+ * whole tokens with its symbol ("100 TKNA"); any other token in base units. */
+export function amountText(value, token = NATIVE_TOKEN, decimals = LEZ_DECIMALS, tokens = []) {
+  const amount = typeof value === 'bigint' ? value : BigInt(value);
+  if (!isNativeToken(token)) {
+    const listed = (tokens || []).find((t) => t.definition === String(token).toLowerCase());
+    return listed ? `${fromBase(amount, listed.decimals)} ${listed.symbol}` : `${grouped(amount)} base units`;
+  }
+  const dec = Number.isInteger(decimals) && decimals >= 0 ? decimals : LEZ_DECIMALS;
+  return `${fromBase(amount, dec)} LEZ`;
+}
+
+export function describeSchedule(schedule, now, decimals = LEZ_DECIMALS, tokens = []) {
   if (!schedule) return null;
   const next = nextUnlock(schedule, now);
-  const fmt = (value) => amountText(value, schedule.token, decimals);
+  const fmt = (value) => amountText(value, schedule.token, decimals, tokens);
   const stillClaimable = claimableAt(schedule, now);
   return {
     kind: schedule.kind,

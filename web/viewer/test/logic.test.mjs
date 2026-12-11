@@ -6,8 +6,8 @@ import { forwardOf } from '../logos-sdk/lns.js';
 import {
   amountText, checkScheduleAsset, claimableAt, classifyInput, configAddress, CONFIG_STATE_TAG,
   CONFIG_VERSION, decodeConfigState, decodeScheduleState, decodeVestingEvent, describeSchedule,
-  deploymentLine, deploymentsOf, EARLIER_VEST,
-  grouped, lockedAt, nextUnlock, NON_CANONICAL_TOKEN_MSG, scheduleAddress, vestedAt,
+  deploymentLine, deploymentsOf, EARLIER_VEST, fromBase,
+  grouped, lockedAt, nextUnlock, NON_CANONICAL_TOKEN_MSG, scheduleAddress, tokensOf, vestedAt,
 } from '../logic.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/state.json', import.meta.url), 'utf8'));
@@ -118,17 +118,17 @@ test('input classification and amount formatting', () => {
   assert.equal(grouped(1234567n), '1,234,567');
 });
 
-test('amount formatting uses whole units (0 decimals) for LEZ by default, units for tokens, and claimable for cancelled', () => {
+test('amount formatting uses whole units (0 decimals) for LEZ by default, base units for unlisted tokens, and claimable for cancelled', () => {
   assert.equal(amountText(0n), '0 LEZ');
   assert.equal(amountText(1_600_675n), '1,600,675 LEZ');
   assert.equal(amountText(1_000_000_000n, undefined, 9), '1 LEZ');
   assert.equal(amountText(94_138_000n, undefined, 9), '0.094138 LEZ');
   assert.equal(amountText(1_500_000_000_000n, undefined, 9), '1,500 LEZ');
-  assert.equal(amountText(1_000_000n, '07'.repeat(32)), '1,000,000 units');
+  assert.equal(amountText(1_000_000n, '07'.repeat(32)), '1,000,000 base units');
 
   const tokenSchedule = { ...state('linear').schedule, token: '07'.repeat(32) };
-  assert.equal(describeSchedule(tokenSchedule, 500).total, '1,000 units');
-  assert.equal(describeSchedule(tokenSchedule, 500).claimable, '500 units');
+  assert.equal(describeSchedule(tokenSchedule, 500).total, '1,000 base units');
+  assert.equal(describeSchedule(tokenSchedule, 500).claimable, '500 base units');
 
   const cancelled = state('cancelled').schedule; // vestedAtCancel = 500n, claimed = 250n
   assert.match(describeSchedule(cancelled, 9999).cancelled, /250 LEZ still claimable/);
@@ -242,4 +242,26 @@ test('both Vest deployments are read: the current one first, the earlier one on 
   assert.equal(checkScheduleAsset(oldAsset, cfg(DTF), both[0].tokenProgram).ok, false);
   const newAsset = { kind: 'token', program: FWX, definition: '62'.repeat(32) };
   assert.equal(checkScheduleAsset(newAsset, cfg(FWX), both[0].tokenProgram).ok, true);
+});
+
+test('Vest 0.10.3: listed tokens show in whole tokens with their symbol, the same as the app', () => {
+  const profile = JSON.parse(readFileSync(new URL('../network.json', import.meta.url), 'utf8'));
+  const tokens = tokensOf(profile);
+  assert.deepEqual(tokens.map((t) => [t.symbol, t.decimals]), [['TKNA', 18], ['TKNB', 18], ['COLLATERAL', 18], ['VESTTEST', 0]]);
+  // TKNA HmECYn… as a schedule names it (hex).
+  const TKNA = '044b4d1cae0af8fc3ab2adf709be6159f40e01bd2ebb04ffd6befb509fc537a8';
+  assert.equal(tokens[0].definition, TKNA);
+  assert.equal(amountText(100n * 10n ** 18n, TKNA, 0, tokens), '100 TKNA');
+  assert.equal(amountText(15n * 10n ** 17n, TKNA, 0, tokens), '1.5 TKNA');
+  assert.equal(amountText(5n, TKNA, 0, tokens), '0.000000000000000005 TKNA');
+  assert.equal(amountText(50_000_000n, tokens[3].definition, 0, tokens), '50,000,000 VESTTEST');
+  assert.equal(amountText(100n, '07'.repeat(32), 0, tokens), '100 base units');
+  assert.equal(fromBase(1_234_567n * 10n ** 18n, 18), '1,234,567');
+  const tkna = { ...state('linear').schedule, token: TKNA, total: 1000n * 10n ** 18n };
+  assert.equal(describeSchedule(tkna, 0, 0, tokens).total, '1,000 TKNA');
+  // Bad entries are left out.
+  assert.deepEqual(tokensOf({ tokens: [{ symbol: 'X', definitionId: 'nope', decimals: 1 }, { symbol: 'LEZ', definitionId: 'HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb', decimals: 1 }, { symbol: 'Y', definitionId: 'HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb', decimals: 1.5 }] }), []);
+  assert.deepEqual(tokensOf(null), []);
+  const page = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.ok(page.includes('tokens: sameRpc ? tokensOf(profile) : []'));
 });
