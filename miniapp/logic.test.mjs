@@ -1004,7 +1004,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     false,
     false,
-    "Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back.",
+    "Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and History).",
     "Names Wallet couldn't send the claim: no fee.",
     "You declined the claim in Names Wallet. Nothing was sent.",
     true,
@@ -1463,7 +1463,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, true, true, false, false, true,
     wantFeeReserve,
     wantFeeReserve,
-    "Names Wallet couldn't send the cancel. It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
+    "Names Wallet couldn't send the cancel. It says why in Names Wallet (its notice and History)."
   ]);
   check("fee_reserve: Main.qml wires isFeeReserveFailure in send failure branches",
     qml.includes("Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v)"), true);
@@ -1928,7 +1928,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.5: app version (the signer is ticked in Names Wallet 0.22; review fixes; module 0.9.3, >=0.9.3)", meta.version, "0.10.5");
+  check("0.10.6: app version (journey fixes; module 0.9.3, >=0.9.3)", meta.version, "0.10.6");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2486,17 +2486,17 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
-    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, false, false)),
-    ["", "settings", "import", null, undefined].map((at) => L.resultKept(at, false, false)),
-    ["claim", "create"].map((at) => L.resultKept(at, true, false)),
-    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, true, true)),
-    L.resultKept("settings", true, true),
+    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, false, false, true)),
+    ["", "settings", "import", null, undefined].map((at) => L.resultKept(at, false, false, true)),
+    ["claim", "create"].map((at) => L.resultKept(at, true, false, false)),
+    ["claim", "manage", "create", "transfer"].map((at) => L.resultKept(at, true, true, true)),
+    L.resultKept("settings", true, true, true),
   ], [[true, true, true, true], [false, false, false, false, false], [false, false], [true, true, true, true], false]);
   const tabBlock = between("onTabChanged: {", "/// Re-open Names Wallet");
   const pickBlock = between("function pickWorkingDest()", "function readTokenHoldings()");
   const pageBlock = between('objectName: "vest.pageResult"', "// ── Parts of this screen");
   check("vt2 item 1: Main.qml keeps a send's result on a tab switch, and only the person's own picks drop it", [
-    tabBlock.includes("if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null)) {"),
+    tabBlock.includes("if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null, resultSent)) {"),
     tabBlock.includes("function closeResult()"),
     qml.slice(qml.indexOf("onClaimDestChanged:"), qml.indexOf("onClaimDestChanged:") + 80).includes("if (autoPick) return"),
     qml.slice(qml.indexOf("onRecipientIdChanged:"), qml.indexOf("onRecipientIdChanged:") + 120).includes('!autoPick && (resultAt === "claim" || resultAt === "transfer")'),
@@ -2505,7 +2505,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })"),
     pageBlock.includes('(root.resultAt === "create" && !(root.tab === "pay" && root.connected))'),
     qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
-    qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null) && root.resultLine !== \"\" && !root.busy"),
+    qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== \"\" && !root.busy"),
   ], [true, true, true, true, 2, 0, true, true, true, true]);
 
   // Item 2: the chain's time is read every minute while a schedule on screen still unlocks.
@@ -2787,4 +2787,84 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     (qml.match(/Logic\.callOptions\(/g) || []).length,
     /proposePrivateCall\([^\n]*callOptions/.test(qml),
   ], [true, true, true, 3, 3, false]);
+}
+
+// ── Vest 0.10.6: journey review fixes ──────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (from, to) => qml.slice(qml.indexOf(from), qml.indexOf(to, qml.indexOf(from)));
+  const tx = "c6d0f1abcdef0123456789abcdef0123456789abcdef0123456789abcdef3e3a";
+
+  // Item 1: writeProgress words for running and sent-waiting, null while pending; namesWrite wires update.
+  check("0.10.6 item 1: writeProgress returns wording for running and sent-waiting, null for pending", [
+    L.writeProgress({ state: "pending" }, "the new schedule"),
+    L.writeProgress({ state: "running" }, "the new schedule"),
+    L.writeProgress({ state: "running" }, ""),
+    L.writeProgress({ state: "sent" }, "the cancel"),
+    L.writeProgress({ state: "sent", tx }, "the cancel"),
+    L.writeProgress(null, "the transfer"),
+  ], [
+    null,
+    { line: "Names Wallet is sending the new schedule…", next: "" },
+    { line: "Names Wallet is sending the request…", next: "" },
+    { line: "Sent; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
+    { line: "Sent · transaction c6d0f1…3e3a; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
+    null,
+  ]);
+  const writeBlock = between("function namesWrite(", "function checkPayee(");
+  check("0.10.6 item 1: namesWrite handles update without re-saying on unchanged state and keeps busy on", [
+    writeBlock.includes("update: function(v)"),
+    writeBlock.includes("if (key === lastProgressKey) return"),
+    writeBlock.includes("Logic.writeProgress(v, thing)"),
+    !writeBlock.slice(writeBlock.indexOf("update: function(v)"), writeBlock.indexOf("done: function(v)")).includes("busy = false"),
+  ], [true, true, true, true]);
+
+  // Item 2: sendFailedLine does not guess the cause on "the wallet couldn't send it".
+  const hidden = L.sendFailedLine({ state: "failed", error: "the wallet couldn't send it" }, "the claim");
+  check("0.10.6 item 2: sendFailedLine stops after Names Wallet's notice/History without guessing a fee cause", [
+    hidden,
+    hidden.includes("Often"),
+    hidden.includes("Nothing was sent"),
+  ], [
+    "Names Wallet couldn't send the claim. It says why in Names Wallet (its notice and History).",
+    false,
+    false,
+  ]);
+
+  // Item 3: resultKept drops non-send lines (cancelClaim, rejected, cancelled, expired) on tab switch.
+  check("0.10.6 item 3: resultKept keeps only sent results and send failures; cancelClaim/rejected/cancelled/expired clear on tab switch", [
+    L.resultKept("claim", false, false, false),
+    L.resultKept("manage", false, false, false),
+    L.resultKept("create", false, false, false),
+    L.resultKept("transfer", false, false, false),
+    L.resultKept("claim", false, false, true),
+    L.resultKept("manage", false, false, true),
+    L.resultKept("create", true, true, true),
+    L.resultKept("claim", true, false, true),
+    L.resultKept("claim", true, false, false),
+  ], [false, false, false, false, true, true, true, true, false]);
+  const cancelBlock = between("function cancelClaim()", "function withdrawClaim()");
+  check("0.10.6 item 3: cancelClaim leaves resultSent off", [
+    qml.includes("property bool resultSent: false"),
+    cancelBlock.includes('say(hadRequest ? "Nothing was sent. The request in Names Wallet was withdrawn." : "Nothing was sent.")'),
+  ], [true, true]);
+
+  // Item 4: Choice label wraps at every width, 2-line max + elide on wide, keeping detail on the right.
+  const choiceBlock = between("component Choice: Rectangle", "component ChoiceInline");
+  const choiceLabelBlock = choiceBlock.slice(choiceBlock.indexOf("text: choice.label"), choiceBlock.indexOf('objectName: "vest.choiceMark"'));
+  check("0.10.6 item 4: Choice label wraps at every width with two-line elide on wide screens", [
+    choiceLabelBlock.includes("wrapMode: Text.Wrap"),
+    choiceLabelBlock.includes("maximumLineCount: choice.narrow ? 8 : 2"),
+    choiceLabelBlock.includes("elide: choice.narrow ? Text.ElideNone : Text.ElideRight"),
+    !choiceLabelBlock.includes("Text.NoWrap"),
+  ], [true, true, true, true]);
+
+  // Item 5: milestone removal runs on root (removeTranche) and updates trancheCount last.
+  const rmFn = between("function removeTranche(", "function amountOf(");
+  check("0.10.6 item 5: removeTranche runs on root and sets trancheCount after trancheEdits and clearCreateError", [
+    qml.includes('objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: root.removeTranche(index)'),
+    rmFn.indexOf("trancheEdits += 1") > 0,
+    rmFn.indexOf("clearCreateError()") > rmFn.indexOf("trancheEdits += 1"),
+    rmFn.indexOf("trancheCount = cTranches.length") > rmFn.indexOf("clearCreateError()"),
+  ], [true, true, true, true]);
 }

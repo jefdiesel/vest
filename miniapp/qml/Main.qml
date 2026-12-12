@@ -117,6 +117,7 @@ Item {
     property string resultLine: ""
     property string nextLine: ""               // what happens next, after a result
     property bool resultBad: false
+    property bool resultSent: false            // true only for a send result (done, sent-waiting, send failure)
     property string resultAt: ""               // "" | "create" | "settings" | "claim" | "manage" | "import" | "transfer"
     property string resultFor: ""              // schedule id the result belongs to, or ""
     property string resultTx: ""               // full transaction hash for ResultLines Copy link
@@ -609,7 +610,7 @@ Item {
                     pendingPollTimer.stop()
                     resultAt = pa.at
                     resultFor = pa.scheduleId
-                    say(Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx), false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate, allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending) }), false, pa.tx)
+                    say(Logic.confirmedLine(pa.kind, Logic.cancelRefund(afterPending), pa.tx), false, Logic.nextLine(pa.kind, { isPrivate: !!pa.isPrivate, allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending) }), false, pa.tx, true)
                 } else if (connected && pendingAction.tries < 36 && !pendingPollTimer.running) {
                     pendingPollTimer.restart()
                 }
@@ -622,7 +623,7 @@ Item {
                     cancelLanded = null
                 } else if (refunded !== "") {
                     cancelLanded = null
-                    say(Logic.cancelResultLine(cl.number !== undefined ? cl.number : cl.id, cl.code, refunded, "", false, cl.tx), false, Logic.nextLine("cancel"), false, cl.tx)
+                    say(Logic.cancelResultLine(cl.number !== undefined ? cl.number : cl.id, cl.code, refunded, "", false, cl.tx), false, Logic.nextLine("cancel"), false, cl.tx, true)
                 }
             }
             if (resultBad && failedAction !== null) {
@@ -694,7 +695,7 @@ Item {
                     resultAt = "create"
                     resultFor = ""
                     var createdCode = Logic.scheduleCodeShort(pa.scheduleAddress)
-                    say("Created schedule " + imp.id + (createdCode ? " · " + createdCode : "") + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id, code: pa.scheduleAddress }), false, pa.tx)
+                    say("Created schedule " + imp.id + (createdCode ? " · " + createdCode : "") + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id, code: pa.scheduleAddress }), false, pa.tx, true)
                     readChain()
                 } else if (connected && pa.tries < 36) {
                     pendingPollTimer.restart()
@@ -820,10 +821,11 @@ Item {
     }
 
     /// The result line under the active section, and what happens next; red only for a problem.
-    function say(message, bad, next, openNames, tx) {
+    function say(message, bad, next, openNames, tx, sent) {
         var t = String(message || "").trim()
         resultLine = t === "" ? "" : t.charAt(0).toUpperCase() + t.substr(1) + (/[.?!…]$/.test(t) ? "" : ".")
         resultBad = !!bad
+        resultSent = t !== "" && !!sent
         nextLine = bad ? "" : (next || "")
         resultOpenNames = !!bad && !!openNames
         resultDetail = bad ? lastDetail : ""
@@ -937,7 +939,7 @@ Item {
         copiedKey = ""
         Qt.callLater(root.pickWorkingDest)
         // Vt2 item 1: a send's result stays (Logic.resultKept) until another action or Close.
-        if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null)) {
+        if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null, resultSent)) {
             say("")
             resultAt = ""
             resultFor = ""
@@ -1071,13 +1073,13 @@ Item {
                     root.resultAt = "claim"
                     root.resultFor = sid
                     root.failedAction = null
-                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken, allClaimed: Logic.claimTakesTheRest(root.findById(root.schedules, sid)) }), false, tx)
+                    root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken, allClaimed: Logic.claimTakesTheRest(root.findById(root.schedules, sid)) }), false, tx, true)
                     root.refresh()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
                     root.resultAt = "claim"
                     root.resultFor = sid
-                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
+                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
                     root.startPendingPoll({ kind: "claim", isPrivate: true, scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)), at: "claim", tx: tx })
                     root.refresh()
                 } else if (root.confirm && root.confirm.isPrivate && root.confirm.checkResult && !root.confirm.fee.ok && v.state === "cancelled") {
@@ -1088,7 +1090,7 @@ Item {
                     root.resultFor = sid
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) } : null
-                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
+                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
                     root.refresh()
                 }
             },
@@ -1104,7 +1106,7 @@ Item {
                 root.resultAt = "claim"
                 root.resultFor = sid
                 root.failedAction = { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) }
-                root.say(r.error || "Couldn't ask Names Wallet for a private claim.", true)
+                root.say(r.error || "Couldn't ask Names Wallet for a private claim.", true, "", false, "", true)
             }
         }
     }
@@ -1308,13 +1310,14 @@ Item {
                     root.confirm = null
                     // Vest 0.10.3: said before the claim card that follows.
                     root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }
-                    root.say((c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx)
+                    root.say((c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
-                    root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx)
+                    root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx, true)
                 } else {
-                    root.say(Logic.sendFailedLine(v, "the " + token + " holding set-up"), Logic.isSendFailure(v), "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
+                    var setupBad = Logic.isSendFailure(v)
+                    root.say(Logic.sendFailedLine(v, "the " + token + " holding set-up"), setupBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", setupBad)
                 }
             },
             failed: function(e) {
@@ -1357,14 +1360,14 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.failedAction = null
-                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx)
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
                 } else if (Logic.isSentWaiting(v)) {
-                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx)
+                    root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
                 } else {
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
-                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
+                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
                 }
                 root.refresh()
             },
@@ -1378,7 +1381,7 @@ Item {
                 failedAction = { kind: "claim", scheduleId: sid, snapshot: snap }
                 var m = Logic.namesCallError(r.error)
                 lastDetail = m.detail
-                say(m.line, true)
+                say(m.line, true, "", false, "", true)
             }
         }, Logic.callOptions(c.names.caller))
     }
@@ -1420,7 +1423,7 @@ Item {
             var tx = Logic.requestTx(v)
             var transferCode = Logic.scheduleCodeShort(built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
             transferField.text = ""
-            say("Schedule " + (selected ? Logic.scheduleNumber(selected) : id) + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx)
+            say("Schedule " + (selected ? Logic.scheduleNumber(selected) : id) + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
         }, null, selected)
     }
 
@@ -1428,6 +1431,15 @@ Item {
 
     function clearCreateError() {
         if (resultAt === "create" && resultBad) say("")
+    }
+
+    function removeTranche(i) {
+        var idx = i
+        if (idx < 0 || idx >= cTranches.length || cTranches.length <= 1) return
+        cTranches.splice(idx, 1)
+        trancheEdits += 1
+        clearCreateError()
+        trancheCount = cTranches.length
     }
 
     function amountOf(text) {
@@ -1471,12 +1483,29 @@ Item {
             var summary = summaryFor ? summaryFor(r) : r.summary
             // Vest 0.10.5: the account the module chose to sign (creator, cancel or milestone
             // authority, beneficiary) is ticked on Names Wallet 0.22's sheet.
+            var lastProgressKey = "pending:"
             wallet.proposeCall(r.program, r.accounts_json, r.instruction_hex, summary, {
                 sent: function(v) {
-                    root.writeRequest = { request: v.request, built: r, done: done, what: thing }
+                    var st = (v && v.state) || "pending"
+                    var tx = Logic.requestTx(v)
+                    lastProgressKey = "pending:"
+                    root.writeRequest = { request: v.request, state: st, tx: tx, built: r, done: done, what: thing }
                     root.resultAt = targetAt
                     root.resultFor = targetFor
                     root.say("In Names Wallet, choose " + Logic.labelled(r.caller_hex || r.caller, root.names) + " and approve. You come back here after.")
+                },
+                update: function(v) {
+                    var st = (v && v.state) || ""
+                    var tx = Logic.requestTx(v)
+                    var key = st + ":" + tx
+                    root.writeRequest = { request: (v && v.request) || (root.writeRequest ? root.writeRequest.request : ""), state: st, tx: tx, built: r, done: done, what: thing }
+                    if (key === lastProgressKey) return
+                    var progress = Logic.writeProgress(v, thing)
+                    if (!progress) return
+                    lastProgressKey = key
+                    root.resultAt = targetAt
+                    root.resultFor = targetFor
+                    root.say(progress.line, false, progress.next, false, tx, Logic.isSentWaiting(v))
                 },
                 done: function(v) {
                     root.writeRequest = null
@@ -1489,12 +1518,12 @@ Item {
                         root.failedAction = null
                         done(r, v)
                     } else if (Logic.isSentWaiting(v)) {
-                        root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx)
+                        root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx, true)
                         root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx })
                     } else {
                         var bad = Logic.isSendFailure(v)
                         root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
-                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v))
+                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
                     }
                     root.refresh()
                 },
@@ -1507,7 +1536,7 @@ Item {
                     root.failedAction = { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" }
                     var m = Logic.namesCallError(e.error)
                     root.lastDetail = m.detail
-                    root.say(m.line, true)
+                    root.say(m.line, true, "", false, "", true)
                 }
             }, Logic.callOptions(r.caller))
         }, 120000)
@@ -1667,7 +1696,7 @@ Item {
                             ? "schedule " + id + (createdCode ? " · " + createdCode : "")
                             : (createdCode ? "schedule " + createdCode : "the schedule")
                         say(Logic.resolvedLines(looked.concat(built.resolved || [])).concat(["Created " + createdLabel + " · " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
-                            false, Logic.nextLine("create", { id: id, code: built.schedule_address || "", name: nm }), false, tx)
+                            false, Logic.nextLine("create", { id: id, code: built.schedule_address || "", name: nm }), false, tx, true)
                     }
                     if (payerAcct && payerAcct.base58) wallet.reverse(payerAcct.base58, function(rv) { shown(rv && rv.ok && rv.name ? rv.name : "") })
                     else shown("")
@@ -1694,14 +1723,14 @@ Item {
                 var tx = Logic.requestTx(v)
                 var cancelCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
                 // What was locked when the call was built; the exact refund follows once a read shows the cancel.
-                say(Logic.cancelResultLine(Logic.scheduleNumber(s), cancelCode, "", built.amount_display, Logic.vestsOverTime(s), tx), false, Logic.nextLine("cancel"), false, tx)
+                say(Logic.cancelResultLine(Logic.scheduleNumber(s), cancelCode, "", built.amount_display, Logic.vestsOverTime(s), tx), false, Logic.nextLine("cancel"), false, tx, true)
                 cancelLanded = { id: String(s.id), number: Logic.scheduleNumber(s), code: cancelCode, tx: tx, line: resultLine }
             }, null, s)
         else
             namesWrite("irrevocable:" + s.id, "irrevocable_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
                 var permCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-                say("Schedule " + Logic.scheduleNumber(s) + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx)
+                say("Schedule " + Logic.scheduleNumber(s) + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
             }, null, s)
     }
 
@@ -1712,7 +1741,7 @@ Item {
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [Logic.scheduleArg(s), String(index)], function(built, v) {
             var tx = Logic.requestTx(v)
             var sigCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-            say("Unlocked milestone " + (index + 1) + " of schedule " + Logic.scheduleNumber(s) + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx)
+            say("Unlocked milestone " + (index + 1) + " of schedule " + Logic.scheduleNumber(s) + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
         }, null, s)
     }
 
@@ -2716,7 +2745,7 @@ Item {
                                     text: root.cTranches[index]
                                     onTextChanged: { root.cTranches[index] = text; root.trancheEdits += 1; root.clearCreateError() }
                                 }
-                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: { root.cTranches.splice(index, 1); root.trancheCount = root.cTranches.length; root.trancheEdits += 1; root.clearCreateError() } }
+                                Link { objectName: "vest.removeMilestone-" + index; look: root.look; visible: root.trancheCount > 1; text: "Remove"; onPressed: root.removeTranche(index) }
                             }
                         }
                     }
@@ -3068,7 +3097,7 @@ Item {
         id: rl
         property bool active: false
         property bool copiedTx: false
-        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null) && root.resultLine !== "" && !root.busy
+        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy
         Connections {
             target: root
             function onResultTxChanged() { rl.copiedTx = false }
@@ -3312,7 +3341,8 @@ Item {
                     color: root.look.ink
                     font.family: root.look.sans
                     font.pixelSize: root.look.px(15)
-                    wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
+                    wrapMode: Text.Wrap
+                    maximumLineCount: choice.narrow ? 8 : 2
                     elide: choice.narrow ? Text.ElideNone : Text.ElideRight
                 }
                 Text {

@@ -48,15 +48,14 @@ export function short(text) {
     return s.length <= 14 ? s : s.substr(0, 6) + "…" + s.substr(s.length - 4)
 }
 
-/// Vest 0.10.2 (vt2 item 1): the result of a send (claim; cancel, permanent and milestone are
-/// "manage"; create; transfer) stays across a tab switch until the person starts another action
-/// or closes it. A claim that lands while the person is on another tab is then still there when
-/// they come back. Other lines (settings, import, page lines) go on a tab switch, as before, and so
-/// does a red line about a press that sent nothing (`bad` without `sendFailed`, e.g. "Choose which
-/// of your accounts pays."). `sendFailed`: a send failed (Main.qml's failedAction is set).
+/// Vest 0.10.2 (vt2 item 1), tightened in 0.10.6: the result of a send (claim; cancel, permanent
+/// and milestone are "manage"; create; transfer) stays across a tab switch until the person starts
+/// another action or closes it, only when something was actually sent (`done` or sent-waiting) or
+/// a send failed. Presses that sent nothing (`cancelClaim`, rejected, cancelled, expired, form
+/// refusals) leave `sent` and `sendFailed` false, so they clear on a tab switch.
 export const KEPT_RESULTS = ["claim", "manage", "create", "transfer"]
-export function resultKept(at, bad, sendFailed) {
-    return KEPT_RESULTS.indexOf(String(at || "")) >= 0 && (!bad || !!sendFailed)
+export function resultKept(at, bad, sendFailed, sent) {
+    return KEPT_RESULTS.indexOf(String(at || "")) >= 0 && (!!sent || !!sendFailed)
 }
 
 /// Vest 0.10.2 (vt2 item 5): a Copy link says itself that it copied ("Program copied"), next to
@@ -1227,6 +1226,26 @@ export function sentWaitingLine(v) {
               : "Sent; waiting for its block."
 }
 
+/// Progress wording for an open write request (create, cancel, make permanent, milestone,
+/// transfer) while `watch` polls Names Wallet. Returns `{line, next}` once the person has
+/// approved (`running` or `sent`), or `null` while still `pending` (keep the first prompt).
+export function writeProgress(v, thing) {
+    var r = v || {}
+    if (isSentWaiting(r)) {
+        return {
+            line: sentWaitingLine(r),
+            next: "It usually lands in one to three minutes. Vest shows the result here."
+        }
+    }
+    if (r.state === "running") {
+        return {
+            line: "Names Wallet is sending " + (thing || "the request") + "…",
+            next: ""
+        }
+    }
+    return null
+}
+
 /// Plain message when Names Wallet refuses a public call with reason code `fee_reserve`.
 export const FEE_RESERVE_LINE = "The paying account can't cover the network fee Names Wallet holds while it sends. Add LEZ to it and try again."
 
@@ -1297,7 +1316,7 @@ export function sendFailedLine(v, thing) {
     if (isSentWaiting(v)) return sentWaitingLine(v)
     if (isFeeReserveFailure(v)) return FEE_RESERVE_LINE
     if (sendFailedInNames(v))
-        return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History). Often the paying account can't cover the amount plus the network fee Names Wallet holds back."
+        return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History)."
     return requestLine(v, thing)
 }
 
