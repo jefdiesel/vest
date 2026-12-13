@@ -250,17 +250,20 @@ pub fn encode_ata_create(
     .expect("borsh")
 }
 
-/// Resolve the token-holding account for `(owner, definition)` under the one-account-per-token
-/// rule:
+/// Resolve the token-holding account for `(owner, definition)` under the single destination rule
+/// shared by the Basecamp module, CLI `summary`, and CLI `claim`:
 /// (a) `owner` itself if `owner_holding` holds `definition`,
-/// (b) else `ata_account` (the fixed ATA PDA), reporting whether `ata_holding` exists and its
-/// balance.
+/// (b) `ata_account` (the beneficiary's fixed account) if `ata_holding` already exists on chain,
+/// (c) any other ordinary public account in the wallet (`wallet_holdings`) that already holds
+///     `definition` (picking the largest balance, tie-breaking deterministically),
+/// (d) else `ata_account` (the fixed account) with `exists = false, is_ata = true, balance = 0`.
 pub fn resolve_token_account(
     owner: [u8; 32],
     definition: [u8; 32],
     owner_holding: Option<([u8; 32], u128)>,
     ata_account: [u8; 32],
     ata_holding: Option<([u8; 32], u128)>,
+    wallet_holdings: &[([u8; 32], [u8; 32], u128)],
 ) -> crate::TokenAccount {
     if let Some((def, balance)) = owner_holding {
         if def == definition {
@@ -268,6 +271,7 @@ pub fn resolve_token_account(
                 account: owner,
                 exists: true,
                 balance,
+                is_ata: false,
             };
         }
     }
@@ -277,14 +281,217 @@ pub fn resolve_token_account(
                 account: ata_account,
                 exists: true,
                 balance,
+                is_ata: true,
             };
         }
+    }
+    let mut best_other: Option<([u8; 32], u128)> = None;
+    for &(acct, def, balance) in wallet_holdings {
+        if acct == owner || acct == ata_account || def != definition {
+            continue;
+        }
+        if best_other.is_none_or(|(_, best_bal)| balance > best_bal) {
+            best_other = Some((acct, balance));
+        }
+    }
+    if let Some((account, balance)) = best_other {
+        return crate::TokenAccount {
+            account,
+            exists: true,
+            balance,
+            is_ata: false,
+        };
     }
     crate::TokenAccount {
         account: ata_account,
         exists: false,
         balance: 0,
+        is_ata: true,
     }
+}
+
+/// Extra polling window when `wallet.poll_transaction` times out waiting for block inclusion:
+/// poll every 15 seconds for up to 5 more minutes (20 attempts) before reporting unconfirmed.
+pub const TX_EXTRA_POLL_TIMEOUT_SECS: u64 = 300;
+pub const TX_EXTRA_POLL_INTERVAL_SECS: u64 = 15;
+pub const TX_EXTRA_POLL_ATTEMPTS: usize =
+    (TX_EXTRA_POLL_TIMEOUT_SECS / TX_EXTRA_POLL_INTERVAL_SECS) as usize;
+
+/// Whether a `poll_transaction` error means the transaction has not yet been found in a block
+/// (rather than a hard rejection), so extended polling should keep checking for it.
+pub fn is_inclusion_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found in preconfigured amount of blocks")
+        || lower.contains("transaction not found")
+}
+
+/// Poll `check()` immediately and then up to `retries` more times, calling `sleep()` between
+/// attempts, returning the first `Ok(Some(value))`, or `Ok(None)` if still not found.
+pub fn poll_for_tx_until<T, E, F, S>(
+    retries: usize,
+    mut check: F,
+    mut sleep: S,
+) -> Result<Option<T>, E>
+where
+    F: FnMut() -> Result<Option<T>, E>,
+    S: FnMut(),
+{
+    if let Some(found) = check()? {
+        return Ok(Some(found));
+    }
+    for _ in 0..retries {
+        sleep();
+        if let Some(found) = check()? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Read-only transaction status returned by `getTransaction` (used by `vesting show-tx <hash>`).
+#[cfg(feature = "guard")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxStatus {
+    pub hash: String,
+    pub block: u64,
+    pub reverted: Option<bool>,
+    pub timestamp: Option<u64>,
+    pub accounts: Vec<String>,
+}
+
+/// Parse the JSON `result` of `getTransaction` (`[tx, block]` or `null`) into `(block, raw_tx)`.
+#[cfg(feature = "guard")]
+pub fn parse_get_transaction_result(
+    result: &serde_json::Value,
+) -> Result<Option<(serde_json::Value, u64)>, String> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let arr = result
+        .as_array()
+        .ok_or_else(|| format!("getTransaction: unexpected result shape: {result}"))?;
+    if arr.len() < 2 {
+        return Err(format!(
+            "getTransaction: expected [tx, block], got {result}"
+        ));
+    }
+    let block = arr[1]
+        .as_u64()
+        .ok_or_else(|| format!("getTransaction: expected integer block id, got {}", arr[1]))?;
+    Ok(Some((arr[0].clone(), block)))
+}
+
+/// Query `getTransaction` on `rpc` (read-only, no wallet needed). Returns `Ok(None)` when the
+/// transaction is not yet found in any block.
+#[cfg(feature = "guard")]
+pub fn fetch_tx_status(rpc: &str, hash: &str) -> Result<Option<TxStatus>, String> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        return Err("transaction hash must not be empty".into());
+    }
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTransaction",
+        "params": [hash]
+    });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getTransaction: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getTransaction: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getTransaction: {e}"))?;
+    if let Some(err) = answer.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if msg.contains("not found") || msg.contains("unknown") {
+            return Ok(None);
+        }
+        return Err(format!("getTransaction: {err}"));
+    }
+    let result = answer
+        .get("result")
+        .ok_or_else(|| format!("getTransaction: no result: {text:.200}"))?;
+    let Some((_raw_tx, block)) = parse_get_transaction_result(result)? else {
+        return Ok(None);
+    };
+    #[allow(unused_mut)]
+    let mut reverted: Option<bool> = None;
+    #[allow(unused_mut)]
+    let mut timestamp: Option<u64> = None;
+    #[allow(unused_mut)]
+    let mut accounts: Vec<String> = Vec::new();
+    #[cfg(feature = "lez")]
+    {
+        if let Ok((tx, _)) =
+            serde_json::from_value::<(common::transaction::LeeTransaction, u64)>(result.clone())
+        {
+            let fmt_id = |id: lee_core::account::AccountId| {
+                #[cfg(feature = "names")]
+                {
+                    crate::names::base58(&id.into_value())
+                }
+                #[cfg(not(feature = "names"))]
+                {
+                    hex::encode(id.into_value())
+                }
+            };
+            accounts = match &tx {
+                common::transaction::LeeTransaction::Public(t) => t
+                    .affected_public_account_ids()
+                    .into_iter()
+                    .map(fmt_id)
+                    .collect(),
+                common::transaction::LeeTransaction::PrivacyPreserving(t) => t
+                    .affected_public_account_ids()
+                    .into_iter()
+                    .map(fmt_id)
+                    .collect(),
+            };
+            let tx_hash = tx.hash();
+            // Best-effort block lookup for timestamp and reverted bit.
+            let block_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getBlock",
+                "params": [block]
+            });
+            if let Ok(resp) = ureq::post(rpc)
+                .set("Content-Type", "application/json")
+                .send_string(&block_req.to_string())
+            {
+                if let Ok(btext) = resp.into_string() {
+                    if let Ok(bval) = serde_json::from_str::<serde_json::Value>(&btext) {
+                        if let Some(bres) = bval.get("result").filter(|v| !v.is_null()) {
+                            if let Ok(blk) =
+                                serde_json::from_value::<common::block::Block>(bres.clone())
+                            {
+                                timestamp = Some(blk.header.timestamp);
+                                let pos = blk
+                                    .body
+                                    .transactions
+                                    .iter()
+                                    .position(|t| t.hash() == tx_hash);
+                                reverted = Some(pos.is_some_and(|p| blk.body.is_reverted(p)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(TxStatus {
+        hash: hash.to_string(),
+        block,
+        reverted,
+        timestamp,
+        accounts,
+    }))
 }
 
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
@@ -298,8 +505,9 @@ pub const SEQ_POLL_MAX_RETRIES: u64 = 15;
 #[cfg(feature = "lez")]
 mod backend_impl {
     use super::{
-        derive_token_account, encode_ata_create, resolve_token_account, SEQ_POLL_MAX_RETRIES,
-        SEQ_TX_POLL_MAX_BLOCKS,
+        derive_token_account, encode_ata_create, is_inclusion_timeout_error, poll_for_tx_until,
+        resolve_token_account, SEQ_POLL_MAX_RETRIES, SEQ_TX_POLL_MAX_BLOCKS,
+        TX_EXTRA_POLL_ATTEMPTS, TX_EXTRA_POLL_INTERVAL_SECS, TX_EXTRA_POLL_TIMEOUT_SECS,
     };
     use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
     use lee::privacy_preserving_transaction::circuit::ProgramCatalog;
@@ -1066,10 +1274,40 @@ mod backend_impl {
                 Err(error) => return Err(BackendError::Io(error.to_string())),
                 Ok((hash, _)) => hash,
             };
-            let (transaction, block) = wallet
-                .poll_transaction(hash)
-                .await
-                .map_err(|e| BackendError::Io(format!("{hash} not included: {e}")))?;
+            let (transaction, block) = match wallet.poll_transaction(hash).await {
+                Ok(found) => found,
+                Err(e) if is_inclusion_timeout_error(&e.to_string()) => {
+                    let hash_str = hash.to_string();
+                    let rpc_url = self.sequencer.to_string();
+                    eprintln!(
+                        "lez: tx {hash_str} not yet included; polling every {}s for up to {}s...",
+                        TX_EXTRA_POLL_INTERVAL_SECS, TX_EXTRA_POLL_TIMEOUT_SECS
+                    );
+                    let found = tokio::task::spawn_blocking(move || {
+                        poll_for_tx_until(
+                            TX_EXTRA_POLL_ATTEMPTS,
+                            || Self::fetch_tx_raw(&rpc_url, &hash_str),
+                            || {
+                                std::thread::sleep(std::time::Duration::from_secs(
+                                    TX_EXTRA_POLL_INTERVAL_SECS,
+                                ))
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(|err| BackendError::Io(format!("tx poll task failed: {err}")))?
+                    .map_err(BackendError::Io)?;
+                    match found {
+                        Some(pair) => pair,
+                        None => {
+                            return Err(BackendError::NotConfirmed {
+                                hash: hash.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(e) => return Err(BackendError::Io(format!("{hash} not included: {e}"))),
+            };
             let block = wallet
                 .get_block(block)
                 .await
@@ -1111,6 +1349,43 @@ mod backend_impl {
                 block: block.header.block_id,
                 timestamp: block.header.timestamp,
             }))
+        }
+
+        /// Best-effort single `getTransaction` poll during the extended 5-minute inclusion wait.
+        /// Returns `Ok(None)` when not yet included (or on transient RPC error so polling keeps
+        /// trying until the window expires), and `Ok(Some((tx, block)))` once found in a block.
+        fn fetch_tx_raw(
+            rpc: &str,
+            hash: &str,
+        ) -> Result<Option<(common::transaction::LeeTransaction, u64)>, String> {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTransaction",
+                "params": [hash]
+            });
+            let resp = match ureq::post(rpc)
+                .set("Content-Type", "application/json")
+                .send_string(&request.to_string())
+            {
+                Ok(resp) => resp,
+                Err(_) => return Ok(None),
+            };
+            let Ok(text) = resp.into_string() else {
+                return Ok(None);
+            };
+            let Ok(answer) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Ok(None);
+            };
+            let Some(result) = answer.get("result").filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            match serde_json::from_value::<(common::transaction::LeeTransaction, u64)>(
+                result.clone(),
+            ) {
+                Ok(found) => Ok(Some(found)),
+                Err(e) => Err(format!("getTransaction decode: {e}")),
+            }
         }
 
         fn programs_for(&self, asset: Asset) -> Vec<AccountId> {
@@ -1289,6 +1564,17 @@ mod backend_impl {
             Ok((accounts, message, programs))
         }
 
+        /// Roll back any in-memory `self.map.next` increments for schedule ids that were never
+        /// committed to `self.map.ids` (e.g., failed send, dry run, or unconfirmed timeout).
+        fn rollback_uncommitted_ids(&mut self, items: &[(ScheduleId, Schedule)]) {
+            if let Some(min_id) = items.iter().map(|(id, _)| *id).min() {
+                if items.iter().all(|(id, _)| !self.map.ids.contains_key(id)) {
+                    let floor = self.map.ids.keys().next_back().map_or(0, |max| max + 1);
+                    self.map.next = self.map.next.min(min_id.max(floor));
+                }
+            }
+        }
+
         /// One Create transaction for every item (all from the same creator).
         ///
         /// When `preflight_batch` is true and not in `--dry-run` mode, simulates the batch first
@@ -1299,27 +1585,34 @@ mod backend_impl {
             items: &[(ScheduleId, Schedule)],
             preflight_batch: bool,
         ) -> Result<(), BackendError> {
-            if items.len() > crate::MAX_TOKEN_BATCH
-                && items.iter().any(|(_, s)| s.token != [0u8; 32])
-            {
-                return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
+            let result = (|| -> Result<(), BackendError> {
+                if items.len() > crate::MAX_TOKEN_BATCH
+                    && items.iter().any(|(_, s)| s.token != [0u8; 32])
+                {
+                    return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
+                }
+                if preflight_batch && !self.dry_run {
+                    let (sim_accounts, sim_message, sim_programs) = self.build_create_tx(items)?;
+                    let report = self.runtime.block_on(self.simulate_tx(
+                        sim_accounts,
+                        sim_message,
+                        sim_programs,
+                        None,
+                    ))?;
+                    let revert_reason = match report.as_ref() {
+                        DryRunReport::Public { revert_reason, .. } => revert_reason.as_deref(),
+                        DryRunReport::Private { .. } => None,
+                    };
+                    super::check_batch_simulation_revert(items.len(), revert_reason)?;
+                }
+                let (accounts, message, programs) = self.build_create_tx(items)?;
+                self.runtime_send(accounts, message, programs, None)?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                self.rollback_uncommitted_ids(items);
+                return Err(err);
             }
-            if preflight_batch && !self.dry_run {
-                let (sim_accounts, sim_message, sim_programs) = self.build_create_tx(items)?;
-                let report = self.runtime.block_on(self.simulate_tx(
-                    sim_accounts,
-                    sim_message,
-                    sim_programs,
-                    None,
-                ))?;
-                let revert_reason = match report.as_ref() {
-                    DryRunReport::Public { revert_reason, .. } => revert_reason.as_deref(),
-                    DryRunReport::Private { .. } => None,
-                };
-                super::check_batch_simulation_revert(items.len(), revert_reason)?;
-            }
-            let (accounts, message, programs) = self.build_create_tx(items)?;
-            self.runtime_send(accounts, message, programs, None)?;
             if !self.dry_run {
                 for (id, state) in items {
                     let address = schedule_address(
@@ -1328,8 +1621,13 @@ mod backend_impl {
                         &self.nonce(*id),
                     );
                     self.map.ids.insert(*id, hex::encode(address.value()));
+                    if *id >= self.map.next {
+                        self.map.next = id.saturating_add(1);
+                    }
                 }
                 self.persist()?;
+            } else {
+                self.rollback_uncommitted_ids(items);
             }
             Ok(())
         }
@@ -1719,9 +2017,12 @@ mod backend_impl {
             self.runtime_send(accounts, message, vec![token_program], fee_payer)
         }
 
-        /// Resolve the token-holding account for `(owner, definition)` by this order:
+        /// Resolve the token-holding account for `(owner, definition)` under the single destination
+        /// rule shared by the module, CLI `summary`, and CLI `claim`:
         /// (a) `owner` itself if it already holds `definition`,
-        /// (b) else the fixed ATA PDA under `ata_program` (whether or not it exists on chain).
+        /// (b) the fixed ATA PDA under `ata_program` if it already exists on chain,
+        /// (c) any other ordinary public account in the wallet that already holds `definition`,
+        /// (d) else the fixed ATA PDA with `exists = false`.
         pub fn token_account_for(
             &self,
             owner: [u8; 32],
@@ -1751,33 +2052,63 @@ mod backend_impl {
                 token_program,
             ))?;
             let owner_holding = decode_holding(&owner_state);
-            if let Some((def, balance)) = owner_holding {
-                if def == definition {
-                    return Ok(TokenAccount {
-                        account: owner,
-                        exists: true,
-                        balance,
-                    });
-                }
-            }
             let (ata, _seed) = derive_token_account(
                 ata_program.into_value(),
                 token_program.into_value(),
                 owner,
                 definition,
             );
+            if owner_holding.is_some_and(|(def, _)| def == definition) {
+                return Ok(resolve_token_account(
+                    owner,
+                    definition,
+                    owner_holding,
+                    ata,
+                    None,
+                    &[],
+                ));
+            }
             let ata_state = self.runtime.block_on(Self::public_state(
                 &wallet,
                 AccountId::new(ata),
                 token_program,
             ))?;
             let ata_holding = decode_holding(&ata_state);
+            if ata_holding.is_some_and(|(def, _)| def == definition) {
+                return Ok(resolve_token_account(
+                    owner,
+                    definition,
+                    owner_holding,
+                    ata,
+                    ata_holding,
+                    &[],
+                ));
+            }
+            let other_public: Vec<AccountId> = wallet
+                .storage()
+                .key_chain()
+                .public_account_ids()
+                .map(|(id, _)| id)
+                .filter(|id| *id.value() != owner && *id.value() != ata)
+                .collect();
+            let mut wallet_holdings = Vec::new();
+            for id in other_public {
+                if let Ok(state) =
+                    self.runtime
+                        .block_on(Self::public_state(&wallet, id, token_program))
+                {
+                    if let Some((def, bal)) = decode_holding(&state) {
+                        wallet_holdings.push((id.into_value(), def, bal));
+                    }
+                }
+            }
             Ok(resolve_token_account(
                 owner,
                 definition,
                 owner_holding,
                 ata,
                 ata_holding,
+                &wallet_holdings,
             ))
         }
 
@@ -1855,31 +2186,31 @@ mod backend_impl {
 
         /// The wallet's accounts: `(account, private, native balance)`. Public accounts are the
         /// ones it can sign for; private ones are those it holds the keys of. A balance that
-        /// cannot be read is reported as 0.
+        /// cannot be read is reported as 0. Reuses one opened wallet handle across all accounts
+        /// instead of re-opening `WalletCore::new_update_chain` per account.
         pub fn wallet_accounts(&self) -> Result<Vec<([u8; 32], bool, u128)>, BackendError> {
             let wallet = self.wallet()?;
             let chain = wallet.storage().key_chain();
             let public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
             let private: Vec<AccountId> = chain.private_account_ids().map(|(id, _)| id).collect();
-            drop(wallet);
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(public.len() + private.len());
             for (ids, is_private) in [(public, false), (private, true)] {
                 for id in ids {
-                    let native = self.balances(id.into_value(), None).map_or(0, |(n, _)| n);
+                    let native = self
+                        .balances_with_wallet(&wallet, id, None)
+                        .map_or(0, |(n, _)| n);
                     out.push((id.into_value(), is_private, native));
                 }
             }
             Ok(out)
         }
 
-        /// Native and token balances of a public account, or of a private account of the wallet.
-        pub fn balances(
+        fn balances_with_wallet(
             &self,
-            account: [u8; 32],
+            wallet: &WalletCore<SequencerClient>,
+            account: AccountId,
             token_program: Option<[u8; 32]>,
         ) -> Result<(u128, Option<u128>), BackendError> {
-            let account = AccountId::new(account);
-            let wallet = self.wallet()?;
             let token = |bytes: &[u8]| match token_core::TokenState::decode(bytes) {
                 Some(token_core::TokenState::Holding(h)) => h.balance,
                 _ => 0,
@@ -1893,7 +2224,7 @@ mod backend_impl {
                 return Ok((native, t));
             }
             let native_state = self.runtime.block_on(Self::public_state(
-                &wallet,
+                wallet,
                 account,
                 NATIVE_TOKEN_PROGRAM_ID,
             ))?;
@@ -1901,13 +2232,23 @@ mod backend_impl {
                 .map_err(|e| BackendError::Decode(e.to_string()))?;
             let t = match token_program {
                 Some(t) => Some(token(&self.runtime.block_on(Self::public_state(
-                    &wallet,
+                    wallet,
                     account,
                     AccountId::new(t),
                 ))?)),
                 None => None,
             };
             Ok((native, t))
+        }
+
+        /// Native and token balances of a public account, or of a private account of the wallet.
+        pub fn balances(
+            &self,
+            account: [u8; 32],
+            token_program: Option<[u8; 32]>,
+        ) -> Result<(u128, Option<u128>), BackendError> {
+            let wallet = self.wallet()?;
+            self.balances_with_wallet(&wallet, AccountId::new(account), token_program)
         }
     }
 
@@ -2077,7 +2418,6 @@ mod backend_impl {
         fn next_id(&mut self) -> ScheduleId {
             let id = self.map.next;
             self.map.next += 1;
-            let _ = self.persist();
             id
         }
 
@@ -2477,45 +2817,154 @@ mod tests {
     }
 
     #[test]
-    fn resolve_token_account_prefers_owner_holding_else_fixed_ata() {
+    fn resolve_token_account_uses_owner_else_ata_else_wallet_holding_else_fixed_ata() {
         let owner = [0x11; 32];
         let def = [0x22; 32];
         let other_def = [0x33; 32];
         let ata = [0x44; 32];
+        let other_acct_small = [0x55; 32];
+        let other_acct_big = [0x66; 32];
 
-        // (a) Owner holds this token -> returns owner (even if ATA also exists).
-        let got = super::resolve_token_account(owner, def, Some((def, 500)), ata, Some((def, 100)));
+        // (a) Owner holds this token -> returns owner (even if ATA and other accounts also exist).
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((def, 500)),
+            ata,
+            Some((def, 100)),
+            &[(other_acct_big, def, 9_000)],
+        );
         assert_eq!(
             got,
             crate::TokenAccount {
                 account: owner,
                 exists: true,
                 balance: 500,
+                is_ata: false,
             }
         );
 
         // (b) Owner holds another token, ATA exists -> returns ATA with its balance.
-        let got =
-            super::resolve_token_account(owner, def, Some((other_def, 999)), ata, Some((def, 250)));
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((other_def, 999)),
+            ata,
+            Some((def, 250)),
+            &[(other_acct_big, def, 9_000)],
+        );
         assert_eq!(
             got,
             crate::TokenAccount {
                 account: ata,
                 exists: true,
                 balance: 250,
+                is_ata: true,
             }
         );
 
-        // (b) Neither owner nor ATA holds this token -> returns fixed ATA with exists = false.
-        let got = super::resolve_token_account(owner, def, None, ata, None);
+        // (c) Neither owner nor ATA holds this token, but another wallet account holds it ->
+        // picks the wallet's ordinary holding with the largest balance (`is_ata: false`).
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((other_def, 999)),
+            ata,
+            None,
+            &[
+                (other_acct_small, def, 100),
+                (other_acct_big, def, 750),
+                ([0x77; 32], other_def, 99_999),
+            ],
+        );
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: other_acct_big,
+                exists: true,
+                balance: 750,
+                is_ata: false,
+            }
+        );
+
+        // (d) No account in the wallet holds this token -> returns fixed ATA with exists = false.
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            None,
+            ata,
+            None,
+            &[([0x77; 32], other_def, 99_999)],
+        );
         assert_eq!(
             got,
             crate::TokenAccount {
                 account: ata,
                 exists: false,
                 balance: 0,
+                is_ata: true,
             }
         );
+    }
+
+    #[test]
+    fn extended_tx_poll_detects_timeout_finds_late_tx_and_stops_after_window() {
+        assert!(super::is_inclusion_timeout_error(
+            "Transaction not found in preconfigured amount of blocks"
+        ));
+        assert!(super::is_inclusion_timeout_error(
+            "abcd not included: Transaction not found in preconfigured amount of blocks"
+        ));
+        assert!(!super::is_inclusion_timeout_error("insufficient balance"));
+        assert_eq!(super::TX_EXTRA_POLL_TIMEOUT_SECS, 300);
+        assert_eq!(super::TX_EXTRA_POLL_INTERVAL_SECS, 15);
+        assert_eq!(super::TX_EXTRA_POLL_ATTEMPTS, 20);
+
+        // Found on the 3rd retry (after 3 sleeps): returns Some.
+        let mut checks = 0usize;
+        let mut sleeps = 0usize;
+        let found: Option<u64> = super::poll_for_tx_until::<u64, String, _, _>(
+            5,
+            || {
+                checks += 1;
+                Ok((checks == 4).then_some(16311))
+            },
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(found, Some(16311));
+        assert_eq!(checks, 4);
+        assert_eq!(sleeps, 3);
+
+        // Never found: sleeps exactly `retries` times and returns None.
+        let mut checks = 0usize;
+        let mut sleeps = 0usize;
+        let missing: Option<u64> = super::poll_for_tx_until::<u64, String, _, _>(
+            3,
+            || {
+                checks += 1;
+                Ok(None)
+            },
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(checks, 4);
+        assert_eq!(sleeps, 3);
+    }
+
+    #[cfg(feature = "guard")]
+    #[test]
+    fn parse_get_transaction_result_handles_null_and_block_pair() {
+        assert_eq!(
+            super::parse_get_transaction_result(&serde_json::Value::Null).unwrap(),
+            None
+        );
+        let pair = serde_json::json!([{"Public": {}}, 16311]);
+        let (_, block) = super::parse_get_transaction_result(&pair)
+            .unwrap()
+            .expect("found");
+        assert_eq!(block, 16311);
     }
 
     #[cfg(feature = "names")]

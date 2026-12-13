@@ -369,9 +369,11 @@ pub fn token_holdings_rpc(
     Ok(out)
 }
 
-/// Resolve `token_account_for(owner, definition)` over JSON-RPC:
+/// Resolve `token_account_for(owner, definition)` over JSON-RPC via the single SDK rule:
 /// (a) `owner` itself if it holds `definition`,
-/// (b) else the fixed ATA account under `ata_program` (exists or not).
+/// (b) the fixed ATA account under `ata_program` if it exists on chain,
+/// (c) any other ordinary wallet account in `other_accounts` holding `definition`,
+/// (d) else the fixed ATA account with `exists = false`.
 pub fn token_account_for_rpc(
     rpc: &RpcClient,
     ata_program: Option<&AccountId>,
@@ -384,30 +386,39 @@ pub fn token_account_for_rpc(
             Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
             _ => None,
         };
-    if let Some((def, bal)) = owner_holding {
-        if def == *definition {
-            return Ok(Some(vesting_sdk::TokenAccount {
+    let Some(ata_prog) = ata_program else {
+        return Ok(owner_holding.and_then(|(def, bal)| {
+            (def == *definition).then_some(vesting_sdk::TokenAccount {
                 account: *owner,
                 exists: true,
                 balance: bal,
-            }));
-        }
-    }
-    let Some(ata_prog) = ata_program else {
-        return Ok(None);
+                is_ata: false,
+            })
+        }));
     };
     let (ata, _seed) =
         vesting_sdk::lez::derive_token_account(*ata_prog, *token_program, *owner, *definition);
+    if owner_holding.is_some_and(|(def, _)| def == *definition) {
+        return Ok(Some(vesting_sdk::resolve_token_account(
+            *owner,
+            *definition,
+            owner_holding,
+            ata,
+            None,
+            &[],
+        )));
+    }
     let ata_holding = match token_state_rpc(rpc, &ata, token_program).map_err(|e| e.to_string())? {
         Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
         _ => None,
     };
-    Ok(Some(vesting_sdk::lez::resolve_token_account(
+    Ok(Some(vesting_sdk::resolve_token_account(
         *owner,
         *definition,
         owner_holding,
         ata,
         ata_holding,
+        &[],
     )))
 }
 

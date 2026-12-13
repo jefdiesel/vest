@@ -1412,7 +1412,7 @@ export function tokenCheckResult(text, r) {
     // Vest 0.10.3: a listed token's symbol and decimals come with it (amounts in whole tokens).
     if (x.ok) {
         var t = tokenInfo(x)
-        return { text: String(text), checking: false, ok: true, error: "", name: t.name, symbol: t.symbol, decimals: t.decimals }
+        return { text: String(text), checking: false, ok: true, error: "", name: t.name, symbol: t.symbol, decimals: t.decimalsKnown ? t.decimals : null }
     }
     var said = x.earlier_token_program ? earlierTokenRefusal(x) : ""
     return { text: String(text), checking: false, ok: false, error: said || clean(x.error || NON_CANONICAL_TOKEN), name: "" }
@@ -1752,32 +1752,53 @@ export function fromBase(base, decimals) {
     return grouped(whole) + (frac ? "." + frac : "")
 }
 
+/// Parse a token's known decimals (`0..38`), or `null` when decimals are unknown (`null`,
+/// `undefined`, `""`, or out of range).
+export function knownDecimals(value) {
+    if (value === null || value === undefined || value === "") return null
+    var n = Number(value)
+    return isFinite(n) && n >= 0 && n <= 38 && Math.floor(n) === n ? n : null
+}
+
 /// A token's decimals as the module gives them (`decimals` on a schedule, holding or token
 /// check): a whole number 0..38, else 0 (an unlisted token, or a row from an older module).
 export function decimalsOf(value) {
-    var n = Number(value)
-    return isFinite(n) && n >= 0 && n <= 38 && Math.floor(n) === n ? n : 0
+    var d = knownDecimals(value)
+    return d === null ? 0 : d
 }
 
-/// Vest 0.10.3: what Vest knows of a token from a module row (a schedule, a holding or a
-/// `check_token` answer). A token the network profile lists has a `symbol` and `decimals`: its
-/// amounts are typed and shown in whole tokens ("1.5 TKNA"). Any other token: base units of its
-/// name, decimals 0. `{listed, symbol, name, decimals}`; never "LEZ".
+/// What Vest knows of a token from a module row (a schedule, a holding or a `check_token` answer).
+/// When the token's decimals are known (`decimals` is an integer 0..38, or the token is listed with
+/// a `symbol`), amounts apply those decimals and show with the token's symbol/name ("300 Names",
+/// "1.5 TKNA"). Only when decimals are unknown (`null`/`undefined`) do amounts show in "base units".
+/// `{listed, decimalsKnown, symbol, name, decimals}`; never "LEZ".
 export function tokenInfo(x) {
     x = x || {}
     var sym = clean(x.symbol || "").trim()
     if (sym.toUpperCase() === TOKEN) sym = ""
     var name = clean(x.token_name || x.name || "").trim()
     if (name.toUpperCase() === TOKEN) name = ""
-    return { listed: sym !== "", symbol: sym, name: sym || name, decimals: sym ? decimalsOf(x.decimals) : 0 }
+    var dec = knownDecimals(x.decimals)
+    if (sym !== "" && dec === null) dec = 0
+    var label = sym || name
+    var decimalsKnown = dec !== null && label !== ""
+    return {
+        listed: sym !== "",
+        decimalsKnown: decimalsKnown,
+        symbol: sym,
+        name: label,
+        decimals: decimalsKnown ? dec : 0
+    }
 }
 
-/// The unit word for a token's amounts: "TKNA" for a listed token, "base units of Acme" for
-/// another named one, "base units" when nothing is known.
+/// The unit word for a token's amounts: its symbol/name ("Names", "TKNA") whenever decimals are
+/// known; "base units of <name>" or "base units" only when decimals are unknown.
 export function tokenUnit(info) {
     var t = info || {}
-    if (t.listed && t.symbol) return t.symbol
-    return t.name ? "base units of " + t.name : "base units"
+    var label = clean(t.symbol || t.name || "").trim()
+    if (label.toUpperCase() === TOKEN) label = ""
+    if ((t.decimalsKnown || t.listed) && label) return label
+    return label ? "base units of " + label : "base units"
 }
 
 /// The token Create pays (Vest 0.10.3): from the paying account's holding when it has one, else
@@ -1874,11 +1895,20 @@ export function tokenAmountHint(unit, decimals) {
     return u + (decimalsOf(decimals) > 0 ? ", e.g. 1.5" : ", e.g. 1000")
 }
 
-/// A schedule's (or holding's) token amount in base units, as Vest shows it: "1.5 TKNA",
-/// "1,000 base units of Acme".
-export function tokenAmountOf(amount, x) {
+/// Single helper for formatting any amount (native LEZ or token) everywhere amounts show:
+/// - Native LEZ (`x.token` is native/LEZ): applies `nativeDecimals` + `" LEZ"`.
+/// - Token with known decimals: applies decimals + token symbol/name (e.g. `"300 Names"`, `"1.5 TKNA"`).
+/// - Token with unknown decimals: keeps `"base units"` (`"300 base units of Acme"` or `"300 base units"`).
+export function formatAmount(amount, x, nativeDecimals) {
+    if (x && x.token !== undefined && isNative(x.token)) return lezText(amount, nativeDecimals)
     var t = tokenInfo(x)
-    return tokenAmountText(amount, tokenUnit(t), t.decimals)
+    return tokenAmountText(amount, tokenUnit(t), t.decimalsKnown ? t.decimals : 0)
+}
+
+/// A schedule's (or holding's) token amount in base units, as Vest shows it: "300 Names",
+/// "1.5 TKNA", or "1,000 base units of Acme" when decimals are unknown.
+export function tokenAmountOf(amount, x) {
+    return formatAmount(amount, x)
 }
 
 /// Label for the Token row on a schedule detail card (short form kept for legacy callers).
@@ -2425,15 +2455,23 @@ export function addTokenPlanView(plan, decimals) {
     var info = tokenInfo(p)
     var label = info.name || short(p.definition || "")
     var full = tokenFullLine(info.name, p.definition || "")
-    var supply = p.total_supply_display || (p.total_supply ? tokenAmountOf(p.total_supply, p) : "")
+    var supply = p.total_supply_display || (p.total_supply ? formatAmount(p.total_supply, p) : "")
     var acct = String(p.account || "").trim()
     var isNames = p.signer === "names"
+    var isAta = p.is_ata !== false
+    var addressLabel = isAta ? "Fixed address" : ("Your " + label + " account")
+    var copyAddressLabel = isAta ? "Copy fixed address" : "Copy address"
+    var copiedAddressLabel = isAta ? "Fixed address" : "Address"
     if (p.ready === true) {
         return {
             title: label + " is ready",
             tokenLine: full,
             tokenId: String(p.definition || ""),
             fixedAddress: acct,
+            isAta: isAta,
+            addressLabel: addressLabel,
+            copyAddressLabel: copyAddressLabel,
+            copiedAddressLabel: copiedAddressLabel,
             supplyLine: supply,
             stepsLine: "Your wallet already has an account for " + label + (acct ? " (" + short(acct) + ")" : "") + ".",
             feeLine: "",
@@ -2453,6 +2491,10 @@ export function addTokenPlanView(plan, decimals) {
             tokenLine: full,
             tokenId: String(p.definition || ""),
             fixedAddress: acct,
+            isAta: true,
+            addressLabel: "Fixed address",
+            copyAddressLabel: "Copy fixed address",
+            copiedAddressLabel: "Fixed address",
             supplyLine: supply,
             stepsLine: "Setting up your fixed " + label + " account needs a public account in this wallet folder with at least " + resDisp + ".",
             feeLine: "",
@@ -2475,6 +2517,10 @@ export function addTokenPlanView(plan, decimals) {
         tokenLine: full,
         tokenId: String(p.definition || ""),
         fixedAddress: acct,
+        isAta: true,
+        addressLabel: "Fixed address",
+        copyAddressLabel: "Copy fixed address",
+        copiedAddressLabel: "Fixed address",
         supplyLine: supply,
         stepsLine: stepsLine,
         feeLine: feeLine,
@@ -3799,4 +3845,177 @@ export function walletActionSheet(kind, opts, names) {
         }
     }
     return { title: "Confirm action?", what: "", from: "", button: "Confirm", busyLabel: "Sending…", grave: false }
+}
+
+// ── Job H: UX, refresh, wallet status, and scan scheduling helpers ───────────────────
+
+/// After a claim refreshes `schedules`, keep the user on the schedule they acted on:
+/// if they were on `"claimable"` and the schedule moved to `"unvested"` or `"closed"` (nothing
+/// left claimable right now), follow it to `"unvested"` instead of jumping to another schedule.
+export function postClaimTab(schedules, scheduleId, currentTab, hasSigner) {
+    var sid = String(scheduleId == null ? "" : scheduleId)
+    if (currentTab !== "claimable" || sid === "") return currentTab
+    var inClaimable = visibleSchedules(schedules || [], "claimable", !!hasSigner).some(function(s) { return String(s.id) === sid })
+    if (inClaimable) return "claimable"
+    var inUnvested = visibleSchedules(schedules || [], "unvested", !!hasSigner).some(function(s) { return String(s.id) === sid })
+    var inClosed = visibleSchedules(schedules || [], "closed", !!hasSigner).some(function(s) { return String(s.id) === sid })
+    if (inUnvested || inClosed) return "unvested"
+    return currentTab
+}
+
+/// Target `contentY` to scroll an item (`top..bottom`) into view inside a Flickable viewport
+/// (`contentY`, `viewHeight`, `contentHeight`), or `null` if it is already fully visible.
+export function scrollTargetY(top, bottom, contentY, viewHeight, contentHeight) {
+    var t = Number(top) || 0
+    var b = Number(bottom) || 0
+    var y = Number(contentY) || 0
+    var vh = Number(viewHeight) || 0
+    var ch = Number(contentHeight) || 0
+    if (vh <= 0) return null
+    var maxY = Math.max(0, ch - vh)
+    if (t >= y && b <= y + vh) return null
+    if (t < y) return Math.max(0, Math.min(t - 24, maxY))
+    return Math.max(0, Math.min(Math.min(t - 24, b - vh + 24), maxY))
+}
+
+/// Whether the bottom fallback `vest.pageResult` should be shown.
+/// Never prints a claim/transfer/manage/create result at the bottom of Settings (Settings shows
+/// only its own `settingsResult` or a global `resultAt === ""` line).
+export function pageResultActive(state) {
+    var s = state || {}
+    var at = String(s.resultAt || "")
+    var tab = String(s.tab || "")
+    var rFor = String(s.resultFor || "")
+    var selId = String(s.selectedId || "")
+    if (at === "") return true
+    if (tab === "settings") return false
+    if (at === "settings") return true
+    if (at === "claim") return !(s.receiving && selId !== "" && (rFor === "" || selId === rFor))
+    if (at === "transfer") return !(s.receiving && s.canWrite && selId !== "" && s.selectedTransferable && !s.selectedClosed && (rFor === "" || selId === rFor))
+    if (at === "manage") {
+        var ids = s.myScheduleIds || []
+        return !(tab === "pay" && ids.some(function(id) { return String(id) === rFor }))
+    }
+    if (at === "create") return !(tab === "pay" && s.connected)
+    return false
+}
+
+/// Small plain line shown only when a background `list` refresh timed out while the schedule list
+/// is empty or stale.
+export const LIST_STILL_LOADING_LINE = "Still loading your schedules…"
+
+/// Whether a failed `list` reply is a timeout / transient no-answer error.
+export function isListTimeoutError(reply) {
+    if (!reply || reply.ok) return false
+    if (reply.unclear === true) return true
+    return /timeout|timed out|no answer/i.test(String(reply.error || ""))
+}
+
+/// Decide how the UI reacts to a `list` reply:
+/// - Background refresh timeout (or timeout while scan runs): never show a red error; retry
+///   quietly, and show the small plain `"Still loading your schedules…"` only if the list is
+///   empty or stale.
+export function listRefreshOutcome(reply, state) {
+    var r = reply || {}
+    var s = state || {}
+    if (r.ok) {
+        return { ok: true, showRedError: false, retry: false, retryDelayMs: 0, quietLine: "", error: "" }
+    }
+    if (isListTimeoutError(r) && (s.background || s.scanRunning)) {
+        var retries = (Number(s.retries) || 0) + 1
+        var needsQuiet = !s.hasSchedules || !!s.listStale
+        return {
+            ok: false,
+            showRedError: false,
+            retry: true,
+            retryDelayMs: scanRetryDelay(retries),
+            quietLine: needsQuiet ? LIST_STILL_LOADING_LINE : "",
+            error: ""
+        }
+    }
+    return {
+        ok: false,
+        showRedError: true,
+        retry: false,
+        retryDelayMs: 0,
+        quietLine: "",
+        error: r.error || "Couldn't read your schedules."
+    }
+}
+
+/// Immediate `walletSendJob` record created as soon as a wallet-folder send starts (before
+/// `wallet_send_start` answers) so the `"Sending… waiting for the network to include it"` line
+/// shows at once instead of leaving only `"Claiming…"` on the button.
+export function initialWalletSendJob(token, kind, meta, nowMs) {
+    var m = meta || {}
+    var started = Number(nowMs) || Date.now()
+    return {
+        token: token,
+        job: "",
+        pendingStart: true,
+        kind: String(kind || ""),
+        workingOn: m.workingOn || String(kind || ""),
+        resultAt: m.resultAt || "",
+        resultFor: m.resultFor || "",
+        scheduleId: m.scheduleId || "",
+        startedAt: started,
+        startSentAt: started,
+        stepLabel: m.stepLabel || "",
+        pollNote: "",
+        pollFailures: 0,
+        idleHits: 0,
+        sentValues: m.sentValues || null,
+        onDone: m.onDone || null,
+        onFailed: m.onFailed || null,
+        fallbackError: m.fallbackError || "Couldn't send this transaction."
+    }
+}
+
+/// Status line for an open LEZ wallet folder: shows `"Opening…"` until the accounts are read
+/// so `"Open (0 accounts)"` never flashes before the real count arrives.
+export function walletFolderStatusLine(walletOpen, accountsLoaded, accountCount) {
+    if (!walletOpen) return ""
+    if (!accountsLoaded) return "Opening…"
+    var n = Math.max(0, Number(accountCount) || 0)
+    return "Open (" + n + (n === 1 ? " account)" : " accounts)")
+}
+
+/// Whether a `token_holdings` answer is still the newest request for the current connection.
+export function holdingsRefreshCurrent(reqGen, curGen, reqConnGen, curConnGen, hasSigner) {
+    return !!hasSigner && reqConnGen === curConnGen && reqGen === curGen
+}
+
+/// Whether a module method is an interactive user-initiated read that should go ahead of
+/// background chain-scan chunks on the single-threaded module.
+export function isUserReadMethod(method) {
+    var m = String(method || "")
+    return m === "pre_claim_summary"
+        || m === "import_schedule"
+        || m === "check_token"
+        || m === "token_setup_plan"
+        || m === "accounts"
+        || m === "token_holdings"
+        || m === "claim_call"
+        || m === "claim_call_to"
+        || m === "private_claim_call"
+        || m === "private_claim_check"
+        || m === "resolve_name"
+}
+
+/// Whether the background chain scan should defer starting its next chunk so user-requested reads
+/// and wallet-folder writes go first.
+export function shouldPauseScan(walletWriting, userReadsInFlight) {
+    return !!(walletWriting || (Number(userReadsInFlight) || 0) > 0)
+}
+
+/// Whether opening a wallet folder needs to reset scan state: never restart a scan that already
+/// ran on the same network/program; reset only when switching to a different network or program.
+export function shouldResetScanOnOpen(prevNet, nextNet, scanAlreadyRan) {
+    if (!prevNet || !nextNet) return !scanAlreadyRan
+    var same = String(prevNet.rpc || "") === String(nextNet.rpc || "")
+        && String(prevNet.chain_id || "") === String(nextNet.chain_id || "")
+        && String(prevNet.zone_id || "") === String(nextNet.zone_id || "")
+        && String(prevNet.program || "") === String(nextNet.program || "")
+    if (same) return false
+    return true
 }

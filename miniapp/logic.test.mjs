@@ -2515,7 +2515,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     (pickBlock.match(/pickQuietly\(function\(\) \{ claimDest = /g) || []).length,
     (pickBlock.match(/[^.]claimDest = /g) || []).length - (pickBlock.match(/\{ claimDest = /g) || []).length,
     qml.includes("pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })"),
-    pageBlock.includes('(root.resultAt === "create" && !(root.tab === "pay" && root.connected))'),
+    pageBlock.includes("Logic.pageResultActive({"),
     qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
     qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== \"\" && !root.busy"),
   ], [true, true, true, true, 2, 0, true, true, true, true]);
@@ -2562,7 +2562,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("0.10.3: lezText is fromBase plus LEZ, unchanged", [L.lezText("1500", 0), L.lezText("94138000", 9), L.lezText("1000000000", 9)], ["1,500 LEZ", "0.094138 LEZ", "1 LEZ"]);
 
   const TKNA = { symbol: "TKNA", name: "Token A", decimals: 18, balance: "100" + E18.slice(1) };
-  const ACME = { symbol: null, name: "Acme", decimals: 0, balance: "1000" };
+  const ACME = { symbol: null, name: "Acme", decimals: null, balance: "1000" };
   check("0.10.3: tokenInfo, tokenUnit and tokenAmountOf: a listed token by its symbol in whole tokens, another in base units", [
     L.tokenInfo(TKNA), L.tokenInfo(ACME), L.tokenInfo({ symbol: "LEZ", decimals: 18 }), L.tokenInfo({ token_name: "TKNA", symbol: "TKNA", decimals: 18 }),
     L.tokenUnit(L.tokenInfo(TKNA)), L.tokenUnit(L.tokenInfo(ACME)), L.tokenUnit(null),
@@ -2570,8 +2570,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.tokenUnitLabel(TKNA), L.tokenAmountHint("TKNA", 18), L.tokenAmountHint("base units of Acme", 0),
     L.decimalsOf(18), L.decimalsOf("18"), L.decimalsOf(39), L.decimalsOf(1.5), L.decimalsOf(undefined),
   ], [
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 }, { listed: false, symbol: "", name: "Acme", decimals: 0 },
-    { listed: false, symbol: "", name: "", decimals: 0 }, { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 }, { listed: false, decimalsKnown: false, symbol: "", name: "Acme", decimals: 0 },
+    { listed: false, decimalsKnown: false, symbol: "", name: "", decimals: 0 }, { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
     "TKNA", "base units of Acme", "base units",
     "100 TKNA", "1.5 TKNA", "1,000 base units of Acme", "7 base units",
     "TKNA", "TKNA, e.g. 1.5", "base units of Acme, e.g. 1000",
@@ -2612,8 +2612,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.tokenCheckLine(checked),
   ], [
     { text: DEF, checking: false, ok: true, error: "", name: "TKNA", symbol: "TKNA", decimals: 18 },
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
     null, null, null,
     "Token: TKNA",
   ]);
@@ -2710,6 +2710,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     ["TKNB", "88Zf33VCtg8PGFwgEbdWWtLUcPeb5K5tSz7voB5HmRs9", 18],
     ["COLLATERAL", "FRWmosWX4dgKNio1cK4LD1s2D6GU1qMfyMkFRMMtgvhg", 18],
     ["VESTTEST", "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm", 0],
+    ["Names", "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk", 0],
   ]]);
 }
 
@@ -3959,4 +3960,187 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.findTokenHoldingForSchedule(schedG, [hOrd]).account_base58,
     L.findTokenHoldingForSchedule(schedG, []),
   ], [BEN_B58, ATA_B58, OTHER_B58, null]);
+}
+
+// ── Job H: live app test fixes (logic through helpers, no string matching on QML) ────
+{
+  const DEF = "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk";
+  const ORD_ADDR = "DSW6CC11111111111111111111111111111111111111";
+  const ATA_ADDR = "A7UuounHuRTcZNxDJcieR1YqRMdFp1Qm3W5U3AX3zzQj";
+
+  // 1. Add token sheet labels ordinary holdings as "Your <token> account" + "Copy address",
+  //    and "Fixed address" + "Copy fixed address" only when it is the fixed account.
+  const ordView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: true,
+    is_ata: false,
+    account: ORD_ADDR,
+  }, 0);
+  const ataReadyView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: true,
+    is_ata: true,
+    account: ATA_ADDR,
+  }, 0);
+  const ataSetupView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: false,
+    is_ata: true,
+    account: ATA_ADDR,
+    fee_payer: ORD_ADDR,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    setup_fee: "470960",
+    setup_reserve: "588700",
+    covered: true,
+  }, 0);
+  check("Job H #1: addTokenPlanView uses 'Your <token> account' + 'Copy address' for ordinary holdings and 'Fixed address' only for fixed accounts", [
+    ordView.isAta, ordView.addressLabel, ordView.copyAddressLabel, ordView.copiedAddressLabel,
+    ataReadyView.isAta, ataReadyView.addressLabel, ataReadyView.copyAddressLabel, ataReadyView.copiedAddressLabel,
+    ataSetupView.isAta, ataSetupView.addressLabel, ataSetupView.copyAddressLabel, ataSetupView.copiedAddressLabel,
+  ], [
+    false, "Your Names account", "Copy address", "Address",
+    true, "Fixed address", "Copy fixed address", "Fixed address",
+    true, "Fixed address", "Copy fixed address", "Fixed address",
+  ]);
+
+  // 4. Claim result stays on the schedule acted on, scrolls into view, and never prints at the bottom of Settings.
+  const sClaimedOut = L.fromModule({
+    id: 7, kind: { type: "linear", start: 1000, end: 2000 },
+    total: "300", claimed: "300", claimable: "0", locked: "0",
+    mine: { beneficiary: true },
+  });
+  const sOtherClaimable = L.fromModule({
+    id: 8, kind: { type: "linear", start: 1000, end: 2000 },
+    total: "500", claimed: "0", claimable: "500", locked: "0",
+    mine: { beneficiary: true },
+  });
+  check("Job H #4: postClaimTab follows claimed schedule instead of jumping, scrollTargetY brings off-screen result into view, and pageResultActive never prints claim result in Settings", [
+    L.postClaimTab([sClaimedOut, sOtherClaimable], "7", "claimable", true),
+    L.postClaimTab([sClaimedOut, sOtherClaimable], "8", "claimable", true),
+    L.scrollTargetY(900, 960, 0, 600, 1200),
+    L.scrollTargetY(100, 160, 0, 600, 1200),
+    L.scrollTargetY(50, 110, 200, 600, 1200),
+    L.pageResultActive({ tab: "settings", resultAt: "claim", resultFor: "7", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "settings", resultAt: "create", resultFor: "", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "settings", resultAt: "", resultFor: "", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "unvested", resultAt: "claim", resultFor: "7", receiving: true, selectedId: "7" }),
+    L.pageResultActive({ tab: "unvested", resultAt: "claim", resultFor: "7", receiving: true, selectedId: "8" }),
+  ], [
+    "unvested",
+    "claimable",
+    384,
+    null,
+    26,
+    false,
+    false,
+    true,
+    false,
+    true,
+  ]);
+
+  // 5. Background list timeout retries quietly; shows small plain "Still loading your schedules…" only if empty/stale; never red error.
+  const listTimeout = { ok: false, error: "Basecamp refused the call (list): timeout." };
+  const bgFresh = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: true, hasSchedules: true, listStale: false, retries: 0 });
+  const bgEmpty = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: true, hasSchedules: false, listStale: false, retries: 0 });
+  const bgStale = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: false, hasSchedules: true, listStale: true, retries: 1 });
+  const hardErr = L.listRefreshOutcome({ ok: false, error: "The Vesting module isn't installed." }, { background: true, scanRunning: true, hasSchedules: false, listStale: false, retries: 0 });
+  check("Job H #5: listRefreshOutcome suppresses red timeout errors during background/scan refreshes and shows quiet loading line only when empty or stale", [
+    L.isListTimeoutError(listTimeout),
+    bgFresh.showRedError, bgFresh.retry, bgFresh.quietLine,
+    bgEmpty.showRedError, bgEmpty.retry, bgEmpty.quietLine,
+    bgStale.showRedError, bgStale.retry, bgStale.quietLine,
+    hardErr.showRedError, hardErr.retry,
+  ], [
+    true,
+    false, true, "",
+    false, true, L.LIST_STILL_LOADING_LINE,
+    false, true, L.LIST_STILL_LOADING_LINE,
+    true, false,
+  ]);
+
+  // 6. Immediate wallet send job shows "Sending… waiting for the network to include it" at once.
+  const immJob = L.initialWalletSendJob(1, "claim", { workingOn: "claim", resultAt: "claim", resultFor: "7", scheduleId: "7" }, 5000);
+  check("Job H #6: initialWalletSendJob starts immediately with pendingStart so walletSendingLine shows right away", [
+    immJob.pendingStart,
+    immJob.kind,
+    immJob.scheduleId,
+    L.walletProvingLock(null, immJob, false).sending,
+    L.walletSendingLine(immJob.startedAt, 5000, immJob.pollNote).startsWith("Sending… waiting for the network to include it."),
+  ], [true, "claim", "7", true, true]);
+
+  // 7. "Opening…" until accounts are read; never flashes "Open (0 accounts)".
+  check("Job H #7: walletFolderStatusLine shows Opening… until accounts load, then real account count", [
+    L.walletFolderStatusLine(false, false, 0),
+    L.walletFolderStatusLine(true, false, 0),
+    L.walletFolderStatusLine(true, true, 1),
+    L.walletFolderStatusLine(true, true, 5),
+    L.walletFolderStatusLine(true, true, 0),
+  ], [
+    "",
+    "Opening…",
+    "Open (1 account)",
+    "Open (5 accounts)",
+    "Open (0 accounts)",
+  ]);
+
+  // 8. One amount helper: applies known decimals ("300 Names", "15.5 Names", "1.5 TKNA"); keeps "base units" only when decimals are unknown.
+  check("Job H #8: formatAmount / tokenAmountOf shows '300 Names' when decimals are known and 'base units' only when unknown", [
+    L.formatAmount("300", { name: "Names", decimals: 0 }),
+    L.formatAmount("1550", { name: "Names", decimals: 2 }),
+    L.formatAmount("1500000000000000000", { symbol: "TKNA", name: "Token A", decimals: 18 }),
+    L.formatAmount("300", { name: "Names", decimals: null }),
+    L.formatAmount("300", { name: "Names" }),
+    L.formatAmount("300", {}),
+    L.formatAmount("300", { token: "LEZ" }, 0),
+    L.tokenAmountOf("300", { name: "Names", decimals: 0 }),
+    L.tokenUnit(L.tokenInfo({ name: "Names", decimals: 0 })),
+    L.tokenUnit(L.tokenInfo({ name: "Names", decimals: null })),
+  ], [
+    "300 Names",
+    "15.5 Names",
+    "1.5 TKNA",
+    "300 base units of Names",
+    "300 base units of Names",
+    "300 base units",
+    "300 LEZ",
+    "300 Names",
+    "Names",
+    "base units of Names",
+  ]);
+
+  // 9. Holdings refresh guard drops stale older in-flight responses.
+  check("Job H #9: holdingsRefreshCurrent accepts only the latest holdings read for the active signer", [
+    L.holdingsRefreshCurrent(3, 3, 2, 2, true),
+    L.holdingsRefreshCurrent(2, 3, 2, 2, true),
+    L.holdingsRefreshCurrent(3, 3, 1, 2, true),
+    L.holdingsRefreshCurrent(3, 3, 2, 2, false),
+  ], [true, false, false, false]);
+
+  // 10. Scan yields to user-requested reads and opening a wallet folder does not restart a scan on the same network.
+  const netA = { rpc: "https://testnet.lez.logos.co", chain_id: "04", zone_id: "52", program: "Ag79c" };
+  const netB = { rpc: "https://other.lez.logos.co", chain_id: "04", zone_id: "52", program: "Ag79c" };
+  check("Job H #10: shouldPauseScan yields to user reads/writes, isUserReadMethod flags interactive reads, and shouldResetScanOnOpen keeps an existing scan on the same network", [
+    L.shouldPauseScan(false, 0),
+    L.shouldPauseScan(false, 1),
+    L.shouldPauseScan(true, 0),
+    L.isUserReadMethod("pre_claim_summary"),
+    L.isUserReadMethod("import_schedule"),
+    L.isUserReadMethod("check_token"),
+    L.isUserReadMethod("discover"),
+    L.shouldResetScanOnOpen(netA, netA, true),
+    L.shouldResetScanOnOpen(netA, netA, false),
+    L.shouldResetScanOnOpen(netA, netB, true),
+  ], [false, true, true, true, true, true, false, false, false, true]);
 }

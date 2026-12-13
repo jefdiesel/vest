@@ -488,6 +488,7 @@ mod tests {
                 ("TKNB".to_string(), 18),
                 ("COLLATERAL".to_string(), 18),
                 ("VESTTEST".to_string(), 0),
+                ("Names".to_string(), 0),
             ]
         );
         assert_eq!(

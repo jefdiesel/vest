@@ -234,8 +234,9 @@ pub struct AddedToken {
     pub name: String,
     /// Profile symbol (when listed) or empty.
     pub symbol: String,
-    /// Decimals (from profile when listed, else 0).
-    pub decimals: u8,
+    /// Decimals (from profile when known, else `None` -> unknown / base units).
+    #[serde(default)]
+    pub decimals: Option<u8>,
     /// Total supply in base units as decimal text (when read from chain).
     pub total_supply: String,
     /// Token program base58 this token belongs to.
@@ -1567,6 +1568,18 @@ impl Module {
         Ok(accounts)
     }
 
+    /// Account IDs belonging to the active wallet without triggering a balance refresh when the
+    /// account list is already known (e.g., during `discover`, which only needs IDs, not balances).
+    fn wallet_account_ids(&mut self) -> Result<Vec<AccountId>, String> {
+        if self.names_mode() {
+            return Ok(self.wallet_accounts()?.into_iter().map(|a| a.id).collect());
+        }
+        if !self.last_accounts.is_empty() {
+            return Ok(self.last_accounts.iter().map(|a| a.id).collect());
+        }
+        Ok(self.wallet_accounts()?.into_iter().map(|a| a.id).collect())
+    }
+
     /// After a write: balances and roles may have changed.
     fn forget_reads(&mut self) {
         self.accounts_cache = None;
@@ -1933,7 +1946,7 @@ impl Module {
                 } else {
                     listed.as_ref().map(|l| l.symbol.clone())
                 };
-                let decimals = listed.as_ref().map_or(t.decimals, |l| l.decimals);
+                let decimals = listed.as_ref().map(|l| l.decimals).or(t.decimals);
                 let name = if !t.name.is_empty() {
                     Some(t.name.clone())
                 } else {
@@ -1942,7 +1955,14 @@ impl Module {
                 let supply_display = def_id
                     .as_ref()
                     .and_then(|id| t.total_supply.parse::<u128>().ok().map(|s| (id, s)))
-                    .map(|(id, s)| display::amount_of_named(s, id, name.as_deref()));
+                    .map(|(id, s)| {
+                        display::format_token_amount(
+                            s,
+                            id,
+                            symbol.as_deref().or(name.as_deref()),
+                            decimals,
+                        )
+                    });
                 json!({
                     "definition": t.definition,
                     "definition_hex": def_id.map(hex::encode),
@@ -1980,7 +2000,7 @@ impl Module {
                 "definition": b58(&id),
                 "name": name,
                 "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                "decimals": listed.as_ref().map(|t| t.decimals),
                 "total_supply": def.total_supply.to_string(),
                 "total_supply_display": supply_display,
                 "token_program": b58(&canonical),
@@ -2043,7 +2063,7 @@ impl Module {
                     .as_ref()
                     .map(|t| t.symbol.clone())
                     .unwrap_or_default();
-                hidden_entry.decimals = listed.as_ref().map_or(0, |t| t.decimals);
+                hidden_entry.decimals = listed.as_ref().map(|t| t.decimals);
                 hidden_entry.total_supply = def.total_supply.to_string();
                 hidden_entry.token_program = tp_b58.clone();
                 hidden_entry.account.clear();
@@ -2056,7 +2076,7 @@ impl Module {
                         .as_ref()
                         .map(|t| t.symbol.clone())
                         .unwrap_or_default(),
-                    decimals: listed.as_ref().map_or(0, |t| t.decimals),
+                    decimals: listed.as_ref().map(|t| t.decimals),
                     total_supply: def.total_supply.to_string(),
                     token_program: tp_b58.clone(),
                     account: String::new(),
@@ -2231,12 +2251,11 @@ impl Module {
         Ok(best.map(|(id, _)| id))
     }
 
-    /// Resolve the receive/holding account for `(owner, definition)` under `(token_program,
-    /// ata_program)` following the owner's rule:
+    /// Resolve the token-holding account for `(owner, definition)` through the single SDK rule
+    /// (`vesting_sdk::resolve_token_account`):
     /// (a) `owner` itself if it holds `definition`,
     /// (b) the fixed ATA for `(owner, definition)` if it exists on chain,
-    /// (c) any existing ordinary account in the wallet that already holds `definition` (e.g., made
-    ///     by an earlier wallet-folder Add token),
+    /// (c) any existing ordinary account in the wallet that already holds `definition`,
     /// (d) else the fixed ATA for `(owner, definition)` with `exists = false`.
     /// Returns `(account, exists, is_ata, balance)`.
     fn resolve_token_account_for(
@@ -2252,15 +2271,12 @@ impl Module {
         };
         let rpc = self.rpc_for_net(&net)?;
         if let Some(ref rpc) = rpc {
-            // (a) Owner itself holds this token.
-            if let Ok(Some(names_backend::TokenState::Holding(h))) =
-                names_backend::token_state_rpc(rpc, owner, token_program)
-            {
-                if *h.definition_id.value() == *definition {
-                    return Ok((*owner, true, false, h.balance));
+            let owner_holding = match names_backend::token_state_rpc(rpc, owner, token_program) {
+                Ok(Some(names_backend::TokenState::Holding(h))) => {
+                    Some((*h.definition_id.value(), h.balance))
                 }
-            }
-            // (b) Fixed ATA exists on chain.
+                _ => None,
+            };
             if let Some(ata_prog) = ata_program {
                 let (ata, _seed) = vesting_sdk::lez::derive_token_account(
                     *ata_prog,
@@ -2268,33 +2284,60 @@ impl Module {
                     *owner,
                     *definition,
                 );
-                if let Ok(Some(names_backend::TokenState::Holding(h))) =
-                    names_backend::token_state_rpc(rpc, &ata, token_program)
-                {
-                    if *h.definition_id.value() == *definition {
-                        return Ok((ata, true, true, h.balance));
-                    }
+                if owner_holding.is_some_and(|(def, _)| def == *definition) {
+                    let ta = vesting_sdk::resolve_token_account(
+                        *owner,
+                        *definition,
+                        owner_holding,
+                        ata,
+                        None,
+                        &[],
+                    );
+                    return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
                 }
-                // (c) Existing ordinary account in wallet (other than `owner`, already checked)
-                // holding this token (legacy compatibility with earlier ordinary-account Add token).
+                let ata_holding = match names_backend::token_state_rpc(rpc, &ata, token_program) {
+                    Ok(Some(names_backend::TokenState::Holding(h))) => {
+                        Some((*h.definition_id.value(), h.balance))
+                    }
+                    _ => None,
+                };
+                if ata_holding.is_some_and(|(def, _)| def == *definition) {
+                    let ta = vesting_sdk::resolve_token_account(
+                        *owner,
+                        *definition,
+                        owner_holding,
+                        ata,
+                        ata_holding,
+                        &[],
+                    );
+                    return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
+                }
                 let accounts = self.wallet_accounts().unwrap_or_default();
-                let mut best_other: Option<(AccountId, u128)> = None;
-                for a in accounts.iter().filter(|a| !a.private && a.id != *owner) {
+                let mut wallet_holdings = Vec::new();
+                for a in accounts
+                    .iter()
+                    .filter(|a| !a.private && a.id != *owner && a.id != ata)
+                {
                     if let Ok(Some(names_backend::TokenState::Holding(h))) =
                         names_backend::token_state_rpc(rpc, &a.id, token_program)
                     {
-                        if *h.definition_id.value() == *definition
-                            && best_other.is_none_or(|(_, bal)| h.balance > bal)
-                        {
-                            best_other = Some((a.id, h.balance));
-                        }
+                        wallet_holdings.push((a.id, *h.definition_id.value(), h.balance));
                     }
                 }
-                if let Some((existing, bal)) = best_other {
-                    return Ok((existing, true, false, bal));
+                let ta = vesting_sdk::resolve_token_account(
+                    *owner,
+                    *definition,
+                    owner_holding,
+                    ata,
+                    ata_holding,
+                    &wallet_holdings,
+                );
+                return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
+            }
+            if let Some((def, bal)) = owner_holding {
+                if def == *definition {
+                    return Ok((*owner, true, false, bal));
                 }
-                // (d) Fixed ATA does not exist yet.
-                return Ok((ata, false, true, 0));
             }
         } else if let Some(ata_prog) = ata_program {
             let (ata, _seed) = vesting_sdk::lez::derive_token_account(
@@ -2303,7 +2346,8 @@ impl Module {
                 *owner,
                 *definition,
             );
-            return Ok((ata, false, true, 0));
+            let ta = vesting_sdk::resolve_token_account(*owner, *definition, None, ata, None, &[]);
+            return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
         }
         if let Some(existing) = self.find_holding_account_for(definition, token_program)? {
             return Ok((existing, true, false, 0));
@@ -2365,7 +2409,7 @@ impl Module {
                     "definition": def_b58,
                     "name": name,
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "decimals": listed.as_ref().map(|t| t.decimals),
                     "total_supply": def.total_supply.to_string(),
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
@@ -2390,7 +2434,7 @@ impl Module {
                     "definition": def_b58,
                     "name": name,
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "decimals": listed.as_ref().map(|t| t.decimals),
                     "total_supply": def.total_supply.to_string(),
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
@@ -2440,7 +2484,7 @@ impl Module {
                     "definition": def_b58,
                     "name": name,
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "decimals": listed.as_ref().map(|t| t.decimals),
                     "total_supply": def.total_supply.to_string(),
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
@@ -2512,7 +2556,7 @@ impl Module {
                 "definition": def_b58,
                 "name": name,
                 "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                "decimals": listed.as_ref().map(|t| t.decimals),
                 "total_supply": def.total_supply.to_string(),
                 "total_supply_display": supply_display,
                 "token_program": tp_b58,
@@ -2606,7 +2650,7 @@ impl Module {
                         .as_ref()
                         .map(|t| t.symbol.clone())
                         .unwrap_or_default();
-                    existing.decimals = listed.as_ref().map_or(0, |t| t.decimals);
+                    existing.decimals = listed.as_ref().map(|t| t.decimals);
                     existing.total_supply = def.total_supply.to_string();
                     existing.token_program = tp_b58.clone();
                     existing.account.clear();
@@ -2618,7 +2662,7 @@ impl Module {
                             .as_ref()
                             .map(|t| t.symbol.clone())
                             .unwrap_or_default(),
-                        decimals: listed.as_ref().map_or(0, |t| t.decimals),
+                        decimals: listed.as_ref().map(|t| t.decimals),
                         total_supply: def.total_supply.to_string(),
                         token_program: tp_b58.clone(),
                         account: String::new(),
@@ -2639,7 +2683,7 @@ impl Module {
                     "definition": def_b58,
                     "name": name,
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "decimals": listed.as_ref().map(|t| t.decimals),
                     "total_supply": def.total_supply.to_string(),
                     "owner": b58(&owner),
                     "account": b58(&target_account),
@@ -2728,7 +2772,7 @@ impl Module {
                 "definition": def_b58,
                 "name": name,
                 "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                "decimals": listed.as_ref().map(|t| t.decimals),
                 "total_supply": def.total_supply.to_string(),
                 "owner": b58(&owner),
                 "account": b58(&created_ata),
@@ -2960,7 +3004,7 @@ impl Module {
                     // The profile's symbol and decimals for a token it lists (Vest 0.10.3);
                     // otherwise no symbol and 0: the balance is in base units.
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "decimals": listed.as_ref().map(|t| t.decimals),
                     "balance": h.balance.to_string(),
                     "balance_display": shown,
                     "total_supply": h.total_supply.map(|s| s.to_string()),
@@ -3118,15 +3162,25 @@ impl Module {
                 })));
             }
             let _ = self.client()?;
-            let (mut rows, mut hidden) = self.list_here(&mine, now, &mut labels)?;
             let own = self.network.clone().ok_or("not connected")?;
+            if !mine.is_empty() && !self.wallet_job_running() {
+                self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, &mine);
+            }
+            let (mut rows, mut hidden) = self.list_here(&mine, now, &mut labels)?;
             for row in rows.iter_mut() {
                 mark_deployment(row, &own, None);
             }
             for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
                 let net = earlier.clone();
-                let (more, more_hidden) =
-                    self.on_earlier(earlier, |m| m.list_here(&mine, now, &mut labels))??;
+                let earlier_file = net.program.map(|p| discover::earlier_state_file(&p));
+                let (more, more_hidden) = self.on_earlier(earlier, |m| {
+                    if !mine.is_empty() && !m.wallet_job_running() {
+                        if let Some(ref file) = earlier_file {
+                            m.adopt_known_wallet_schedules(&net, file, &mine);
+                        }
+                    }
+                    m.list_here(&mine, now, &mut labels)
+                })??;
                 for mut row in more {
                     let local = row["id"].as_u64().unwrap_or(0);
                     row["id"] = json!(earlier_id(slot, local));
@@ -3153,6 +3207,67 @@ impl Module {
                 "names": labels,
             })))
         })
+    }
+
+    /// Direct lookup first for a wallet open on a chain that has already been scanned:
+    /// any canonical schedule in `file` (`vesting-discover*.json`) whose beneficiary or creator
+    /// (or cancel/milestone authority) is one of `mine` and is not yet in the active backend's id
+    /// map is imported directly without waiting for another full block scan. Schedules where a
+    /// wallet account is beneficiary or creator are looked up before authority-only ones.
+    fn adopt_known_wallet_schedules(&mut self, dep: &Network, file: &str, mine: &[AccountId]) {
+        if mine.is_empty() {
+            return;
+        }
+        let Some(program) = dep.program else {
+            return;
+        };
+        let state = discover::ScanState::load_from(&self.dir, file).filter(|s| {
+            s.program == b58(&program)
+                && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+        });
+        let Some(state) = state else {
+            return;
+        };
+        let canonical_b58 = dep.token_program.map(|p| b58(&p));
+        let mut wanted: Vec<(u8, AccountId)> = Vec::new();
+        for (address, known) in &state.schedules {
+            if !known.is_canonical(canonical_b58.as_deref()) {
+                continue;
+            }
+            let (Some(account), Some(schedule)) = (discover::parse_b58(address), known.decoded())
+            else {
+                continue;
+            };
+            if !involves(&schedule, mine) {
+                continue;
+            }
+            let already_known = self
+                .client
+                .as_ref()
+                .is_some_and(|c| c.backend().knows(&account));
+            if already_known {
+                continue;
+            }
+            let priority =
+                if mine.contains(&schedule.beneficiary) || mine.contains(&schedule.creator) {
+                    0
+                } else {
+                    1
+                };
+            wanted.push((priority, account));
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        wanted.sort_by_key(|(prio, _)| *prio);
+        for (_, account) in wanted {
+            if let Ok(client) = self.client() {
+                if client.backend_mut().import_account(account).is_err() {
+                    break;
+                }
+            }
+        }
     }
 
     /// In read-only mode (no wallet accounts connected or unlocked), include canonical schedules
@@ -3439,7 +3554,17 @@ impl Module {
         let state = self.schedule(id)?;
         let trimmed = private_target.trim();
         let (caller, destination) = if trimmed.is_empty() {
-            (state.beneficiary, AccountRef::public(state.beneficiary))
+            let dest = if state.token != [0u8; 32] {
+                self.client()?
+                    .token_account_for(state.beneficiary, state.token)
+                    .ok()
+                    .flatten()
+                    .filter(|ta| ta.exists)
+                    .map_or(state.beneficiary, |ta| ta.account)
+            } else {
+                state.beneficiary
+            };
+            (state.beneficiary, AccountRef::public(dest))
         } else if trimmed.starts_with("Public/") {
             let (acct, _) = self.resolve(trimmed)?;
             if self.names_mode() {
@@ -4569,6 +4694,7 @@ impl Module {
                 });
             }
             self.names_accounts = accounts.clone();
+            self.last_accounts = accounts.clone();
             self.accounts_cache = None;
             if let Some(AppBackend::Names(backend)) = self.client.as_mut().map(|c| c.backend_mut())
             {
@@ -5219,7 +5345,7 @@ impl Module {
             Err(error) => return fail(error),
         };
         answer(|| {
-            let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
+            let mine: Vec<AccountId> = self.wallet_account_ids()?;
             let net = self.effective_network()?;
             net.program
                 .ok_or("this network names no vesting program: set one in Settings")?;
@@ -5277,11 +5403,7 @@ impl Module {
                 tip,
                 max,
             };
-            let own_deadline = if earlier.is_empty() {
-                started + budget
-            } else {
-                started + budget * 2 / 3
-            };
+            let own_deadline = started + budget;
             let own = self.scan_deployment(
                 &net,
                 discover::STATE_FILE,
@@ -5300,7 +5422,10 @@ impl Module {
             let mut skipped_non_canonical = own.skipped.clone();
             let mut error = own.error.clone();
             let mut others = Vec::new();
-            if error.is_none() {
+            // Always finish the active deployment (`own`) before spending budget on earlier
+            // deployments, so fresh schedules on the current Vest program are never starved
+            // behind historical blocks of an earlier deployment.
+            if error.is_none() && own.done {
                 for (slot, earlier_net) in earlier.into_iter().enumerate() {
                     let Some(program) = earlier_net.program else {
                         continue;
@@ -5623,11 +5748,21 @@ impl Module {
             } else {
                 None
             };
-            let candidates: Vec<(String, discover::Known, Schedule)> = state
+            let mut candidates: Vec<(String, discover::Known, Schedule)> = state
                 .schedules
                 .iter()
                 .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
                 .collect();
+            // Look up schedules whose beneficiary or creator is a wallet account first.
+            candidates.sort_by_key(|(_, _, s)| {
+                if mine.contains(&s.beneficiary) {
+                    0u8
+                } else if mine.contains(&s.creator) {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
             for (address, known, schedule) in candidates {
                 if !known.is_canonical(canonical_b58.as_deref()) {
                     if involves(&schedule, mine) {

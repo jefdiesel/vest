@@ -13,6 +13,10 @@ pub fn fee_lines(summary: &PreClaimSummary) -> Vec<String> {
             "estimated fee: 0 (local ledger: no fees)".to_string()
         }];
     };
+    // Never print a reverting simulation's gas burn as if it were the cost of claiming.
+    if let Some(reason) = &estimate.revert_reason {
+        return vec![format!("the simulated claim REVERTS: {}", reason)];
+    }
     let payer = match estimate.payer {
         FeePayer::Caller => "the claiming public account",
         FeePayer::ClaimTarget => "a pre-funded private account in the wallet",
@@ -32,9 +36,6 @@ pub fn fee_lines(summary: &PreClaimSummary) -> Vec<String> {
                 need - have
             )
         });
-    }
-    if let Some(reason) = &estimate.revert_reason {
-        lines.push(format!("the simulated claim REVERTS: {}", reason));
     }
     lines
 }
@@ -104,6 +105,20 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn reverting_simulation_never_prints_fee_as_cost() {
+        let mut s = summary(80_006_192, 80_006_192, 100_000_000, FeePayer::Caller);
+        s.fee.as_mut().unwrap().revert_reason = Some("target holding missing".into());
+        let lines = fee_lines(&s);
+        assert_eq!(
+            lines,
+            vec!["the simulated claim REVERTS: target holding missing".to_string()]
+        );
+        assert!(!lines
+            .iter()
+            .any(|l| l.contains("80006192") || l.contains("estimated fee")));
     }
 
     #[test]

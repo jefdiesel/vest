@@ -143,9 +143,35 @@ pub fn decode_token_name(bytes: &[u8]) -> Option<String> {
     clean_token_name(&name)
 }
 
-/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; a token the
-/// profile lists in whole tokens with its symbol ("100 TKNA"); any other token's base units
-/// grouped, "base units of <name>" when its name is known (never "LEZ"), else "base units".
+/// Single helper for formatting any token amount across the module:
+/// - Native LEZ (`token == [0; 32]`): whole units with the active native decimals + `" LEZ"`.
+/// - Non-native token with known `decimals: Some(d)` and a clean label (never `"LEZ"`):
+///   apply `d` decimal places and show `"<amount> <label>"` (e.g. `"300 Names"`, `"1.5 TKNA"`).
+/// - Non-native token with unknown `decimals: None`: keep `"base units"` (`"<grouped> base units of <name>"`
+///   when named, else `"<grouped> base units"`).
+pub fn format_token_amount(
+    value: u128,
+    token: &[u8; 32],
+    label: Option<&str>,
+    decimals: Option<u8>,
+) -> String {
+    if *token == [0u8; 32] {
+        return amount(value);
+    }
+    let clean = label
+        .and_then(clean_token_name)
+        .filter(|name| !name.eq_ignore_ascii_case(SYMBOL));
+    match (decimals, clean) {
+        (Some(d), Some(name)) => format!("{} {name}", whole_tokens(value, d.min(38))),
+        (_, Some(name)) => format!("{} base units of {name}", group(&value.to_string())),
+        (_, None) => format!("{} base units", group(&value.to_string())),
+    }
+}
+
+/// An amount of a schedule's token: native LEZ (the zero token) as `amount`; a token whose
+/// decimals are known in whole tokens with its symbol/name ("300 Names", "100 TKNA"); any other
+/// token's base units grouped, "base units of <name>" when its name is known (never "LEZ"),
+/// else "base units".
 pub fn amount_of_named(value: u128, token: &[u8; 32], token_name: Option<&str>) -> String {
     amount_of_token(value, token, token_name, listed(token).as_ref())
 }
@@ -157,18 +183,10 @@ pub fn amount_of_token(
     token_name: Option<&str>,
     listed: Option<&Listed>,
 ) -> String {
-    if *token == [0u8; 32] {
-        return amount(value);
-    }
     if let Some(t) = listed.filter(|t| &t.definition == token) {
-        return format!("{} {}", whole_tokens(value, t.decimals), t.symbol);
+        return format_token_amount(value, token, Some(&t.symbol), Some(t.decimals));
     }
-    match token_name.and_then(clean_token_name) {
-        Some(name) if !name.eq_ignore_ascii_case(SYMBOL) => {
-            format!("{} base units of {name}", group(&value.to_string()))
-        }
-        _ => format!("{} base units", group(&value.to_string())),
-    }
+    format_token_amount(value, token, token_name, None)
 }
 
 /// An amount of a schedule's token: native LEZ (the zero token) as `amount`; another token's
@@ -273,6 +291,32 @@ mod tests {
         assert_eq!(
             whole_tokens(u128::MAX, 38),
             "3.40282366920938463463374607431768211455"
+        );
+    }
+
+    #[test]
+    fn format_token_amount_applies_known_decimals_and_keeps_base_units_only_when_unknown() {
+        let tok = [0x99u8; 32];
+        // Known 0 decimals -> "300 Names" (not "300 base units of Names").
+        assert_eq!(
+            format_token_amount(300, &tok, Some("Names"), Some(0)),
+            "300 Names"
+        );
+        // Known 2 decimals -> applies decimals ("15.5 Names").
+        assert_eq!(
+            format_token_amount(1_550, &tok, Some("Names"), Some(2)),
+            "15.5 Names"
+        );
+        // Unknown decimals -> keeps "base units".
+        assert_eq!(
+            format_token_amount(300, &tok, Some("Names"), None),
+            "300 base units of Names"
+        );
+        assert_eq!(format_token_amount(300, &tok, None, None), "300 base units");
+        // Never masquerades as LEZ.
+        assert_eq!(
+            format_token_amount(300, &tok, Some("LEZ"), Some(0)),
+            "300 base units"
         );
     }
 

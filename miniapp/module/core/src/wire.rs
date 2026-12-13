@@ -186,10 +186,10 @@ pub fn schedule_json_named(
         "is_token": is_token,
         "token_base58": token_base58,
         "token_name": clean_name,
-        // The listed token's symbol and decimals; an unlisted token's amounts are base units
-        // (decimals 0, no symbol). Native LEZ: the network's decimals.
+        // The listed token's symbol and known decimals; an unlisted token's decimals are unknown
+        // (null, no symbol -> base units). Native LEZ: the network's decimals.
         "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-        "decimals": if is_token { listed.as_ref().map_or(0, |t| t.decimals) } else { display::decimals() },
+        "decimals": if is_token { listed.as_ref().map(|t| t.decimals) } else { Some(display::decimals()) },
         "total": s.total.to_string(),
         "total_display": fmt(s.total),
         "claimed": s.claimed.to_string(),

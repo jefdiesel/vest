@@ -305,6 +305,9 @@ pub enum Command {
     /// LEZ: read and print the on-chain canonical token program config PDA `(C, V)`.
     ShowConfig,
 
+    /// Read-only: check whether a transaction hash has been included on chain.
+    ShowTx { hash: String },
+
     /// List all schedules, optionally filtered by creator or beneficiary.
     List {
         #[arg(long)]

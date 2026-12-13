@@ -4993,4 +4993,7 @@ fn token_holdings_reports_existing_ata_with_owner_and_is_ata_flag() {
     assert_eq!(rows[0]["balance"], "777");
     assert_eq!(rows[0]["is_ata"], true);
     assert_eq!(rows[0]["owner_base58"], names::base58(&owner));
+    // Unlisted token ACME has unknown decimals -> `null` on the wire, formatted in base units.
+    assert_eq!(rows[0]["decimals"], Value::Null);
+    assert_eq!(rows[0]["balance_display"], "777 base units of ACME");
 }

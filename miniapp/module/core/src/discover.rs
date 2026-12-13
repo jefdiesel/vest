@@ -47,8 +47,9 @@ pub const RANGE: u64 = 100;
 pub const GAP: Duration = Duration::from_millis(1000);
 /// Schedules one call imports (each reads the account once more); the rest wait for the next call.
 pub const IMPORTS_PER_CALL: usize = 5;
-/// Wall time one call may spend reading before it answers (the app calls again).
-pub const BUDGET: Duration = Duration::from_secs(10);
+/// Wall time one call may spend reading before it answers (the app calls again). Kept short so
+/// user-initiated reads never queue for long behind a scan chunk on the single-threaded module.
+pub const BUDGET: Duration = Duration::from_secs(4);
 
 /// What the scan remembers of one schedule account.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -365,7 +366,7 @@ pub fn incoming_row_named(
         "native": known.native,
         "token_name": if is_token { crate::display::token_label(&s.token, token_name) } else { None },
         "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-        "decimals": if is_token { listed.as_ref().map_or(0, |t| t.decimals) } else { crate::display::decimals() },
+        "decimals": if is_token { listed.as_ref().map(|t| t.decimals) } else { Some(crate::display::decimals()) },
         "total": s.total.to_string(),
         "total_display": crate::display::amount_of_named(s.total, &s.token, token_name),
         "claimed": s.claimed.to_string(),

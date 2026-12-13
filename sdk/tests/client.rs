@@ -625,12 +625,14 @@ fn client_token_account_for_routes_default_public_token_claims_and_creates_ata()
                     account: owner,
                     exists: true,
                     balance: 77,
+                    is_ata: false,
                 }))
             } else {
                 Ok(Some(TokenAccount {
                     account: self.ata_addr,
                     exists: self.ata_exists,
                     balance: if self.ata_exists { 10 } else { 0 },
+                    is_ata: true,
                 }))
             }
         }
@@ -680,6 +682,7 @@ fn client_token_account_for_routes_default_public_token_claims_and_creates_ata()
             account: ata,
             exists: false,
             balance: 0,
+            is_ata: true,
         }
     );
 

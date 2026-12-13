@@ -1853,3 +1853,48 @@ fn the_first_deployment_s_scan_and_ids_carry_over_when_it_becomes_the_earlier_on
     assert_eq!(listed["schedules"][0]["number"], 0);
     assert_eq!(listed["schedules"][0]["program"], PROGRAM);
 }
+
+#[test]
+fn list_directly_adopts_known_wallet_schedules_from_existing_scan_and_own_finishes_before_earlier()
+{
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+
+    // 1. Read-only scan discovers S1 into `vesting-discover.json` (no wallet accounts yet).
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    let ro = parse(module.discover(""));
+    assert_eq!(ro["ok"], true, "{ro}");
+    assert_eq!(ro["done"], true);
+    assert_eq!(ro["known"], 1);
+
+    // 2. Wallet opens with beneficiary account: `list()` directly looks up & imports S1 from
+    //    `vesting-discover.json` without needing another `discover()` scan!
+    give(&mut module, &[d.payee.as_str()]);
+    rpc.push_ok("getAccountView", clock(1796268400000));
+    rpc.push_ok("getAccountView", view_s1()); // direct import lookup
+    rpc.push_ok("getAccountView", view_s1()); // list_here state read
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let rows = listed["schedules"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["address_base58"], d.s1);
+    assert_eq!(rows[0]["mine"]["beneficiary"], true);
+
+    // 3. When `own` deployment is not done yet (max_blocks = 1 < range), `discover()` finishes
+    //    `own` first and does not spend time scanning `earlier` deployments in the same call.
+    use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
+    start(&rpc, BLOCK_CREATE1 + 5);
+    rpc.push_ok("getBlockRange", block_2776()); // 1 block for own; own still has 5 blocks left
+    let partial = parse(module.discover("1"));
+    assert_eq!(partial["ok"], true, "{partial}");
+    assert_eq!(partial["done"], false);
+    assert!(
+        partial.get("earlier").is_none(),
+        "earlier must wait while own deployment is still catching up: {partial}"
+    );
+}

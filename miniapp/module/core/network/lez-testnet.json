@@ -48,6 +48,12 @@
       "definitionId": "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm",
       "decimals": 0,
       "token_program": "DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD"
+    },
+    {
+      "symbol": "Names",
+      "name": "Names",
+      "definitionId": "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+      "decimals": 0
     }
   ],
   "web": {

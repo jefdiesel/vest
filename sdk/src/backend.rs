@@ -5,14 +5,18 @@
 
 use vesting_core::{AccountId, Amount, Event, Schedule, Timestamp};
 
-/// Resolved token-holding account for `(owner, definition)` under the one-account-per-token rule:
-/// (a) `owner` itself if it already holds `definition`, else (b) the deterministic fixed account
-/// (ATA PDA under the network's ATA program), whether or not it has been created on chain yet.
+/// Resolved token-holding account for `(owner, definition)` under the single destination rule
+/// shared by the module, CLI `summary`, and CLI `claim`:
+/// (a) `owner` itself if it already holds `definition`,
+/// (b) the beneficiary's fixed account (ATA PDA) if it already exists on chain,
+/// (c) any other ordinary public account in the wallet that already holds `definition`,
+/// (d) else the beneficiary's fixed account (ATA PDA) with `exists = false`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenAccount {
     pub account: AccountId,
     pub exists: bool,
     pub balance: Amount,
+    pub is_ata: bool,
 }
 
 /// Backend-local handle for a schedule. The chain backend will map this to a
@@ -24,6 +28,11 @@ pub enum BackendError {
     Io(String),
     Decode(String),
     NotFound(ScheduleId),
+    /// A transaction was submitted (`hash`) but was not yet found in a block after the extended
+    /// polling window. Callers (the CLI) exit with code 2 and do not consume a local schedule id.
+    NotConfirmed {
+        hash: String,
+    },
 }
 
 impl std::fmt::Display for BackendError {
@@ -32,6 +41,10 @@ impl std::fmt::Display for BackendError {
             BackendError::Io(message) => write!(f, "backend I/O error: {}", message),
             BackendError::Decode(message) => write!(f, "backend data is corrupt: {}", message),
             BackendError::NotFound(id) => write!(f, "no schedule with id {}", id),
+            BackendError::NotConfirmed { hash } => write!(
+                f,
+                "not confirmed yet: transaction {hash}; check again with `vesting show-tx {hash}`"
+            ),
         }
     }
 }

@@ -21,6 +21,14 @@ use vesting_sdk::network::{self as net_profile, NetworkProfile};
 use vesting_sdk::LezBackend;
 use vesting_sdk::{AccountRef, PreClaimSummary};
 
+fn exit_code_for_error(message: &str) -> i32 {
+    if message.starts_with("not confirmed yet: transaction ") {
+        2
+    } else {
+        1
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match execute(&cli) {
@@ -31,7 +39,7 @@ fn main() {
         }
         Err(message) => {
             eprintln!("{}", message);
-            std::process::exit(1);
+            std::process::exit(exit_code_for_error(&message));
         }
     }
 }
@@ -372,6 +380,45 @@ fn execute_with(
         .network
         .as_deref()
         .or_else(|| profile.map(|p| p.rpc.as_str()).filter(|s| !s.is_empty()));
+    if let Command::ShowTx { hash } = &cli.command {
+        let default_rpc;
+        let rpc = match network_url {
+            Some(url) => url,
+            None => {
+                default_rpc = net_profile::default_profile().rpc;
+                default_rpc.as_str()
+            }
+        };
+        if rpc.is_empty() {
+            return Err("show-tx needs --network <url> or --profile".into());
+        }
+        let Some(status) = vesting_sdk::lez::fetch_tx_status(rpc, hash)? else {
+            return Err(format!(
+                "not confirmed yet: transaction {}; check again with `vesting show-tx {}`",
+                hash.trim(),
+                hash.trim()
+            ));
+        };
+        let mut lines = vec![
+            format!("transaction {}", status.hash),
+            format!("block {}", status.block),
+            format!(
+                "status: {}",
+                match status.reverted {
+                    Some(true) => "reverted",
+                    Some(false) => "applied",
+                    None => "included",
+                }
+            ),
+        ];
+        if let Some(ts) = status.timestamp {
+            lines.push(format!("timestamp: {}", render::utc(ts)));
+        }
+        if !status.accounts.is_empty() {
+            lines.push(format!("accounts: {}", status.accounts.join(", ")));
+        }
+        return Ok(lines);
+    }
     if matches!(cli.command, Command::ShowConfig) && network_url.is_some() && cli.wallet.is_none() {
         #[cfg(feature = "lez")]
         {
@@ -932,15 +979,83 @@ fn run<B: Backend>(
                     AccountRef::public(ctx.resolve_public_role(account, "--to")?)
                 }
                 (None, None) => {
-                    let dest = if state.token != [0u8; 32] {
-                        backend
+                    if state.token != [0u8; 32] {
+                        if let Some(ta) = backend
                             .token_account_for(caller, state.token)
                             .map_err(|e| format!("error: {e}"))?
-                            .map_or(caller, |ta| ta.account)
+                        {
+                            if !ta.exists {
+                                let mut lines = vec![
+                                    format!(
+                                        "claimable now: {} of {} (to a public account)",
+                                        state.claimable_at(now),
+                                        state.total
+                                    ),
+                                    format!(
+                                        "fixed token account {} does not exist yet",
+                                        names::base58(&ta.account)
+                                    ),
+                                    format!(
+                                        "set-up command: vesting token-account {} --owner {} --create",
+                                        names::base58(&state.token),
+                                        names::base58(&caller)
+                                    ),
+                                ];
+                                match backend.estimate_create_token_account_fee(
+                                    caller,
+                                    state.token,
+                                    caller,
+                                ) {
+                                    Ok(Some(fee)) => {
+                                        if let Some(reason) = &fee.revert_reason {
+                                            lines.push(format!(
+                                                "the simulated set-up REVERTS: {}",
+                                                reason
+                                            ));
+                                        } else {
+                                            lines.push(format!(
+                                                "estimated set-up fee: {} native LEZ, paid by the claiming public account (reserve {})",
+                                                fee.fee, fee.reserve
+                                            ));
+                                            if let Some(have) = fee.available {
+                                                let need = fee.needed();
+                                                lines.push(if have >= need {
+                                                    format!(
+                                                        "set-up fee check: ok (the payer will have {})",
+                                                        have
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "set-up fee check: NOT ENOUGH: the payer will have {}, {} short",
+                                                        have,
+                                                        need - have
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        lines.push(
+                                            "estimated set-up fee: 0 (local ledger: no fees)"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        lines.push(format!(
+                                            "estimated set-up fee: unavailable ({e})"
+                                        ));
+                                    }
+                                }
+                                lines.push(render::next_unlock_line(&state, now));
+                                return Ok(lines);
+                            }
+                            AccountRef::public(ta.account)
+                        } else {
+                            AccountRef::public(caller)
+                        }
                     } else {
-                        caller
-                    };
-                    AccountRef::public(dest)
+                        AccountRef::public(caller)
+                    }
                 }
             };
             let summary = summary_of(backend, *schedule, caller, destination)?;
@@ -1150,6 +1265,7 @@ fn run<B: Backend>(
         Command::Import { .. }
         | Command::InitConfig { .. }
         | Command::ShowConfig
+        | Command::ShowTx { .. }
         | Command::ImageId { .. }
         | Command::Deploy { .. }
         | Command::Wallet { .. }
@@ -1823,6 +1939,44 @@ mod tests {
                     account: self.ata,
                     exists: self.ata_exists,
                     balance: 0,
+                    is_ata: true,
+                }))
+            }
+            fn estimate_create_token_account_fee(
+                &mut self,
+                _owner: [u8; 32],
+                _definition: [u8; 32],
+                _fee_payer: [u8; 32],
+            ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+                Ok(Some(vesting_sdk::FeeEstimate {
+                    fee: 470_960,
+                    reserve: 588_700,
+                    payer: vesting_sdk::FeePayer::Caller,
+                    available: Some(10_000_000),
+                    revert_reason: None,
+                }))
+            }
+            fn estimate_fee(
+                &mut self,
+                _id: ScheduleId,
+                _state: &vesting_core::Schedule,
+                _event: &vesting_core::Event,
+            ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+                if !self.ata_exists && self.queued_public_target == Some(self.ata) {
+                    return Ok(Some(vesting_sdk::FeeEstimate {
+                        fee: 80_006_192,
+                        reserve: 80_006_192,
+                        payer: vesting_sdk::FeePayer::Caller,
+                        available: Some(100_000_000),
+                        revert_reason: Some("missing target holding".into()),
+                    }));
+                }
+                Ok(Some(vesting_sdk::FeeEstimate {
+                    fee: 770_480,
+                    reserve: 963_100,
+                    payer: vesting_sdk::FeePayer::Caller,
+                    available: Some(10_000_000),
+                    revert_reason: None,
                 }))
             }
         }
@@ -1878,6 +2032,34 @@ mod tests {
         ]);
         let mut ctx = NamesCtx::from_cli(&cli_default, None).unwrap();
 
+        // 0. Summary when fixed token account does not exist yet: never prints a reverting fee
+        //    (80,006,192); instead says the fixed account does not exist and prints the set-up
+        //    command and its fee (470,960).
+        let cli_summary = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1500",
+            "summary",
+            "0",
+        ]);
+        let sum_missing = run(&mut backend, &cli_summary, 1_500, &mut ctx).unwrap();
+        let sum_missing_text = sum_missing.join("\n");
+        assert!(
+            sum_missing_text.contains("does not exist yet")
+                && sum_missing_text.contains("vesting token-account")
+                && sum_missing_text.contains("--create")
+                && sum_missing_text.contains("470960"),
+            "{sum_missing_text}"
+        );
+        assert!(
+            !sum_missing_text.contains("80006192") && !sum_missing_text.contains("REVERTS"),
+            "{sum_missing_text}"
+        );
+
         // 1. Default token claim refuses clearly when fixed account does not exist yet.
         let err = run(&mut backend, &cli_default, 1_500, &mut ctx).unwrap_err();
         assert!(
@@ -1885,8 +2067,15 @@ mod tests {
             "{err}"
         );
 
-        // 2. Once fixed account exists, default token claim routes to `token_account_for`.
+        // 2. Once token account exists, summary estimates the real claim fee (770,480) and
+        //    default token claim routes to `token_account_for`.
         backend.ata_exists = true;
+        let sum_ready = run(&mut backend, &cli_summary, 1_500, &mut ctx).unwrap();
+        let sum_ready_text = sum_ready.join("\n");
+        assert!(
+            sum_ready_text.contains("770480") && !sum_ready_text.contains("REVERTS"),
+            "{sum_ready_text}"
+        );
         let out = run(&mut backend, &cli_default, 1_500, &mut ctx).unwrap();
         assert_eq!(backend.last_public_target, Some(ata));
         assert!(
@@ -1912,5 +2101,62 @@ mod tests {
         let out = run(&mut backend, &cli_to, 2_000, &mut ctx).unwrap();
         assert_eq!(backend.last_public_target, Some(explicit_to));
         assert!(out.iter().any(|l| l.contains("(public)")), "{out:?}");
+    }
+
+    #[test]
+    fn show_tx_and_not_confirmed_exit_code_2() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let msg = vesting_sdk::BackendError::NotConfirmed {
+            hash: "deadbeef".into(),
+        }
+        .to_string();
+        assert_eq!(
+            msg,
+            "not confirmed yet: transaction deadbeef; check again with `vesting show-tx deadbeef`"
+        );
+        assert_eq!(exit_code_for_error(&msg), 2);
+        assert_eq!(exit_code_for_error("error: something else"), 1);
+
+        // Spin up a tiny one-shot mock JSON-RPC server for two `show-tx` calls:
+        // first null (unconfirmed -> exit 2), second [tx, 16311] (included -> exit 0).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16311]}"#,
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let cli_missing = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+        let err = execute(&cli_missing).unwrap_err();
+        assert_eq!(exit_code_for_error(&err), 2);
+        assert!(
+            err.contains("not confirmed yet: transaction abc123"),
+            "{err}"
+        );
+
+        let cli_found = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+        let lines = execute(&cli_found).unwrap();
+        let text = lines.join("\n");
+        assert!(
+            text.contains("transaction abc123") && text.contains("block 16311"),
+            "{text}"
+        );
+        server.join().unwrap();
     }
 }

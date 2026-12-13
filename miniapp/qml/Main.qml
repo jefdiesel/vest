@@ -30,6 +30,7 @@ Item {
     property var skippedNonCanonical: []       // non-canonical token schedules skipped by `discover`
     property var names: ({})                   // the module's name book: hex account -> name
     property var accounts: []                  // the accounts Vest may use (`accounts`)
+    property bool accountsLoaded: false        // true once `accounts` has answered for the current signer
     property var info: null                    // `settings`: network, connection, signer
     onInfoChanged: {
         if (info && info.settings && Array.isArray(info.settings.added_tokens) && addedTokens.length === 0)
@@ -171,6 +172,11 @@ Item {
     property string lastDetail: ""
     property bool loading: false
     property bool listPending: false  // found schedules being read (round 9 N2): no empty card meanwhile
+    property bool listStale: false    // true after a write until the next successful `list`
+    property string listQuietLine: "" // small plain "Still loading your schedules…" on background timeout
+    property int listRetryCount: 0
+    property int userReadsInFlight: 0 // user-requested reads in flight: scan yields to them
+    property int tokenHoldingsGen: 0  // bumped on each `token_holdings` read so older replies drop
     property bool busy: false
     property string workingOn: ""
     property bool openingNames: false
@@ -396,18 +402,41 @@ Item {
             done({ ok: false, error: "This app runs inside Basecamp, with the Vest module installed." })
             return
         }
+        var tracksUserRead = Logic.isUserReadMethod(method)
+        if (tracksUserRead) userReadsInFlight += 1
         var settle = function(raw) {
+            if (tracksUserRead) userReadsInFlight = Math.max(0, userReadsInFlight - 1)
             var r = Logic.reply(raw)
             if (!r.ok && r.detail) root.lastDetail = String(r.detail)
             done(r)
+            if (tracksUserRead && userReadsInFlight === 0 && scanStarted && !scanBusy && !scanDone && !walletWriting)
+                scanNextTimer.restart()
         }
         if (logos.callModuleAsync)
             logos.callModuleAsync("vesting", method, args, settle, patience || 60000)
         else
             Qt.callLater(function() {
                 try { settle(logos.callModule("vesting", method, args)) }
-                catch (error) { done({ ok: false, error: String(error.message || error) }) }
+                catch (error) {
+                    if (tracksUserRead) userReadsInFlight = Math.max(0, userReadsInFlight - 1)
+                    done({ ok: false, error: String(error.message || error) })
+                }
             })
+    }
+
+    /// Scroll the active result line into the visible viewport when a send or action finishes.
+    function scrollResultIntoView() {
+        var candidates = [claimResultLines, transferResultLines, importResultLines, createResultLines, settingsResultLines, pageResultLines]
+        for (var i = 0; i < candidates.length; i++) {
+            var item = candidates[i]
+            if (!item || !item.visible) continue
+            var pos = item.mapToItem(column, 0, 0)
+            var top = column.y + pos.y
+            var bottom = top + item.height
+            var target = Logic.scrollTargetY(top, bottom, page.contentY, page.height, page.contentHeight)
+            if (target !== null) page.contentY = target
+            return
+        }
     }
 
     // ── Names Wallet (the Names Wallet SDK: busy retry, one timer per wait, states) ──
@@ -628,13 +657,14 @@ Item {
     }
 
     function readAccounts() {
-        if (!hasSigner) { accounts = []; return }
+        if (!hasSigner) { accounts = []; accountsLoaded = false; return }
         var gen = connGen
         call("accounts", [], function(a) {
             // C1: an answer from before a disconnect must not bring the old accounts back.
             if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner)) return
             if (!a.ok) return
             accounts = a.accounts || []
+            accountsLoaded = true
             // "Paid from" must be an account the active signer holds now.
             if (!findById(publicAccounts, cCreator))
                 cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
@@ -669,8 +699,10 @@ Item {
         tokenHoldingsLoading = true
         tokenHoldingsError = ""
         var gen = connGen
+        tokenHoldingsGen += 1
+        var hGen = tokenHoldingsGen
         call("token_holdings", [], function(r) {
-            if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner)) return
+            if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner) || !Logic.holdingsRefreshCurrent(hGen, root.tokenHoldingsGen, gen, root.connGen, root.hasSigner)) return
             tokenHoldingsLoading = false
             if (!r.ok) {
                 tokenHoldingsError = r.error || "Couldn't read token holdings."
@@ -754,7 +786,9 @@ Item {
             readTokenHoldings()
             return
         }
-        if (namesState !== "connected" || !balanceAccounts.length || balanceRetryTimer.running) return
+        if (namesState !== "connected") return
+        readTokenHoldings()
+        if (!balanceAccounts.length || balanceRetryTimer.running) return
         var gen = balanceGen
         wallet.balances(function(b) {
             if (gen !== balanceGen) return
@@ -861,6 +895,8 @@ Item {
         resultAt = ""
         resultFor = ""
         lastDetail = ""
+        var prevNet = info ? info.network : null
+        var scanAlreadyRan = scanDone || scan !== null
         var patch = { signer: "wallet", wallet_dir: dir, password: pw }
         call("configure", [JSON.stringify(patch)], function(r) {
             walletOpening = false
@@ -874,16 +910,19 @@ Item {
             if (r.network) info = r
             if (!outcome.ok) {
                 walletError = outcome.error
-                if (outcome.keepReadOnly) readChain()
+                if (outcome.keepReadOnly) readChain(true)
                 return
             }
             walletError = ""
             walletSetupOpen = false
+            accounts = []
+            accountsLoaded = false
             connGen += 1
-            resetScan()
+            var resetNeeded = Logic.shouldResetScanOnOpen(prevNet, r.network || null, scanAlreadyRan)
+            if (resetNeeded) resetScan()
             accountsSent = false
-            readChain()
-            startScan()
+            readChain(false)
+            if (resetNeeded || !scanAlreadyRan) startScan()
             say("Opened LEZ wallet folder.")
         }, 60000)
     }
@@ -930,6 +969,7 @@ Item {
             sheet = null
             connGen += 1
             accounts = []
+            accountsLoaded = false
             cCreator = ""
             tokenHoldings = []
             tokenHoldingsEarlier = []
@@ -988,6 +1028,7 @@ Item {
                 if (r.network) info = r
                 connGen += 1
                 accounts = []
+                accountsLoaded = false
                 cCreator = ""
                 walletDirInput = ""
                 resetScan()
@@ -1042,6 +1083,7 @@ Item {
     }
 
     function readChain() {
+        var bg = arguments.length > 0 && !!arguments[0]
         readAccounts()
         readTokenHoldings()
         var gen = connGen
@@ -1064,7 +1106,29 @@ Item {
             })
             // C1: a list asked before a disconnect must not bring the old schedules back.
             if (!current()) return
-            if (!l.ok) { say(l.error || "Couldn't read your schedules.", true); return }
+            var listOutcome = Logic.listRefreshOutcome(l, {
+                background: bg,
+                scanRunning: scanBusy || (scanStarted && !scanDone),
+                hasSchedules: schedules.length > 0,
+                listStale: listStale,
+                retries: listRetryCount
+            })
+            if (!listOutcome.ok) {
+                if (listOutcome.retry) {
+                    listRetryCount += 1
+                    listQuietLine = listOutcome.quietLine
+                    listRetryTimer.interval = listOutcome.retryDelayMs
+                    listRetryTimer.restart()
+                    return
+                }
+                listQuietLine = ""
+                if (listOutcome.showRedError) say(listOutcome.error, true)
+                return
+            }
+            listRetryCount = 0
+            listQuietLine = ""
+            listStale = false
+            listRetryTimer.stop()
             schedules = (l.schedules || []).map(Logic.fromModule)
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
@@ -1113,6 +1177,19 @@ Item {
                     resultFor = ""
                 }
             }
+            if (resultAt === "claim" && resultFor !== "") {
+                var acted = findById(recipientSchedules, resultFor)
+                if (acted) {
+                    var nextTab = Logic.postClaimTab(schedules, resultFor, tab, hasSigner)
+                    if (nextTab !== tab) {
+                        autoTabSwitching = true
+                        tab = nextTab
+                        autoTabSwitching = false
+                    }
+                    pickQuietly(function() { recipientId = acted.id })
+                    Qt.callLater(root.scrollResultIntoView)
+                }
+            }
             if (!findById(recipientSchedules, recipientId))
                 pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
             Qt.callLater(root.pickWorkingDest)
@@ -1126,10 +1203,12 @@ Item {
             }
         }, 120000)
     }
+    Timer { id: listRetryTimer; repeat: false; onTriggered: root.readChain(true) }
 
     function resetScan() {
         scanTimer.stop()
         scanRetryTimer.stop()
+        scanNextTimer.stop()
         scanFailures = 0
         scanGen += 1
         scanStarted = false
@@ -1200,6 +1279,11 @@ Item {
         accountsSent = false
         accounts = []
         cCreator = ""
+        accountsLoaded = false
+        listRetryTimer.stop()
+        listRetryCount = 0
+        listQuietLine = ""
+        listStale = false
         tokenHoldings = []
         tokenHoldingsEarlier = []
         tokenHoldingsProgram = ""
@@ -1221,10 +1305,10 @@ Item {
     // Vest 0.11.0: the module answers one call at a time, so while it signs and sends for the
     // wallet folder the scan waits; otherwise a write queues behind scan calls for minutes.
     readonly property bool walletWriting: busy && activeSigner === "wallet"
-    onWalletWritingChanged: if (!walletWriting && scanStarted && !scanBusy) Qt.callLater(discoverOnce)
+    onWalletWritingChanged: if (!walletWriting && userReadsInFlight === 0 && scanStarted && !scanBusy && !scanDone) scanNextTimer.restart()
 
     function discoverOnce() {
-        if (scanBusy || !chainOpen || walletWriting) return
+        if (scanBusy || !chainOpen || Logic.shouldPauseScan(walletWriting, userReadsInFlight)) return
         scanBusy = true
         var gen = scanGen
         call("discover", ["2000"], function(r) {
@@ -1233,7 +1317,7 @@ Item {
             if (!chainOpen || gen !== scanGen) {
                 if (chainOpen && (activeSigner !== "names" || accountsSent)) {
                     scanStarted = true
-                    Qt.callLater(discoverOnce)
+                    scanNextTimer.restart()
                 }
                 return
             }
@@ -1244,7 +1328,7 @@ Item {
                 scanFoundUnread = false
                 scanReadAt = Date.now()
                 listPending = true
-                readChain()
+                readChain(true)
             }
             if (!r.ok) {
                 // One RPC error doesn't end the scan: it is asked again soon, then less often.
@@ -1264,11 +1348,12 @@ Item {
                 scanDone = true
                 scanTimer.restart()
             }
-            else Qt.callLater(discoverOnce)
+            else scanNextTimer.restart()
         }, 120000)
     }
     Timer { id: scanTimer; interval: 60000; onTriggered: { root.refreshBalances(); root.discoverOnce() } }
     Timer { id: scanRetryTimer; repeat: false; onTriggered: root.discoverOnce() }
+    Timer { id: scanNextTimer; interval: 400; repeat: false; onTriggered: root.discoverOnce() }
 
     /// Show LNS names, not addresses: ask the wallet for the confirmed name of every account on
     /// screen (creators, people receiving, our own accounts) and keep it in the name book.
@@ -1680,7 +1765,6 @@ Item {
             var ownerB58 = Logic.base58Of(s.beneficiary)
             busy = true
             workingOn = "summary"
-            readChain()
             call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
                 busy = false
                 workingOn = ""
@@ -1725,7 +1809,6 @@ Item {
         var isTok = !Logic.isNative(s.token)
         busy = true
         workingOn = "summary"
-        readChain()
         call("pre_claim_summary", [Logic.scheduleArg(s), toArg], function(r) {
             busy = false
             workingOn = ""
@@ -1784,7 +1867,6 @@ Item {
     function beginWalletPrivateClaim(s, privateAccount) {
         busy = true
         workingOn = "summary"
-        readChain()
         call("pre_claim_summary", [Logic.scheduleArg(s), privateAccount], function(r) {
             busy = false
             workingOn = ""
@@ -1819,7 +1901,8 @@ Item {
 
     function refreshAfterWalletWrite() {
         loading = true
-        readChain()
+        listStale = true
+        readChain(true)
     }
 
     /// Start any wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
@@ -1832,33 +1915,23 @@ Item {
         lastDetail = ""
         busy = true
         workingOn = m.workingOn || kind
+        walletSendTokenSeq += 1
+        var tok = walletSendTokenSeq
+        // Show the "Sending… waiting for the network to include it" line at once when the job starts.
+        walletSendJob = Logic.initialWalletSendJob(tok, kind, m, startSentAt)
         call("wallet_send_start", [kind, JSON.stringify(argsObj)], function(r) {
+            if (!walletSendJob || walletSendJob.token !== tok) return
             if (!r.ok || !r.job) {
                 if (Logic.walletWriteUnclear(r)) {
-                    walletSendTokenSeq += 1
-                    walletSendJob = {
-                        token: walletSendTokenSeq,
+                    walletSendJob = Object.assign({}, walletSendJob, {
                         job: "",
                         pendingStart: true,
-                        kind: kind,
-                        workingOn: m.workingOn || kind,
-                        resultAt: m.resultAt || "",
-                        resultFor: m.resultFor || "",
-                        scheduleId: m.scheduleId || "",
-                        startedAt: startSentAt,
-                        startSentAt: startSentAt,
-                        stepLabel: "",
-                        pollNote: Logic.WALLET_SEND_POLL_RETRY_LINE,
-                        pollFailures: 0,
-                        idleHits: 0,
-                        sentValues: m.sentValues || null,
-                        onDone: m.onDone || null,
-                        onFailed: m.onFailed || null,
-                        fallbackError: m.fallbackError || "Couldn't send this transaction."
-                    }
+                        pollNote: Logic.WALLET_SEND_POLL_RETRY_LINE
+                    })
                     walletSendPollTimer.restart()
                     return
                 }
+                walletSendJob = null
                 busy = false
                 workingOn = ""
                 if (kind === "claim") confirm = null
@@ -1866,29 +1939,14 @@ Item {
                 resultFor = m.resultFor || ""
                 if (m.onFailed) m.onFailed(r)
                 else say(r.error || m.fallbackError || "Couldn't send this transaction.", true, "", false, "", true)
+                Qt.callLater(root.scrollResultIntoView)
                 return
             }
-            walletSendTokenSeq += 1
-            walletSendJob = {
-                token: walletSendTokenSeq,
+            walletSendJob = Object.assign({}, walletSendJob, {
                 job: String(r.job),
                 pendingStart: false,
-                kind: kind,
-                workingOn: m.workingOn || kind,
-                resultAt: m.resultAt || "",
-                resultFor: m.resultFor || "",
-                scheduleId: m.scheduleId || "",
-                startedAt: startSentAt,
-                startSentAt: startSentAt,
-                stepLabel: "",
-                pollNote: "",
-                pollFailures: 0,
-                idleHits: 0,
-                sentValues: m.sentValues || null,
-                onDone: m.onDone || null,
-                onFailed: m.onFailed || null,
-                fallbackError: m.fallbackError || "Couldn't send this transaction."
-            }
+                pollNote: ""
+            })
             walletSendPollTimer.restart()
         }, 120000)
     }
@@ -1901,9 +1959,14 @@ Item {
         if (j.kind === "claim") confirm = null
         resultAt = j.resultAt || ""
         resultFor = j.resultFor || ""
+        if (j.kind === "claim" && j.scheduleId) {
+            var acted = findById(recipientSchedules, j.scheduleId)
+            if (acted) pickQuietly(function() { recipientId = acted.id })
+        }
         if (next.action === "unknown" || next.action === "giveup") {
             if (j.kind === "add_token") addTokenSheet = null
             say(next.error || Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+            Qt.callLater(root.scrollResultIntoView)
             refreshAfterWalletWrite()
             return
         }
@@ -1915,6 +1978,7 @@ Item {
                 var tx = res.tx && res.tx.hash ? String(res.tx.hash) : ""
                 say("Transaction confirmed" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
             }
+            Qt.callLater(root.scrollResultIntoView)
             refreshAfterWalletWrite()
         } else {
             if (res && res.detail) lastDetail = String(res.detail)
@@ -1926,6 +1990,7 @@ Item {
             } else {
                 say((res && res.error) || next.error || j.fallbackError || "The transaction failed.", true, "", false, "", true)
             }
+            Qt.callLater(root.scrollResultIntoView)
             refreshAfterWalletWrite()
         }
     }
@@ -2669,6 +2734,7 @@ Item {
                         root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
                         root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
                     }
+                    root.readTokenHoldings()
                     root.refresh()
                 },
                 failed: function(e) {
@@ -3419,6 +3485,17 @@ Item {
                 font.pixelSize: look.px(14)
                 wrapMode: Text.Wrap
             }
+            Text {
+                objectName: "vest.listStillLoading"
+                textFormat: Text.PlainText
+                visible: root.chainOpen && root.listQuietLine !== ""
+                Layout.fillWidth: true
+                text: root.listQuietLine
+                color: look.dim
+                font.family: look.sans
+                font.pixelSize: look.px(14)
+                wrapMode: Text.Wrap
+            }
             RowLayout {
                 visible: root.chainOpen && root.newText !== ""
                 Layout.fillWidth: true
@@ -3977,7 +4054,7 @@ Item {
                         }
                     }
                 }
-                ResultLines { objectName: "vest.claimResult"; active: root.resultAt === "claim" && root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
+                ResultLines { id: claimResultLines; objectName: "vest.claimResult"; active: root.resultAt === "claim" && root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
             }
 
             Card {
@@ -4052,7 +4129,7 @@ Item {
                         }
                     }
                 }
-                ResultLines { objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
+                ResultLines { id: transferResultLines; objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
             }
 
             Card {
@@ -4061,7 +4138,7 @@ Item {
                 Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
                 Label { text: "Schedule code" }
                 ImportRow {}
-                ResultLines { objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.chainOpen }
+                ResultLines { id: importResultLines; objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.chainOpen }
             }
 
             TechDetails {
@@ -4523,7 +4600,7 @@ Item {
                         }
                     }
                 }
-                ResultLines { objectName: "vest.createResult"; active: root.resultAt === "create" }
+                ResultLines { id: createResultLines; objectName: "vest.createResult"; active: root.resultAt === "create" }
             }
 
             // The receipt of the last create: what was made, between whom, and the proof.
@@ -4737,7 +4814,7 @@ Item {
                     objectName: "vest.signerWalletChoice"
                     Layout.fillWidth: true
                     label: "Use a LEZ wallet folder"
-                    detail: root.walletFolderOpen ? "Open" : (root.walletFolderLocked ? "Locked" : "Local folder")
+                    detail: root.walletFolderOpen ? (root.accountsLoaded ? "Open" : "Opening…") : (root.walletFolderLocked ? "Locked" : "Local folder")
                     chosen: root.walletFolderMode || root.settingsWalletExpanded
                     enabledNow: root.provingLock.canChangeSigner
                     onPressed: if (root.provingLock.canChangeSigner) { root.settingsWalletExpanded = true; root.walletError = "" }
@@ -4775,7 +4852,7 @@ Item {
                     Layout.topMargin: 4
                     spacing: 8
                     FactRow { look: root.look; visible: root.walletFolderOpen; key: "Folder"; value: root.walletDirInput; monospace: true }
-                    FactRow { look: root.look; visible: root.walletFolderOpen; key: "Status"; value: "Open (" + root.accounts.length + (root.accounts.length === 1 ? " account)" : " accounts)") }
+                    FactRow { look: root.look; visible: root.walletFolderOpen; key: "Status"; value: Logic.walletFolderStatusLine(root.walletFolderOpen, root.accountsLoaded, root.accounts.length) }
                     Body {
                         objectName: "vest.settingsWalletLockedLine"
                         visible: root.walletFolderLocked
@@ -4993,17 +5070,24 @@ Item {
                 Action { objectName: "vest.saveNetworkButton"; look: root.look; label: "Save network settings"; busyLabel: "Saving…"; working: root.workingOn === "settings"; changes: true; busy: root.busy; enabledNow: root.provingLock.canSaveNetwork; onPressed: root.saveNetwork() }
             }
 
-            ResultLines { objectName: "vest.settingsResult"; active: root.tab === "settings" && root.resultAt === "settings" }
+            ResultLines { id: settingsResultLines; objectName: "vest.settingsResult"; active: root.tab === "settings" && root.resultAt === "settings" }
 
-            // The result of the last step, and what happens next.
+            // The result of the last step, and what happens next (never duplicates claim/create/etc. at the bottom of Settings).
             ResultLines {
+                id: pageResultLines
                 objectName: "vest.pageResult"
-                active: root.resultAt === ""
-                    || (root.resultAt === "settings" && root.tab !== "settings")
-                    || (root.resultAt === "claim" && !(root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
-                    || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
-                    || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.some(function(s) { return String(s.id) === root.resultFor })))
-                    || (root.resultAt === "create" && !(root.tab === "pay" && root.connected))
+                active: Logic.pageResultActive({
+                    tab: root.tab,
+                    resultAt: root.resultAt,
+                    resultFor: root.resultFor,
+                    receiving: root.receiving,
+                    selectedId: root.selected !== null ? String(root.selected.id) : "",
+                    canWrite: root.canWrite,
+                    selectedTransferable: !!(root.selected && root.selected.transferable),
+                    selectedClosed: !!(root.selected && Logic.isClosed(root.selected)),
+                    myScheduleIds: root.mySchedules.map(function(s) { return String(s.id) }),
+                    connected: root.connected
+                })
             }
         }
     }
@@ -5426,7 +5510,7 @@ Item {
         FactRow {
             objectName: ats.visible ? "vest.addTokenAddressLine" : ""
             visible: ats.view !== null && ats.view.fixedAddress !== ""
-            look: root.look; key: "Fixed address"; monospace: true
+            look: root.look; key: ats.view ? ats.view.addressLabel : "Fixed address"; monospace: true
             value: ats.view ? ats.view.fixedAddress : ""
         }
         Flow {
@@ -5442,7 +5526,7 @@ Item {
             Link {
                 look: root.look
                 visible: ats.view !== null && ats.view.fixedAddress !== ""
-                text: Logic.copyLinkText("Copy fixed address", "Fixed address", root.copiedKey === "atsAddr:" + (ats.view ? ats.view.fixedAddress : ""))
+                text: Logic.copyLinkText(ats.view ? ats.view.copyAddressLabel : "Copy fixed address", ats.view ? ats.view.copiedAddressLabel : "Fixed address", root.copiedKey === "atsAddr:" + (ats.view ? ats.view.fixedAddress : ""))
                 onPressed: root.copy(ats.view ? ats.view.fixedAddress : "", "atsAddr:" + (ats.view ? ats.view.fixedAddress : ""))
             }
         }
