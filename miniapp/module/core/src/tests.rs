@@ -3450,7 +3450,12 @@ fn close_wallet_and_configure_refuse_while_private_claim_proving() {
     );
     assert_eq!(opened["ok"], true, "{opened}");
 
-    let state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    let state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running {
+        tx_hash: None,
+        signer: None,
+        nonce: None,
+        submitted_at: None,
+    }));
     module.private_claim_jobs.insert(
         "pc-live".to_string(),
         PrivateClaimJob {
@@ -3813,12 +3818,22 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
         step: None,
         steps: None,
         step_label: None,
+        tx_hash: None,
+        signer: None,
+        nonce: None,
+        submitted_at: None,
     }));
     module.wallet_send_jobs.insert(
         "ws-live".to_string(),
         WalletSendJob {
             kind: "create".to_string(),
             schedule_id: None,
+            action_key: String::new(),
+            signer: None,
+            definition: None,
+            owner: None,
+            account: None,
+            token_label: None,
             started_ms: now_epoch_ms(),
             state: Arc::clone(&state),
             refreshed_parent: false,
@@ -3888,7 +3903,12 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
 
     // While a private-claim proof runs, both wallet_send_start and claim_private_start refuse with
     // PROVING_IN_PROGRESS (not SEND_ALREADY_RUNNING).
-    let priv_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    let priv_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running {
+        tx_hash: None,
+        signer: None,
+        nonce: None,
+        submitted_at: None,
+    }));
     module.private_claim_jobs.insert(
         "pc-live".to_string(),
         PrivateClaimJob {
@@ -4002,12 +4022,8 @@ fn names_backend_quotes_public_claim_fee_covered_short_and_error() {
     );
 
     // 1. Covered public claim quote via NamesBackend::estimate_fee (with explicit Public/ payer).
-    // Calls: schedule (pre_claim_summary_here), schedule (summary), clock (try_now),
+    // Calls: schedule (pre_claim_summary_here, reused by the summary), clock (try_now),
     // schedule (load), schedule (state_of), getFeeState, native_balance_of (falls back to accounts).
-    rpc.push_ok(
-        "getAccountView",
-        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
-    );
     rpc.push_ok(
         "getAccountView",
         schedule_answer(&program, &schedule, vesting_program::Asset::Native),
@@ -4048,10 +4064,6 @@ fn names_backend_quotes_public_claim_fee_covered_short_and_error() {
         "getAccountView",
         schedule_answer(&program, &schedule, vesting_program::Asset::Native),
     );
-    rpc.push_ok(
-        "getAccountView",
-        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
-    );
     rpc.push_ok("getAccountView", clock_answer(400));
     rpc.push_ok(
         "getAccountView",
@@ -4075,10 +4087,6 @@ fn names_backend_quotes_public_claim_fee_covered_short_and_error() {
     assert_eq!(short["summary"]["short_by"], "590296");
 
     // 3. RPC failure on getFeeState surfaces an error so the UI falls back without blocking.
-    rpc.push_ok(
-        "getAccountView",
-        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
-    );
     rpc.push_ok(
         "getAccountView",
         schedule_answer(&program, &schedule, vesting_program::Asset::Native),
@@ -4729,12 +4737,22 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
         step: None,
         steps: None,
         step_label: None,
+        tx_hash: None,
+        signer: None,
+        nonce: None,
+        submitted_at: None,
     }));
     module.wallet_send_jobs.insert(
         "ws-busy".to_string(),
         WalletSendJob {
             kind: "create".to_string(),
             schedule_id: None,
+            action_key: String::new(),
+            signer: None,
+            definition: None,
+            owner: None,
+            account: None,
+            token_label: None,
             started_ms: now_epoch_ms(),
             state: Arc::clone(&send_state),
             refreshed_parent: false,
@@ -4776,7 +4794,12 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
     *send_state.lock().unwrap() = WalletSendState::Done(json!({ "ok": true }));
 
     // 2. While a private claim is proving, direct writes and import_schedule refuse with PROVING_IN_PROGRESS.
-    let prov_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    let prov_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running {
+        tx_hash: None,
+        signer: None,
+        nonce: None,
+        submitted_at: None,
+    }));
     module.private_claim_jobs.insert(
         "pc-busy".to_string(),
         PrivateClaimJob {
@@ -4996,4 +5019,205 @@ fn token_holdings_reports_existing_ata_with_owner_and_is_ata_flag() {
     // Unlisted token ACME has unknown decimals -> `null` on the wire, formatted in base units.
     assert_eq!(rows[0]["decimals"], Value::Null);
     assert_eq!(rows[0]["balance_display"], "777 base units of ACME");
+}
+
+#[test]
+fn fail_maps_nonce_already_pending_never_shows_raw() {
+    let raw = "Backend I/O error: Sequencer client error: Refused by the mempool: Account 4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME nonce 0 is already pending.";
+    let out = parse(fail(raw));
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["already_pending"], true);
+    assert_eq!(
+        out["pending_account"],
+        "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME"
+    );
+    assert_eq!(out["pending_nonce"], 0);
+    let err = out["error"].as_str().unwrap();
+    assert_eq!(
+        err,
+        "An earlier transaction from 4AfzbX…C6ME is still waiting for the network. Vest will continue when it lands."
+    );
+    assert!(!err.contains("Sequencer"));
+    assert!(!err.contains("mempool"));
+    assert!(!err.contains("nonce"));
+}
+
+#[test]
+fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _serial = lock();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-pending-resume-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Mock JSON-RPC server: returns `null` for getTransaction until `release` flips true,
+    // then returns `[{"Public":{}}, 16500]`.
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let done = release_srv.load(Ordering::SeqCst);
+            let body = if done {
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16500]}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            if done {
+                break;
+            }
+        }
+    });
+
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x75u8; 32];
+    let owner = [0x11u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    let owner_b58 = names::base58(&owner);
+    let tx_hash = "deadbeef0123456789abcdef0123456789abcdef";
+    let rpc_url = format!("http://{addr}");
+
+    // Persist a submitted add_token send on disk before opening the module (simulates app reopen).
+    let rec = pending_send::PendingSend {
+        job_id: "ws-7".into(),
+        kind: "add_token".into(),
+        tx_hash: tx_hash.into(),
+        signer: owner_b58.clone(),
+        nonce: Some(0),
+        submitted_at: 1_765_660_000_000,
+        wallet_dir: String::new(),
+        network_rpc: rpc_url.clone(),
+        schedule_id: Some(0),
+        action_key: pending_send::action_key_add_token(&owner_b58, &def_b58),
+        definition: Some(def_b58.clone()),
+        owner: Some(owner_b58.clone()),
+        account: Some("ATA1111111111111111111111111111111111111111".into()),
+        token_label: Some("Names".into()),
+        ..Default::default()
+    };
+    pending_send::upsert(&dir, rec).unwrap();
+
+    // Open a fresh Module and configure wallet-folder mode (triggers resume + populates wallet_accounts).
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = Module::new(&dir);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": rpc_url,
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "now": 1_000,
+                "accounts": [
+                    { "id": hex::encode(owner), "private": false, "balance": "5000000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    assert_eq!(configured["wallet_open"], true);
+    assert_eq!(
+        configured["wallet_accounts"].as_array().map(|a| a.len()),
+        Some(1),
+        "configure must return wallet_accounts immediately so Status never flashes 0 accounts"
+    );
+
+    // 1. Resumed job is immediately visible via wallet_send_status("") with its tx_hash & signer.
+    let st = parse(module.wallet_send_status(""));
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["state"], "running", "{st}");
+    assert_eq!(st["job"], "ws-7");
+    assert_eq!(st["tx_hash"], tx_hash);
+    assert_eq!(st["signer"], owner_b58);
+    assert_eq!(st["nonce"], 0);
+
+    // 2. Starting the exact same add_token action attaches to ws-7 instead of sending again.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    let attached = parse(module.wallet_send_start(
+        "add_token",
+        &json!({ "definition": def_b58, "owner": owner_b58 }).to_string(),
+    ));
+    assert_eq!(attached["ok"], true, "{attached}");
+    assert_eq!(attached["attached"], true, "{attached}");
+    assert_eq!(attached["job"], "ws-7");
+    assert_eq!(attached["tx_hash"], tx_hash);
+
+    // 3. Starting a different action from the same signer returns mapped already_pending (never raw).
+    let blocked = parse(
+        module.wallet_send_start(
+            "create",
+            &json!({
+                "creator": owner_b58,
+                "beneficiary": owner_b58,
+                "token": "LEZ",
+                "total": "1000",
+                "kind": { "type": "linear", "start": 0, "end": 2000 }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["already_pending"], true, "{blocked}");
+    let msg = blocked["error"].as_str().unwrap();
+    assert!(
+        msg.contains("An earlier transaction from")
+            && msg.contains("still waiting for the network"),
+        "{msg}"
+    );
+
+    // 4. Release the transaction on the mock RPC -> poller finishes, clears disk record, delivers result.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    release.store(true, Ordering::SeqCst);
+
+    let mut landed = Value::Null;
+    for _ in 0..80 {
+        let cur = parse(module.wallet_send_status("ws-7"));
+        if cur["state"] == "done" {
+            landed = cur;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert_eq!(landed["state"], "done", "{landed}");
+    assert_eq!(landed["tx_hash"], tx_hash);
+    assert_eq!(landed["result"]["tx"]["block"], 16500);
+    assert!(
+        pending_send::load(&dir).is_empty(),
+        "pending-sends.json must be cleared once the transaction lands"
+    );
+
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
 }

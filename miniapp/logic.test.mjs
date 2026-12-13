@@ -926,7 +926,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // N1(e): refresh clears scanProblem and retries discoverOnce when chainOpen and idle.
   check("Main.qml refresh() clears scanProblem and retries discoverOnce()",
-    /function refresh\(\)[\s\S]{0,600}if \(chainOpen && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
+    /function refresh\(\)[\s\S]{0,1200}if \(chainOpen && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
 
   // N2 + single zero-amount wording: DECIMALS = 0, Main.qml reads native_decimals and uses "Amount".
   check("N2: DECIMALS is 0 and Main.qml reads info.network.native_decimals and uses Amount wording", [
@@ -1188,12 +1188,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Milestone 2: enter a whole number of LEZ, for example 1000."
   ]);
 
-  // P17: Don't claim sets a plain result line under claim.
+  // P17: Don't claim sets a plain result line under claim (via Logic.cancelClaimResultLine).
   const cancelClaimBlock = qml.slice(qml.indexOf("function cancelClaim()"), qml.indexOf("function withdrawClaim()"));
   check("P17: cancelClaim sets resultAt, resultFor and plain withdrawn/not-sent message", [
     cancelClaimBlock.includes('resultAt = "claim"'),
     cancelClaimBlock.includes("resultFor = scheduleId"),
-    cancelClaimBlock.includes("Nothing was sent. The request in Names Wallet was withdrawn.")
+    cancelClaimBlock.includes("Logic.cancelClaimResultLine(")
+      && L.cancelClaimResultLine({ hadRequest: true }) === "Nothing was sent. The request in Names Wallet was withdrawn."
   ], [true, true, true]);
 
   // P19: fromModule uses token_name for tokenLabel when present (base58 short id fallback).
@@ -1984,7 +1985,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const acctGuard = 'Logic.answerCurrent(gen, root.connGen, root.hasSigner)';
   const chainGuard = 'Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading)';
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
-    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(acctGuard) < readAccountsBlock.indexOf("accounts = a.accounts"),
+    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(acctGuard) < readAccountsBlock.indexOf("applyWalletAccounts(a.accounts"),
     holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(acctGuard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
     // vt2 item 2: the `now` read moved to readClock, with the same guard.
     readChainBlock.includes(chainGuard) && readChainBlock.includes("readClock(false)")
@@ -2113,7 +2114,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER1), account_kind: "public" }, { account: "Private/Zz9", account_kind: "private" }]), {}),
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER2), account_kind: "public" }]), { [OTHER2]: "bob" }),
     L.grantedRows(null),
-    qml.includes('Logic.actingForLine(activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts, names)'),
+    qml.includes('Logic.actingForLine(\n        activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts,\n        names,'),
     qml.includes("root.grantedAccounts = Logic.grantedRows(granted)"),
   ], [
     "Acting for " + L.short(b(OTHER1)) + " and 1 private account",
@@ -2375,7 +2376,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "The tokens are in your account. Come back when more unlocks.",
   ]);
   check("vt1 item 7: Main.qml says which, for public and private claims", [
-    qml.includes("isToken: !Logic.isNative(s.token), vestsOverTime"),
+    qml.includes("isToken: !Logic.isNative(s.token),") && qml.includes("vestsOverTime: Logic.vestsOverTime(s),"),
     qml.includes("native: c.isToken === false"),
     qml.includes('Logic.nextLine("claim", { isPrivate: true, native: !isToken,'),
   ], [true, true, true]);
@@ -2494,7 +2495,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 14, 14, true, true, true]);
+  ], [false, false, true, 17, 17, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -2686,7 +2687,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
     qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured)"),
-    qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }"),
+    qml.includes("line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token)"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
     qml.includes("allClaimed: !!c.allClaimed"),
@@ -2861,9 +2862,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.resultKept("claim", true, false, false),
   ], [false, false, false, false, true, true, true, true, false]);
   const cancelBlock = between("function cancelClaim()", "function withdrawClaim()");
-  check("0.10.6 item 3: cancelClaim leaves resultSent off", [
+  check("0.10.6 item 3: cancelClaim leaves resultSent off when nothing was sent", [
     qml.includes("property bool resultSent: false"),
-    cancelBlock.includes('say(hadRequest ? "Nothing was sent. The request in Names Wallet was withdrawn." : "Nothing was sent.")'),
+    cancelBlock.includes("if (setupSent) say(msg, false, \"\", false, setupTx, true)") && cancelBlock.includes("else say(msg)"),
   ], [true, true]);
 
   // Item 4: Choice label wraps at every width, 2-line max + elide on wide, keeping detail on the right.
@@ -3342,7 +3343,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("0.11.0 send: QML uses wallet_send_start/status (5 s poll), exports in rust-lib, and render scenes", [
     qml.includes('call("wallet_send_start"'),
     qml.includes('call("wallet_send_status"'),
-    qml.includes("Timer { id: walletSendPollTimer; interval: 5000"),
+    qml.includes("Timer { id: walletSendPollTimer; interval: 3000") && qml.includes("Logic.walletSendPollInterval("),
     qml.includes("Timer { id: walletSendResumeTimer; interval: 5000"),
     qml.includes("Timer { id: walletProvingResumeTimer; interval: 5000"),
     qml.includes("maybeResumeWalletSend()"),
@@ -4143,4 +4144,196 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.shouldResetScanOnOpen(netA, netA, false),
     L.shouldResetScanOnOpen(netA, netB, true),
   ], [false, true, true, true, true, true, false, false, false, true]);
+
+  // ── Job I: Slow-network send survival, sheet states, and UX helpers ────────────
+
+  // A & B: Submitted send shows short tx id immediately with plain slow-network waiting line,
+  // backs off polling to 15 s, and NEVER gives up with "No answer yet" once submitted.
+  const subHash = "abcdef0123456789abcdef0123456789abcdef01";
+  const sentLine = L.walletSendingLine(1000, 13000, "", "Setting up your Names account…", subHash);
+  check("Job I A/B: walletSendingLine shows short tx id and plain slow-network waiting copy once submitted", [
+    sentLine.includes("Sent · transaction " + L.short(subHash)),
+    sentLine.includes("waiting for the network to include it (this network can take 10+ minutes). You can close this; Vest keeps checking."),
+    sentLine.includes("Elapsed: 12 s."),
+  ], [true, true, true]);
+
+  check("Job I B: walletSendPollInterval backs off to 15 s steady state", [
+    L.walletSendPollInterval(0),
+    L.walletSendPollInterval(25000),
+    L.walletSendPollInterval(45000),
+    L.walletSendPollInterval(120000),
+    L.walletSendPollInterval(200000),
+    L.walletSendPollInterval(900000),
+  ], [3000, 3000, 5000, 10000, 15000, 15000]);
+
+  const transientErr = { ok: false, error: "timeout" };
+  check("Job I B: walletSendPollAction never gives up once submitted; only unsubmitted sends may give up", [
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, true).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES + 100, true).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, false).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, false).error,
+    L.walletSendPollAction({ ok: true, state: "running", tx_hash: subHash, signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME", nonce: 0, submitted_at: 5000 }, 0, false).txHash,
+    L.walletSendPollAction({ ok: true, state: "running", tx_hash: subHash, signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME", nonce: 0, submitted_at: 5000 }, 0, false).nonce,
+  ], ["retry", "retry", "giveup", L.WALLET_WRITE_UNCLEAR_LINE, subHash, 0]);
+
+  // C: "nonce … already pending" is never shown raw; mapped cleanly in parseAlreadyPendingError and poll action.
+  const rawNonceErr = "Backend I/O error: Sequencer client error: Refused by the mempool: Account 4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME nonce 0 is already pending.";
+  const parsedPending = L.parseAlreadyPendingError(rawNonceErr);
+  const pollPendingFail = L.walletSendPollAction({ ok: true, state: "failed", result: { ok: false, error: rawNonceErr } }, 0, false);
+  check("Job I C: raw nonce-already-pending is mapped cleanly and never shown raw", [
+    parsedPending !== null,
+    parsedPending.account,
+    parsedPending.nonce,
+    parsedPending.message,
+    pollPendingFail.alreadyPending,
+    pollPendingFail.error,
+    L.parseAlreadyPendingError("insufficient funds"),
+  ], [
+    true,
+    "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    0,
+    "An earlier transaction from 4AfzbX…C6ME is still waiting for the network. Vest will continue when it lands.",
+    true,
+    "An earlier transaction from 4AfzbX…C6ME is still waiting for the network. Vest will continue when it lands.",
+    null,
+  ]);
+
+  // B & D: Sheet states — no resend button while pending for same account; Close replaces Don't claim;
+  // heading becomes "Your Names account is set up. Claim 250 Names?" once fixed account exists.
+  const setupConfirm = {
+    id: "3", walletSigner: true, needsHolding: true, needsAtaSetup: true,
+    feePayer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    ownerBase58: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    offer: { title: "Set up your account for Names" },
+    pendingAlreadyLine: "",
+  };
+  const pendingSetupJob = L.initialWalletSendJob(1, "add_token", {
+    signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    txHash: subHash,
+    scheduleId: "3",
+  }, 1000);
+  const setupIdleActions = L.ataSetupSheetActionState(setupConfirm, null);
+  const setupRunningActions = L.ataSetupSheetActionState(setupConfirm, pendingSetupJob);
+  const setupAlreadyPendingActions = L.ataSetupSheetActionState(
+    Object.assign({}, setupConfirm, { pendingAlreadyLine: parsedPending.message }),
+    null,
+  );
+  const afterSetupConfirm = {
+    id: "3", walletSigner: true, isPrivate: false, needsHolding: false,
+    amountDisplay: "250 Names",
+    tokenName: "Names",
+    setupJustDone: { label: "Names", tx: subHash, account: "ATA123" },
+  };
+  check("Job I B/D: sheet hides send-again button while pending, offers Close instead of Don't claim, and transitions heading after set-up", [
+    setupIdleActions.showSetupButton,
+    setupIdleActions.showCloseButton,
+    setupIdleActions.showDontClaimButton,
+    setupRunningActions.showSetupButton,
+    setupRunningActions.showCloseButton,
+    setupRunningActions.showDontClaimButton,
+    setupRunningActions.hasSubmittedTx,
+    setupAlreadyPendingActions.showSetupButton,
+    setupAlreadyPendingActions.showCloseButton,
+    L.claimSheetHeading(setupConfirm),
+    L.claimSheetHeading(afterSetupConfirm),
+    L.claimSheetHeading({ id: "3", isPrivate: false, needsHolding: false, amountDisplay: "250 Names" }),
+  ], [
+    true, false, true,
+    false, true, false, true,
+    false, true,
+    "Set up your account for Names",
+    "Your Names account is set up. Claim 250 Names?",
+    "Claim 250 Names?",
+  ]);
+
+  // E: "Nothing was sent." only when nothing was sent; if set-up was sent, names tx id and says claim was not sent.
+  check("Job I E: cancelClaimResultLine says Nothing was sent only when set-up was not sent", [
+    L.cancelClaimResultLine({ setupSent: false, hadRequest: false }),
+    L.cancelClaimResultLine({ setupSent: false, hadRequest: true }),
+    L.cancelClaimResultLine({ setupSent: true, tokenLabel: "Names", setupTx: subHash }),
+  ], [
+    "Nothing was sent.",
+    "Nothing was sent. The request in Names Wallet was withdrawn.",
+    "Your Names account was set up (transaction " + L.short(subHash) + "). The claim was not sent.",
+  ]);
+
+  // F: Check claim elapsed counter line.
+  check("Job I F: checkClaimWaitLine shows what Check claim is doing and elapsed time", [
+    L.checkClaimWaitLine(1000, 1000, "Checking the fee on the network…"),
+    L.checkClaimWaitLine(1000, 79000, "Checking the fee on the network…"),
+    L.checkClaimWaitLine(1000, 15000, ""),
+  ], [
+    "Checking the fee on the network… Elapsed: 0 s.",
+    "Checking the fee on the network… Elapsed: 1 min 18 s.",
+    "Checking the fee on the network… Elapsed: 14 s.",
+  ]);
+
+  // G: Wallet status shows "Opening…" while opening or unlocking an encrypted folder before accounts load.
+  check("Job I G: walletFolderStatusFromState stays Opening… until accounts are loaded", [
+    L.walletFolderStatusFromState(true, false, false, 0),
+    L.walletFolderStatusFromState(false, true, false, 0),
+    L.walletFolderStatusFromState(false, true, true, 5),
+    L.walletFolderStatusFromState(false, false, false, 0),
+  ], [
+    "Opening…",
+    "Opening…",
+    "Open (5 accounts)",
+    "",
+  ]);
+
+  // H: Immediate schedule update on claim + "New: N schedule" banner cleared once fully claimed.
+  const schedBefore = {
+    id: 4,
+    address: "aa".repeat(32),
+    token: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    token_name: "Names",
+    decimals: 0,
+    total: "250",
+    claimed: "0",
+    claimed_display: "0 Names",
+    claimable: "250",
+    claimable_display: "250 Names",
+    status: "active",
+    cancelled: false,
+    mine: { beneficiary: true },
+  };
+  const afterClaimSchedules = L.applyClaimResultToSchedules(
+    [schedBefore],
+    "4",
+    { amount: "250", claimed_total: "250", claimed_total_display: "250 Names" },
+    0,
+  );
+  const newBannerBefore = [{ id: 4, address: "aa".repeat(32), creator: "11".repeat(32) }];
+  check("Job I H: applyClaimResultToSchedules updates row at once and pruneNewFound clears New banner once fully claimed", [
+    afterClaimSchedules[0].claimed,
+    afterClaimSchedules[0].claimed_display,
+    afterClaimSchedules[0].claimable,
+    L.isFullyClaimed(afterClaimSchedules[0]),
+    L.postClaimTab(afterClaimSchedules, "4", "claimable", true),
+    L.pruneNewFound(newBannerBefore, [schedBefore]).length,
+    L.pruneNewFound(newBannerBefore, afterClaimSchedules).length,
+    L.newLine(L.pruneNewFound(newBannerBefore, afterClaimSchedules), {}),
+  ], [
+    "250",
+    "250 Names",
+    "0",
+    true,
+    "unvested",
+    1,
+    0,
+    "",
+  ]);
+
+  // I: "Acting for …" names the account that receives/pays for the selected schedule first.
+  const emptyAcct = { id: "11".repeat(32), base58: L.base58Of("11".repeat(32)), private: false, balance: "0" };
+  const activeAcct = { id: "22".repeat(32), base58: L.base58Of("22".repeat(32)), private: false, balance: "5000000" };
+  check("Job I I: actingForLine names the preferred receiving/paying account first instead of an empty account", [
+    L.actingForLine([emptyAcct, activeAcct], {}),
+    L.actingForLine([emptyAcct, activeAcct], {}, [activeAcct.id]),
+    L.actingForLine([emptyAcct, activeAcct], {}, [activeAcct.base58]),
+  ], [
+    "Acting for " + L.short(emptyAcct.base58) + " and 1 more",
+    "Acting for " + L.short(activeAcct.base58) + " and 1 more",
+    "Acting for " + L.short(activeAcct.base58) + " and 1 more",
+  ]);
 }

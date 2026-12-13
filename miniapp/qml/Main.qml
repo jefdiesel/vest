@@ -31,6 +31,9 @@ Item {
     property var names: ({})                   // the module's name book: hex account -> name
     property var accounts: []                  // the accounts Vest may use (`accounts`)
     property bool accountsLoaded: false        // true once `accounts` has answered for the current signer
+    property int accountsRetryCount: 0         // auto-retry counter if `accounts` fails while opening
+    property double claimCheckStartedAt: 0     // elapsed counter start for Check claim
+    property string claimCheckLabel: ""        // status label while Check claim runs
     property var info: null                    // `settings`: network, connection, signer
     onInfoChanged: {
         if (info && info.settings && Array.isArray(info.settings.added_tokens) && addedTokens.length === 0)
@@ -82,7 +85,7 @@ Item {
         (walletSendJob.kind === "create" && tab === "pay")
         || (walletSendJob.kind === "claim" && receiving && confirm !== null && String(confirm.id) === walletSendJob.scheduleId)
         || (walletSendJob.kind === "transfer" && receiving && selected !== null && String(selected.id) === walletSendJob.scheduleId)
-        || (walletSendJob.kind === "add_token" && addTokenSheet !== null)
+        || (walletSendJob.kind === "add_token" && (addTokenSheet !== null || (receiving && confirm !== null && confirm.needsAtaSetup)))
         || ((walletSendJob.kind === "cancel" || walletSendJob.kind === "make_irrevocable" || walletSendJob.kind === "signal_milestone") && tab === "pay" && mySchedules.some(function(ms) { return String(ms.id) === walletSendJob.scheduleId }))
     )
     property bool connecting: false
@@ -271,8 +274,14 @@ Item {
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
     readonly property bool receiveScanWaiting: receiving && chainOpen && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
-    readonly property string actingForText: hasSigner ? Logic.actingForLine(activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts, names) : ""
-    readonly property string newText: Logic.newLine(newFound, names)
+    readonly property string actingForText: hasSigner ? Logic.actingForLine(
+        activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts,
+        names,
+        selected
+            ? [selected.beneficiary, receiverToken && receiverToken.destAccount ? receiverToken.destAccount : "", selected.creator]
+            : (cCreator ? [cCreator] : [])
+    ) : ""
+    readonly property string newText: Logic.newLine(Logic.pruneNewFound(newFound, schedules), names)
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: hasSigner
@@ -503,8 +512,10 @@ Item {
     }
 
     function closeAddToken() {
-        if (walletSendJob !== null && walletSendJob.kind === "add_token") return
+        var wasRunning = walletSendJob !== null && walletSendJob.kind === "add_token"
         addTokenSheet = null
+        if (resultBad) say("")
+        if (wasRunning) readChain(true)
     }
 
     function checkAddToken(defText) {
@@ -618,10 +629,15 @@ Item {
             resultAt: src === "pay" ? "create" : (src === "receive" ? "claim" : "settings"),
             resultFor: src === "receive" && selected ? String(selected.id) : "",
             scheduleId: "",
+            signer: plan.fee_payer || plan.owner || "",
+            definition: plan.definition,
+            owner: plan.owner || "",
+            account: plan.account || "",
+            tokenLabel: label,
             fallbackError: "Couldn't set up " + label + ".",
             onDone: function(r) {
                 var acct = r.account ? Logic.short(r.account) : ""
-                var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+                var tx = (r.tx && r.tx.hash ? String(r.tx.hash) : "") || (r.tx_hash ? String(r.tx_hash) : "")
                 addTokenSheet = null
                 say("Set up " + label + (acct ? " at " + acct : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                     src === "receive" ? "You can now press Check claim to receive your tokens." : "", false, tx, true)
@@ -631,9 +647,16 @@ Item {
                 }
             },
             onFailed: function(r) {
-                var err = (r && r.error) || "Couldn't set up " + label + "."
-                if (addTokenSheet) addTokenSheet = Object.assign({}, addTokenSheet, { working: false, error: err })
-                say(err, true, "", false, "", true)
+                var rawErr = (r && r.error) || "Couldn't set up " + label + "."
+                var parsedPending = Logic.parseAlreadyPendingError(rawErr, (r && r.pending_account) || plan.fee_payer || plan.owner || "")
+                if ((r && r.already_pending === true) || parsedPending) {
+                    var waitMsg = parsedPending ? parsedPending.message : Logic.mapAlreadyPendingError(rawErr, plan.fee_payer || plan.owner || "")
+                    if (addTokenSheet) addTokenSheet = Object.assign({}, addTokenSheet, { working: false, error: "" })
+                    say(waitMsg, false)
+                    return
+                }
+                if (addTokenSheet) addTokenSheet = Object.assign({}, addTokenSheet, { working: false, error: rawErr })
+                say(rawErr, true, "", false, "", true)
             }
         })
     }
@@ -656,25 +679,39 @@ Item {
         syncSelectedToken()
     }
 
+    function applyWalletAccounts(list) {
+        accounts = list || []
+        accountsLoaded = true
+        accountsRetryCount = 0
+        accountsRetryTimer.stop()
+        // "Paid from" must be an account the active signer holds now.
+        if (!findById(publicAccounts, cCreator))
+            cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
+        if (accounts.length) creatorWanted = ""
+        syncSelectedToken()
+        if (!Logic.destinationKept(claimDest, publicAccounts, privateAccountList.map(Logic.privateAccountId)))
+            pickQuietly(function() { claimDest = "public" })
+        Qt.callLater(root.pickWorkingDest)
+    }
+
     function readAccounts() {
-        if (!hasSigner) { accounts = []; accountsLoaded = false; return }
+        if (!hasSigner) { accounts = []; accountsLoaded = false; accountsRetryCount = 0; accountsRetryTimer.stop(); return }
         var gen = connGen
         call("accounts", [], function(a) {
             // C1: an answer from before a disconnect must not bring the old accounts back.
             if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner)) return
-            if (!a.ok) return
-            accounts = a.accounts || []
-            accountsLoaded = true
-            // "Paid from" must be an account the active signer holds now.
-            if (!findById(publicAccounts, cCreator))
-                cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
-            if (accounts.length) creatorWanted = ""
-            syncSelectedToken()
-            if (!Logic.destinationKept(claimDest, publicAccounts, privateAccountList.map(Logic.privateAccountId)))
-                pickQuietly(function() { claimDest = "public" })
-            Qt.callLater(root.pickWorkingDest)
+            if (!a.ok) {
+                if (root.walletFolderOpen && !root.accountsLoaded) {
+                    root.accountsRetryCount += 1
+                    accountsRetryTimer.interval = Math.min(15000, 3000 * root.accountsRetryCount)
+                    accountsRetryTimer.restart()
+                }
+                return
+            }
+            applyWalletAccounts(a.accounts || [])
         })
     }
+    Timer { id: accountsRetryTimer; repeat: false; onTriggered: root.readAccounts() }
 
     /// 0.9.3: when the beneficiary's own account holds another token (it can't receive this
     /// schedule's), choose a destination that works, if there is one; never over a choice made.
@@ -715,6 +752,12 @@ Item {
             if (Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
             syncSelectedToken()
             Qt.callLater(root.pickWorkingDest)
+            if (confirm !== null && confirm.needsAtaSetup && confirm.walletSigner && walletSendJob === null && confirm.ataAccount) {
+                var ataFound = tokenHoldings.some(function(h) {
+                    return h && (h.account_base58 === confirm.ataAccount || Logic.base58Of(h.account || "") === confirm.ataAccount)
+                })
+                if (ataFound) Qt.callLater(root.recheckOpenAtaSheet)
+            }
         }, 60000)
     }
 
@@ -917,11 +960,22 @@ Item {
             walletSetupOpen = false
             accounts = []
             accountsLoaded = false
+            accountsRetryCount = 0
+            accountsRetryTimer.stop()
             connGen += 1
+            if (Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
+                applyWalletAccounts(r.wallet_accounts)
+            }
             var resetNeeded = Logic.shouldResetScanOnOpen(prevNet, r.network || null, scanAlreadyRan)
             if (resetNeeded) resetScan()
             accountsSent = false
+            walletSendResumeChecked = false
+            walletSendResumeTries = 0
+            walletProvingResumeChecked = false
+            walletProvingResumeTries = 0
             readChain(false)
+            maybeResumeWalletPrivateClaim()
+            maybeResumeWalletSend()
             if (resetNeeded || !scanAlreadyRan) startScan()
             say("Opened LEZ wallet folder.")
         }, 60000)
@@ -1060,14 +1114,21 @@ Item {
     /// The vesting module's settings, then the active signer (Names Wallet or saved wallet folder).
     function refresh() {
         loading = true
+        if (resultBad) say("")
         call("settings", [], function(r) {
             if (!r.ok) { loading = false; if (r.missing) say(r.error, true); return }
             info = r
             fillSettings(r)
             if (r.signer === "wallet") {
+                if (r.wallet_open && Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
+                    applyWalletAccounts(r.wallet_accounts)
+                }
                 readChain()
                 maybeResumeWalletPrivateClaim()
                 maybeResumeWalletSend()
+                if (confirm !== null && confirm.needsAtaSetup && confirm.walletSigner) {
+                    recheckOpenAtaSheet()
+                }
                 if (r.connected && !scanBusy) {
                     scanProblem = ""
                     startScan()
@@ -1130,6 +1191,7 @@ Item {
             listStale = false
             listRetryTimer.stop()
             schedules = (l.schedules || []).map(Logic.fromModule)
+            newFound = Logic.pruneNewFound(newFound, schedules)
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
             learnNames()
@@ -1765,14 +1827,21 @@ Item {
             var ownerB58 = Logic.base58Of(s.beneficiary)
             busy = true
             workingOn = "summary"
+            claimCheckStartedAt = Date.now()
+            claimCheckLabel = "Checking your token account on the network…"
             call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
                 busy = false
                 workingOn = ""
+                claimCheckStartedAt = 0
+                claimCheckLabel = ""
                 if (!Logic.sameSelection(s, root.selected, root.receiving)) return
-                if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check your token account.", true); return }
+                if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check your token account.", ownerB58), true); return }
                 // Resume safely: if the fixed account already exists on chain, go straight to the claim.
                 if (r.ready === true && r.account) {
-                    startWalletPublicClaimSummary(s, "Public/" + r.account, r.account)
+                    var prevSetup = setupDone && setupDone.id === String(s.id)
+                        ? { label: setupDone.tokenLabel || r.symbol || r.name || Logic.short(tokB58), tx: setupDone.tx || "", account: r.account }
+                        : null
+                    startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, prevSetup)
                     return
                 }
                 var offer = Logic.ataSetupSheetOffer(r)
@@ -1785,9 +1854,11 @@ Item {
                     needsAtaSetup: true,
                     plan: r,
                     tokenBase58: r.definition || tokB58,
+                    tokenName: offer.label,
                     ownerBase58: ownerB58,
                     ataAccount: r.account || "",
                     ataFallback: "",
+                    pendingAlreadyLine: "",
                     offer: offer,
                     snapshot: Logic.scheduleSnapshot(s),
                     amountDisplay: s.claimable_display,
@@ -1802,25 +1873,36 @@ Item {
             return
         }
         var toArg = tokDest !== "" ? ("Public/" + tokDest) : ""
-        startWalletPublicClaimSummary(s, toArg, tokDest)
+        startWalletPublicClaimSummary(s, toArg, tokDest, null)
     }
 
-    function startWalletPublicClaimSummary(s, toArg, tokDest) {
+    function startWalletPublicClaimSummary(s, toArg, tokDest, setupJustDone) {
         var isTok = !Logic.isNative(s.token)
         busy = true
         workingOn = "summary"
+        claimCheckStartedAt = Date.now()
+        claimCheckLabel = "Checking the fee on the network…"
         call("pre_claim_summary", [Logic.scheduleArg(s), toArg], function(r) {
             busy = false
             workingOn = ""
+            claimCheckStartedAt = 0
+            claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
-            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check this claim.", true); return }
+            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this claim.", s.beneficiary), true); return }
+            if (resultBad) say("")
             var sum = r.summary
             var parsed = Logic.walletPublicFee(sum, root.nativeDecimals)
+            var tokLabel = sum.token_name || (s.tokenLabel || "")
+            var justDone = setupJustDone || (setupDone && setupDone.id === String(s.id)
+                ? { label: setupDone.tokenLabel || tokLabel, tx: setupDone.tx || "", account: setupDone.account || tokDest || "" }
+                : null)
             confirm = {
                 id: String(s.id),
                 walletSigner: true,
                 isPrivate: false,
                 isToken: isTok,
+                tokenName: tokLabel,
+                setupJustDone: justDone,
                 vestsOverTime: Logic.vestsOverTime(s),
                 allClaimed: Logic.claimTakesTheRest(s),
                 snapshot: Logic.scheduleSnapshot(s),
@@ -1836,30 +1918,95 @@ Item {
         }, 120000)
     }
 
+    function recheckOpenAtaSheet() {
+        if (!confirm || !confirm.needsAtaSetup || !confirm.walletSigner || !selected) return
+        if (walletSendJob !== null && walletSendJob.kind === "add_token") return
+        var c = confirm
+        var s = selected
+        if (String(c.id) !== String(s.id)) return
+        call("token_setup_plan", [JSON.stringify({ definition: c.tokenBase58, owner: c.ownerBase58 })], function(r) {
+            if (!root.confirm || !root.confirm.needsAtaSetup || String(root.confirm.id) !== String(s.id)) return
+            if (!r.ok) {
+                if (root.confirm.pendingAlreadyLine) pendingAtaRecheckTimer.restart()
+                return
+            }
+            if (r.ready === true && r.account) {
+                pendingAtaRecheckTimer.stop()
+                if (resultBad) say("")
+                var label = (c.offer && c.offer.label) || c.tokenName || Logic.short(c.tokenBase58)
+                var prevTx = (setupDone && setupDone.id === String(s.id) && setupDone.tx) ? setupDone.tx : ""
+                setupDone = { id: String(s.id), tokenLabel: label, tx: prevTx, account: r.account, line: Logic.setupDoneLine(Logic.short(r.account), label) }
+                readAccounts()
+                readTokenHoldings()
+                startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, { label: label, tx: prevTx, account: r.account })
+                return
+            }
+            var offer = Logic.ataSetupSheetOffer(r)
+            root.confirm = Object.assign({}, root.confirm, {
+                plan: r,
+                offer: offer,
+                feePayer: r.fee_payer || root.confirm.feePayer,
+                feeText: offer.feeLine,
+                fee: { ok: offer.canProceed, message: offer.shortfallLine }
+            })
+            if (root.confirm.pendingAlreadyLine) pendingAtaRecheckTimer.restart()
+        }, 60000)
+    }
+    Timer { id: pendingAtaRecheckTimer; interval: 15000; repeat: false; onTriggered: root.recheckOpenAtaSheet() }
+
+    function closePendingSheet() {
+        pendingAtaRecheckTimer.stop()
+        confirm = null
+        if (resultBad) say("")
+        readChain(true)
+    }
+
     function confirmWalletAtaSetup(c) {
         if (!c || !c.tokenBase58) return
         var sid = String(c.id || "")
-        var label = c.offer ? c.offer.label : Logic.short(c.tokenBase58)
-        startWalletSend("add_token", { definition: c.tokenBase58, owner: c.ownerBase58 || "" }, {
+        var label = (c.offer && c.offer.label) || c.tokenName || Logic.short(c.tokenBase58)
+        say("")
+        if (confirm && String(confirm.id) === sid && confirm.pendingAlreadyLine) {
+            confirm = Object.assign({}, confirm, { pendingAlreadyLine: "" })
+        }
+        startWalletSend("add_token", { definition: c.tokenBase58, owner: c.ownerBase58 || "", schedule_id: sid }, {
             workingOn: "setup",
             resultAt: "claim",
             resultFor: sid,
             scheduleId: sid,
+            signer: c.feePayer || c.ownerBase58 || "",
+            definition: c.tokenBase58,
+            owner: c.ownerBase58 || "",
+            account: c.ataAccount || "",
+            tokenLabel: label,
             fallbackError: "Couldn't set up your " + label + " account.",
             onDone: function(r) {
+                pendingAtaRecheckTimer.stop()
                 var acct = r.account || c.ataAccount || ""
-                var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+                var tx = (r.tx && r.tx.hash ? String(r.tx.hash) : "") || (r.tx_hash ? String(r.tx_hash) : "")
                 confirm = null
-                setupDone = { id: sid, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
+                setupDone = { id: sid, tokenLabel: label, tx: tx, account: acct, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
                 say("Set up your " + label + " account" + (acct ? " (" + Logic.short(acct) + ")" : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                readAccounts()
                 readTokenHoldings()
                 if (root.selected && String(root.selected.id) === sid) {
-                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct)
+                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct })
                 }
             },
             onFailed: function(r) {
-                var err = (r && r.error) || ("Couldn't set up your " + label + " account.")
-                say(err, true, "", false, "", true)
+                var rawErr = (r && r.error) || ("Couldn't set up your " + label + " account.")
+                var parsedPending = Logic.parseAlreadyPendingError(rawErr, (r && r.pending_account) || c.feePayer || c.ownerBase58 || "")
+                if ((r && r.already_pending === true) || parsedPending) {
+                    var waitMsg = parsedPending ? parsedPending.message : Logic.mapAlreadyPendingError(rawErr, c.feePayer || c.ownerBase58 || "")
+                    if (root.confirm && String(root.confirm.id) === sid) {
+                        root.confirm = Object.assign({}, root.confirm, { pendingAlreadyLine: waitMsg })
+                        pendingAtaRecheckTimer.restart()
+                    } else {
+                        say(waitMsg, false)
+                    }
+                    return
+                }
+                say(rawErr, true, "", false, "", true)
             }
         })
     }
@@ -1867,11 +2014,16 @@ Item {
     function beginWalletPrivateClaim(s, privateAccount) {
         busy = true
         workingOn = "summary"
+        claimCheckStartedAt = Date.now()
+        claimCheckLabel = "Checking the fee on the network…"
         call("pre_claim_summary", [Logic.scheduleArg(s), privateAccount], function(r) {
             busy = false
             workingOn = ""
+            claimCheckStartedAt = 0
+            claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
-            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check this private claim.", true); return }
+            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this private claim.", s.beneficiary), true); return }
+            if (resultBad) say("")
             var sum = r.summary
             var checked = Logic.walletPrivateCheck(sum, root.nativeDecimals, root.names)
             confirm = {
@@ -1905,14 +2057,30 @@ Item {
         readChain(true)
     }
 
+    function applyImmediateClaimUpdate(sid, claimRes) {
+        if (!sid) return
+        schedules = Logic.applyClaimResultToSchedules(schedules, sid, claimRes, root.nativeDecimals)
+        newFound = Logic.pruneNewFound(newFound, schedules)
+        var nextTab = Logic.postClaimTab(schedules, sid, tab, hasSigner)
+        if (nextTab !== tab) {
+            autoTabSwitching = true
+            tab = nextTab
+            autoTabSwitching = false
+        }
+        var acted = findById(recipientSchedules, sid)
+        if (acted) pickQuietly(function() { recipientId = acted.id })
+    }
+
     /// Start any wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
-    /// `signal_milestone`, `transfer`) in the background and poll every 5 s with a short wait.
+    /// `signal_milestone`, `transfer`, `add_token`) in the background and poll with backoff up to
+    /// 15 s (never giving up once a transaction hash has been submitted).
     function startWalletSend(kind, argsObj, meta) {
         var m = meta || {}
         var startSentAt = Date.now()
         resultAt = m.resultAt || ""
         resultFor = m.resultFor || ""
         lastDetail = ""
+        say("")
         busy = true
         workingOn = m.workingOn || kind
         walletSendTokenSeq += 1
@@ -1922,12 +2090,34 @@ Item {
         call("wallet_send_start", [kind, JSON.stringify(argsObj)], function(r) {
             if (!walletSendJob || walletSendJob.token !== tok) return
             if (!r.ok || !r.job) {
+                var parsedPending = Logic.parseAlreadyPendingError(r.error, (r && r.pending_account) || m.signer || "")
+                if ((r && r.already_pending === true) || parsedPending) {
+                    walletSendJob = null
+                    busy = false
+                    workingOn = ""
+                    var waitMsg = parsedPending ? parsedPending.message : Logic.mapAlreadyPendingError(r.error, m.signer || "")
+                    if (kind === "add_token" && confirm !== null && confirm.needsAtaSetup) {
+                        confirm = Object.assign({}, confirm, { pendingAlreadyLine: waitMsg })
+                        pendingAtaRecheckTimer.restart()
+                    } else if (m.onFailed) {
+                        m.onFailed(Object.assign({}, r, { already_pending: true, error: waitMsg }))
+                    } else {
+                        say(waitMsg, false)
+                    }
+                    if (r && r.pending_job) {
+                        walletSendResumeChecked = false
+                        walletSendResumeTries = 0
+                        maybeResumeWalletSend()
+                    }
+                    return
+                }
                 if (Logic.walletWriteUnclear(r)) {
                     walletSendJob = Object.assign({}, walletSendJob, {
                         job: "",
                         pendingStart: true,
                         pollNote: Logic.WALLET_SEND_POLL_RETRY_LINE
                     })
+                    walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - startSentAt)
                     walletSendPollTimer.restart()
                     return
                 }
@@ -1938,15 +2128,21 @@ Item {
                 resultAt = m.resultAt || ""
                 resultFor = m.resultFor || ""
                 if (m.onFailed) m.onFailed(r)
-                else say(r.error || m.fallbackError || "Couldn't send this transaction.", true, "", false, "", true)
+                else say(Logic.mapAlreadyPendingError(r.error || m.fallbackError || "Couldn't send this transaction.", m.signer || ""), true, "", false, "", true)
                 Qt.callLater(root.scrollResultIntoView)
                 return
             }
             walletSendJob = Object.assign({}, walletSendJob, {
                 job: String(r.job),
                 pendingStart: false,
+                txHash: r.tx_hash ? String(r.tx_hash) : walletSendJob.txHash,
+                signer: r.signer ? String(r.signer) : walletSendJob.signer,
+                nonce: r.nonce !== undefined && r.nonce !== null ? Number(r.nonce) : walletSendJob.nonce,
+                submittedAt: r.submitted_at ? Number(r.submitted_at) : walletSendJob.submittedAt,
+                stepLabel: r.step_label ? String(r.step_label) : walletSendJob.stepLabel,
                 pollNote: ""
             })
+            walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - walletSendJob.startedAt)
             walletSendPollTimer.restart()
         }, 120000)
     }
@@ -1974,21 +2170,53 @@ Item {
         if (next.action === "done" && res && res.ok) {
             if (j.onDone) {
                 j.onDone(res, j.sentValues || null)
+            } else if (j.kind === "add_token") {
+                var acct = (res.account || j.account || "")
+                var tx = (res.tx && res.tx.hash ? String(res.tx.hash) : "") || (res.tx_hash ? String(res.tx_hash) : "") || (j.txHash || "")
+                var label = res.symbol || res.name || j.tokenLabel || (res.definition ? Logic.short(res.definition) : "token")
+                var sid = j.scheduleId || (confirm && confirm.needsAtaSetup ? String(confirm.id) : "")
+                addTokenSheet = null
+                if (sid !== "") {
+                    setupDone = { id: sid, tokenLabel: label, tx: tx, account: acct, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
+                }
+                say("Your " + label + " account is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                readAccounts()
+                readTokenHoldings()
+                if (confirm !== null && confirm.needsAtaSetup && root.selected && (sid === "" || String(root.selected.id) === sid)) {
+                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct })
+                }
+            } else if (j.kind === "claim") {
+                var claimTx = (res.tx && res.tx.hash ? String(res.tx.hash) : "") || (res.tx_hash ? String(res.tx_hash) : "") || (j.txHash || "")
+                applyImmediateClaimUpdate(j.scheduleId, res)
+                say("Claimed" + (res.amount_display ? " " + res.amount_display : "") + (claimTx ? " · transaction " + Logic.short(claimTx) : "") + ".", false, "", false, claimTx, true)
             } else {
-                var tx = res.tx && res.tx.hash ? String(res.tx.hash) : ""
+                var tx = (res.tx && res.tx.hash ? String(res.tx.hash) : "") || (res.tx_hash ? String(res.tx_hash) : "") || (j.txHash || "")
                 say("Transaction confirmed" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
             }
             Qt.callLater(root.scrollResultIntoView)
             refreshAfterWalletWrite()
         } else {
             if (res && res.detail) lastDetail = String(res.detail)
-            if (Logic.walletWriteUnclear(res)) {
+            var rawErr = (res && res.error) || next.error || j.fallbackError || "The transaction failed."
+            var parsedPending = Logic.parseAlreadyPendingError(rawErr, (res && res.pending_account) || j.signer || "")
+            if (next.alreadyPending || (res && res.already_pending === true) || parsedPending) {
+                var waitMsg = parsedPending ? parsedPending.message : Logic.mapAlreadyPendingError(rawErr, j.signer || "")
+                if (j.kind === "add_token" && confirm !== null && confirm.needsAtaSetup) {
+                    confirm = Object.assign({}, confirm, { pendingAlreadyLine: waitMsg })
+                    pendingAtaRecheckTimer.restart()
+                } else {
+                    say(waitMsg, false)
+                }
+                Qt.callLater(root.scrollResultIntoView)
+                return
+            }
+            if (!j.txHash && Logic.walletWriteUnclear(res)) {
                 if (j.kind === "add_token") addTokenSheet = null
                 say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
             } else if (j.onFailed) {
                 j.onFailed(res)
             } else {
-                say((res && res.error) || next.error || j.fallbackError || "The transaction failed.", true, "", false, "", true)
+                say(Logic.mapAlreadyPendingError(rawErr, j.signer || ""), true, "", false, "", true)
             }
             Qt.callLater(root.scrollResultIntoView)
             refreshAfterWalletWrite()
@@ -2010,12 +2238,17 @@ Item {
                 var kind = String(r.kind || "")
                 var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
                 if (st === "done" || st === "failed") {
-                    var next = Logic.walletSendPollAction(r, 0)
+                    var next = Logic.walletSendPollAction(r, 0, !!(r.tx_hash && String(r.tx_hash).trim() !== ""))
                     finishWalletSend({
                         kind: kind,
-                        resultAt: "",
-                        resultFor: "",
+                        resultAt: kind === "claim" || kind === "add_token" ? "claim" : "",
+                        resultFor: sid,
                         scheduleId: sid,
+                        txHash: r.tx_hash ? String(r.tx_hash) : "",
+                        signer: r.signer ? String(r.signer) : "",
+                        definition: r.definition ? String(r.definition) : "",
+                        account: r.account ? String(r.account) : "",
+                        tokenLabel: r.token_label ? String(r.token_label) : "",
                         sentValues: null,
                         onDone: null,
                         onFailed: null,
@@ -2026,7 +2259,7 @@ Item {
                 if (!r.job) return
                 var elapsed = Number(r.elapsed_ms) || 0
                 var startedAt = elapsed > 0 ? Math.max(1, Date.now() - elapsed) : (Number(r.started_ms) || Date.now())
-                var rAt = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : (kind === "add_token" ? "settings" : "manage")))
+                var rAt = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : (kind === "add_token" ? (sid !== "" ? "claim" : "settings") : "manage")))
                 var wOn = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : (kind === "cancel" ? ("cancel:" + sid) : (kind === "make_irrevocable" ? ("irrevocable:" + sid) : kind))))
                 walletSendTokenSeq += 1
                 walletSendJob = {
@@ -2036,11 +2269,19 @@ Item {
                     kind: kind,
                     workingOn: wOn,
                     resultAt: rAt,
-                    resultFor: kind === "create" || kind === "add_token" ? "" : sid,
+                    resultFor: kind === "create" ? "" : sid,
                     scheduleId: sid,
                     startedAt: startedAt,
                     startSentAt: startedAt,
                     stepLabel: String(r.step_label || ""),
+                    txHash: r.tx_hash ? String(r.tx_hash) : "",
+                    signer: r.signer ? String(r.signer) : "",
+                    nonce: r.nonce !== undefined && r.nonce !== null ? Number(r.nonce) : null,
+                    submittedAt: Number(r.submitted_at) || 0,
+                    definition: r.definition ? String(r.definition) : "",
+                    owner: r.owner ? String(r.owner) : "",
+                    account: r.account ? String(r.account) : "",
+                    tokenLabel: r.token_label ? String(r.token_label) : "",
                     pollNote: "",
                     pollFailures: 0,
                     idleHits: 0,
@@ -2051,6 +2292,7 @@ Item {
                 }
                 busy = true
                 workingOn = wOn
+                walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - startedAt)
                 walletSendPollTimer.restart()
                 return
             }
@@ -2071,7 +2313,8 @@ Item {
                 var recovery = Logic.walletSendStartPollAction(r, {
                     startSentAt: j.startSentAt,
                     idleHits: j.idleHits || 0,
-                    failures: j.pollFailures || 0
+                    failures: j.pollFailures || 0,
+                    txHash: j.txHash || ""
                 }, Date.now())
                 if (recovery.action === "running") {
                     var startedAt = recovery.elapsedMs > 0 ? Math.max(1, Date.now() - recovery.elapsedMs) : j.startedAt
@@ -2081,10 +2324,19 @@ Item {
                         pendingStart: false,
                         startedAt: startedAt,
                         stepLabel: recovery.stepLabel || j.stepLabel || "",
+                        txHash: recovery.txHash || j.txHash || "",
+                        signer: recovery.signer || j.signer || "",
+                        nonce: recovery.nonce !== null && recovery.nonce !== undefined ? recovery.nonce : j.nonce,
+                        submittedAt: recovery.submittedAt || j.submittedAt || 0,
+                        definition: recovery.definition || j.definition || "",
+                        owner: recovery.owner || j.owner || "",
+                        account: recovery.account || j.account || "",
+                        tokenLabel: recovery.tokenLabel || j.tokenLabel || "",
                         pollNote: "",
                         pollFailures: 0,
                         idleHits: 0
                     })
+                    walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - startedAt)
                     walletSendPollTimer.restart()
                     return
                 }
@@ -2094,18 +2346,36 @@ Item {
                         pollFailures: recovery.failures,
                         idleHits: recovery.idleHits
                     })
+                    walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                     walletSendPollTimer.restart()
                     return
                 }
                 finishWalletSend(j, recovery, r)
                 return
             }
-            var next = Logic.walletSendPollAction(r, j.pollFailures || 0)
+            var next = Logic.walletSendPollAction(r, j.pollFailures || 0, !!(j.txHash && String(j.txHash).trim() !== ""))
             if (next.action === "running") {
                 var nextStep = next.stepLabel || j.stepLabel || ""
-                if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "")) {
-                    walletSendJob = Object.assign({}, j, { stepLabel: nextStep, pollNote: "", pollFailures: 0 })
+                var nextTx = next.txHash || j.txHash || ""
+                var nextSigner = next.signer || j.signer || ""
+                var nextNonce = next.nonce !== null && next.nonce !== undefined ? next.nonce : j.nonce
+                var nextSub = next.submittedAt || j.submittedAt || 0
+                if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "") || nextTx !== (j.txHash || "") || nextSigner !== (j.signer || "") || nextNonce !== j.nonce || nextSub !== (j.submittedAt || 0)) {
+                    walletSendJob = Object.assign({}, j, {
+                        stepLabel: nextStep,
+                        txHash: nextTx,
+                        signer: nextSigner,
+                        nonce: nextNonce,
+                        submittedAt: nextSub,
+                        definition: next.definition || j.definition || "",
+                        owner: next.owner || j.owner || "",
+                        account: next.account || j.account || "",
+                        tokenLabel: next.tokenLabel || j.tokenLabel || "",
+                        pollNote: "",
+                        pollFailures: 0
+                    })
                 }
+                walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                 walletSendPollTimer.restart()
                 return
             }
@@ -2114,13 +2384,14 @@ Item {
                     pollNote: next.note || Logic.WALLET_SEND_POLL_RETRY_LINE,
                     pollFailures: (j.pollFailures || 0) + 1
                 })
+                walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                 walletSendPollTimer.restart()
                 return
             }
             finishWalletSend(j, next, r)
         }, 15000)
     }
-    Timer { id: walletSendPollTimer; interval: 5000; repeat: false; onTriggered: root.pollWalletSend() }
+    Timer { id: walletSendPollTimer; interval: 3000; repeat: false; onTriggered: root.pollWalletSend() }
 
     function confirmWalletPublicClaim(c) {
         var sid = String(c.id || "")
@@ -2130,9 +2401,12 @@ Item {
             resultAt: "claim",
             resultFor: sid,
             scheduleId: sid,
+            signer: c.feePayer || "",
             fallbackError: "Couldn't claim.",
             onDone: function(r) {
-                var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+                var tx = (r.tx && r.tx.hash ? String(r.tx.hash) : "") || (r.tx_hash ? String(r.tx_hash) : "")
+                setupDone = null
+                applyImmediateClaimUpdate(sid, r)
                 say("Claimed " + (r.amount_display || c.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                     Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
             }
@@ -2211,6 +2485,7 @@ Item {
                     resultAt = ""
                     resultFor = ""
                     var tx = r.tx_hash ? String(r.tx_hash) : (r.tx && r.tx.hash ? String(r.tx.hash) : "")
+                    applyImmediateClaimUpdate(sid, r)
                     say("Claimed " + (r.amount_display || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                         Logic.nextLine("claim", { isPrivate: true, native: true, allClaimed: false }), false, tx, true)
                     refreshAfterWalletWrite()
@@ -2235,6 +2510,7 @@ Item {
                     isToken: false,
                     allClaimed: false,
                     startedAt: startedAt,
+                    txHash: r.tx_hash ? String(r.tx_hash) : "",
                     pollNote: "",
                     pollFailures: 0
                 }
@@ -2258,8 +2534,9 @@ Item {
             if (!walletPrivateJob || walletPrivateJob.job !== j.job) return
             var next = Logic.walletClaimPollAction(r, j.pollFailures || 0)
             if (next.action === "running") {
-                if (j.pollNote || j.pollFailures) {
-                    walletPrivateJob = Object.assign({}, j, { pollNote: "", pollFailures: 0 })
+                var nextTx = r.tx_hash ? String(r.tx_hash) : (j.txHash || "")
+                if (j.pollNote || j.pollFailures || nextTx !== (j.txHash || "")) {
+                    walletPrivateJob = Object.assign({}, j, { txHash: nextTx, pollNote: "", pollFailures: 0 })
                 }
                 walletPrivatePollTimer.restart()
                 return
@@ -2286,6 +2563,8 @@ Item {
             }
             if (next.action === "done") {
                 var tx = r.tx_hash ? String(r.tx_hash) : (r.tx && r.tx.hash ? String(r.tx.hash) : "")
+                setupDone = null
+                applyImmediateClaimUpdate(j.scheduleId, r)
                 say("Claimed " + (r.amount_display || j.amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                     Logic.nextLine("claim", { isPrivate: true, native: !j.isToken, allClaimed: !!j.allClaimed }), false, tx, true)
                 refreshAfterWalletWrite()
@@ -2324,10 +2603,14 @@ Item {
         }
         busy = true
         workingOn = "summary"
+        claimCheckStartedAt = Date.now()
+        claimCheckLabel = "Checking the fee on the network…"
         readChain()
         var built = function(r) {
             busy = false
             workingOn = ""
+            claimCheckStartedAt = 0
+            claimCheckLabel = ""
             // Vt1 item 3: another row or tab was chosen meanwhile: this answer isn't shown under it.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
@@ -2365,7 +2648,12 @@ Item {
             var payer = r.caller_hex || s.beneficiary
             publicFeeGen += 1
             var feeGen = publicFeeGen
-            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), vestsOverTime: Logic.vestsOverTime(s),
+            var namesJustDone = setupDone && setupDone.id === String(s.id)
+                ? { label: setupDone.tokenLabel || s.tokenLabel || "token", tx: setupDone.tx || "", account: setupDone.account || "" }
+                : null
+            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), tokenName: s.tokenLabel || "",
+                        setupJustDone: namesJustDone,
+                        vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
                         destAccount: dest, to: to, approveAs: to !== "" ? payer : "",
@@ -2399,6 +2687,8 @@ Item {
         if (isWalletSigner()) { beginWalletPrivateClaim(s, privateAccount); return }
         busy = true
         workingOn = "summary"
+        claimCheckStartedAt = Date.now()
+        claimCheckLabel = "Checking the fee on the network…"
         privateClaimGen += 1
         var gen = privateClaimGen
         var snap = Logic.scheduleSnapshot(s)
@@ -2406,6 +2696,8 @@ Item {
         call("private_claim_call", [Logic.scheduleArg(s), privateAccount], function(r) {
             busy = false
             workingOn = ""
+            claimCheckStartedAt = 0
+            claimCheckLabel = ""
             if (gen !== root.privateClaimGen) return
             // Vt1 item 3: dropped before anything is asked of Names Wallet when the selection moved.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
@@ -2472,7 +2764,7 @@ Item {
                 if (v.state === "done") {
                     root.confirm = null
                     // Vest 0.10.3+: said before the claim card that follows.
-                    root.setupDone = { id: sid, line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }
+                    root.setupDone = { id: sid, tokenLabel: token, tx: tx, account: c.ataAccount || "", line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }
                     root.say((c.needsAtaSetup ? "Your fixed " + token + " account" : (c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding")) + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
                     root.readTokenHoldings()
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
@@ -2532,6 +2824,8 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.failedAction = null
+                    root.setupDone = null
+                    root.applyImmediateClaimUpdate(sid, { amount: c.amount || "", claimed_total: "" })
                     root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
@@ -2560,9 +2854,21 @@ Item {
 
     function cancelClaim() {
         if (walletPrivateJob !== null || (walletSendJob !== null && walletSendJob.kind === "claim")) return
+        pendingAtaRecheckTimer.stop()
         publicFeeGen += 1
         var hadRequest = false
         var scheduleId = confirm ? String(confirm.id || "") : (selected ? String(selected.id) : "")
+        var setupTx = (confirm && confirm.setupJustDone && confirm.setupJustDone.tx)
+            || (setupDone && setupDone.id === scheduleId && setupDone.tx)
+            || ""
+        var setupSent = !!(setupTx
+            || (confirm && confirm.setupJustDone)
+            || (setupDone && setupDone.id === scheduleId))
+        var setupLabel = (confirm && confirm.setupJustDone && confirm.setupJustDone.label)
+            || (setupDone && setupDone.id === scheduleId && setupDone.tokenLabel)
+            || (confirm && confirm.tokenName)
+            || (selected && selected.tokenLabel)
+            || "token"
         if (confirm && confirm.isPrivate) {
             privateClaimGen += 1
             if (claimWatch) { claimWatch.stop(); claimWatch = null }
@@ -2576,9 +2882,17 @@ Item {
             workingOn = ""
         }
         confirm = null
+        setupDone = null
         resultAt = "claim"
         resultFor = scheduleId
-        say(hadRequest ? "Nothing was sent. The request in Names Wallet was withdrawn." : "Nothing was sent.")
+        var msg = Logic.cancelClaimResultLine({
+            setupSent: setupSent,
+            tokenLabel: setupLabel,
+            setupTx: setupTx,
+            hadRequest: hadRequest
+        })
+        if (setupSent) say(msg, false, "", false, setupTx, true)
+        else say(msg)
     }
 
     function withdrawClaim() {
@@ -3171,9 +3485,19 @@ Item {
                 Heading { text: "Private claim proving" }
                 Body {
                     objectName: "vest.walletProvingResumeLine"
-                    text: root.walletPrivateJob !== null ? Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote) : ""
+                    text: root.walletPrivateJob !== null
+                        ? (root.walletPrivateJob.txHash
+                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash)
+                            : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
+                        : ""
                     color: look.ink
                     font.weight: Font.Medium
+                }
+                Link {
+                    look: root.look
+                    visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash)
+                    text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                    onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
                 }
             }
 
@@ -3182,11 +3506,9 @@ Item {
                 objectName: "vest.walletSendingCard"
                 visible: root.walletSendJob !== null && !root.walletSendInlineShown
                 Heading { text: root.walletSendJob !== null ? Logic.walletSendHeading(root.walletSendJob.kind) : "" }
-                Body {
-                    objectName: "vest.walletSendingLine"
-                    text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote, root.walletSendJob.stepLabel) : ""
-                    color: look.ink
-                    font.weight: Font.Medium
+                WalletSendStatus {
+                    job: root.walletSendJob
+                    lineObjectName: "vest.walletSendingLine"
                 }
             }
 
@@ -3798,12 +4120,18 @@ Item {
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
                     }
+                    Body {
+                        objectName: "vest.checkClaimWaitLine"
+                        visible: root.workingOn === "summary" && root.claimCheckStartedAt > 0
+                        text: Logic.checkClaimWaitLine(root.claimCheckStartedAt, root.tick, root.claimCheckLabel)
+                        color: look.dim
+                    }
                 }
 
                 // Vest 0.10.3: the holding set-up has landed; the claim card follows.
                 Body {
                     objectName: "vest.setupDoneLine"
-                    visible: root.setupDone !== null && root.confirm !== null && !root.confirm.needsHolding
+                    visible: root.setupDone !== null && root.confirm !== null && !root.confirm.needsHolding && !root.confirm.setupJustDone
                         && !!root.selected && String(root.confirm.id) === String(root.selected.id) && root.setupDone.id === String(root.confirm.id)
                     text: root.setupDone ? root.setupDone.line : ""
                     color: look.ink
@@ -3813,6 +4141,7 @@ Item {
                     id: claimSheet
                     // Vt1 item 3: only under the schedule it is for.
                     visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)
+                    readonly property var sheetActions: Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob)
                     readonly property var feeNotes: root.confirm && root.confirm.isPrivate && root.confirm.checkResult
                         ? Logic.privateFeeNotes(root.confirm.checkResult, {
                             isToken: root.confirm.isToken,
@@ -3822,7 +4151,7 @@ Item {
                             decimals: root.nativeDecimals
                           })
                         : null
-                    Heading { text: root.confirm ? (root.confirm.needsHolding ? root.confirm.offer.title : root.confirm.isPrivate ? "Claim " + root.confirm.amountDisplay + " privately?" : "Claim " + root.confirm.amountDisplay + "?") : "" }
+                    Heading { text: Logic.claimSheetHeading(root.confirm) }
                     Body {
                         objectName: "vest.holdingSetupLine"
                         visible: !!(root.confirm && root.confirm.needsHolding)
@@ -3869,11 +4198,16 @@ Item {
                         text: root.confirm && root.confirm.ataFallback ? root.confirm.ataFallback : ""
                     }
                     Body {
-                        objectName: "vest.ataSetupWalletProgress"
-                        visible: !!(root.confirm && root.confirm.needsAtaSetup && root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
+                        objectName: "vest.ataSetupAlreadyPendingLine"
+                        visible: !!(root.confirm && root.confirm.pendingAlreadyLine)
                         color: look.ink
                         font.weight: Font.Medium
-                        text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote, root.walletSendJob.stepLabel) : ""
+                        text: root.confirm && root.confirm.pendingAlreadyLine ? root.confirm.pendingAlreadyLine : ""
+                    }
+                    WalletSendStatus {
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup && root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
+                        job: root.walletSendJob
+                        lineObjectName: "vest.ataSetupWalletProgress"
                     }
                     Body {
                         objectName: "vest.claimDriftNote"
@@ -3969,16 +4303,24 @@ Item {
                     Body {
                         objectName: "vest.walletProvingLine"
                         visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId
-                        text: root.walletPrivateJob !== null ? Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote) : ""
+                        text: root.walletPrivateJob !== null
+                            ? (root.walletPrivateJob.txHash
+                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash)
+                                : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
+                            : ""
                         color: look.ink
                         font.weight: Font.Medium
                     }
-                    Body {
-                        objectName: "vest.walletClaimSendingLine"
+                    Link {
+                        look: root.look
+                        visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId)
+                        text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                        onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                    }
+                    WalletSendStatus {
                         visible: root.walletSendJob !== null && root.walletSendJob.kind === "claim" && root.confirm !== null && String(root.confirm.id) === root.walletSendJob.scheduleId
-                        text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote) : ""
-                        color: look.ink
-                        font.weight: Font.Medium
+                        job: root.walletSendJob
+                        lineObjectName: "vest.walletClaimSendingLine"
                     }
                     Body {
                         objectName: "vest.proverDownloadNote"
@@ -4008,7 +4350,7 @@ Item {
                         spacing: 8
                         Action {
                             objectName: "vest.setupHoldingButton"
-                            visible: !!(root.confirm && root.confirm.needsHolding && !root.confirm.ataFallback)
+                            visible: claimSheet.sheetActions.showSetupButton
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
                             enabled: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
@@ -4019,7 +4361,7 @@ Item {
                         }
                         Action {
                             objectName: "vest.confirmClaimButton"
-                            visible: !(root.confirm && root.confirm.needsHolding)
+                            visible: claimSheet.sheetActions.showConfirmClaimButton
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: !!(root.confirm && root.confirm.fee.ok && (root.confirm.walletSigner ? (root.walletPrivateJob === null && root.walletSendJob === null) : (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending"))))
                             label: root.confirm && root.confirm.walletSigner
@@ -4039,10 +4381,17 @@ Item {
                             onPressed: root.beginPrivateClaim(root.confirm.destAccount)
                         }
                         Action {
+                            objectName: "vest.closePendingClaimSheetButton"
+                            look: root.look
+                            label: "Close"
+                            visible: claimSheet.sheetActions.showCloseButton
+                            onPressed: root.closePendingSheet()
+                        }
+                        Action {
                             objectName: "vest.cancelClaimButton"
                             look: root.look
                             label: "Don't claim"
-                            visible: root.walletPrivateJob === null && !(root.walletSendJob !== null && root.walletSendJob.kind === "claim") && Logic.claimCancelShown(root.workingOn, root.claimRequest)
+                            visible: claimSheet.sheetActions.showDontClaimButton && root.walletPrivateJob === null && Logic.claimCancelShown(root.workingOn, root.claimRequest)
                             onPressed: root.cancelClaim()
                         }
                         Link {
@@ -4091,17 +4440,15 @@ Item {
                     }
                     Action {
                         objectName: "vest.transferButton"
-                        visible: root.walletTransferSheet === null
+                        visible: root.walletTransferSheet === null && !(root.walletSendJob !== null && root.walletSendJob.kind === "transfer" && !!root.selected && String(root.selected.id) === root.walletSendJob.scheduleId)
                         look: root.look; changes: true; busy: root.busy
                         label: "Transfer schedule"; busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "transfer" ? "Sending…" : "Transferring…"; working: root.workingOn === "transfer"
                         onPressed: root.doTransfer(root.selected.id, transferField.text)
                     }
-                    Body {
-                        objectName: "vest.walletTransferSendingLine"
+                    WalletSendStatus {
                         visible: root.walletSendJob !== null && root.walletSendJob.kind === "transfer" && !!root.selected && String(root.selected.id) === root.walletSendJob.scheduleId
-                        text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote) : ""
-                        color: look.ink
-                        font.weight: Font.Medium
+                        job: root.walletSendJob
+                        lineObjectName: "vest.walletTransferSendingLine"
                     }
                     Sheet {
                         objectName: "vest.walletTransferSheet"
@@ -4551,7 +4898,7 @@ Item {
                 }
                 Action {
                     objectName: "vest.createButton"
-                    visible: root.walletCreateSheet === null
+                    visible: root.walletCreateSheet === null && !(root.walletSendJob !== null && root.walletSendJob.kind === "create")
                     look: root.look; strong: true; changes: true; busy: root.busy
                     // C11: greyed and refusing presses on the same test; the line above says why.
                     enabledNow: root.createAllowed
@@ -4560,12 +4907,10 @@ Item {
                     busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "create" ? "Sending…" : "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()
                 }
-                Body {
-                    objectName: "vest.walletCreateSendingLine"
+                WalletSendStatus {
                     visible: root.walletSendJob !== null && root.walletSendJob.kind === "create"
-                    text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote, root.walletSendJob.stepLabel) : ""
-                    color: look.ink
-                    font.weight: Font.Medium
+                    job: root.walletSendJob
+                    lineObjectName: "vest.walletCreateSendingLine"
                 }
                 Sheet {
                     objectName: "vest.walletCreateSheet"
@@ -4737,12 +5082,10 @@ Item {
                                 }
                             }
                         }
-                        Body {
-                            objectName: "vest.walletManageSendingLine-" + managed.modelData.id
+                        WalletSendStatus {
                             visible: root.walletSendJob !== null && (root.walletSendJob.kind === "cancel" || root.walletSendJob.kind === "make_irrevocable" || root.walletSendJob.kind === "signal_milestone") && String(managed.modelData.id) === root.walletSendJob.scheduleId
-                            text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote) : ""
-                            color: look.ink
-                            font.weight: Font.Medium
+                            job: root.walletSendJob
+                            lineObjectName: "vest.walletManageSendingLine-" + managed.modelData.id
                         }
                         Body {
                             objectName: "vest.nothingToCancel-" + managed.modelData.id
@@ -4814,7 +5157,7 @@ Item {
                     objectName: "vest.signerWalletChoice"
                     Layout.fillWidth: true
                     label: "Use a LEZ wallet folder"
-                    detail: root.walletFolderOpen ? (root.accountsLoaded ? "Open" : "Opening…") : (root.walletFolderLocked ? "Locked" : "Local folder")
+                    detail: root.walletOpening ? "Opening…" : (root.walletFolderOpen ? (root.accountsLoaded ? "Open" : "Opening…") : (root.walletFolderLocked ? "Locked" : "Local folder"))
                     chosen: root.walletFolderMode || root.settingsWalletExpanded
                     enabledNow: root.provingLock.canChangeSigner
                     onPressed: if (root.provingLock.canChangeSigner) { root.settingsWalletExpanded = true; root.walletError = "" }
@@ -4852,7 +5195,7 @@ Item {
                     Layout.topMargin: 4
                     spacing: 8
                     FactRow { look: root.look; visible: root.walletFolderOpen; key: "Folder"; value: root.walletDirInput; monospace: true }
-                    FactRow { look: root.look; visible: root.walletFolderOpen; key: "Status"; value: Logic.walletFolderStatusLine(root.walletFolderOpen, root.accountsLoaded, root.accounts.length) }
+                    FactRow { look: root.look; visible: root.walletFolderOpen || root.walletOpening; key: "Status"; value: Logic.walletFolderStatusFromState(root.walletOpening, root.walletFolderOpen, root.accountsLoaded, root.accounts.length) }
                     Body {
                         objectName: "vest.settingsWalletLockedLine"
                         visible: root.walletFolderLocked
@@ -5461,6 +5804,28 @@ Item {
         MouseArea { id: itemArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: item.pressed() }
     }
 
+    // Reusable background wallet-folder send progress line + Copy transaction id link.
+    component WalletSendStatus: ColumnLayout {
+        id: wss
+        property var job: null
+        property string lineObjectName: ""
+        Layout.fillWidth: true
+        spacing: 4
+        Body {
+            objectName: wss.lineObjectName
+            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash) : ""
+            color: root.look.ink
+            font.weight: Font.Medium
+        }
+        Link {
+            objectName: wss.lineObjectName !== "" ? (wss.lineObjectName + "CopyTx") : ""
+            visible: !!(wss.job && wss.job.txHash)
+            look: root.look
+            text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "sendTx:" + (wss.job ? wss.job.txHash : ""))
+            onPressed: root.copy(wss.job ? wss.job.txHash : "", "sendTx:" + (wss.job ? wss.job.txHash : ""))
+        }
+    }
+
     // Inline "Add token" sheet used from Settings, Paying out, and Receiving.
     component AddTokenSheet: Sheet {
         id: ats
@@ -5560,12 +5925,10 @@ Item {
             color: look.alarm
             text: ats.view ? ats.view.shortfallLine : ""
         }
-        Body {
-            objectName: ats.visible ? "vest.addTokenProgressLine" : ""
+        WalletSendStatus {
             visible: ats.runningHere
-            color: look.ink
-            font.weight: Font.Medium
-            text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote, root.walletSendJob.stepLabel) : ""
+            job: root.walletSendJob
+            lineObjectName: ats.visible ? "vest.addTokenProgressLine" : ""
         }
         Flow {
             Layout.fillWidth: true
@@ -5583,9 +5946,9 @@ Item {
             }
             Action {
                 objectName: ats.visible ? "vest.addTokenCancelButton" : ""
-                visible: !ats.runningHere
+                visible: true
                 look: root.look
-                label: "Cancel"
+                label: ats.runningHere ? "Close" : "Cancel"
                 onPressed: root.closeAddToken()
             }
         }

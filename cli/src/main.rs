@@ -588,10 +588,15 @@ fn execute_with(
                     name,
                 } => {
                     let program = token_program.ok_or("--token-program is required")?;
-                    let definition = backend
-                        .token_new(program, ctx.resolve(holder)?, *supply, name)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![format!("definition {}", hex::encode(definition))]);
+                    match backend.token_new(program, ctx.resolve(holder)?, *supply, name) {
+                        Ok(definition) => {
+                            return Ok(vec![format!("definition {}", hex::encode(definition))]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 Command::TokenInit {
                     definition,
@@ -599,14 +604,19 @@ fn execute_with(
                 } => {
                     let program = token_program.ok_or("--token-program is required")?;
                     let (definition, account) = (ctx.resolve(definition)?, ctx.resolve(account)?);
-                    backend
-                        .token_init(program, definition, account)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![format!(
-                        "holding of {} on {}",
-                        hex::encode(definition),
-                        ctx.display(&account)
-                    )]);
+                    match backend.token_init(program, definition, account) {
+                        Ok(()) => {
+                            return Ok(vec![format!(
+                                "holding of {} on {}",
+                                hex::encode(definition),
+                                ctx.display(&account)
+                            )]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 Command::TokenAccount {
                     definition,
@@ -714,17 +724,22 @@ fn execute_with(
                         Some(account) => Some(ctx.resolve(account)?),
                         None => None,
                     };
-                    let cfg = backend
-                        .init_config(tp, payer, as_account)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![
-                        format!("config {}", hex::encode(cfg)),
-                        format!("token_program {}", hex::encode(tp)),
-                        format!(
-                            "canonical token program initialized to {}",
-                            names::base58(&tp)
-                        ),
-                    ]);
+                    match backend.init_config(tp, payer, as_account) {
+                        Ok(cfg) => {
+                            return Ok(vec![
+                                format!("config {}", hex::encode(cfg)),
+                                format!("token_program {}", hex::encode(tp)),
+                                format!(
+                                    "canonical token program initialized to {}",
+                                    names::base58(&tp)
+                                ),
+                            ]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 _ => {}
             }
@@ -836,18 +851,26 @@ fn load<B: Backend>(backend: &B, id: ScheduleId) -> Result<Schedule, String> {
     backend.load(id).map_err(|error| error.to_string())
 }
 
+fn dry_run_lines(report: String) -> Vec<String> {
+    vec!["dry run (nothing was sent):".to_string(), report]
+}
+
 fn save_result<B: Backend>(
     backend: &mut B,
     caller: vesting_core::AccountId,
     id: ScheduleId,
     state: &Schedule,
     event: &Event,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     backend.set_caller(caller);
     backend
         .store(id, state)
         .map_err(|error| error.to_string())?;
-    backend.submit(event).map_err(|error| error.to_string())
+    match backend.submit(event) {
+        Ok(()) => Ok(None),
+        Err(vesting_sdk::BackendError::DryRun(report)) => Ok(Some(report)),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn confirm(disclosure: &str) -> Result<bool, String> {
@@ -915,7 +938,9 @@ fn run<B: Backend>(
             };
             let (state, event) = create(params, now).map_err(core_error)?;
             let id = backend.next_id();
-            save_result(backend, state.creator, id, &state, &event)?;
+            if let Some(report) = save_result(backend, state.creator, id, &state, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             let state = load(backend, id).unwrap_or(state);
             Ok(vec![
                 format!("created schedule {}", id),
@@ -942,9 +967,13 @@ fn run<B: Backend>(
                 backend.set_caller(first.creator);
             }
             // One transaction on LEZ (RFP Functionality 5).
-            backend
-                .submit_batch(&items)
-                .map_err(|error| error.to_string())?;
+            match backend.submit_batch(&items) {
+                Ok(()) => {}
+                Err(vesting_sdk::BackendError::DryRun(report)) => {
+                    return Ok(dry_run_lines(report));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
             Ok(items
                 .iter()
                 .map(|(id, _, _)| format!("created schedule {}", id))
@@ -1166,7 +1195,9 @@ fn run<B: Backend>(
             let (next, _local, event) =
                 claim(&state, caller, now, is_private).map_err(claim_failure)?;
             backend.set_claim_as_of(now);
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             // What the ledger (on LEZ, the chain) recorded, not the local estimate.
             let next = load(backend, *schedule)?;
             let amount = next.claimed.saturating_sub(state.claimed);
@@ -1193,7 +1224,9 @@ fn run<B: Backend>(
                 None => state.cancel_authority,
             };
             let (next, _local, event) = cancel(&state, caller, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             let next = load(backend, *schedule)?;
             let refund = next.cancelled.as_ref().map_or(0, |record| {
                 state.total.saturating_sub(record.vested_at_cancel)
@@ -1218,7 +1251,9 @@ fn run<B: Backend>(
                 None => state.cancel_authority,
             };
             let (next, event) = make_irrevocable(&state, caller, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!("schedule {} is now irrevocable", schedule)])
         }
 
@@ -1234,7 +1269,9 @@ fn run<B: Backend>(
             };
             let (next, amount, event) =
                 signal_milestone(&state, caller, *index, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!(
                 "signalled milestone {}: unlocked {}",
                 index, amount
@@ -1254,7 +1291,9 @@ fn run<B: Backend>(
             let new_beneficiary = ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
             let (next, event) =
                 transfer_beneficiary(&state, caller, new_beneficiary, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!(
                 "beneficiary of schedule {} is now {}",
                 schedule,
@@ -2158,5 +2197,71 @@ mod tests {
             "{text}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_create_prints_normal_report_and_returns_ok() {
+        use vesting_sdk::BackendError;
+
+        struct DryRunBackend;
+        impl Backend for DryRunBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                Err(BackendError::DryRun(
+                    "cycles: 61500\nbytes: 680\nfee: 497440".into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let cli = Cli::parse_from([
+            "vesting",
+            "--dry-run",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = DryRunBackend;
+        let lines = run(&mut backend, &cli, 1_000, &mut ctx)
+            .expect("--dry-run create must succeed with exit 0");
+        let joined = lines.join("\n");
+        assert!(joined.contains("dry run (nothing was sent):"), "{joined}");
+        assert!(joined.contains("cycles: 61500"), "{joined}");
+        assert!(
+            !joined.to_ascii_lowercase().contains("backend i/o error"),
+            "{joined}"
+        );
     }
 }

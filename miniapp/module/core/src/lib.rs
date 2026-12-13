@@ -23,6 +23,7 @@ pub mod discover;
 pub mod display;
 mod names_backend;
 pub mod network;
+pub mod pending_send;
 mod wire;
 
 pub use backend::{ModuleBackend, WalletAccount};
@@ -260,7 +261,12 @@ pub struct TestAccount {
 }
 
 enum PrivateClaimState {
-    Running,
+    Running {
+        tx_hash: Option<String>,
+        signer: Option<String>,
+        nonce: Option<u64>,
+        submitted_at: Option<u64>,
+    },
     Done(Value),
     Failed {
         error: String,
@@ -281,6 +287,10 @@ enum WalletSendState {
         step: Option<u32>,
         steps: Option<u32>,
         step_label: Option<String>,
+        tx_hash: Option<String>,
+        signer: Option<String>,
+        nonce: Option<u64>,
+        submitted_at: Option<u64>,
     },
     Done(Value),
     Failed(Value),
@@ -289,6 +299,12 @@ enum WalletSendState {
 struct WalletSendJob {
     kind: String,
     schedule_id: Option<u64>,
+    action_key: String,
+    signer: Option<String>,
+    definition: Option<String>,
+    owner: Option<String>,
+    account: Option<String>,
+    token_label: Option<String>,
     started_ms: u64,
     state: std::sync::Arc<std::sync::Mutex<WalletSendState>>,
     refreshed_parent: bool,
@@ -360,6 +376,9 @@ pub struct Module {
     /// Running or finished background wallet-folder send jobs (`wallet_send_start` / `_status`).
     wallet_send_seq: u64,
     wallet_send_jobs: std::collections::BTreeMap<String, WalletSendJob>,
+    /// True inside a background worker thread so opening its backend never spawns recursive
+    /// resume pollers.
+    is_worker: bool,
     /// Last known wallet accounts (used to answer reads without opening the wallet during a job).
     last_accounts: Vec<WalletAccount>,
     book: NameBook,
@@ -403,10 +422,26 @@ fn ok(mut value: Value) -> String {
 }
 
 /// A failure answer in plain words: the RPC relay's words when a network problem is behind it
-/// (busy, unreachable), never a response body; the raw detail (status and at most 200
+/// (busy, unreachable), never a response body; raw `"nonce … already pending"` mempool refusals
+/// are mapped cleanly to the plain waiting notice; the raw detail (status and at most 200
 /// characters, tags removed) goes in `detail`, for Technical details.
 fn fail(message: impl Into<String>) -> String {
-    let (words, detail) = vesting_sdk::rpc_guard::plain_error(&message.into());
+    let raw = message.into();
+    if let Some(info) = pending_send::parse_already_pending(&raw, None) {
+        let mut answer = json!({
+            "ok": false,
+            "already_pending": true,
+            "error": info.message,
+        });
+        if let Some(acct) = info.account {
+            answer["pending_account"] = json!(acct);
+        }
+        if let Some(nonce) = info.nonce {
+            answer["pending_nonce"] = json!(nonce);
+        }
+        return answer.to_string();
+    }
+    let (words, detail) = vesting_sdk::rpc_guard::plain_error(&raw);
     let mut answer = json!({ "ok": false, "error": words });
     if let Some(detail) = detail {
         answer["detail"] = json!(detail);
@@ -578,6 +613,7 @@ impl Module {
             private_claim_jobs: std::collections::BTreeMap::new(),
             wallet_send_seq: 0,
             wallet_send_jobs: std::collections::BTreeMap::new(),
+            is_worker: false,
             last_accounts: Vec::new(),
             book,
             lns_client: None,
@@ -872,6 +908,9 @@ impl Module {
         if self.names_mode() || self.wallet_open {
             self.status = "ready".into();
         }
+        if self.wallet_open && !self.is_worker {
+            self.resume_persisted_pending_sends();
+        }
         Ok(())
     }
 
@@ -1131,6 +1170,10 @@ impl Module {
                 });
             }
             if !earlier {
+                self.last_accounts = accounts.clone();
+                if self.caching {
+                    self.accounts_cache = Some((std::time::Instant::now(), accounts.clone()));
+                }
                 self.wallet_open = true;
                 self.wallet_locked = false;
             }
@@ -1166,7 +1209,7 @@ impl Module {
         self.private_claim_jobs.values().any(|job| {
             job.state
                 .lock()
-                .map(|s| matches!(*s, PrivateClaimState::Running))
+                .map(|s| matches!(*s, PrivateClaimState::Running { .. }))
                 .unwrap_or(false)
         })
     }
@@ -1320,12 +1363,12 @@ impl Module {
         }
     }
 
-    fn validate_schedule_exists(&mut self, id: u64) -> Result<(), String> {
+    fn load_schedule_for_send(&mut self, id: u64) -> Result<Schedule, String> {
         if id < EARLIER_ID_BASE {
-            self.schedule(id).map(|_| ())
+            self.schedule(id)
         } else {
             let (net, local) = self.earlier_of(id)?;
-            self.on_earlier(net, |m| m.schedule(local).map(|_| ()))?
+            self.on_earlier(net, |m| m.schedule(local))?
         }
     }
 
@@ -1682,7 +1725,12 @@ impl Module {
             }
             Err(error) => json!({ "error": error }),
         };
-        ok(json!({
+        let wallet_accounts = if self.wallet_open && !self.last_accounts.is_empty() {
+            Some(self.format_account_rows(&self.last_accounts))
+        } else {
+            None
+        };
+        let mut reply = json!({
             "settings": settings,
             "network": net,
             "connected": self.client.is_some(),
@@ -1697,7 +1745,11 @@ impl Module {
                 let (sent, refused) = g.stats();
                 json!({ "by_method": sent, "total": sent.values().sum::<u64>(), "refused": refused })
             }),
-        }))
+        });
+        if let Some(rows) = wallet_accounts {
+            reply["wallet_accounts"] = json!(rows);
+        }
+        ok(reply)
     }
 
     /// Change settings (a JSON object of `Settings` fields, plus `password`, kept in memory only),
@@ -1848,24 +1900,28 @@ impl Module {
         }
     }
 
+    fn format_account_rows(&self, accounts: &[WalletAccount]) -> Vec<Value> {
+        accounts
+            .iter()
+            .map(|a| {
+                json!({
+                    "id": hex::encode(a.id),
+                    "base58": b58(&a.id),
+                    "private": a.private,
+                    "balance": a.balance.map(|b| b.to_string()),
+                    "balance_display": a.balance.map(display::amount).unwrap_or_else(|| "Reading…".to_string()),
+                    "name": self.book.label(&a.id),
+                })
+            })
+            .collect()
+    }
+
     /// The wallet's accounts with their native balances (`balance` is null and `balance_display`
     /// is `"Reading…"` when the wallet hasn't read a balance yet).
     pub fn accounts(&mut self) -> String {
         answer(|| {
             let accounts = self.wallet_accounts()?;
-            let rows: Vec<Value> = accounts
-                .iter()
-                .map(|a| {
-                    json!({
-                        "id": hex::encode(a.id),
-                        "base58": b58(&a.id),
-                        "private": a.private,
-                        "balance": a.balance.map(|b| b.to_string()),
-                        "balance_display": a.balance.map(display::amount).unwrap_or_else(|| "Reading…".to_string()),
-                        "name": self.book.label(&a.id),
-                    })
-                })
-                .collect();
+            let rows = self.format_account_rows(&accounts);
             Ok(ok(json!({ "accounts": rows })))
         })
     }
@@ -2757,11 +2813,17 @@ impl Module {
             }
 
             if let Ok(mut slot) = progress.lock() {
-                *slot = WalletSendState::Running {
-                    step: Some(1),
-                    steps: Some(1),
-                    step_label: Some(format!("Setting up your {label} account…")),
-                };
+                if let WalletSendState::Running {
+                    step,
+                    steps,
+                    step_label,
+                    ..
+                } = &mut *slot
+                {
+                    *step = Some(1);
+                    *steps = Some(1);
+                    *step_label = Some(format!("Setting up your {label} account…"));
+                }
             }
             let (created_ata, tx) =
                 self.wallet_create_token_account(ata_prog, canonical, owner, id, fee_payer.id)?;
@@ -3491,7 +3553,7 @@ impl Module {
             } else {
                 (Some(self.resolve(trimmed)?.0), None)
             };
-            let summary = self.summary(id, trimmed)?;
+            let summary = self.summary_for_state(id, &state, trimmed)?;
             let token_name = self.token_name(&state.token, None);
             let claimable_display =
                 display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
@@ -3552,6 +3614,15 @@ impl Module {
 
     fn summary(&mut self, id: u64, private_target: &str) -> Result<PreClaimSummary, String> {
         let state = self.schedule(id)?;
+        self.summary_for_state(id, &state, private_target)
+    }
+
+    fn summary_for_state(
+        &mut self,
+        id: u64,
+        state: &Schedule,
+        private_target: &str,
+    ) -> Result<PreClaimSummary, String> {
         let trimmed = private_target.trim();
         let (caller, destination) = if trimmed.is_empty() {
             let dest = if state.token != [0u8; 32] {
@@ -3853,7 +3924,12 @@ impl Module {
             self.private_claim_seq += 1;
             let job_id = format!("pc-{}", self.private_claim_seq);
             let started_ms = now_epoch_ms();
-            let state = std::sync::Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+            let state = std::sync::Arc::new(std::sync::Mutex::new(PrivateClaimState::Running {
+                tx_hash: None,
+                signer: None,
+                nonce: None,
+                submitted_at: None,
+            }));
             self.private_claim_jobs.insert(
                 job_id.clone(),
                 PrivateClaimJob {
@@ -3872,9 +3948,20 @@ impl Module {
             let guard_local = self.guard_local;
             let caching = self.caching;
             let token_names = self.token_names.clone();
+            let progress = std::sync::Arc::clone(&state);
+            let job_id_for_worker = job_id.clone();
+            let job_id_for_cleanup = job_id.clone();
+            let wallet_dir_for_worker = self.settings.wallet_dir.clone();
+            let rpc_for_worker = self
+                .network
+                .as_ref()
+                .map(|n| n.rpc.clone())
+                .unwrap_or_default();
+            let dir_for_cleanup = dir.clone();
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut worker = Module::new(&dir);
+                    worker.is_worker = true;
                     let has_disk_settings = dir.join("settings.json").exists();
                     let disk_added_tokens = worker.settings.added_tokens;
                     #[cfg(not(feature = "lez"))]
@@ -3896,8 +3983,28 @@ impl Module {
                     worker.guard_local = guard_local;
                     worker.caching = caching;
                     worker.token_names = token_names;
+                    let template = pending_send::PendingSend {
+                        job_id: job_id_for_worker,
+                        kind: "claim_private".into(),
+                        wallet_dir: wallet_dir_for_worker,
+                        network_rpc: rpc_for_worker,
+                        schedule_id: Some(id),
+                        action_key: format!("claim_private:{id}:{target_hex}"),
+                        to: Some(target_hex.clone()),
+                        ..Default::default()
+                    };
+                    worker.attach_private_claim_hooks(template, progress);
                     worker.claim_private(id, &target_hex)
                 }));
+                let submitted_hash = state.lock().ok().and_then(|s| match &*s {
+                    PrivateClaimState::Running { tx_hash, .. } => tx_hash.clone(),
+                    _ => None,
+                });
+                let _ = pending_send::remove_by_job_or_hash(
+                    &dir_for_cleanup,
+                    &job_id_for_cleanup,
+                    submitted_hash.as_deref(),
+                );
                 let next = match outcome {
                     Ok(raw) => {
                         let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
@@ -3945,6 +4052,9 @@ impl Module {
     /// empty and there is neither a running proof nor an undelivered finished proof.
     pub fn claim_private_status(&mut self, job_id: &str) -> String {
         let trimmed = job_id.trim();
+        if trimmed.is_empty() {
+            self.resume_persisted_pending_sends();
+        }
         let key = if trimmed.is_empty() {
             let running_key = self
                 .private_claim_jobs
@@ -3952,7 +4062,7 @@ impl Module {
                 .find(|(_, job)| {
                     job.state
                         .lock()
-                        .map(|s| matches!(*s, PrivateClaimState::Running))
+                        .map(|s| matches!(*s, PrivateClaimState::Running { .. }))
                         .unwrap_or(false)
                 })
                 .map(|(k, _)| k.clone());
@@ -3964,7 +4074,7 @@ impl Module {
                             && job
                                 .state
                                 .lock()
-                                .map(|s| !matches!(*s, PrivateClaimState::Running))
+                                .map(|s| !matches!(*s, PrivateClaimState::Running { .. }))
                                 .unwrap_or(true)
                     })
                     .max_by(|(ka, ja), (kb, jb)| {
@@ -3988,7 +4098,7 @@ impl Module {
         } else {
             trimmed.to_string()
         };
-        let (schedule_id, started_ms, needs_refresh, snapshot) = {
+        let (schedule_id, started_ms, needs_refresh, running_tx, snapshot) = {
             let Some(job) = self.private_claim_jobs.get_mut(&key) else {
                 return json!({
                     "ok": false,
@@ -3997,40 +4107,78 @@ impl Module {
                 })
                 .to_string();
             };
-            let snapshot = match job.state.lock() {
+            let (running_tx, snapshot) = match job.state.lock() {
                 Ok(guard) => match &*guard {
-                    PrivateClaimState::Running => None,
-                    PrivateClaimState::Done(val) => Some(Ok(val.clone())),
+                    PrivateClaimState::Running {
+                        tx_hash,
+                        signer,
+                        nonce,
+                        submitted_at,
+                    } => (
+                        (tx_hash.clone(), signer.clone(), *nonce, *submitted_at),
+                        None,
+                    ),
+                    PrivateClaimState::Done(val) => {
+                        ((None, None, None, None), Some(Ok(val.clone())))
+                    }
                     PrivateClaimState::Failed {
                         error,
                         code,
                         detail,
-                    } => Some(Err((error.clone(), *code, detail.clone()))),
+                    } => (
+                        (None, None, None, None),
+                        Some(Err((error.clone(), *code, detail.clone()))),
+                    ),
                 },
-                Err(_) => Some(Err((
-                    "Private claim proving stopped unexpectedly.".to_string(),
-                    None,
-                    None,
-                ))),
+                Err(_) => (
+                    (None, None, None, None),
+                    Some(Err((
+                        "Private claim proving stopped unexpectedly.".to_string(),
+                        None,
+                        None,
+                    ))),
+                ),
             };
             let needs_refresh = snapshot.is_some() && !job.refreshed_parent;
             if needs_refresh {
                 job.refreshed_parent = true;
             }
-            (job.schedule_id, job.started_ms, needs_refresh, snapshot)
+            (
+                job.schedule_id,
+                job.started_ms,
+                needs_refresh,
+                running_tx,
+                snapshot,
+            )
         };
         if needs_refresh {
             self.sync_after_worker();
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
-            None => ok(json!({
-                "job": key,
-                "schedule_id": schedule_id,
-                "status": "running",
-                "started_ms": started_ms,
-                "elapsed_ms": elapsed_ms,
-            })),
+            None => {
+                let (tx_hash, signer, nonce, submitted_at) = running_tx;
+                let mut reply = json!({
+                    "job": key,
+                    "schedule_id": schedule_id,
+                    "status": "running",
+                    "started_ms": started_ms,
+                    "elapsed_ms": elapsed_ms,
+                });
+                if let Some(hash) = tx_hash {
+                    reply["tx_hash"] = json!(hash);
+                }
+                if let Some(s) = signer {
+                    reply["signer"] = json!(s);
+                }
+                if let Some(n) = nonce {
+                    reply["nonce"] = json!(n);
+                }
+                if let Some(at) = submitted_at {
+                    reply["submitted_at"] = json!(at);
+                }
+                ok(reply)
+            }
             Some(Ok(val)) => {
                 let tx = val.get("tx").cloned().unwrap_or(Value::Null);
                 let tx_hash = tx.get("hash").and_then(Value::as_str).map(str::to_string);
@@ -4068,17 +4216,475 @@ impl Module {
         }
     }
 
+    fn attach_send_hooks(
+        &mut self,
+        template: pending_send::PendingSend,
+        progress: std::sync::Arc<std::sync::Mutex<WalletSendState>>,
+    ) {
+        #[cfg(feature = "lez")]
+        {
+            let dir = self.dir.clone();
+            if let Ok(client) = self.client() {
+                if let AppBackend::Wallet(backend) = client.backend_mut() {
+                    backend.set_wait_forever(true);
+                    backend.set_on_submitted(Some(std::sync::Arc::new(
+                        move |sub: vesting_sdk::SubmittedTx| {
+                            let now = now_epoch_ms();
+                            let signer_b58 = sub
+                                .signer
+                                .map(|s| b58(&s))
+                                .unwrap_or_else(|| template.signer.clone());
+                            eprintln!(
+                                "vesting: submitted {} tx {} (signer={}, nonce={:?})",
+                                template.kind, sub.hash, signer_b58, sub.nonce
+                            );
+                            let mut rec = template.clone();
+                            rec.tx_hash = sub.hash.clone();
+                            rec.signer = signer_b58.clone();
+                            rec.nonce = sub.nonce;
+                            rec.submitted_at = now;
+                            let _ = pending_send::upsert(&dir, rec);
+                            if let Ok(mut slot) = progress.lock() {
+                                if let WalletSendState::Running {
+                                    tx_hash,
+                                    signer,
+                                    nonce,
+                                    submitted_at,
+                                    ..
+                                } = &mut *slot
+                                {
+                                    *tx_hash = Some(sub.hash);
+                                    *signer = Some(signer_b58);
+                                    *nonce = sub.nonce;
+                                    *submitted_at = Some(now);
+                                }
+                            }
+                        },
+                    )));
+                }
+            }
+        }
+        #[cfg(not(feature = "lez"))]
+        {
+            let _ = (template, progress);
+        }
+    }
+
+    fn attach_private_claim_hooks(
+        &mut self,
+        template: pending_send::PendingSend,
+        progress: std::sync::Arc<std::sync::Mutex<PrivateClaimState>>,
+    ) {
+        #[cfg(feature = "lez")]
+        {
+            let dir = self.dir.clone();
+            if let Ok(client) = self.client() {
+                if let AppBackend::Wallet(backend) = client.backend_mut() {
+                    backend.set_wait_forever(true);
+                    backend.set_on_submitted(Some(std::sync::Arc::new(
+                        move |sub: vesting_sdk::SubmittedTx| {
+                            let now = now_epoch_ms();
+                            let signer_b58 = sub
+                                .signer
+                                .map(|s| b58(&s))
+                                .unwrap_or_else(|| template.signer.clone());
+                            eprintln!(
+                                "vesting: submitted private claim tx {} (signer={}, nonce={:?})",
+                                sub.hash, signer_b58, sub.nonce
+                            );
+                            let mut rec = template.clone();
+                            rec.tx_hash = sub.hash.clone();
+                            rec.signer = signer_b58.clone();
+                            rec.nonce = sub.nonce;
+                            rec.submitted_at = now;
+                            let _ = pending_send::upsert(&dir, rec);
+                            if let Ok(mut slot) = progress.lock() {
+                                if let PrivateClaimState::Running {
+                                    tx_hash,
+                                    signer,
+                                    nonce,
+                                    submitted_at,
+                                } = &mut *slot
+                                {
+                                    *tx_hash = Some(sub.hash);
+                                    *signer = Some(signer_b58);
+                                    *nonce = sub.nonce;
+                                    *submitted_at = Some(now);
+                                }
+                            }
+                        },
+                    )));
+                }
+            }
+        }
+        #[cfg(not(feature = "lez"))]
+        {
+            let _ = (template, progress);
+        }
+    }
+
+    fn finalize_resumed_send(&mut self, rec: &pending_send::PendingSend, block: u64) -> Value {
+        let tx = json!({ "hash": rec.tx_hash, "block": block });
+        if rec.kind == "add_token" {
+            self.reload_added_tokens_from_disk();
+            let def_str = rec.definition.clone().unwrap_or_default();
+            let mut name: Option<String> = rec.token_label.clone();
+            let mut symbol: Option<String> = None;
+            let mut decimals: Option<u8> = None;
+            let mut total_supply = String::new();
+            let mut token_program_b58 = String::new();
+            if let Ok(id) = Self::parse_token_definition_arg(&def_str) {
+                let listed = display::listed(&id);
+                if let Some(t) = &listed {
+                    symbol = Some(t.symbol.clone());
+                    decimals = Some(t.decimals);
+                }
+                if let Ok(Ok((canonical, def))) = self.fetch_canonical_token(&id) {
+                    token_program_b58 = b58(&canonical);
+                    if let Some(cleaned) = display::clean_token_name(&def.name) {
+                        name = Some(cleaned);
+                    }
+                    total_supply = def.total_supply.to_string();
+                }
+                if !def_str.is_empty() {
+                    if let Some(existing) = self.settings.added_tokens.iter_mut().find(|t| {
+                        t.definition == def_str
+                            && (t.token_program.is_empty()
+                                || token_program_b58.is_empty()
+                                || t.token_program == token_program_b58)
+                    }) {
+                        existing.hidden = false;
+                        if let Some(n) = &name {
+                            existing.name = n.clone();
+                        }
+                        if let Some(s) = &symbol {
+                            existing.symbol = s.clone();
+                        }
+                        if decimals.is_some() {
+                            existing.decimals = decimals;
+                        }
+                        if !total_supply.is_empty() {
+                            existing.total_supply = total_supply.clone();
+                        }
+                        if !token_program_b58.is_empty() {
+                            existing.token_program = token_program_b58.clone();
+                        }
+                        existing.account.clear();
+                    } else {
+                        self.settings.added_tokens.push(AddedToken {
+                            definition: def_str.clone(),
+                            name: name.clone().unwrap_or_default(),
+                            symbol: symbol.clone().unwrap_or_default(),
+                            decimals,
+                            total_supply: total_supply.clone(),
+                            token_program: token_program_b58,
+                            account: String::new(),
+                            hidden: false,
+                        });
+                    }
+                    let _ = self.save_settings();
+                }
+            }
+            return json!({
+                "ok": true,
+                "definition": def_str,
+                "name": name,
+                "symbol": symbol,
+                "decimals": decimals,
+                "total_supply": total_supply,
+                "owner": rec.owner,
+                "account": rec.account,
+                "is_ata": true,
+                "already_ready": false,
+                "resumed": true,
+                "tx": tx,
+                "tx_hash": rec.tx_hash,
+            });
+        }
+        if rec.kind == "create" {
+            let mut imported_id: Option<u64> = None;
+            if let Some(addr) = rec.schedule_address.as_deref() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&self.import_schedule(addr)) {
+                    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                        imported_id = parsed.get("id").and_then(Value::as_u64);
+                    }
+                }
+            }
+            return json!({
+                "ok": true,
+                "id": imported_id,
+                "schedule_address": rec.schedule_address,
+                "resumed": true,
+                "tx": tx,
+                "tx_hash": rec.tx_hash,
+            });
+        }
+        json!({
+            "ok": true,
+            "schedule_id": rec.schedule_id,
+            "resumed": true,
+            "tx": tx,
+            "tx_hash": rec.tx_hash,
+        })
+    }
+
+    /// Reload any submitted wallet-folder sends persisted in `<dir>/pending-sends.json` for the
+    /// active wallet folder and resume polling them indefinitely until they land on chain.
+    fn resume_persisted_pending_sends(&mut self) {
+        if !self.wallet_open || self.is_worker {
+            return;
+        }
+        let records = pending_send::find_for_wallet(&self.dir, &self.settings.wallet_dir);
+        for rec in records {
+            if rec.tx_hash.trim().is_empty() {
+                continue;
+            }
+            if rec.kind == "claim_private" {
+                if self.private_claim_jobs.contains_key(&rec.job_id) {
+                    continue;
+                }
+                if let Some(seq) = rec
+                    .job_id
+                    .strip_prefix("pc-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if seq > self.private_claim_seq {
+                        self.private_claim_seq = seq;
+                    }
+                }
+                let rpc_url = if !rec.network_rpc.trim().is_empty() {
+                    rec.network_rpc.clone()
+                } else {
+                    self.network
+                        .as_ref()
+                        .map(|n| n.rpc.clone())
+                        .or_else(|| self.effective_network().ok().map(|n| n.rpc))
+                        .unwrap_or_default()
+                };
+                if rpc_url.trim().is_empty() {
+                    continue;
+                }
+                let started_ms = if rec.submitted_at > 0 {
+                    rec.submitted_at
+                } else {
+                    now_epoch_ms()
+                };
+                let state =
+                    std::sync::Arc::new(std::sync::Mutex::new(PrivateClaimState::Running {
+                        tx_hash: Some(rec.tx_hash.clone()),
+                        signer: (!rec.signer.is_empty()).then(|| rec.signer.clone()),
+                        nonce: rec.nonce,
+                        submitted_at: Some(started_ms),
+                    }));
+                self.private_claim_jobs.insert(
+                    rec.job_id.clone(),
+                    PrivateClaimJob {
+                        schedule_id: rec.schedule_id.unwrap_or(0),
+                        started_ms,
+                        state: std::sync::Arc::clone(&state),
+                        refreshed_parent: false,
+                    },
+                );
+                eprintln!(
+                    "vesting: resuming pending private claim tx {} (job={}, signer={}, nonce={:?})",
+                    rec.tx_hash, rec.job_id, rec.signer, rec.nonce
+                );
+                let dir = self.dir.clone();
+                std::thread::spawn(move || {
+                    let found: Result<vesting_sdk::lez::TxStatus, ()> =
+                        vesting_sdk::lez::poll_for_tx_forever(
+                            || match vesting_sdk::lez::fetch_tx_status(&rpc_url, &rec.tx_hash) {
+                                Ok(status) => Ok(status),
+                                Err(_) => Ok(None),
+                            },
+                            |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                        );
+                    let _ = pending_send::remove_by_job_or_hash(
+                        &dir,
+                        &rec.job_id,
+                        Some(rec.tx_hash.as_str()),
+                    );
+                    let next = match found {
+                        Ok(tx_status) if tx_status.reverted == Some(true) => {
+                            PrivateClaimState::Failed {
+                                error: format!(
+                                    "Transaction {} was included in block {} but reverted.",
+                                    short_code(&rec.tx_hash),
+                                    tx_status.block
+                                ),
+                                code: None,
+                                detail: None,
+                            }
+                        }
+                        Ok(tx_status) => PrivateClaimState::Done(json!({
+                            "ok": true,
+                            "schedule_id": rec.schedule_id,
+                            "resumed": true,
+                            "tx": { "hash": rec.tx_hash, "block": tx_status.block },
+                            "tx_hash": rec.tx_hash,
+                        })),
+                        Err(()) => PrivateClaimState::Failed {
+                            error: "Checking the pending transaction stopped unexpectedly."
+                                .to_string(),
+                            code: None,
+                            detail: None,
+                        },
+                    };
+                    if let Ok(mut slot) = state.lock() {
+                        *slot = next;
+                    }
+                });
+                continue;
+            }
+            if self.wallet_send_jobs.contains_key(&rec.job_id) {
+                continue;
+            }
+            if let Some(seq) = rec
+                .job_id
+                .strip_prefix("ws-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if seq > self.wallet_send_seq {
+                    self.wallet_send_seq = seq;
+                }
+            }
+            let rpc_url = if !rec.network_rpc.trim().is_empty() {
+                rec.network_rpc.clone()
+            } else {
+                self.network
+                    .as_ref()
+                    .map(|n| n.rpc.clone())
+                    .or_else(|| self.effective_network().ok().map(|n| n.rpc))
+                    .unwrap_or_default()
+            };
+            if rpc_url.trim().is_empty() {
+                continue;
+            }
+            let started_ms = if rec.submitted_at > 0 {
+                rec.submitted_at
+            } else {
+                now_epoch_ms()
+            };
+            let step_label = if rec.kind == "add_token" {
+                rec.token_label
+                    .as_ref()
+                    .map(|l| format!("Setting up your {l} account…"))
+            } else {
+                None
+            };
+            let state = std::sync::Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+                step: (rec.kind == "add_token").then_some(1),
+                steps: (rec.kind == "add_token").then_some(1),
+                step_label,
+                tx_hash: Some(rec.tx_hash.clone()),
+                signer: (!rec.signer.is_empty()).then(|| rec.signer.clone()),
+                nonce: rec.nonce,
+                submitted_at: Some(started_ms),
+            }));
+            self.wallet_send_jobs.insert(
+                rec.job_id.clone(),
+                WalletSendJob {
+                    kind: rec.kind.clone(),
+                    schedule_id: rec.schedule_id,
+                    action_key: rec.action_key.clone(),
+                    signer: (!rec.signer.is_empty()).then(|| rec.signer.clone()),
+                    definition: rec.definition.clone(),
+                    owner: rec.owner.clone(),
+                    account: rec.account.clone(),
+                    token_label: rec.token_label.clone(),
+                    started_ms,
+                    state: std::sync::Arc::clone(&state),
+                    refreshed_parent: false,
+                },
+            );
+            eprintln!(
+                "vesting: resuming pending {} tx {} (job={}, signer={}, nonce={:?})",
+                rec.kind, rec.tx_hash, rec.job_id, rec.signer, rec.nonce
+            );
+            let dir = self.dir.clone();
+            let settings = self.settings.clone();
+            let password = self.password.clone();
+            #[cfg(not(feature = "lez"))]
+            let expected_wallet_password = self.expected_wallet_password.clone();
+            let wallet_rpc = self.wallet_rpc.clone();
+            let guard = self.guard.clone();
+            let guard_local = self.guard_local;
+            let caching = self.caching;
+            let token_names = self.token_names.clone();
+            std::thread::spawn(move || {
+                let found: Result<vesting_sdk::lez::TxStatus, ()> =
+                    vesting_sdk::lez::poll_for_tx_forever(
+                        || match vesting_sdk::lez::fetch_tx_status(&rpc_url, &rec.tx_hash) {
+                            Ok(status) => Ok(status),
+                            Err(_) => Ok(None),
+                        },
+                        |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                    );
+                let _ = pending_send::remove_by_job_or_hash(
+                    &dir,
+                    &rec.job_id,
+                    Some(rec.tx_hash.as_str()),
+                );
+                let next = match found {
+                    Ok(tx_status) if tx_status.reverted == Some(true) => {
+                        eprintln!(
+                            "vesting: resumed {} tx {} reverted in block {}",
+                            rec.kind, rec.tx_hash, tx_status.block
+                        );
+                        WalletSendState::Failed(json!({
+                            "ok": false,
+                            "error": format!(
+                                "Transaction {} was included in block {} but reverted.",
+                                short_code(&rec.tx_hash),
+                                tx_status.block
+                            ),
+                            "tx": { "hash": rec.tx_hash, "block": tx_status.block },
+                            "tx_hash": rec.tx_hash,
+                        }))
+                    }
+                    Ok(tx_status) => {
+                        eprintln!(
+                            "vesting: resumed {} tx {} landed in block {}",
+                            rec.kind, rec.tx_hash, tx_status.block
+                        );
+                        let mut worker = Module::new(&dir);
+                        worker.is_worker = true;
+                        worker.settings = settings;
+                        worker.password = password;
+                        #[cfg(not(feature = "lez"))]
+                        {
+                            worker.expected_wallet_password = expected_wallet_password;
+                        }
+                        worker.wallet_rpc = wallet_rpc;
+                        worker.guard = guard;
+                        worker.guard_local = guard_local;
+                        worker.caching = caching;
+                        worker.token_names = token_names;
+                        let val = worker.finalize_resumed_send(&rec, tx_status.block);
+                        WalletSendState::Done(val)
+                    }
+                    Err(()) => WalletSendState::Failed(json!({
+                        "ok": false,
+                        "error": "Checking the pending transaction stopped unexpectedly.",
+                    })),
+                };
+                if let Ok(mut slot) = state.lock() {
+                    *slot = next;
+                }
+            });
+        }
+    }
+
     /// Start a wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
-    /// `signal_milestone`, `transfer`) in the background and return `{job}` at once so waiting for
-    /// the network to include the transaction never blocks the module's read queue.
-    /// Validates identically to the direct method before spawning the worker.
+    /// `signal_milestone`, `transfer`, `add_token`) in the background and return `{job}` at once
+    /// so waiting for the network to include the transaction never blocks the module's read queue.
+    /// If the exact same action is already pending, attaches to that job instead of sending again.
+    /// If a different action from the same signer account is already pending, maps cleanly to the
+    /// plain waiting message (never raw mempool/nonce errors).
     pub fn wallet_send_start(&mut self, kind: &str, args_json: &str) -> String {
         self.reload_added_tokens_from_disk();
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
-        }
-        if self.wallet_job_running() {
-            return self.fail_wallet_busy();
         }
         answer(|| {
             let _ = self.client()?;
@@ -4087,6 +4693,10 @@ impl Module {
                     .require_wallet_open()
                     .err()
                     .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            self.resume_persisted_pending_sends();
+            if self.private_claim_running() {
+                return Ok(self.fail_wallet_busy());
             }
             let canonical_kind = match kind.trim() {
                 "create" => "create",
@@ -4098,6 +4708,15 @@ impl Module {
                 "add_token" | "setup_token" => "add_token",
                 other => return Err(format!("unknown wallet send kind '{other}'")),
             };
+            let action_key;
+            let signer_b58;
+            let mut extra_def: Option<String> = None;
+            let mut extra_owner: Option<String> = None;
+            let mut extra_account: Option<String> = None;
+            let mut extra_label: Option<String> = None;
+            let mut extra_to: Option<String> = None;
+            let mut extra_index: Option<u64> = None;
+            let mut extra_new_beneficiary: Option<String> = None;
             let (plan, schedule_id) = match canonical_kind {
                 "create" => {
                     self.refuse_create_on_earlier()?;
@@ -4105,8 +4724,16 @@ impl Module {
                         .map_err(|e| format!("invalid JSON: {e}"))?;
                     let mut resolved = Vec::new();
                     self.resolve_fields(&mut row, &mut resolved)?;
-                    let _ = wire::create_params(&row)?;
+                    let params = wire::create_params(&row)?;
                     let _ = wire::sponsor(&row)?;
+                    let creator_b58 = b58(&params.creator);
+                    action_key = pending_send::action_key_create(
+                        &creator_b58,
+                        &b58(&params.beneficiary),
+                        &b58(&params.token),
+                        &params.total.to_string(),
+                    );
+                    signer_b58 = Some(creator_b58);
                     (
                         WalletSendPlan::Create {
                             payload: args_json.to_string(),
@@ -4124,7 +4751,7 @@ impl Module {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    self.validate_schedule_exists(id)?;
+                    let sched = self.load_schedule_for_send(id)?;
                     if let Some(ref dest) = to {
                         if dest.starts_with("Private/") {
                             return Err(
@@ -4133,20 +4760,27 @@ impl Module {
                         }
                         let _ = self.resolve(dest)?;
                     }
+                    action_key = pending_send::action_key_claim(id, to.as_deref());
+                    signer_b58 = Some(b58(&sched.beneficiary));
+                    extra_to = to.clone();
                     (WalletSendPlan::Claim { id, to }, Some(id))
                 }
                 "cancel" => {
                     let args: Value = serde_json::from_str(args_json)
                         .map_err(|e| format!("invalid JSON: {e}"))?;
                     let id = parse_json_index(&args, "id")?;
-                    self.validate_schedule_exists(id)?;
+                    let sched = self.load_schedule_for_send(id)?;
+                    action_key = pending_send::action_key_cancel(id);
+                    signer_b58 = Some(b58(&sched.cancel_authority));
                     (WalletSendPlan::Cancel { id }, Some(id))
                 }
                 "make_irrevocable" => {
                     let args: Value = serde_json::from_str(args_json)
                         .map_err(|e| format!("invalid JSON: {e}"))?;
                     let id = parse_json_index(&args, "id")?;
-                    self.validate_schedule_exists(id)?;
+                    let sched = self.load_schedule_for_send(id)?;
+                    action_key = pending_send::action_key_irrevocable(id);
+                    signer_b58 = Some(b58(&sched.cancel_authority));
                     (WalletSendPlan::MakeIrrevocable { id }, Some(id))
                 }
                 "signal_milestone" => {
@@ -4154,7 +4788,10 @@ impl Module {
                         .map_err(|e| format!("invalid JSON: {e}"))?;
                     let id = parse_json_index(&args, "id")?;
                     let index = parse_json_index(&args, "index")?;
-                    self.validate_schedule_exists(id)?;
+                    let sched = self.load_schedule_for_send(id)?;
+                    action_key = pending_send::action_key_signal(id, index);
+                    signer_b58 = Some(b58(&sched.milestone_authority));
+                    extra_index = Some(index);
                     (WalletSendPlan::SignalMilestone { id, index }, Some(id))
                 }
                 "transfer" => {
@@ -4169,8 +4806,11 @@ impl Module {
                         .filter(|s| !s.is_empty())
                         .ok_or("new_beneficiary is required")?
                         .to_string();
-                    self.validate_schedule_exists(id)?;
+                    let sched = self.load_schedule_for_send(id)?;
                     let _ = self.resolve(&new_beneficiary)?;
+                    action_key = pending_send::action_key_transfer(id, &new_beneficiary);
+                    signer_b58 = Some(b58(&sched.beneficiary));
+                    extra_new_beneficiary = Some(new_beneficiary.clone());
                     (
                         WalletSendPlan::Transfer {
                             id,
@@ -4198,14 +4838,135 @@ impl Module {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let sched_id_opt = args.get("schedule_id").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    });
                     let id = Self::parse_token_definition_arg(&definition)?;
-                    if let Err(refusal_json) = self.fetch_canonical_token(&id)? {
-                        return Ok(refusal_json);
+                    let (canonical_tp, def_info) = match self.fetch_canonical_token(&id)? {
+                        Ok(found) => found,
+                        Err(refusal_json) => return Ok(refusal_json),
+                    };
+                    let def_b58 = b58(&id);
+                    let accts = self.wallet_accounts().unwrap_or_default();
+                    let owner_id = owner
+                        .as_deref()
+                        .and_then(names::parse_address)
+                        .or_else(|| accts.iter().find(|a| !a.private).map(|a| a.id));
+                    let owner_b58 = owner_id.map(|o| b58(&o)).unwrap_or_default();
+                    action_key = pending_send::action_key_add_token(&owner_b58, &def_b58);
+                    signer_b58 = if !owner_b58.is_empty() {
+                        Some(owner_b58.clone())
+                    } else {
+                        None
+                    };
+                    extra_def = Some(def_b58.clone());
+                    extra_owner = (!owner_b58.is_empty()).then_some(owner_b58);
+                    let listed = display::listed(&id);
+                    extra_label = listed
+                        .as_ref()
+                        .map(|t| t.symbol.clone())
+                        .or_else(|| display::clean_token_name(&def_info.name))
+                        .or_else(|| Some(short_code(&def_b58)));
+                    if let (Some(o_id), Some(ata_prog)) =
+                        (owner_id, self.network.as_ref().and_then(|n| n.ata_program))
+                    {
+                        let (ata, _) = vesting_sdk::lez::derive_token_account(
+                            ata_prog,
+                            canonical_tp,
+                            o_id,
+                            id,
+                        );
+                        extra_account = Some(b58(&ata));
                     }
-                    (WalletSendPlan::AddToken { definition, owner }, None)
+                    (WalletSendPlan::AddToken { definition, owner }, sched_id_opt)
                 }
                 _ => unreachable!(),
             };
+
+            // Item C: if the exact same action is already running/pending, attach to it rather
+            // than failing or submitting a duplicate transaction.
+            let mut attach_reply: Option<Value> = None;
+            let mut same_signer_pending: Option<(String, String, Option<String>, String)> = None;
+            for (k, job) in &self.wallet_send_jobs {
+                let running_info = job.state.lock().ok().and_then(|s| match &*s {
+                    WalletSendState::Running {
+                        tx_hash,
+                        signer,
+                        nonce,
+                        submitted_at,
+                        step_label,
+                        ..
+                    } => Some((
+                        tx_hash.clone(),
+                        signer.clone(),
+                        *nonce,
+                        *submitted_at,
+                        step_label.clone(),
+                    )),
+                    _ => None,
+                });
+                let Some((tx_hash, running_signer, nonce, submitted_at, step_label)) = running_info
+                else {
+                    continue;
+                };
+                if !action_key.is_empty() && job.action_key == action_key {
+                    let mut reply = json!({
+                        "job": k,
+                        "kind": job.kind,
+                        "schedule_id": job.schedule_id,
+                        "state": "running",
+                        "attached": true,
+                        "started_ms": job.started_ms,
+                    });
+                    if let Some(h) = tx_hash {
+                        reply["tx_hash"] = json!(h);
+                    }
+                    if let Some(s) = running_signer.or_else(|| job.signer.clone()) {
+                        reply["signer"] = json!(s);
+                    }
+                    if let Some(n) = nonce {
+                        reply["nonce"] = json!(n);
+                    }
+                    if let Some(at) = submitted_at {
+                        reply["submitted_at"] = json!(at);
+                    }
+                    if let Some(lbl) = step_label {
+                        reply["step_label"] = json!(lbl);
+                    }
+                    attach_reply = Some(reply);
+                    break;
+                }
+                let eff_signer = running_signer.or_else(|| job.signer.clone());
+                if let (Some(req_s), Some(job_s)) = (signer_b58.as_deref(), eff_signer.as_deref()) {
+                    if req_s == job_s {
+                        same_signer_pending =
+                            Some((k.clone(), job.kind.clone(), tx_hash, job_s.to_string()));
+                    }
+                }
+            }
+            if let Some(reply) = attach_reply {
+                return Ok(ok(reply));
+            }
+            if let Some((pending_job, pending_kind, pending_tx, acct)) = same_signer_pending {
+                let mut reply = json!({
+                    "ok": false,
+                    "already_pending": true,
+                    "sending": true,
+                    "pending_job": pending_job,
+                    "pending_kind": pending_kind,
+                    "pending_account": acct,
+                    "error": pending_send::already_pending_message(Some(&acct)),
+                });
+                if let Some(tx) = pending_tx {
+                    reply["pending_tx_hash"] = json!(tx);
+                }
+                return Ok(reply.to_string());
+            }
+            if self.wallet_job_running() {
+                return Ok(self.fail_wallet_busy());
+            }
+
             // Warm cached accounts before the worker becomes the sole wallet writer.
             let _ = self.wallet_accounts();
             self.wallet_send_seq += 1;
@@ -4215,18 +4976,29 @@ impl Module {
                 step: None,
                 steps: None,
                 step_label: None,
+                tx_hash: None,
+                signer: signer_b58.clone(),
+                nonce: None,
+                submitted_at: None,
             }));
             self.wallet_send_jobs.insert(
                 job_id.clone(),
                 WalletSendJob {
                     kind: canonical_kind.to_string(),
                     schedule_id,
+                    action_key: action_key.clone(),
+                    signer: signer_b58.clone(),
+                    definition: extra_def.clone(),
+                    owner: extra_owner.clone(),
+                    account: extra_account.clone(),
+                    token_label: extra_label.clone(),
                     started_ms,
                     state: std::sync::Arc::clone(&state),
                     refreshed_parent: false,
                 },
             );
             let dir = self.dir.clone();
+            let dir_for_cleanup = dir.clone();
             let settings = self.settings.clone();
             let password = self.password.clone();
             #[cfg(not(feature = "lez"))]
@@ -4237,6 +5009,32 @@ impl Module {
             let caching = self.caching;
             let token_names = self.token_names.clone();
             let progress = std::sync::Arc::clone(&state);
+            let rpc_for_worker = self
+                .network
+                .as_ref()
+                .map(|n| n.rpc.clone())
+                .unwrap_or_default();
+            let template = pending_send::PendingSend {
+                job_id: job_id.clone(),
+                kind: canonical_kind.to_string(),
+                tx_hash: String::new(),
+                signer: signer_b58.clone().unwrap_or_default(),
+                nonce: None,
+                submitted_at: started_ms,
+                wallet_dir: self.settings.wallet_dir.clone(),
+                network_rpc: rpc_for_worker,
+                schedule_id,
+                action_key,
+                definition: extra_def,
+                owner: extra_owner,
+                account: extra_account,
+                token_label: extra_label,
+                schedule_address: None,
+                to: extra_to,
+                index: extra_index,
+                new_beneficiary: extra_new_beneficiary,
+            };
+            let job_id_for_cleanup = job_id.clone();
             #[cfg(test)]
             let test_fail_next_token_init = std::sync::Arc::clone(&self.test_fail_next_token_init);
             #[cfg(test)]
@@ -4244,6 +5042,7 @@ impl Module {
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut worker = Module::new(&dir);
+                    worker.is_worker = true;
                     let has_disk_settings = dir.join("settings.json").exists();
                     let disk_added_tokens = worker.settings.added_tokens;
                     #[cfg(not(feature = "lez"))]
@@ -4271,6 +5070,7 @@ impl Module {
                         worker.test_fail_next_token_init = test_fail_next_token_init;
                         worker.test_setup_transfers = test_setup_transfers;
                     }
+                    worker.attach_send_hooks(template, std::sync::Arc::clone(&progress));
                     match plan {
                         WalletSendPlan::Create { payload } => worker.create(&payload),
                         WalletSendPlan::Claim { id, to } => match to {
@@ -4291,12 +5091,31 @@ impl Module {
                         }
                     }
                 }));
+                let submitted_hash = state.lock().ok().and_then(|s| match &*s {
+                    WalletSendState::Running { tx_hash, .. } => tx_hash.clone(),
+                    _ => None,
+                });
+                let _ = pending_send::remove_by_job_or_hash(
+                    &dir_for_cleanup,
+                    &job_id_for_cleanup,
+                    submitted_hash.as_deref(),
+                );
                 let next = match outcome {
                     Ok(raw) => {
                         let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
                             json!({ "ok": false, "error": "The transaction returned an unreadable reply." })
                         });
                         if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                            if let Some(h) = parsed
+                                .get("tx")
+                                .and_then(|t| t.get("hash"))
+                                .and_then(Value::as_str)
+                            {
+                                eprintln!(
+                                    "vesting: confirmed {} tx {} (job={})",
+                                    canonical_kind, h, job_id_for_cleanup
+                                );
+                            }
                             WalletSendState::Done(parsed)
                         } else {
                             WalletSendState::Failed(parsed)
@@ -4311,22 +5130,30 @@ impl Module {
                     *slot = next;
                 }
             });
-            Ok(ok(json!({
+            let mut started_reply = json!({
                 "job": job_id,
                 "kind": canonical_kind,
                 "schedule_id": schedule_id,
                 "state": "running",
                 "started_ms": started_ms,
-            })))
+            });
+            if let Some(s) = signer_b58 {
+                started_reply["signer"] = json!(s);
+            }
+            Ok(ok(started_reply))
         })
     }
 
     /// Status of a background wallet-folder send started with [`Self::wallet_send_start`]:
-    /// `state` is `"running"`, `"done"` (with `result`, exact direct-method reply), `"failed"`
-    /// (with `result`, exact direct-method error reply), or `"idle"` when `job_id` is empty and
-    /// there is neither a running send nor an undelivered finished send.
+    /// `state` is `"running"` (with `tx_hash`, `signer`, `nonce`, `submitted_at` as soon as
+    /// submitted), `"done"` (with `result`, exact direct-method reply), `"failed"` (with `result`,
+    /// exact direct-method error reply), or `"idle"` when `job_id` is empty and there is neither a
+    /// running send nor an undelivered finished send.
     pub fn wallet_send_status(&mut self, job_id: &str) -> String {
         let trimmed = job_id.trim();
+        if trimmed.is_empty() && self.wallet_open && !self.is_worker {
+            self.resume_persisted_pending_sends();
+        }
         let key = if trimmed.is_empty() {
             let running_key = self
                 .wallet_send_jobs
@@ -4370,7 +5197,19 @@ impl Module {
         } else {
             trimmed.to_string()
         };
-        let (kind, schedule_id, started_ms, needs_refresh, running_progress, snapshot) = {
+        let (
+            kind,
+            schedule_id,
+            job_signer,
+            job_def,
+            job_owner,
+            job_account,
+            job_token_label,
+            started_ms,
+            needs_refresh,
+            running_progress,
+            snapshot,
+        ) = {
             let Some(job) = self.wallet_send_jobs.get_mut(&key) else {
                 return json!({
                     "ok": false,
@@ -4385,12 +5224,33 @@ impl Module {
                         step,
                         steps,
                         step_label,
-                    } => ((*step, *steps, step_label.clone()), None),
-                    WalletSendState::Done(val) => ((None, None, None), Some(Ok(val.clone()))),
-                    WalletSendState::Failed(val) => ((None, None, None), Some(Err(val.clone()))),
+                        tx_hash,
+                        signer,
+                        nonce,
+                        submitted_at,
+                    } => (
+                        (
+                            *step,
+                            *steps,
+                            step_label.clone(),
+                            tx_hash.clone(),
+                            signer.clone(),
+                            *nonce,
+                            *submitted_at,
+                        ),
+                        None,
+                    ),
+                    WalletSendState::Done(val) => (
+                        (None, None, None, None, None, None, None),
+                        Some(Ok(val.clone())),
+                    ),
+                    WalletSendState::Failed(val) => (
+                        (None, None, None, None, None, None, None),
+                        Some(Err(val.clone())),
+                    ),
                 },
                 Err(_) => (
-                    (None, None, None),
+                    (None, None, None, None, None, None, None),
                     Some(Err(json!({
                         "ok": false,
                         "error": "Sending the transaction stopped unexpectedly.",
@@ -4404,6 +5264,11 @@ impl Module {
             (
                 job.kind.clone(),
                 job.schedule_id,
+                job.signer.clone(),
+                job.definition.clone(),
+                job.owner.clone(),
+                job.account.clone(),
+                job.token_label.clone(),
                 job.started_ms,
                 needs_refresh,
                 running_progress,
@@ -4416,7 +5281,8 @@ impl Module {
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
             None => {
-                let (step, steps, step_label) = running_progress;
+                let (step, steps, step_label, tx_hash, running_signer, nonce, submitted_at) =
+                    running_progress;
                 let mut reply = json!({
                     "job": key,
                     "kind": kind,
@@ -4434,26 +5300,81 @@ impl Module {
                 if let Some(step_label) = step_label {
                     reply["step_label"] = json!(step_label);
                 }
+                if let Some(hash) = tx_hash {
+                    reply["tx_hash"] = json!(hash);
+                }
+                if let Some(s) = running_signer.or(job_signer) {
+                    reply["signer"] = json!(s);
+                }
+                if let Some(n) = nonce {
+                    reply["nonce"] = json!(n);
+                }
+                if let Some(at) = submitted_at {
+                    reply["submitted_at"] = json!(at);
+                }
+                if let Some(def) = job_def {
+                    reply["definition"] = json!(def);
+                }
+                if let Some(o) = job_owner {
+                    reply["owner"] = json!(o);
+                }
+                if let Some(a) = job_account {
+                    reply["account"] = json!(a);
+                }
+                if let Some(l) = job_token_label {
+                    reply["token_label"] = json!(l);
+                }
                 ok(reply)
             }
-            Some(Ok(result)) => ok(json!({
-                "job": key,
-                "kind": kind,
-                "schedule_id": schedule_id,
-                "state": "done",
-                "started_ms": started_ms,
-                "elapsed_ms": elapsed_ms,
-                "result": result,
-            })),
-            Some(Err(result)) => ok(json!({
-                "job": key,
-                "kind": kind,
-                "schedule_id": schedule_id,
-                "state": "failed",
-                "started_ms": started_ms,
-                "elapsed_ms": elapsed_ms,
-                "result": result,
-            })),
+            Some(Ok(result)) => {
+                let tx_hash = result
+                    .get("tx_hash")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        result
+                            .get("tx")
+                            .and_then(|t| t.get("hash"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_string);
+                let mut reply = json!({
+                    "job": key,
+                    "kind": kind,
+                    "schedule_id": schedule_id,
+                    "state": "done",
+                    "started_ms": started_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "result": result,
+                });
+                if let Some(h) = tx_hash {
+                    reply["tx_hash"] = json!(h);
+                }
+                if let Some(def) = job_def {
+                    reply["definition"] = json!(def);
+                }
+                if let Some(a) = job_account {
+                    reply["account"] = json!(a);
+                }
+                if let Some(l) = job_token_label {
+                    reply["token_label"] = json!(l);
+                }
+                ok(reply)
+            }
+            Some(Err(result)) => {
+                let mut reply = json!({
+                    "job": key,
+                    "kind": kind,
+                    "schedule_id": schedule_id,
+                    "state": "failed",
+                    "started_ms": started_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "result": result,
+                });
+                if result.get("already_pending").and_then(Value::as_bool) == Some(true) {
+                    reply["already_pending"] = json!(true);
+                }
+                ok(reply)
+            }
         }
     }
 

@@ -2835,10 +2835,19 @@ export function scanWaitLine(scan) {
     return scanWords("Still looking for schedules on the chain", scan)
 }
 
-/// R6-8: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for (`accounts` rows:
-/// {id, base58, name, private}). "" when there are none.
-export function actingForLine(accounts, names) {
-    var shown = [], privateCount = 0
+function normalizeAccountKey(id) {
+    var s = String(id == null ? "" : id).trim()
+    if (!s) return ""
+    s = s.replace(/^(Public|Private)\//, "")
+    return base58Of(s)
+}
+
+/// R6-8 / Job I: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for
+/// (`accounts` rows: {id, base58, name, private}). "" when there are none.
+/// When `preferred` (string or array of account ids/addresses) is supplied, names the first
+/// matching public account (e.g. the account that receives/pays for the selected schedule) first.
+export function actingForLine(accounts, names, preferred) {
+    var entries = [], privateCount = 0
     ;(accounts || []).forEach(function(a) {
         if (!a) return
         if (a["private"] === true || a.account_kind === "private" || String(a.account || "").indexOf("Private/") === 0) {
@@ -2848,9 +2857,26 @@ export function actingForLine(accounts, names) {
         var id = a.id || a.base58 || a.account || ""
         if (!id) return
         var label = a.name ? clean(a.name) + " · " + short(a.base58 || base58Of(id)) : labelled(id, names)
-        shown.push(label)
+        var key = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        entries.push({ label: label, key: key })
     })
-    if (!shown.length && !privateCount) return ""
+    if (!entries.length && !privateCount) return ""
+    var prefList = Array.isArray(preferred) ? preferred : (preferred ? [preferred] : [])
+    for (var p = 0; p < prefList.length; p++) {
+        var want = normalizeAccountKey(prefList[p])
+        if (!want) continue
+        var foundIdx = -1
+        for (var i = 0; i < entries.length; i++) {
+            if (entries[i].key === want) { foundIdx = i; break }
+        }
+        if (foundIdx > 0) {
+            var chosen = entries.splice(foundIdx, 1)[0]
+            entries.unshift(chosen)
+            break
+        }
+        if (foundIdx === 0) break
+    }
+    var shown = entries.map(function(e) { return e.label })
     var parts = shown.slice(0, 1)
     var more = shown.length - parts.length
     if (more > 0) parts.push(more + " more")
@@ -3585,12 +3611,23 @@ export function walletProvingLine(startedAt, nowMs, note) {
     return extra !== "" ? base + " " + extra : base
 }
 
-/// Live sending progress line for background wallet-folder sends: per-step label (when multi-step,
-/// e.g. Add token) or fixed notice, plus elapsed time and optional poll retry note.
-export function walletSendingLine(startedAt, nowMs, note, stepLabel) {
+/// Live sending progress line for background wallet-folder sends:
+/// - Once submitted (`txHash` non-empty): shows the short transaction id and plain slow-network
+///   waiting copy ("Sent · transaction <short> · waiting for the network to include it (this
+///   network can take 10+ minutes). You can close this; Vest keeps checking.").
+/// - Before submission: per-step label (when given) or fixed notice, plus elapsed time and
+///   optional poll retry note.
+export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash) {
+    var hash = clean(String(txHash || "")).trim()
+    var extra = note ? clean(String(note)).trim() : ""
+    if (hash !== "") {
+        var sentBase = "Sent · transaction " + short(hash)
+            + " · waiting for the network to include it (this network can take 10+ minutes). You can close this; Vest keeps checking."
+            + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+        return extra !== "" ? sentBase + " " + extra : sentBase
+    }
     var head = stepLabel ? clean(String(stepLabel)).trim() : ""
     var base = (head !== "" ? head : WALLET_SENDING_BASE) + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
-    var extra = note ? clean(String(note)).trim() : ""
     return extra !== "" ? base + " " + extra : base
 }
 
@@ -3676,28 +3713,49 @@ export function walletClaimPollAction(r, failures) {
     return { action: "retry", note: WALLET_POLL_RETRY_LINE }
 }
 
-/// Classify one `wallet_send_status` poll answer: transient poll errors or timeouts keep polling
-/// ("Still sending; checking again…") up to `WALLET_POLL_MAX_FAILURES` (60) consecutive failures;
-/// a missing module, hitting the failure cap, `done`, `failed`, or `unknown: true` ends the job.
-export function walletSendPollAction(r, failures) {
+/// Classify one `wallet_send_status` poll answer:
+/// - While `hasSubmittedTx` is true (transaction already submitted to the network), NEVER give up
+///   with "No answer yet": keep retrying indefinitely until the transaction lands (applied or
+///   reverted) or the module itself is missing.
+/// - Only a send that was never submitted (`!hasSubmittedTx`) may give up after
+///   `WALLET_POLL_MAX_FAILURES` consecutive failures.
+export function walletSendPollAction(r, failures, hasSubmittedTx) {
     var x = r || {}
     var fails = num(failures)
+    var submitted = !!hasSubmittedTx || !!(x.tx_hash && String(x.tx_hash).trim() !== "")
     if (x.ok === true) {
         var st = x.state || x.status || ""
-        if (st === "done") return { action: "done", result: x.result || x }
+        if (st === "done") return { action: "done", result: x.result || x, txHash: clean(x.tx_hash || "").trim() }
         if (st === "failed") {
             var res = x.result && typeof x.result === "object"
                 ? x.result
                 : { ok: false, error: x.error || "The transaction failed." }
-            return { action: "failed", result: res, error: clean(res.error || x.error || "The transaction failed.") }
+            var rawErr = String(res.error || x.error || "The transaction failed.")
+            var parsedPending = parseAlreadyPendingError(rawErr, res.pending_account || x.signer || "")
+            var alreadyPending = !!(x.already_pending || res.already_pending || parsedPending)
+            var cleanErr = parsedPending ? parsedPending.message : clean(rawErr)
+            var outRes = Object.assign({}, res, { error: cleanErr })
+            if (alreadyPending) {
+                outRes.already_pending = true
+                if (parsedPending && parsedPending.account && !outRes.pending_account) outRes.pending_account = parsedPending.account
+            }
+            return { action: "failed", result: outRes, error: cleanErr, alreadyPending: alreadyPending }
         }
         if (st === "running") return {
             action: "running",
             step: num(x.step),
             steps: num(x.steps),
-            stepLabel: clean(x.step_label || "").trim()
+            stepLabel: clean(x.step_label || "").trim(),
+            txHash: clean(x.tx_hash || "").trim(),
+            signer: clean(x.signer || "").trim(),
+            nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
+            submittedAt: num(x.submitted_at),
+            definition: clean(x.definition || "").trim(),
+            owner: clean(x.owner || "").trim(),
+            account: clean(x.account || "").trim(),
+            tokenLabel: clean(x.token_label || "").trim()
         }
-        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+        if (!submitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
         return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
     }
     if (x.missing === true) {
@@ -3706,7 +3764,7 @@ export function walletSendPollAction(r, failures) {
     if (x.unknown === true) {
         return { action: "unknown", error: WALLET_WRITE_UNCLEAR_LINE }
     }
-    if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+    if (!submitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) {
         return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
     }
     return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
@@ -3715,13 +3773,15 @@ export function walletSendPollAction(r, failures) {
 /// Classify one `wallet_send_status("")` recovery poll after a timed-out/unclear
 /// `wallet_send_start`. Keeps polling until it gets a running job (switches to by-id polling),
 /// a final `done`/`failed` result, a missing module / `WALLET_POLL_MAX_FAILURES` consecutive
-/// failed polls, or two consecutive clean `idle` answers at least 60 s after the start was sent.
+/// failed polls (only when never submitted), or two consecutive clean `idle` answers at least
+/// 60 s after the start was sent.
 export function walletSendStartPollAction(r, state, nowMs) {
     var x = r || {}
     var s = state || {}
     var startSentAt = num(s.startSentAt)
     var idleHits = num(s.idleHits)
     var fails = num(s.failures)
+    var hasSubmitted = !!(s.txHash && String(s.txHash).trim() !== "")
     var now = num(nowMs)
     if (x.ok === true) {
         var st = x.state || x.status || ""
@@ -3734,31 +3794,45 @@ export function walletSendStartPollAction(r, state, nowMs) {
                 step: num(x.step),
                 steps: num(x.steps),
                 stepLabel: clean(x.step_label || "").trim(),
+                txHash: clean(x.tx_hash || "").trim(),
+                signer: clean(x.signer || "").trim(),
+                nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
+                submittedAt: num(x.submitted_at),
+                definition: clean(x.definition || "").trim(),
+                owner: clean(x.owner || "").trim(),
+                account: clean(x.account || "").trim(),
+                tokenLabel: clean(x.token_label || "").trim(),
                 idleHits: 0,
                 failures: 0
             }
         }
-        if (st === "done") return { action: "done", result: x.result || x, idleHits: 0, failures: 0 }
+        if (st === "done") return { action: "done", result: x.result || x, txHash: clean(x.tx_hash || "").trim(), idleHits: 0, failures: 0 }
         if (st === "failed") {
             var res = x.result && typeof x.result === "object"
                 ? x.result
                 : { ok: false, error: x.error || "The transaction failed." }
-            return { action: "failed", result: res, error: clean(res.error || x.error || "The transaction failed."), idleHits: 0, failures: 0 }
+            var rawErr = String(res.error || x.error || "The transaction failed.")
+            var parsedPending = parseAlreadyPendingError(rawErr, res.pending_account || x.signer || "")
+            var alreadyPending = !!(x.already_pending || res.already_pending || parsedPending)
+            var cleanErr = parsedPending ? parsedPending.message : clean(rawErr)
+            var outRes = Object.assign({}, res, { error: cleanErr })
+            if (alreadyPending) outRes.already_pending = true
+            return { action: "failed", result: outRes, error: cleanErr, alreadyPending: alreadyPending, idleHits: 0, failures: 0 }
         }
         if (st === "idle") {
             var pastWindow = startSentAt > 0 && (now - startSentAt) >= WALLET_START_IDLE_MIN_MS
             var nextIdle = pastWindow ? idleHits + 1 : 0
-            if (nextIdle >= 2) {
+            if (!hasSubmitted && nextIdle >= 2) {
                 return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: nextIdle, failures: 0 }
             }
             return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: nextIdle, failures: 0 }
         }
-        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        if (!hasSubmitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) {
             return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
         }
         return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
     }
-    if (x.missing === true || fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+    if (x.missing === true || (!hasSubmitted && fails + 1 >= WALLET_POLL_MAX_FAILURES)) {
         return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
     }
     return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
@@ -3961,6 +4035,14 @@ export function initialWalletSendJob(token, kind, meta, nowMs) {
         startedAt: started,
         startSentAt: started,
         stepLabel: m.stepLabel || "",
+        txHash: m.txHash || "",
+        signer: m.signer || "",
+        nonce: m.nonce !== undefined ? m.nonce : null,
+        submittedAt: m.submittedAt || 0,
+        definition: m.definition || "",
+        owner: m.owner || "",
+        account: m.account || "",
+        tokenLabel: m.tokenLabel || "",
         pollNote: "",
         pollFailures: 0,
         idleHits: 0,
@@ -4018,4 +4100,186 @@ export function shouldResetScanOnOpen(prevNet, nextNet, scanAlreadyRan) {
         && String(prevNet.program || "") === String(nextNet.program || "")
     if (same) return false
     return true
+}
+
+// ── Job I: Slow-network send survival, sheet transitions, and immediate refresh ──────────
+
+/// Poll interval backoff for background wallet-folder sends: fast initially so the submitted
+/// transaction id appears at once, then backs off to every 15 s with no time limit.
+export function walletSendPollInterval(elapsedMs) {
+    var ms = Math.max(0, Number(elapsedMs) || 0)
+    if (ms < 30000) return 3000
+    if (ms < 90000) return 5000
+    if (ms < 180000) return 10000
+    return 15000
+}
+
+/// Parse a raw sequencer `"Account <acct> nonce <n> is already pending"` error (never shown raw).
+/// Returns `{ account, nonce, message }` or `null` for unrelated errors.
+export function parseAlreadyPendingError(raw, fallbackAccount) {
+    var text = String(raw || "")
+    if (!/already\s+pending/i.test(text) || !/\bnonce\b/i.test(text)) return null
+    var acctMatch = text.match(/\baccount\s+([A-Za-z0-9]+)/i)
+    var nonceMatch = text.match(/\bnonce\s+(\d+)/i)
+    var acct = acctMatch && acctMatch[1] && !/^nonce$/i.test(acctMatch[1])
+        ? acctMatch[1]
+        : clean(String(fallbackAccount || "")).trim()
+    var who = acct ? short(base58Of(acct)) : "your account"
+    return {
+        account: acct || "",
+        nonce: nonceMatch ? Number(nonceMatch[1]) : null,
+        message: "An earlier transaction from " + who + " is still waiting for the network. Vest will continue when it lands."
+    }
+}
+
+/// Map a raw error through `parseAlreadyPendingError` so `"nonce … already pending"` never shows raw.
+export function mapAlreadyPendingError(raw, fallbackAccount) {
+    var parsed = parseAlreadyPendingError(raw, fallbackAccount)
+    if (parsed) return parsed.message
+    return clean(String(raw || ""))
+}
+
+/// Whether `walletSendJob` is currently pending for `account` (or for any account if `account` is empty).
+export function walletSendPendingForAccount(walletSendJob, account) {
+    if (!walletSendJob || (!walletSendJob.job && !walletSendJob.pendingStart)) return false
+    var target = normalizeAccountKey(account)
+    if (!target) return true
+    var s = normalizeAccountKey(walletSendJob.signer || "")
+    var o = normalizeAccountKey(walletSendJob.owner || "")
+    if (!s && !o) return true
+    return s === target || o === target
+}
+
+/// Heading for the claim / token set-up sheet (Item D):
+/// once set-up lands and transitions to the claim sheet, reads
+/// `"Your <token> account is set up. Claim <amount>?"`.
+export function claimSheetHeading(confirm) {
+    if (!confirm) return ""
+    if (confirm.needsHolding) return confirm.offer ? (confirm.offer.title || "") : ""
+    var action = confirm.isPrivate
+        ? "Claim " + (confirm.amountDisplay || "") + " privately?"
+        : "Claim " + (confirm.amountDisplay || "") + "?"
+    if (confirm.setupJustDone) {
+        var label = clean(confirm.setupJustDone.label || confirm.tokenName || "token").trim() || "token"
+        return "Your " + label + " account is set up. " + action
+    }
+    return action
+}
+
+/// Button & status visibility on the token set-up / claim sheet while a send or earlier pending
+/// transaction is in flight:
+/// - No button that sends again while one is pending for the same account.
+/// - Shows `"Close"` instead of `"Don't claim"` while pending so closing never says `"Nothing was sent."`.
+export function ataSetupSheetActionState(confirm, walletSendJob) {
+    var c = confirm || null
+    var needsHolding = !!(c && c.needsHolding)
+    var pendingForAcct = !!(c && c.walletSigner && walletSendPendingForAccount(walletSendJob, c.feePayer || c.ownerBase58 || ""))
+    var sendingSetup = !!(walletSendJob && walletSendJob.kind === "add_token")
+    var sendingClaim = !!(walletSendJob && walletSendJob.kind === "claim" && c && String(c.id) === String(walletSendJob.scheduleId || ""))
+    var alreadyPending = !!(c && c.pendingAlreadyLine)
+    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "")
+    var pendingSetup = needsHolding && (sendingSetup || pendingForAcct || alreadyPending)
+    var pendingClaim = !needsHolding && (sendingClaim || pendingForAcct || alreadyPending)
+    return {
+        sendingSetup: sendingSetup,
+        sendingClaim: sendingClaim,
+        pendingSetup: pendingSetup,
+        pendingClaim: pendingClaim,
+        hasSubmittedTx: hasSubmittedTx,
+        showSetupButton: needsHolding && !(c && c.ataFallback) && !pendingSetup,
+        showConfirmClaimButton: !needsHolding && !pendingClaim,
+        showCloseButton: pendingSetup || pendingClaim,
+        showDontClaimButton: !(pendingSetup || pendingClaim)
+    }
+}
+
+/// Result line when the user presses `"Don't claim"` (Item E):
+/// `"Nothing was sent."` ONLY when nothing was sent in this sheet; if the token account set-up was
+/// sent in this sheet, says `"Your <token> account was set up (transaction <short>). The claim was not sent."`.
+export function cancelClaimResultLine(opts) {
+    var o = opts || {}
+    if (o.setupSent) {
+        var label = clean(o.tokenLabel || "token").trim() || "token"
+        var tx = clean(o.setupTx || "").trim()
+        var txPart = tx !== "" ? " (transaction " + short(tx) + ")" : ""
+        return "Your " + label + " account was set up" + txPart + ". The claim was not sent."
+    }
+    if (o.hadRequest) return "Nothing was sent. The request in Names Wallet was withdrawn."
+    return "Nothing was sent."
+}
+
+/// Live elapsed wait line under Check claim (Item F): shows what it is doing and elapsed time.
+export function checkClaimWaitLine(startedAt, nowMs, label) {
+    var what = clean(label || "Checking the fee on the network…").trim()
+    if (!what) what = "Checking the fee on the network…"
+    return what + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+}
+
+/// Wallet-folder status line covering opening, encrypted unlock, and open states (Item G).
+export function walletFolderStatusFromState(walletOpening, walletOpen, accountsLoaded, accountCount) {
+    if (walletOpening) return "Opening…"
+    return walletFolderStatusLine(walletOpen, accountsLoaded, accountCount)
+}
+
+/// Immediately apply a confirmed claim result to the local `schedules` list so the schedule's own
+/// rows update at once (no leftover "Ready to claim / Claimed 0 / Check claim" while `list` refreshes).
+export function applyClaimResultToSchedules(schedules, scheduleId, claimResult, nativeDecimals) {
+    var sid = String(scheduleId == null ? "" : scheduleId)
+    var res = claimResult || {}
+    if (!Array.isArray(schedules) || sid === "") return schedules || []
+    var dec = nativeDecimals !== undefined && nativeDecimals !== null ? nativeDecimals : 0
+    return schedules.map(function(s) {
+        if (!s || String(s.id) !== sid) return s
+        var prevClaimed = norm(s.claimed || "0")
+        var total = norm(s.total || "0")
+        var delta = res.amount !== undefined && res.amount !== null && String(res.amount) !== ""
+            ? norm(String(res.amount))
+            : ""
+        var nextClaimed = res.claimed_total !== undefined && res.claimed_total !== null && String(res.claimed_total) !== ""
+            ? norm(String(res.claimed_total))
+            : (delta !== "" ? fromLimbs(addLimbs(limbs(prevClaimed), limbs(delta))) : prevClaimed)
+        if (above(nextClaimed, total) && above(total, "0")) nextClaimed = total
+        var actuallyDelta = above(nextClaimed, prevClaimed) ? subBig(nextClaimed, prevClaimed) : (delta || "0")
+        var prevClaimable = norm(s.claimable || "0")
+        var nextClaimable = above(prevClaimable, actuallyDelta) ? subBig(prevClaimable, actuallyDelta) : "0"
+        if (norm(nextClaimed) === total) nextClaimable = "0"
+        var claimedDisplay = res.claimed_total_display
+            ? String(res.claimed_total_display)
+            : formatAmount(nextClaimed, s, dec)
+        var claimableDisplay = formatAmount(nextClaimable, s, dec)
+        var next = Object.assign({}, s, {
+            claimed: nextClaimed,
+            claimed_display: claimedDisplay,
+            claimable: nextClaimable,
+            claimable_display: claimableDisplay
+        })
+        if (isFullyClaimed(next)) {
+            next.status = "fully claimed"
+        }
+        return next
+    })
+}
+
+/// Remove entries from the `"New: N schedule"` scan banner once the matching schedule is fully
+/// claimed or closed (Item H).
+export function pruneNewFound(newFound, schedules) {
+    var list = Array.isArray(newFound) ? newFound : []
+    var all = Array.isArray(schedules) ? schedules : []
+    if (!list.length || !all.length) return list.slice()
+    return list.filter(function(item) {
+        if (!item) return false
+        var itemId = item.id !== undefined && item.id !== null ? String(item.id) : ""
+        var itemAddr = normalizeAccountKey(item.address_base58 || item.address || "")
+        for (var i = 0; i < all.length; i++) {
+            var sc = all[i]
+            if (!sc) continue
+            var sameById = itemId !== "" && String(sc.id) === itemId
+            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address || "") === itemAddr
+            if (sameById || sameByAddr) {
+                if (isFullyClaimed(sc) || isClosed(sc)) return false
+                return true
+            }
+        }
+        return true
+    })
 }

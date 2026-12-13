@@ -30,6 +30,6 @@ pub use client::{
     MAX_TOKEN_BATCH, MAX_TOKEN_BATCH_MSG,
 };
 pub use error::SdkError;
-pub use lez::resolve_token_account;
 #[cfg(feature = "lez")]
 pub use lez::LezBackend;
+pub use lez::{resolve_token_account, SubmittedTx};

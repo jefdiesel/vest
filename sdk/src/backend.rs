@@ -33,6 +33,8 @@ pub enum BackendError {
     NotConfirmed {
         hash: String,
     },
+    /// A dry-run simulation completed without sending a transaction; holds the wallet's report.
+    DryRun(String),
 }
 
 impl std::fmt::Display for BackendError {
@@ -45,6 +47,7 @@ impl std::fmt::Display for BackendError {
                 f,
                 "not confirmed yet: transaction {hash}; check again with `vesting show-tx {hash}`"
             ),
+            BackendError::DryRun(report) => write!(f, "dry run:\n{}", report),
         }
     }
 }

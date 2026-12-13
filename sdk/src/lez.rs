@@ -325,6 +325,45 @@ pub fn is_inclusion_timeout_error(err: &str) -> bool {
         || lower.contains("transaction not found")
 }
 
+/// Metadata emitted immediately when a transaction is accepted by the sequencer mempool
+/// (before block inclusion), so callers can display the hash, log it, and persist it on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmittedTx {
+    pub hash: String,
+    pub signer: Option<[u8; 32]>,
+    pub nonce: Option<u64>,
+}
+
+/// Polling backoff for waiting on a submitted transaction: 5 s, 10 s, then 15 s steady state.
+pub fn poll_delay_secs(attempt: usize) -> u64 {
+    match attempt {
+        0 => 5,
+        1 => 10,
+        _ => TX_EXTRA_POLL_INTERVAL_SECS,
+    }
+}
+
+/// Poll `check()` immediately and then indefinitely (backing off to every 15 s) until
+/// `Ok(Some(value))` or `Err(e)`. Used by background wallet-folder sends so a submitted
+/// transaction is never given up.
+pub fn poll_for_tx_forever<T, E, F, S>(mut check: F, mut sleep: S) -> Result<T, E>
+where
+    F: FnMut() -> Result<Option<T>, E>,
+    S: FnMut(u64),
+{
+    if let Some(found) = check()? {
+        return Ok(found);
+    }
+    let mut attempt: usize = 0;
+    loop {
+        sleep(poll_delay_secs(attempt));
+        attempt = attempt.saturating_add(1);
+        if let Some(found) = check()? {
+            return Ok(found);
+        }
+    }
+}
+
 /// Poll `check()` immediately and then up to `retries` more times, calling `sleep()` between
 /// attempts, returning the first `Ok(Some(value))`, or `Ok(None)` if still not found.
 pub fn poll_for_tx_until<T, E, F, S>(
@@ -505,9 +544,10 @@ pub const SEQ_POLL_MAX_RETRIES: u64 = 15;
 #[cfg(feature = "lez")]
 mod backend_impl {
     use super::{
-        derive_token_account, encode_ata_create, is_inclusion_timeout_error, poll_for_tx_until,
-        resolve_token_account, SEQ_POLL_MAX_RETRIES, SEQ_TX_POLL_MAX_BLOCKS,
-        TX_EXTRA_POLL_ATTEMPTS, TX_EXTRA_POLL_INTERVAL_SECS, TX_EXTRA_POLL_TIMEOUT_SECS,
+        derive_token_account, encode_ata_create, is_inclusion_timeout_error, poll_for_tx_forever,
+        poll_for_tx_until, resolve_token_account, SubmittedTx, SEQ_POLL_MAX_RETRIES,
+        SEQ_TX_POLL_MAX_BLOCKS, TX_EXTRA_POLL_ATTEMPTS, TX_EXTRA_POLL_INTERVAL_SECS,
+        TX_EXTRA_POLL_TIMEOUT_SECS,
     };
     use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
     use lee::privacy_preserving_transaction::circuit::ProgramCatalog;
@@ -584,9 +624,17 @@ mod backend_impl {
         /// Schedule states read in the last 3 seconds (one refresh reads each once); forgotten
         /// after every transaction.
         reads: std::sync::Mutex<BTreeMap<AccountId, (std::time::Instant, Vec<u8>)>>,
+        /// Cached write-once on-chain config PDA `(C, V)`.
+        config_cache: std::sync::Mutex<Option<ConfigState>>,
         caching: bool,
         gas_limit: Option<u64>,
         last: Option<LastTx>,
+        /// Optional callback invoked the moment the sequencer accepts a transaction (before
+        /// waiting for block inclusion).
+        on_submitted: Option<std::sync::Arc<dyn Fn(SubmittedTx) + Send + Sync>>,
+        /// When true (background app sends), poll indefinitely (backing off to 15 s) once a
+        /// transaction is submitted; when false (CLI), stop after the 5-minute extended window.
+        wait_forever: bool,
     }
 
     impl LezBackend {
@@ -680,9 +728,12 @@ mod backend_impl {
                 dry_report: None,
                 programs: Default::default(),
                 reads: Default::default(),
+                config_cache: Default::default(),
                 caching: true,
                 gas_limit: None,
                 last: None,
+                on_submitted: None,
+                wait_forever: false,
             })
         }
 
@@ -705,6 +756,7 @@ mod backend_impl {
             self.caching = on;
             self.programs.lock().map(|mut p| p.clear()).ok();
             self.reads.lock().map(|mut r| r.clear()).ok();
+            self.config_cache.lock().map(|mut c| *c = None).ok();
         }
 
         /// Pin the LEZ v0.4.1 zone ID: passed to `WalletConfigOverrides.zone_id` for
@@ -767,7 +819,23 @@ mod backend_impl {
                 }
             }
             self.reads.lock().map(|mut r| r.clear()).ok();
+            self.config_cache.lock().map(|mut c| *c = None).ok();
             self.sponsor = None;
+        }
+
+        /// Register a callback invoked the instant a transaction is accepted by the sequencer
+        /// mempool (before waiting for block inclusion).
+        pub fn set_on_submitted(
+            &mut self,
+            hook: Option<std::sync::Arc<dyn Fn(SubmittedTx) + Send + Sync>>,
+        ) {
+            self.on_submitted = hook;
+        }
+
+        /// When `true`, once a transaction has been submitted, keep polling `getTransaction`
+        /// indefinitely (backing off to 15 s) instead of stopping after the 5-minute CLI window.
+        pub fn set_wait_forever(&mut self, on: bool) {
+            self.wait_forever = on;
         }
 
         /// Simulate writes only; each reports the wallet's dry-run (cycles, bytes, fee) as an error.
@@ -799,21 +867,53 @@ mod backend_impl {
             config_address(&self.program).into_value()
         }
 
-        /// Read the on-chain config PDA `(C, V)`. Returns `Ok(None)` when uninitialized.
-        pub fn on_chain_config(&self) -> Result<Option<ConfigState>, BackendError> {
-            let wallet = self.wallet()?;
-            self.read_on_chain_config(&wallet)
+        fn rpc_client(&self) -> logos_rpc::Client {
+            logos_rpc::Client::new(std::sync::Arc::new(logos_rpc::HttpTransport::new(
+                self.sequencer.as_str(),
+            )))
         }
 
-        fn read_on_chain_config(
+        fn public_state_rpc(
             &self,
-            wallet: &WalletCore<SequencerClient>,
-        ) -> Result<Option<ConfigState>, BackendError> {
-            let bytes = self.runtime.block_on(Self::public_state(
-                wallet,
-                config_address(&self.program),
-                self.program,
-            ))?;
+            account: AccountId,
+            program: AccountId,
+        ) -> Result<Vec<u8>, BackendError> {
+            let client = self.rpc_client();
+            match client.get_actor_state(&account.to_string(), &program.to_string()) {
+                Ok(bytes) => Ok(bytes),
+                Err(error) if error.to_string().contains("no state for the program") => {
+                    Ok(Vec::new())
+                }
+                Err(error) => Err(BackendError::Io(format!("getAccountView: {error}"))),
+            }
+        }
+
+        fn account_nonce_rpc(&self, account: AccountId) -> Option<u64> {
+            let client = self.rpc_client();
+            let value = client
+                .get_account_view(&account.to_string(), &NATIVE_TOKEN_PROGRAM_ID.to_string())
+                .ok()?;
+            if value.is_null() {
+                return Some(0);
+            }
+            value.get("nonce").and_then(serde_json::Value::as_u64)
+        }
+
+        /// Read the on-chain config PDA `(C, V)` directly via RPC without syncing `WalletCore`.
+        /// Returns `Ok(None)` when uninitialized.
+        pub fn on_chain_config(&self) -> Result<Option<ConfigState>, BackendError> {
+            self.read_on_chain_config_rpc()
+        }
+
+        fn read_on_chain_config_rpc(&self) -> Result<Option<ConfigState>, BackendError> {
+            if self.caching {
+                if let Ok(guard) = self.config_cache.lock() {
+                    if let Some(cfg) = *guard {
+                        return Ok(Some(cfg));
+                    }
+                }
+            }
+            let bytes = self.public_state_rpc(config_address(&self.program), self.program)?;
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -825,15 +925,16 @@ mod backend_impl {
                     cfg.tag, cfg.version
                 )));
             }
+            if self.caching {
+                if let Ok(mut guard) = self.config_cache.lock() {
+                    *guard = Some(cfg);
+                }
+            }
             Ok(Some(cfg))
         }
 
-        fn verify_token_program(
-            &self,
-            wallet: &WalletCore<SequencerClient>,
-            token_program: AccountId,
-        ) -> Result<(), BackendError> {
-            let cfg = self.read_on_chain_config(wallet)?.ok_or_else(|| {
+        fn verify_token_program_rpc(&self, token_program: AccountId) -> Result<(), BackendError> {
+            let cfg = self.read_on_chain_config_rpc()?.ok_or_else(|| {
                 BackendError::Io(
                     "Vest only accepts tokens made with the network's token program (on-chain config is not initialized yet; run `vesting init-config`)."
                         .into(),
@@ -854,6 +955,21 @@ mod backend_impl {
                 }
             }
             Ok(())
+        }
+
+        fn read_on_chain_config(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+        ) -> Result<Option<ConfigState>, BackendError> {
+            self.read_on_chain_config_rpc()
+        }
+
+        fn verify_token_program(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+            token_program: AccountId,
+        ) -> Result<(), BackendError> {
+            self.verify_token_program_rpc(token_program)
         }
         /// What InitConfig's signer should hold before it is sent: the fee reserve seen on LEZ v0.4.1 was
         /// 412,520, so this leaves room.
@@ -908,15 +1024,14 @@ mod backend_impl {
         }
 
         /// Load a schedule and its asset, failing closed if a token schedule's token program is not
-        /// the canonical one pinned in `(C, V)`.
+        /// the canonical one pinned in `(C, V)`. Reads directly via RPC without syncing `WalletCore`.
         pub fn inspect_schedule(&self, id: ScheduleId) -> Result<(Schedule, Asset), BackendError> {
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state_rpc(address)?
                 .ok_or(BackendError::NotFound(id))?;
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
             let schedule = chain
                 .schedule
@@ -1149,9 +1264,8 @@ mod backend_impl {
             Ok(view.map_or_else(Vec::new, |found| found.data.actor_state(program).to_vec()))
         }
 
-        fn chain_state(
+        fn chain_state_rpc(
             &self,
-            wallet: &WalletCore<SequencerClient>,
             address: AccountId,
         ) -> Result<Option<ScheduleState>, BackendError> {
             let fresh = self.reads.lock().ok().and_then(|reads| {
@@ -1163,9 +1277,7 @@ mod backend_impl {
             let bytes = match fresh {
                 Some(bytes) => bytes,
                 None => {
-                    let bytes =
-                        self.runtime
-                            .block_on(Self::public_state(wallet, address, self.program))?;
+                    let bytes = self.public_state_rpc(address, self.program)?;
                     if let (true, Ok(mut reads)) = (self.caching, self.reads.lock()) {
                         reads.insert(address, (std::time::Instant::now(), bytes.clone()));
                     }
@@ -1178,6 +1290,14 @@ mod backend_impl {
             borsh::from_slice(&bytes)
                 .map(Some)
                 .map_err(|e| BackendError::Decode(format!("not a vesting schedule: {e}")))
+        }
+
+        fn chain_state(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+            address: AccountId,
+        ) -> Result<Option<ScheduleState>, BackendError> {
+            self.chain_state_rpc(address)
         }
 
         async fn catalog(
@@ -1247,16 +1367,30 @@ mod backend_impl {
             Ok(entries.into_iter().collect())
         }
 
-        async fn send(
+        async fn send_with_wallet(
             &self,
+            wallet: &mut WalletCore<SequencerClient>,
             accounts: Vec<AccountMention>,
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
         ) -> Result<Sent, BackendError> {
             self.verify_zone()?;
-            let mut wallet = self.wallet()?;
-            let catalog = self.catalog(&wallet, &programs).await?;
+            wallet.set_dry_run(self.dry_run);
+            wallet.set_allow_revert(false);
+            let signer = accounts
+                .iter()
+                .find_map(|m| match m.identity {
+                    AccountIdentity::Public(id) => Some(id),
+                    _ => None,
+                })
+                .or(fee_payer);
+            let nonce = if !self.dry_run {
+                signer.and_then(|s| self.account_nonce_rpc(s))
+            } else {
+                None
+            };
+            let catalog = self.catalog(wallet, &programs).await?;
             let sent = wallet
                 .send_tx_with_pre_check(
                     accounts,
@@ -1274,11 +1408,43 @@ mod backend_impl {
                 Err(error) => return Err(BackendError::Io(error.to_string())),
                 Ok((hash, _)) => hash,
             };
+            let hash_str = hash.to_string();
+            eprintln!(
+                "lez: tx {hash_str} submitted (signer {}, nonce {:?})",
+                signer
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "private".into()),
+                nonce
+            );
+            if let Some(cb) = &self.on_submitted {
+                cb(SubmittedTx {
+                    hash: hash_str.clone(),
+                    signer: signer.map(AccountId::into_value),
+                    nonce,
+                });
+            }
             let (transaction, block) = match wallet.poll_transaction(hash).await {
                 Ok(found) => found,
-                Err(e) if is_inclusion_timeout_error(&e.to_string()) => {
-                    let hash_str = hash.to_string();
+                Err(_) if self.wait_forever => {
                     let rpc_url = self.sequencer.to_string();
+                    let poll_hash = hash_str.clone();
+                    eprintln!(
+                        "lez: tx {hash_str} not yet included; polling indefinitely (backing off to every {}s)...",
+                        TX_EXTRA_POLL_INTERVAL_SECS
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        poll_for_tx_forever(
+                            || Self::fetch_tx_raw(&rpc_url, &poll_hash),
+                            |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                        )
+                    })
+                    .await
+                    .map_err(|err| BackendError::Io(format!("tx poll task failed: {err}")))?
+                    .map_err(BackendError::Io)?
+                }
+                Err(e) if is_inclusion_timeout_error(&e.to_string()) => {
+                    let rpc_url = self.sequencer.to_string();
+                    let poll_hash = hash_str.clone();
                     eprintln!(
                         "lez: tx {hash_str} not yet included; polling every {}s for up to {}s...",
                         TX_EXTRA_POLL_INTERVAL_SECS, TX_EXTRA_POLL_TIMEOUT_SECS
@@ -1286,7 +1452,7 @@ mod backend_impl {
                     let found = tokio::task::spawn_blocking(move || {
                         poll_for_tx_until(
                             TX_EXTRA_POLL_ATTEMPTS,
-                            || Self::fetch_tx_raw(&rpc_url, &hash_str),
+                            || Self::fetch_tx_raw(&rpc_url, &poll_hash),
                             || {
                                 std::thread::sleep(std::time::Duration::from_secs(
                                     TX_EXTRA_POLL_INTERVAL_SECS,
@@ -1300,13 +1466,11 @@ mod backend_impl {
                     match found {
                         Some(pair) => pair,
                         None => {
-                            return Err(BackendError::NotConfirmed {
-                                hash: hash.to_string(),
-                            });
+                            return Err(BackendError::NotConfirmed { hash: hash_str });
                         }
                     }
                 }
-                Err(e) => return Err(BackendError::Io(format!("{hash} not included: {e}"))),
+                Err(e) => return Err(BackendError::Io(format!("{hash_str} not included: {e}"))),
             };
             let block = wallet
                 .get_block(block)
@@ -1336,16 +1500,16 @@ mod backend_impl {
             }
             if reverted {
                 return Err(BackendError::Io(format!(
-                    "transaction {hash} was included in block {} but reverted",
+                    "transaction {hash_str} was included in block {} but reverted",
                     block.header.block_id
                 )));
             }
             eprintln!(
-                "lez: tx {hash} applied in block {} (timestamp {})",
+                "lez: tx {hash_str} applied in block {} (timestamp {})",
                 block.header.block_id, block.header.timestamp
             );
             Ok(Sent::Applied(LastTx {
-                hash: hash.to_string(),
+                hash: hash_str,
                 block: block.header.block_id,
                 timestamp: block.header.timestamp,
             }))
@@ -1418,21 +1582,22 @@ mod backend_impl {
             })
         }
 
-        /// Simulate a transaction through the wallet (`dry_run = true`, `allow_revert = false`)
-        /// without ever submitting it, returning the wallet's [`DryRunReport`].
-        async fn simulate_tx(
+        /// Simulate a transaction through an already-opened wallet (`dry_run = true`,
+        /// `allow_revert = false`) without ever submitting it, returning the wallet's
+        /// [`DryRunReport`].
+        async fn simulate_tx_with_wallet(
             &self,
+            wallet: &mut WalletCore<SequencerClient>,
             accounts: Vec<AccountMention>,
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
         ) -> Result<Box<DryRunReport>, BackendError> {
             self.verify_zone()?;
-            let mut wallet = self.wallet()?;
             wallet.set_dry_run(true);
             wallet.set_allow_revert(false);
-            let catalog = self.catalog(&wallet, &programs).await?;
-            match wallet
+            let catalog = self.catalog(wallet, &programs).await?;
+            let res = wallet
                 .send_tx_with_pre_check(
                     accounts,
                     0,
@@ -1443,8 +1608,9 @@ mod backend_impl {
                     fee_payer,
                     |_| Ok(()),
                 )
-                .await
-            {
+                .await;
+            wallet.set_dry_run(self.dry_run);
+            match res {
                 Err(ExecutionFailureKind::DryRun(report)) => Ok(report),
                 Err(error) => Err(BackendError::Io(error.to_string())),
                 Ok(_) => Err(BackendError::Io(
@@ -1453,9 +1619,11 @@ mod backend_impl {
             }
         }
 
-        /// Build the accounts, serialized instruction, and program list for a Create transaction.
-        fn build_create_tx(
+        /// Build the accounts, serialized instruction, and program list for a Create transaction
+        /// using an already-opened wallet handle.
+        fn build_create_tx_with_wallet(
             &self,
+            wallet: &WalletCore<SequencerClient>,
             items: &[(ScheduleId, Schedule)],
         ) -> Result<(Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError> {
             let creator = AccountId::new(
@@ -1465,29 +1633,24 @@ mod backend_impl {
                     .1
                     .creator,
             );
-            let wallet = self.wallet()?;
-            Self::ensure_public_role(&wallet, creator, "creator")?;
+            Self::ensure_public_role(wallet, creator, "creator")?;
             let mut schedules = Vec::new();
             let mut accounts =
-                vec![Self::identity(&wallet, creator).select_program_actor_state(self.program)];
+                vec![Self::identity(wallet, creator).select_program_actor_state(self.program)];
             let mut seen_escrows = Vec::new();
             let mut batch_token_program: Option<AccountId> = None;
             for (id, state) in items {
                 if AccountId::new(state.creator) != creator {
                     return Err(BackendError::Io("a batch has one creator".into()));
                 }
+                Self::ensure_public_role(wallet, AccountId::new(state.beneficiary), "beneficiary")?;
                 Self::ensure_public_role(
-                    &wallet,
-                    AccountId::new(state.beneficiary),
-                    "beneficiary",
-                )?;
-                Self::ensure_public_role(
-                    &wallet,
+                    wallet,
                     AccountId::new(state.cancel_authority),
                     "cancel_authority",
                 )?;
                 Self::ensure_public_role(
-                    &wallet,
+                    wallet,
                     AccountId::new(state.milestone_authority),
                     "milestone_authority",
                 )?;
@@ -1518,7 +1681,7 @@ mod backend_impl {
                 let escrow = Self::escrow_program(n.asset);
                 if !seen_escrows.contains(&n.asset) {
                     accounts
-                        .push(Self::identity(&wallet, creator).select_program_actor_state(escrow));
+                        .push(Self::identity(wallet, creator).select_program_actor_state(escrow));
                     if let Asset::Token {
                         program,
                         definition,
@@ -1527,7 +1690,7 @@ mod backend_impl {
                         accounts.push(Self::nosign(definition, program));
                         if n.sponsor.is_some() {
                             accounts.push(
-                                Self::identity(&wallet, creator)
+                                Self::identity(wallet, creator)
                                     .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                             );
                         }
@@ -1542,7 +1705,7 @@ mod backend_impl {
                 schedules.push(n);
             }
             if let Some(program) = batch_token_program {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program(wallet, program)?;
                 accounts.push(Self::nosign(config_address(&self.program), self.program));
             }
             accounts.push(Self::nosign(
@@ -1579,11 +1742,21 @@ mod backend_impl {
         ///
         /// When `preflight_batch` is true and not in `--dry-run` mode, simulates the batch first
         /// and refuses to send if the simulation reverts (preventing a ~80M fee burn on a reverted
-        /// public batch).
+        /// public batch). Reuses a single opened `WalletCore` handle throughout.
         fn send_create(
             &mut self,
             items: &[(ScheduleId, Schedule)],
             preflight_batch: bool,
+        ) -> Result<(), BackendError> {
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
+            self.send_create_with_opt_wallet(items, preflight_batch, &mut wallet_opt)
+        }
+
+        fn send_create_with_opt_wallet(
+            &mut self,
+            items: &[(ScheduleId, Schedule)],
+            preflight_batch: bool,
+            wallet_slot: &mut Option<WalletCore<SequencerClient>>,
         ) -> Result<(), BackendError> {
             let result = (|| -> Result<(), BackendError> {
                 if items.len() > crate::MAX_TOKEN_BATCH
@@ -1591,9 +1764,15 @@ mod backend_impl {
                 {
                     return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
                 }
+                if wallet_slot.is_none() {
+                    *wallet_slot = Some(self.wallet()?);
+                }
+                let wallet = wallet_slot.as_mut().expect("wallet initialized above");
                 if preflight_batch && !self.dry_run {
-                    let (sim_accounts, sim_message, sim_programs) = self.build_create_tx(items)?;
-                    let report = self.runtime.block_on(self.simulate_tx(
+                    let (sim_accounts, sim_message, sim_programs) =
+                        self.build_create_tx_with_wallet(wallet, items)?;
+                    let report = self.runtime.block_on(self.simulate_tx_with_wallet(
+                        wallet,
                         sim_accounts,
                         sim_message,
                         sim_programs,
@@ -1605,8 +1784,9 @@ mod backend_impl {
                     };
                     super::check_batch_simulation_revert(items.len(), revert_reason)?;
                 }
-                let (accounts, message, programs) = self.build_create_tx(items)?;
-                self.runtime_send(accounts, message, programs, None)?;
+                let (accounts, message, programs) =
+                    self.build_create_tx_with_wallet(wallet, items)?;
+                self.runtime_send_with_wallet(wallet, accounts, message, programs, None)?;
                 Ok(())
             })();
             if let Err(err) = result {
@@ -1639,10 +1819,22 @@ mod backend_impl {
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
         ) -> Result<(), BackendError> {
-            match self
+            let mut wallet = self.wallet()?;
+            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, fee_payer)
+        }
+
+        fn runtime_send_with_wallet(
+            &mut self,
+            wallet: &mut WalletCore<SequencerClient>,
+            accounts: Vec<AccountMention>,
+            message: Vec<u8>,
+            programs: Vec<AccountId>,
+            fee_payer: Option<AccountId>,
+        ) -> Result<(), BackendError> {
+            let sent = self
                 .runtime
-                .block_on(self.send(accounts, message, programs, fee_payer))?
-            {
+                .block_on(self.send_with_wallet(wallet, accounts, message, programs, fee_payer))?;
+            match sent {
                 Sent::Applied(last) => {
                     self.last = Some(last);
                     if let Ok(mut reads) = self.reads.lock() {
@@ -1650,17 +1842,23 @@ mod backend_impl {
                     }
                     Ok(())
                 }
-                // A dry run is not a write: the caller (the CLI's --dry-run) shows the report.
+                // A dry run is not a write: return `BackendError::DryRun` so the CLI prints it
+                // as a normal report (exit 0) instead of under "backend I/O error: dry run:".
                 Sent::DryRun(report) => {
-                    let text = format!("dry run:\n{report}");
+                    let text = report.to_string();
                     self.dry_report = Some(report);
-                    Err(BackendError::Io(text))
+                    Err(BackendError::DryRun(text))
                 }
             }
         }
 
-        /// The fee estimate of a dry-run report: who pays, and their pre-existing native balance.
-        fn fee_estimate(&self, report: &DryRunReport) -> Result<FeeEstimate, BackendError> {
+        /// The fee estimate of a dry-run report using an already-opened wallet handle (0 extra
+        /// wallet syncs): who pays, and their pre-existing native balance.
+        fn fee_estimate_with_wallet(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+            report: &DryRunReport,
+        ) -> Result<FeeEstimate, BackendError> {
             match report {
                 DryRunReport::Public {
                     fee,
@@ -1672,7 +1870,7 @@ mod backend_impl {
                     fee: *fee_at_head,
                     reserve: *reserve_at_head,
                     payer: FeePayer::Caller,
-                    available: Some(self.balances(fee.payer.into_value(), None)?.0),
+                    available: Some(self.balances_with_wallet(wallet, fee.payer, None)?.0),
                     revert_reason: revert_reason.clone(),
                 }),
                 DryRunReport::Private {
@@ -1681,10 +1879,8 @@ mod backend_impl {
                     // LEZ v0.4.1: a private transaction's fee must come from a pre-existing
                     // balance of the fee payer chosen by WalletCore (either a pre-funded private
                     // account or the public beneficiary caller), never from what the claim brings.
-                    let wallet = self.wallet()?;
                     let is_private_payer = wallet.get_account_private(fee.payer).is_some();
-                    drop(wallet);
-                    let held = self.balances(fee.payer.into_value(), None)?.0;
+                    let held = self.balances_with_wallet(wallet, fee.payer, None)?.0;
                     Ok(FeeEstimate::for_private_claim(
                         *fee_at_head,
                         fee.reserve,
@@ -1702,13 +1898,27 @@ mod backend_impl {
             state: &Schedule,
             event: &Event,
         ) -> Result<(), BackendError> {
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
+            self.send_op_with_opt_wallet(id, state, event, &mut wallet_opt)
+        }
+
+        fn send_op_with_opt_wallet(
+            &mut self,
+            id: ScheduleId,
+            state: &Schedule,
+            event: &Event,
+            wallet_slot: &mut Option<WalletCore<SequencerClient>>,
+        ) -> Result<(), BackendError> {
             let public_target = self.public_claim_target.take();
             let claim_target = self.claim_target.take();
             let claim_as_of = self.claim_as_of.take();
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
+            if wallet_slot.is_none() {
+                *wallet_slot = Some(self.wallet()?);
+            }
+            let wallet = wallet_slot.as_mut().expect("wallet initialized above");
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state(wallet, address)?
                 .ok_or(BackendError::NotFound(id))?;
             let asset = chain.asset;
             let escrow = Self::escrow_program(asset);
@@ -1717,15 +1927,15 @@ mod backend_impl {
                 .take()
                 .map(AccountId::new)
                 .unwrap_or_else(|| AccountId::new(state.beneficiary));
-            Self::ensure_public_role(&wallet, caller, "caller")?;
+            Self::ensure_public_role(wallet, caller, "caller")?;
             let mut accounts = vec![
-                Self::identity(&wallet, caller).select_program_actor_state(self.program),
+                Self::identity(wallet, caller).select_program_actor_state(self.program),
                 Self::nosign(address, self.program),
                 Self::nosign(address, escrow),
             ];
             if matches!(event, Event::Claimed { .. } | Event::Cancelled { .. }) {
                 if let Asset::Token { program, .. } = asset {
-                    self.verify_token_program(&wallet, program)?;
+                    self.verify_token_program(wallet, program)?;
                     accounts.push(Self::nosign(config_address(&self.program), self.program));
                 }
             }
@@ -1779,7 +1989,7 @@ mod backend_impl {
                             let _ = target;
                             if wallet.resolve_private_account(caller).is_none() {
                                 accounts.push(
-                                    Self::identity(&wallet, caller)
+                                    Self::identity(wallet, caller)
                                         .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                                 );
                             }
@@ -1788,15 +1998,14 @@ mod backend_impl {
                         None => {
                             let dest = match public_target {
                                 Some(dest) => {
-                                    Self::ensure_public_role(&wallet, dest, "destination")?;
+                                    Self::ensure_public_role(wallet, dest, "destination")?;
                                     dest
                                 }
                                 None => target,
                             };
                             if dest == caller {
                                 accounts.push(
-                                    Self::identity(&wallet, dest)
-                                        .select_program_actor_state(escrow),
+                                    Self::identity(wallet, dest).select_program_actor_state(escrow),
                                 );
                             } else {
                                 accounts.push(Self::nosign(dest, escrow));
@@ -1815,11 +2024,11 @@ mod backend_impl {
                 Event::Cancelled { .. } => {
                     let creator = AccountId::new(state.creator);
                     accounts
-                        .push(Self::identity(&wallet, creator).select_program_actor_state(escrow));
+                        .push(Self::identity(wallet, creator).select_program_actor_state(escrow));
                     if chain.float > 0 {
                         accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                         accounts.push(
-                            Self::identity(&wallet, creator)
+                            Self::identity(wallet, creator)
                                 .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                         );
                     }
@@ -1838,7 +2047,7 @@ mod backend_impl {
                     }
                 }
                 Event::BeneficiaryTransferred { new, .. } => {
-                    Self::ensure_public_role(&wallet, AccountId::new(*new), "new_beneficiary")?;
+                    Self::ensure_public_role(wallet, AccountId::new(*new), "new_beneficiary")?;
                     accounts.push(clock_mention);
                     Instruction::TransferBeneficiary {
                         schedule: address,
@@ -1852,15 +2061,15 @@ mod backend_impl {
                 accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                 let creator = AccountId::new(state.creator);
                 accounts.push(
-                    Self::identity(&wallet, creator)
+                    Self::identity(wallet, creator)
                         .without_signing()
                         .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                 );
             }
             dedup_mentions(&mut accounts);
-            drop(wallet);
             let message = borsh::to_vec(&instruction).expect("borsh");
-            self.runtime_send(accounts, message, self.programs_for(asset), fee_payer)
+            let programs = self.programs_for(asset);
+            self.runtime_send_with_wallet(wallet, accounts, message, programs, fee_payer)
         }
     }
 
@@ -2039,18 +2248,14 @@ mod backend_impl {
                         .into(),
                 )
             })?;
-            let wallet = self.wallet()?;
             let decode_holding = |bytes: &[u8]| match token_core::TokenState::decode(bytes) {
                 Some(token_core::TokenState::Holding(h)) => {
                     Some((h.definition_id.into_value(), h.balance))
                 }
                 _ => None,
             };
-            let owner_state = self.runtime.block_on(Self::public_state(
-                &wallet,
-                AccountId::new(owner),
-                token_program,
-            ))?;
+            // Check owner and fixed ATA directly via RPC first (0 wallet syncs on the common path).
+            let owner_state = self.public_state_rpc(AccountId::new(owner), token_program)?;
             let owner_holding = decode_holding(&owner_state);
             let (ata, _seed) = derive_token_account(
                 ata_program.into_value(),
@@ -2068,11 +2273,7 @@ mod backend_impl {
                     &[],
                 ));
             }
-            let ata_state = self.runtime.block_on(Self::public_state(
-                &wallet,
-                AccountId::new(ata),
-                token_program,
-            ))?;
+            let ata_state = self.public_state_rpc(AccountId::new(ata), token_program)?;
             let ata_holding = decode_holding(&ata_state);
             if ata_holding.is_some_and(|(def, _)| def == definition) {
                 return Ok(resolve_token_account(
@@ -2084,6 +2285,7 @@ mod backend_impl {
                     &[],
                 ));
             }
+            let wallet = self.wallet()?;
             let other_public: Vec<AccountId> = wallet
                 .storage()
                 .key_chain()
@@ -2093,10 +2295,7 @@ mod backend_impl {
                 .collect();
             let mut wallet_holdings = Vec::new();
             for id in other_public {
-                if let Ok(state) =
-                    self.runtime
-                        .block_on(Self::public_state(&wallet, id, token_program))
-                {
+                if let Ok(state) = self.public_state_rpc(id, token_program) {
                     if let Some((def, bal)) = decode_holding(&state) {
                         wallet_holdings.push((id.into_value(), def, bal));
                     }
@@ -2112,8 +2311,9 @@ mod backend_impl {
             ))
         }
 
-        fn build_create_token_account_tx(
+        fn build_create_token_account_tx_with_wallet(
             &self,
+            wallet: &WalletCore<SequencerClient>,
             owner: [u8; 32],
             definition: [u8; 32],
             fee_payer: [u8; 32],
@@ -2133,9 +2333,8 @@ mod backend_impl {
             let owner_id = AccountId::new(owner);
             let def_id = AccountId::new(definition);
             let payer_id = AccountId::new(fee_payer);
-            let wallet = self.wallet()?;
-            Self::ensure_public_role(&wallet, owner_id, "owner")?;
-            Self::ensure_public_role(&wallet, payer_id, "fee_payer")?;
+            Self::ensure_public_role(wallet, owner_id, "owner")?;
+            Self::ensure_public_role(wallet, payer_id, "fee_payer")?;
             let (ata, _seed) = derive_token_account(
                 ata_program.into_value(),
                 token_program.into_value(),
@@ -2143,31 +2342,35 @@ mod backend_impl {
                 definition,
             );
             let mut accounts = vec![
-                Self::identity(&wallet, payer_id).select_program_actor_state(ata_program),
+                Self::identity(wallet, payer_id).select_program_actor_state(ata_program),
                 Self::nosign(AccountId::new(ata), token_program),
                 Self::nosign(def_id, token_program),
             ];
             dedup_mentions(&mut accounts);
-            drop(wallet);
             let message = encode_ata_create(token_program.into_value(), owner, definition);
             let programs = vec![ata_program, token_program];
             Ok((ata, accounts, message, programs))
         }
 
         /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
-        /// return its fee estimate without submitting anything.
+        /// return its fee estimate without submitting anything (single wallet sync).
         pub fn estimate_create_token_account_fee(
             &mut self,
             owner: [u8; 32],
             definition: [u8; 32],
             fee_payer: [u8; 32],
         ) -> Result<FeeEstimate, BackendError> {
-            let (_ata, accounts, message, programs) =
-                self.build_create_token_account_tx(owner, definition, fee_payer)?;
-            let report = self
-                .runtime
-                .block_on(self.simulate_tx(accounts, message, programs, None))?;
-            self.fee_estimate(&report)
+            let mut wallet = self.wallet()?;
+            let (_ata, accounts, message, programs) = self
+                .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
+            let report = self.runtime.block_on(self.simulate_tx_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                None,
+            ))?;
+            self.fee_estimate_with_wallet(&wallet, &report)
         }
 
         /// Create the fixed token account (ATA) for `(owner, definition)` via
@@ -2178,9 +2381,10 @@ mod backend_impl {
             definition: [u8; 32],
             fee_payer: [u8; 32],
         ) -> Result<[u8; 32], BackendError> {
-            let (ata, accounts, message, programs) =
-                self.build_create_token_account_tx(owner, definition, fee_payer)?;
-            self.runtime_send(accounts, message, programs, None)?;
+            let mut wallet = self.wallet()?;
+            let (ata, accounts, message, programs) = self
+                .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
+            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, None)?;
             Ok(ata)
         }
 
@@ -2371,24 +2575,18 @@ mod backend_impl {
 
     impl Backend for LezBackend {
         /// The chain's clock (the last block's timestamp), failing explicitly on RPC/decode error.
+        /// Reads directly via RPC without syncing `WalletCore`.
         fn try_now(&self) -> Result<Timestamp, BackendError> {
-            self.runtime.block_on(async {
-                let wallet = self.wallet()?;
-                let state = Self::public_state(
-                    &wallet,
-                    clock::CLOCK_PROGRAM_ACCOUNT_ID,
-                    clock::clock_account_id(),
-                )
-                .await
+            let state = self
+                .public_state_rpc(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id())
                 .map_err(|e| BackendError::Io(format!("could not read the chain's clock: {e}")))?;
-                let (_, timestamp): (u64, u64) = borsh::from_slice(&state).map_err(|e| {
-                    BackendError::Decode(format!("could not read the chain's clock: {e}"))
-                })?;
-                if timestamp == 0 {
-                    return Err(BackendError::Io("could not read the chain's clock".into()));
-                }
-                Ok(timestamp)
-            })
+            let (_, timestamp): (u64, u64) = borsh::from_slice(&state).map_err(|e| {
+                BackendError::Decode(format!("could not read the chain's clock: {e}"))
+            })?;
+            if timestamp == 0 {
+                return Err(BackendError::Io("could not read the chain's clock".into()));
+            }
+            Ok(timestamp)
         }
 
         /// The chain's clock (the last block's timestamp).
@@ -2398,12 +2596,11 @@ mod backend_impl {
 
         fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state_rpc(address)?
                 .ok_or(BackendError::NotFound(id))?;
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
             chain
                 .schedule
@@ -2471,6 +2668,8 @@ mod backend_impl {
 
         /// The wallet's dry run of the transaction `submit` would send (the same accounts, the
         /// same instruction, simulated at the head fee state; nothing is proven or sent).
+        /// Reuses a single opened `WalletCore` handle across building, simulation, and payer
+        /// balance check so `Check claim` never syncs the wallet multiple times.
         fn estimate_fee(
             &mut self,
             id: ScheduleId,
@@ -2480,9 +2679,12 @@ mod backend_impl {
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
             let sent = match event {
-                Event::Created { .. } => self.send_create(&[(id, state.clone())], false),
-                _ => self.send_op(id, state, event),
+                Event::Created { .. } => {
+                    self.send_create_with_opt_wallet(&[(id, state.clone())], false, &mut wallet_opt)
+                }
+                _ => self.send_op_with_opt_wallet(id, state, event, &mut wallet_opt),
             };
             self.dry_run = was;
             let report = match (self.dry_report.take(), sent) {
@@ -2492,7 +2694,11 @@ mod backend_impl {
                     return Err(BackendError::Io("the dry run reported nothing".into()))
                 }
             };
-            self.fee_estimate(&report).map(Some)
+            let wallet = match wallet_opt {
+                Some(wallet) => wallet,
+                None => self.wallet()?,
+            };
+            self.fee_estimate_with_wallet(&wallet, &report).map(Some)
         }
 
         fn token_account_for(
@@ -2951,6 +3157,38 @@ mod tests {
         assert_eq!(missing, None);
         assert_eq!(checks, 4);
         assert_eq!(sleeps, 3);
+    }
+
+    #[test]
+    fn poll_for_tx_forever_backs_off_to_15s_and_never_gives_up() {
+        assert_eq!(super::poll_delay_secs(0), 5);
+        assert_eq!(super::poll_delay_secs(1), 10);
+        assert_eq!(super::poll_delay_secs(2), 15);
+        assert_eq!(super::poll_delay_secs(50), 15);
+
+        let mut checks = 0usize;
+        let mut delays = Vec::new();
+        let found: u64 = super::poll_for_tx_forever::<u64, String, _, _>(
+            || {
+                checks += 1;
+                Ok((checks == 25).then_some(42_000))
+            },
+            |secs| delays.push(secs),
+        )
+        .unwrap();
+        assert_eq!(found, 42_000);
+        assert_eq!(checks, 25);
+        assert_eq!(delays.len(), 24);
+        assert_eq!(&delays[..4], &[5, 10, 15, 15]);
+        assert!(delays[2..].iter().all(|&d| d == 15));
+    }
+
+    #[test]
+    fn dry_run_error_does_not_prefix_backend_io_error() {
+        let err = BackendError::DryRun("cycles: 50000\nfee: 400000".into());
+        let text = err.to_string();
+        assert!(text.starts_with("dry run:\n"), "{text}");
+        assert!(!text.contains("backend I/O error"), "{text}");
     }
 
     #[cfg(feature = "guard")]
