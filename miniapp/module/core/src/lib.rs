@@ -84,6 +84,9 @@ impl vesting_sdk::Backend for AppBackend {
     fn set_public_claim_target(&mut self, t: [u8; 32]) {
         each!(self, b => b.set_public_claim_target(t))
     }
+    fn clear_public_claim_target(&mut self) {
+        each!(self, b => b.clear_public_claim_target())
+    }
     fn set_claim_as_of(&mut self, as_of: vesting_core::Timestamp) {
         each!(self, b => b.set_claim_as_of(as_of))
     }
@@ -103,6 +106,29 @@ impl vesting_sdk::Backend for AppBackend {
         items: &[(u64, Schedule, vesting_core::Event)],
     ) -> Result<(), vesting_sdk::BackendError> {
         each!(self, b => b.submit_batch(items))
+    }
+    fn token_account_for(
+        &self,
+        owner: AccountId,
+        definition: AccountId,
+    ) -> Result<Option<vesting_sdk::TokenAccount>, vesting_sdk::BackendError> {
+        each!(self, b => vesting_sdk::Backend::token_account_for(b, owner, definition))
+    }
+    fn estimate_create_token_account_fee(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<Option<vesting_sdk::FeeEstimate>, vesting_sdk::BackendError> {
+        each!(self, b => vesting_sdk::Backend::estimate_create_token_account_fee(b, owner, definition, fee_payer))
+    }
+    fn create_token_account(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<AccountId, vesting_sdk::BackendError> {
+        each!(self, b => vesting_sdk::Backend::create_token_account(b, owner, definition, fee_payer))
     }
 }
 
@@ -268,13 +294,31 @@ struct WalletSendJob {
 }
 
 enum WalletSendPlan {
-    Create { payload: String },
-    Claim { id: u64, to: Option<String> },
-    Cancel { id: u64 },
-    MakeIrrevocable { id: u64 },
-    SignalMilestone { id: u64, index: u64 },
-    Transfer { id: u64, new_beneficiary: String },
-    AddToken { definition: String },
+    Create {
+        payload: String,
+    },
+    Claim {
+        id: u64,
+        to: Option<String>,
+    },
+    Cancel {
+        id: u64,
+    },
+    MakeIrrevocable {
+        id: u64,
+    },
+    SignalMilestone {
+        id: u64,
+        index: u64,
+    },
+    Transfer {
+        id: u64,
+        new_beneficiary: String,
+    },
+    AddToken {
+        definition: String,
+        owner: Option<String>,
+    },
 }
 
 enum OpenError {
@@ -849,7 +893,7 @@ impl Module {
             None => names::http_client(&self.rpc_url(&net.rpc)?),
         };
         let map_path = self.id_map_path("names", net, &program);
-        let backend = names_backend::NamesBackend::open(
+        let mut backend = names_backend::NamesBackend::open(
             reads,
             program,
             net.token_program,
@@ -857,6 +901,7 @@ impl Module {
             accounts,
         )
         .map_err(|e| e.to_string())?;
+        backend.set_ata_program(net.ata_program);
         Ok(Client::new(AppBackend::Names(backend)))
     }
 
@@ -998,6 +1043,9 @@ impl Module {
             }
             if let Some(token_program) = net.token_program {
                 backend.set_token_program(token_program);
+            }
+            if let Some(ata_program) = net.ata_program {
+                backend.set_ata_program(ata_program);
             }
             if !earlier {
                 // Verify decryption immediately so a wrong password fails on Open, never later.
@@ -1612,6 +1660,7 @@ impl Module {
                     "rpc": net.rpc, "chain_id": net.chain_id, "zone_id": net.zone_id,
                     "program": net.program.map(|p| b58(&p)),
                     "token_program": net.token_program.map(|p| b58(&p)),
+                    "ata_program": net.ata_program.map(|p| b58(&p)),
                     "token_program_pinned": net.token_program_pinned,
                     "lns_registry": net.lns_registry.map(|p| b58(&p)),
                     "earlier": earlier,
@@ -1977,10 +2026,11 @@ impl Module {
             if let Some(name) = &name {
                 self.token_names.insert(id, name.clone());
             }
-            // Check whether an account in the active wallet already holds this token.
+            // Check whether an account in the active wallet already holds this token (ordinary or fixed ATA).
             let existing_account = self
                 .find_holding_account_for(&id, &canonical)
                 .unwrap_or(None);
+            let ata_account = self.fixed_token_account_for_primary(&id, &canonical);
             let entry = if let Some(hidden_entry) =
                 self.settings.added_tokens.iter_mut().find(|t| {
                     t.hidden
@@ -1996,9 +2046,7 @@ impl Module {
                 hidden_entry.decimals = listed.as_ref().map_or(0, |t| t.decimals);
                 hidden_entry.total_supply = def.total_supply.to_string();
                 hidden_entry.token_program = tp_b58.clone();
-                if let Some(acct) = existing_account {
-                    hidden_entry.account = b58(&acct);
-                }
+                hidden_entry.account.clear();
                 hidden_entry.clone()
             } else {
                 let entry = AddedToken {
@@ -2011,7 +2059,7 @@ impl Module {
                     decimals: listed.as_ref().map_or(0, |t| t.decimals),
                     total_supply: def.total_supply.to_string(),
                     token_program: tp_b58.clone(),
-                    account: existing_account.map(|a| b58(&a)).unwrap_or_default(),
+                    account: String::new(),
                     hidden: false,
                 };
                 self.settings.added_tokens.push(entry.clone());
@@ -2019,10 +2067,10 @@ impl Module {
             };
             self.save_settings()?;
             let supply_display = display::amount_of_named(def.total_supply, &id, name.as_deref());
-            let acct_out = if !entry.account.is_empty() {
-                Some(entry.account.clone())
-            } else {
-                existing_account.map(|a| b58(&a))
+            let (acct_out, holding_ready) = match (existing_account, ata_account) {
+                (Some(acct), _) => (Some(b58(&acct)), true),
+                (None, Some((ata, exists))) => (Some(b58(&ata)), exists),
+                (None, None) => (None, false),
             };
             Ok(ok(json!({
                 "token": {
@@ -2035,16 +2083,15 @@ impl Module {
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
                     "account": acct_out,
-                    "holding_ready": existing_account.is_some(),
+                    "holding_ready": holding_ready,
                 },
                 "added_tokens": self.added_tokens_for(Some(canonical)),
             })))
         })
     }
 
-    /// Remove a remembered token from `settings.json` (never deletes any wallet keys or holdings).
-    /// When the entry holds a saved dedicated/pending account (e.g., Step 1 landed), the entry is
-    /// hidden from the UI list rather than deleted so a later re-add reuses that account and its LEZ.
+    /// Remove a remembered token from `settings.json` (never deletes any wallet keys or holdings;
+    /// the deterministic fixed ATA address can always be derived again).
     pub fn remove_token(&mut self, definition: &str) -> String {
         if self.wallet_job_running() {
             return self.fail_wallet_busy();
@@ -2058,42 +2105,85 @@ impl Module {
                 None => self.effective_network().ok(),
             };
             let tp_b58 = own.as_ref().and_then(|n| n.token_program).map(|p| b58(&p));
-            let mut found = false;
-            let mut kept_account: Option<String> = None;
-            let mut next = Vec::with_capacity(self.settings.added_tokens.len());
-            for mut t in std::mem::take(&mut self.settings.added_tokens) {
+            let before = self.settings.added_tokens.len();
+            self.settings.added_tokens.retain(|t| {
                 let matches = !t.hidden
                     && t.definition == def_b58
                     && tp_b58
                         .as_ref()
                         .is_none_or(|tp| t.token_program.is_empty() || t.token_program == *tp);
-                if matches {
-                    found = true;
-                    if !t.account.is_empty() {
-                        kept_account = Some(t.account.clone());
-                        t.hidden = true;
-                        next.push(t);
-                    }
-                } else {
-                    next.push(t);
-                }
-            }
-            self.settings.added_tokens = next;
-            if !found {
+                !matches
+            });
+            if self.settings.added_tokens.len() == before {
                 return Err("That token is not in your added tokens list.".into());
             }
             self.save_settings()?;
             Ok(ok(json!({
                 "removed": def_b58,
-                "kept_account": kept_account,
                 "added_tokens": self.added_tokens_for(own.and_then(|n| n.token_program)),
             })))
         })
     }
 
-    /// Find a public account in the active wallet that already holds `definition` under `token_program`.
-    /// In wallet-folder mode, when two accounts hold the same token, prefer the account saved for
-    /// that token in `added_tokens`, else the one with the larger token balance.
+    /// Parse `token_setup_plan` input: accepts either a bare token definition address or a JSON
+    /// object `{"definition": "...", "owner": "..."}`.
+    fn parse_token_setup_arg(input: &str) -> Result<(AccountId, Option<AccountId>), String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with('{') {
+            let val: Value =
+                serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
+            let def_str = val
+                .get("definition")
+                .or_else(|| val.get("token"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let def = Self::parse_token_definition_arg(def_str)?;
+            let owner = match val
+                .get("owner")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    names::parse_address(raw)
+                        .ok_or_else(|| format!("'{raw}' is not a valid owner account address"))?,
+                ),
+                None => None,
+            };
+            return Ok((def, owner));
+        }
+        Ok((Self::parse_token_definition_arg(trimmed)?, None))
+    }
+
+    /// Fixed ATA address and on-chain existence for the active wallet's primary public account,
+    /// when `programs.ata` is configured.
+    fn fixed_token_account_for_primary(
+        &mut self,
+        definition: &AccountId,
+        token_program: &AccountId,
+    ) -> Option<(AccountId, bool)> {
+        let net = match &self.network {
+            Some(net) => net.clone(),
+            None => self.effective_network().ok()?,
+        };
+        let ata_prog = net.ata_program?;
+        let accounts = self.wallet_accounts().ok()?;
+        let owner = accounts.iter().find(|a| !a.private)?.id;
+        let rpc = self.rpc_for_net(&net).ok()??;
+        let ta = names_backend::token_account_for_rpc(
+            &rpc,
+            Some(&ata_prog),
+            token_program,
+            &owner,
+            definition,
+        )
+        .ok()??;
+        Some((ta.account, ta.exists))
+    }
+
+    /// Find an ordinary public account in the active wallet that already holds `definition` under
+    /// `token_program`. When multiple accounts hold the same token, picks the one with the largest
+    /// token balance (same rule in both Names Wallet mode and wallet-folder mode; no picker).
     fn find_holding_account_for(
         &mut self,
         definition: &AccountId,
@@ -2104,10 +2194,16 @@ impl Module {
                 return Ok(None);
             };
             let holdings = backend.token_holdings()?;
-            return Ok(holdings
+            let mut best: Option<(AccountId, u128)> = None;
+            for h in holdings
                 .into_iter()
-                .find(|h| h.definition == *definition)
-                .map(|h| h.account));
+                .filter(|h| !h.is_ata && h.definition == *definition)
+            {
+                if best.is_none_or(|(_, bal)| h.balance > bal) {
+                    best = Some((h.account, h.balance));
+                }
+            }
+            return Ok(best.map(|(id, _)| id));
         }
         if !self.wallet_open {
             return Ok(None);
@@ -2120,80 +2216,111 @@ impl Module {
         let Some(rpc) = self.rpc_for_net(&net)? else {
             return Ok(None);
         };
-        let mut matches: Vec<(AccountId, u128)> = Vec::new();
+        let mut best: Option<(AccountId, u128)> = None;
         for a in accounts.iter().filter(|a| !a.private) {
             if let Ok(Some(names_backend::TokenState::Holding(h))) =
                 names_backend::token_state_rpc(&rpc, &a.id, token_program)
             {
-                if *h.definition_id.value() == *definition {
-                    matches.push((a.id, h.balance));
+                if *h.definition_id.value() == *definition
+                    && best.is_none_or(|(_, bal)| h.balance > bal)
+                {
+                    best = Some((a.id, h.balance));
                 }
             }
         }
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        let def_b58 = b58(definition);
-        let tp_b58 = b58(token_program);
-        let saved_acct: Option<AccountId> = self
-            .settings
-            .added_tokens
-            .iter()
-            .find(|t| {
-                t.definition == def_b58
-                    && (t.token_program.is_empty() || t.token_program == tp_b58)
-                    && !t.account.is_empty()
-            })
-            .and_then(|t| names::parse_address(t.account.trim()));
-        if let Some(saved) = saved_acct {
-            if matches.iter().any(|(id, _)| *id == saved) {
-                return Ok(Some(saved));
-            }
-        }
-        let mut best = matches[0];
-        for &(id, bal) in matches.iter().skip(1) {
-            if bal > best.1 {
-                best = (id, bal);
-            }
-        }
-        Ok(Some(best.0))
+        Ok(best.map(|(id, _)| id))
     }
 
-    /// Check if `account` holds a different token (or is a token definition) under `token_program`.
-    fn account_holds_other_token(
+    /// Resolve the receive/holding account for `(owner, definition)` under `(token_program,
+    /// ata_program)` following the owner's rule:
+    /// (a) `owner` itself if it holds `definition`,
+    /// (b) the fixed ATA for `(owner, definition)` if it exists on chain,
+    /// (c) any existing ordinary account in the wallet that already holds `definition` (e.g., made
+    ///     by an earlier wallet-folder Add token),
+    /// (d) else the fixed ATA for `(owner, definition)` with `exists = false`.
+    /// Returns `(account, exists, is_ata, balance)`.
+    fn resolve_token_account_for(
         &mut self,
-        account: &AccountId,
+        owner: &AccountId,
         definition: &AccountId,
         token_program: &AccountId,
-    ) -> bool {
+        ata_program: Option<&AccountId>,
+    ) -> Result<(AccountId, bool, bool, u128), String> {
         let net = match &self.network {
             Some(net) => net.clone(),
-            None => match self.effective_network() {
-                Ok(n) => n,
-                Err(_) => return false,
-            },
+            None => self.effective_network()?,
         };
-        let Ok(Some(rpc)) = self.rpc_for_net(&net) else {
-            return false;
-        };
-        match names_backend::token_state_rpc(&rpc, account, token_program) {
-            Ok(Some(names_backend::TokenState::Holding(h))) => {
-                *h.definition_id.value() != *definition
+        let rpc = self.rpc_for_net(&net)?;
+        if let Some(ref rpc) = rpc {
+            // (a) Owner itself holds this token.
+            if let Ok(Some(names_backend::TokenState::Holding(h))) =
+                names_backend::token_state_rpc(rpc, owner, token_program)
+            {
+                if *h.definition_id.value() == *definition {
+                    return Ok((*owner, true, false, h.balance));
+                }
             }
-            Ok(Some(names_backend::TokenState::Definition(_))) => true,
-            _ => false,
+            // (b) Fixed ATA exists on chain.
+            if let Some(ata_prog) = ata_program {
+                let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+                    *ata_prog,
+                    *token_program,
+                    *owner,
+                    *definition,
+                );
+                if let Ok(Some(names_backend::TokenState::Holding(h))) =
+                    names_backend::token_state_rpc(rpc, &ata, token_program)
+                {
+                    if *h.definition_id.value() == *definition {
+                        return Ok((ata, true, true, h.balance));
+                    }
+                }
+                // (c) Existing ordinary account in wallet (other than `owner`, already checked)
+                // holding this token (legacy compatibility with earlier ordinary-account Add token).
+                let accounts = self.wallet_accounts().unwrap_or_default();
+                let mut best_other: Option<(AccountId, u128)> = None;
+                for a in accounts.iter().filter(|a| !a.private && a.id != *owner) {
+                    if let Ok(Some(names_backend::TokenState::Holding(h))) =
+                        names_backend::token_state_rpc(rpc, &a.id, token_program)
+                    {
+                        if *h.definition_id.value() == *definition
+                            && best_other.is_none_or(|(_, bal)| h.balance > bal)
+                        {
+                            best_other = Some((a.id, h.balance));
+                        }
+                    }
+                }
+                if let Some((existing, bal)) = best_other {
+                    return Ok((existing, true, false, bal));
+                }
+                // (d) Fixed ATA does not exist yet.
+                return Ok((ata, false, true, 0));
+            }
+        } else if let Some(ata_prog) = ata_program {
+            let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+                *ata_prog,
+                *token_program,
+                *owner,
+                *definition,
+            );
+            return Ok((ata, false, true, 0));
         }
+        if let Some(existing) = self.find_holding_account_for(definition, token_program)? {
+            return Ok((existing, true, false, 0));
+        }
+        Ok((*owner, false, false, 0))
     }
 
-    /// Estimate the plan and fees for "Add token" (one action for the user, fees shown before
-    /// sending). In LEZ wallet-folder mode, reports whether an account already holds the token,
-    /// whether a prior half-finished setup is resuming, which LEZ-holding account funds Step 1,
-    /// and the exact setup/transfer fees. In Names Wallet mode, returns the token metadata and a
-    /// one-line explanation that Names Wallet keeps tokens at its own receive address.
+    /// Estimate the plan and fee for setting up the fixed token account (ATA) for `definition`
+    /// (and optional `owner` via JSON `{"definition", "owner"}`).
+    /// Same rule on ALL wallets: if the wallet already holds the token (on `owner`, on the fixed
+    /// ATA, or on an existing ordinary account), reports `ready: true`; otherwise shows the token
+    /// id, the deterministic fixed address, and the fee (via a live dry run in wallet-folder mode
+    /// with `lez`, or live head base fees in Names Wallet mode / tests).
     pub fn token_setup_plan(&mut self, definition: &str) -> String {
         self.reload_added_tokens_from_disk();
         answer(|| {
-            let id = Self::parse_token_definition_arg(definition)?;
+            let (id, explicit_owner) = Self::parse_token_setup_arg(definition)?;
             let (canonical, def) = match self.fetch_canonical_token(&id)? {
                 Ok(found) => found,
                 Err(refusal_json) => return Ok(refusal_json),
@@ -2216,11 +2343,98 @@ impl Module {
                     && t.definition == def_b58
                     && (t.token_program.is_empty() || t.token_program == tp_b58)
             });
+            let net = match &self.network {
+                Some(net) => net.clone(),
+                None => self.effective_network()?,
+            };
+            let ata_program = net.ata_program;
+            let is_names = self.names_mode();
+            if !is_names && !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            let accounts = self.wallet_accounts()?;
+            let owner =
+                explicit_owner.or_else(|| accounts.iter().find(|a| !a.private).map(|a| a.id));
 
-            if self.names_mode() {
-                let existing = self
-                    .find_holding_account_for(&id, &canonical)
-                    .unwrap_or(None);
+            let Some(owner) = owner else {
+                return Ok(ok(json!({
+                    "signer": if is_names { "names" } else { "wallet" },
+                    "definition": def_b58,
+                    "name": name,
+                    "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "total_supply": def.total_supply.to_string(),
+                    "total_supply_display": supply_display,
+                    "token_program": tp_b58,
+                    "ata_program": ata_program.map(|p| b58(&p)),
+                    "already_added": already_added,
+                    "ready": false,
+                    "is_ata": ata_program.is_some(),
+                    "owner": Value::Null,
+                    "account": Value::Null,
+                    "fee_payer": Value::Null,
+                    "covered": false,
+                    "note": "No public account in this wallet yet.",
+                })));
+            };
+
+            let (target_account, exists, is_ata, _balance) =
+                self.resolve_token_account_for(&owner, &id, &canonical, ata_program.as_ref())?;
+
+            if exists {
+                return Ok(ok(json!({
+                    "signer": if is_names { "names" } else { "wallet" },
+                    "definition": def_b58,
+                    "name": name,
+                    "symbol": listed.as_ref().map(|t| t.symbol.clone()),
+                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
+                    "total_supply": def.total_supply.to_string(),
+                    "total_supply_display": supply_display,
+                    "token_program": tp_b58,
+                    "ata_program": ata_program.map(|p| b58(&p)),
+                    "already_added": already_added,
+                    "ready": true,
+                    "is_ata": is_ata,
+                    "owner": b58(&owner),
+                    "account": b58(&target_account),
+                    "setup_fee": "0",
+                    "setup_fee_display": display::amount(0),
+                    "setup_reserve": "0",
+                    "setup_reserve_display": display::amount(0),
+                    "fee_simulated": false,
+                    "covered": true,
+                    "short_by": "0",
+                    "short_by_display": display::amount(0),
+                    "note": format!("Your wallet already has an account for {label} ({}).", short_code(&b58(&target_account))),
+                })));
+            }
+
+            let Some(ata_prog) = ata_program else {
+                return Err(
+                    "This network profile does not configure an ATA program (`programs.ata`)."
+                        .into(),
+                );
+            };
+
+            let (base_exec, base_stor) = self
+                .rpc_for_net(&net)?
+                .map(|rpc| names_backend::head_base_fees_rpc(&rpc))
+                .unwrap_or((
+                    names_backend::MEASURED_BASE_FEE_EXEC,
+                    names_backend::MEASURED_BASE_FEE_STOR,
+                ));
+            let (est_fee, est_reserve) =
+                names_backend::estimate_ata_create_fee(base_exec, base_stor);
+
+            if is_names {
+                let mut setup = names_backend::ata_create_call(&ata_prog, &canonical, &owner, &id);
+                setup["summary"] = json!(format!(
+                    "Set up your {label} account ({})",
+                    short_code(&b58(&target_account))
+                ));
                 return Ok(ok(json!({
                     "signer": "names",
                     "definition": def_b58,
@@ -2230,113 +2444,68 @@ impl Module {
                     "total_supply": def.total_supply.to_string(),
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
+                    "ata_program": b58(&ata_prog),
                     "already_added": already_added,
-                    "ready": existing.is_some(),
-                    "account": existing.map(|a| b58(&a)),
-                    "note": "Names Wallet keeps each token at its own receive address, which Vest can't create or read yet. Set-up runs at claim time.",
-                })));
-            }
-
-            if !self.wallet_open {
-                return Err(self
-                    .require_wallet_open()
-                    .err()
-                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
-            }
-            let net = match &self.network {
-                Some(net) => net.clone(),
-                None => self.effective_network()?,
-            };
-            let (base_exec, base_stor) = self
-                .rpc_for_net(&net)?
-                .map(|rpc| names_backend::head_base_fees_rpc(&rpc))
-                .unwrap_or((
-                    names_backend::MEASURED_BASE_FEE_EXEC,
-                    names_backend::MEASURED_BASE_FEE_STOR,
-                ));
-            let (setup_fee, setup_reserve) =
-                names_backend::estimate_holding_setup_fee(base_exec, base_stor);
-            let fund_target = setup_reserve.saturating_add(setup_reserve / 10);
-            let (transfer_fee, transfer_reserve) =
-                names_backend::estimate_native_transfer_fee(base_exec, base_stor);
-
-            if let Some(existing) = self.find_holding_account_for(&id, &canonical)? {
-                return Ok(ok(json!({
-                    "signer": "wallet",
-                    "definition": def_b58,
-                    "name": name,
-                    "symbol": listed.as_ref().map(|t| t.symbol.clone()),
-                    "decimals": listed.as_ref().map_or(0, |t| t.decimals),
-                    "total_supply": def.total_supply.to_string(),
-                    "total_supply_display": supply_display,
-                    "token_program": tp_b58,
-                    "already_added": already_added,
-                    "ready": true,
-                    "resuming": false,
-                    "needs_step1": false,
-                    "needs_step2": false,
-                    "account": b58(&existing),
-                    "setup_fee": setup_fee.to_string(),
-                    "setup_fee_display": display::amount(setup_fee),
-                    "setup_reserve": setup_reserve.to_string(),
-                    "setup_reserve_display": display::amount(setup_reserve),
-                    "fund_target": fund_target.to_string(),
-                    "fund_target_display": display::amount(fund_target),
-                    "transfer_fee": transfer_fee.to_string(),
-                    "transfer_fee_display": display::amount(transfer_fee),
-                    "transfer_reserve": transfer_reserve.to_string(),
-                    "transfer_reserve_display": display::amount(transfer_reserve),
-                    "total_needed": "0",
-                    "total_needed_display": display::amount(0),
+                    "ready": false,
+                    "is_ata": true,
+                    "owner": b58(&owner),
+                    "account": b58(&target_account),
+                    "fee_payer": b58(&owner),
+                    "setup": setup,
+                    "setup_fee": est_fee.to_string(),
+                    "setup_fee_display": display::amount(est_fee),
+                    "setup_reserve": est_reserve.to_string(),
+                    "setup_reserve_display": display::amount(est_reserve),
+                    "fee_simulated": false,
                     "covered": true,
                     "short_by": "0",
                     "short_by_display": display::amount(0),
-                    "note": format!("Your wallet already has an account holding {label}."),
                 })));
             }
 
-            let accounts = self.wallet_accounts()?;
-            let saved_acct: Option<AccountId> = self
-                .settings
-                .added_tokens
+            // Wallet-folder mode: pick fee payer (owner if it covers the reserve, else highest-LEZ
+            // public account in the wallet), then quote the fee via a live dry run when available.
+            let owner_acct = accounts
                 .iter()
-                .find(|t| {
-                    t.definition == def_b58
-                        && (t.token_program.is_empty() || t.token_program == tp_b58)
-                        && !t.account.is_empty()
-                })
-                .and_then(|t| names::parse_address(&t.account))
-                .filter(|acct| accounts.iter().any(|a| !a.private && a.id == *acct))
-                .filter(|acct| !self.account_holds_other_token(acct, &id, &canonical));
-
-            let account_balance = saved_acct
-                .and_then(|acct| {
-                    accounts
-                        .iter()
-                        .find(|a| !a.private && a.id == acct)
-                        .and_then(|a| a.balance)
-                })
-                .unwrap_or(0);
-            let step1_amount = fund_target.saturating_sub(account_balance);
-            let needs_step1 = step1_amount > 0;
-
-            let funder = accounts
+                .find(|a| !a.private && a.id == owner)
+                .cloned();
+            let richest = accounts
                 .iter()
-                .filter(|a| !a.private && saved_acct != Some(a.id))
+                .filter(|a| !a.private)
                 .max_by_key(|a| a.balance.unwrap_or(0))
                 .cloned();
-            let funder_balance = funder.as_ref().and_then(|a| a.balance).unwrap_or(0);
-            let total_needed = if needs_step1 {
-                step1_amount.saturating_add(transfer_reserve)
-            } else {
-                0
+            let fee_payer_acct = match (&owner_acct, &richest) {
+                (Some(o), _) if o.balance.unwrap_or(0) >= est_reserve => Some(o.clone()),
+                (_, Some(r)) => Some(r.clone()),
+                (Some(o), None) => Some(o.clone()),
+                (None, None) => None,
             };
-            let covered = !needs_step1 || (funder.is_some() && funder_balance >= total_needed);
-            let short_by = if needs_step1 {
-                total_needed.saturating_sub(funder_balance)
-            } else {
-                0
-            };
+
+            let (setup_fee, setup_reserve, fee_payer_balance, fee_simulated, revert_reason) =
+                match &fee_payer_acct {
+                    Some(payer) => match self.wallet_estimate_ata_create_fee(owner, id, payer.id) {
+                        Ok(Some(fee)) => (
+                            fee.fee,
+                            fee.needed(),
+                            fee.available.unwrap_or_else(|| payer.balance.unwrap_or(0)),
+                            true,
+                            fee.revert_reason,
+                        ),
+                        _ => (
+                            est_fee,
+                            est_reserve,
+                            payer.balance.unwrap_or(0),
+                            false,
+                            None,
+                        ),
+                    },
+                    None => (est_fee, est_reserve, 0, false, None),
+                };
+
+            let covered = fee_payer_acct.is_some()
+                && revert_reason.is_none()
+                && fee_payer_balance >= setup_reserve;
+            let short_by = setup_reserve.saturating_sub(fee_payer_balance);
 
             Ok(ok(json!({
                 "signer": "wallet",
@@ -2347,31 +2516,21 @@ impl Module {
                 "total_supply": def.total_supply.to_string(),
                 "total_supply_display": supply_display,
                 "token_program": tp_b58,
+                "ata_program": b58(&ata_prog),
                 "already_added": already_added,
                 "ready": false,
-                "resuming": saved_acct.is_some(),
-                "needs_step1": needs_step1,
-                "needs_step2": true,
-                "account": saved_acct.map(|a| b58(&a)),
-                "account_balance": account_balance.to_string(),
-                "account_balance_display": display::amount(account_balance),
-                "step1_amount": step1_amount.to_string(),
-                "step1_amount_display": display::amount(step1_amount),
-                "funder": funder.as_ref().map(|a| b58(&a.id)),
-                "funder_balance": funder_balance.to_string(),
-                "funder_balance_display": display::amount(funder_balance),
+                "is_ata": true,
+                "owner": b58(&owner),
+                "account": b58(&target_account),
+                "fee_payer": fee_payer_acct.as_ref().map(|a| b58(&a.id)),
+                "fee_payer_balance": fee_payer_balance.to_string(),
+                "fee_payer_balance_display": display::amount(fee_payer_balance),
                 "setup_fee": setup_fee.to_string(),
                 "setup_fee_display": display::amount(setup_fee),
                 "setup_reserve": setup_reserve.to_string(),
                 "setup_reserve_display": display::amount(setup_reserve),
-                "fund_target": fund_target.to_string(),
-                "fund_target_display": display::amount(fund_target),
-                "transfer_fee": transfer_fee.to_string(),
-                "transfer_fee_display": display::amount(transfer_fee),
-                "transfer_reserve": transfer_reserve.to_string(),
-                "transfer_reserve_display": display::amount(transfer_reserve),
-                "total_needed": total_needed.to_string(),
-                "total_needed_display": display::amount(total_needed),
+                "fee_simulated": fee_simulated,
+                "revert_reason": revert_reason,
                 "covered": covered,
                 "short_by": short_by.to_string(),
                 "short_by_display": display::amount(short_by),
@@ -2379,12 +2538,14 @@ impl Module {
         })
     }
 
-    /// Background worker body for `wallet_send_start("add_token", { definition })`:
-    /// creates (or resumes) the dedicated public account for `definition`, funds it with the
-    /// holding set-up fee if needed (Step 1), and initializes the token holding (Step 2).
+    /// Background worker body for `wallet_send_start("add_token", { definition, owner? })`:
+    /// creates the deterministic fixed token account (ATA) for `(owner, definition)` in one
+    /// `ata_core::Message::Create` transaction, or finishes cleanly without sending if it (or an
+    /// existing ordinary holding) already exists.
     fn setup_token_worker(
         &mut self,
         definition: &str,
+        owner_arg: Option<&str>,
         progress: &std::sync::Arc<std::sync::Mutex<WalletSendState>>,
     ) -> String {
         self.forget_reads();
@@ -2405,6 +2566,10 @@ impl Module {
                     .err()
                     .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
             }
+            let net = match &self.network {
+                Some(net) => net.clone(),
+                None => self.effective_network()?,
+            };
             let def_b58 = b58(&id);
             let tp_b58 = b58(&canonical);
             let name = display::clean_token_name(&def.name);
@@ -2418,18 +2583,35 @@ impl Module {
                 self.token_names.insert(id, name.clone());
             }
 
-            let existing_idx = self.settings.added_tokens.iter().position(|t| {
-                t.definition == def_b58 && (t.token_program.is_empty() || t.token_program == tp_b58)
-            });
+            let accounts = self.wallet_accounts()?;
+            let explicit_owner = match owner_arg.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(
+                    names::parse_address(raw)
+                        .ok_or_else(|| format!("'{raw}' is not a valid owner account address"))?,
+                ),
+                None => None,
+            };
+            let owner = explicit_owner
+                .or_else(|| accounts.iter().find(|a| !a.private).map(|a| a.id))
+                .ok_or("No public account in this wallet folder.")?;
 
-            // Already have an account holding this token? Record it and finish without sending.
-            if let Some(existing) = self.find_holding_account_for(&id, &canonical)? {
-                let acct_b58 = b58(&existing);
-                if let Some(idx) = existing_idx {
-                    self.settings.added_tokens[idx].account = acct_b58.clone();
-                    self.settings.added_tokens[idx].hidden = false;
+            let remember_token = |settings: &mut Settings| {
+                if let Some(existing) = settings.added_tokens.iter_mut().find(|t| {
+                    t.definition == def_b58
+                        && (t.token_program.is_empty() || t.token_program == tp_b58)
+                }) {
+                    existing.hidden = false;
+                    existing.name = name.clone().unwrap_or_default();
+                    existing.symbol = listed
+                        .as_ref()
+                        .map(|t| t.symbol.clone())
+                        .unwrap_or_default();
+                    existing.decimals = listed.as_ref().map_or(0, |t| t.decimals);
+                    existing.total_supply = def.total_supply.to_string();
+                    existing.token_program = tp_b58.clone();
+                    existing.account.clear();
                 } else {
-                    self.settings.added_tokens.push(AddedToken {
+                    settings.added_tokens.push(AddedToken {
                         definition: def_b58.clone(),
                         name: name.clone().unwrap_or_default(),
                         symbol: listed
@@ -2439,10 +2621,19 @@ impl Module {
                         decimals: listed.as_ref().map_or(0, |t| t.decimals),
                         total_supply: def.total_supply.to_string(),
                         token_program: tp_b58.clone(),
-                        account: acct_b58.clone(),
+                        account: String::new(),
                         hidden: false,
                     });
                 }
+            };
+
+            let (target_account, exists, is_ata, _balance) =
+                self.resolve_token_account_for(&owner, &id, &canonical, net.ata_program.as_ref())?;
+
+            // Already exists (ordinary holding or fixed ATA landed previously): remember token and
+            // finish cleanly without sending a second transaction.
+            if exists {
+                remember_token(&mut self.settings);
                 self.save_settings()?;
                 return Ok(ok(json!({
                     "definition": def_b58,
@@ -2450,28 +2641,18 @@ impl Module {
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
                     "decimals": listed.as_ref().map_or(0, |t| t.decimals),
                     "total_supply": def.total_supply.to_string(),
-                    "account": acct_b58,
+                    "owner": b58(&owner),
+                    "account": b58(&target_account),
+                    "account_hex": hex::encode(target_account),
+                    "is_ata": is_ata,
                     "already_ready": true,
-                    "resumed": false,
-                    "did_step1": false,
-                    "step_1_tx": Value::Null,
-                    "step_2_tx": Value::Null,
                     "tx": Value::Null,
                 })));
             }
 
-            let accounts = self.wallet_accounts()?;
-            let saved_acct: Option<AccountId> = existing_idx
-                .and_then(|idx| {
-                    names::parse_address(self.settings.added_tokens[idx].account.trim())
-                })
-                .filter(|acct| accounts.iter().any(|a| !a.private && a.id == *acct))
-                .filter(|acct| !self.account_holds_other_token(acct, &id, &canonical));
-
-            let net = match &self.network {
-                Some(net) => net.clone(),
-                None => self.effective_network()?,
-            };
+            let ata_prog = net.ata_program.ok_or(
+                "This network profile does not configure an ATA program (`programs.ata`).",
+            )?;
             let (base_exec, base_stor) = self
                 .rpc_for_net(&net)?
                 .map(|rpc| names_backend::head_base_fees_rpc(&rpc))
@@ -2479,115 +2660,69 @@ impl Module {
                     names_backend::MEASURED_BASE_FEE_EXEC,
                     names_backend::MEASURED_BASE_FEE_STOR,
                 ));
-            let (_setup_fee, setup_reserve) =
-                names_backend::estimate_holding_setup_fee(base_exec, base_stor);
-            let fund_target = setup_reserve.saturating_add(setup_reserve / 10);
-            let (_transfer_fee, transfer_reserve) =
-                names_backend::estimate_native_transfer_fee(base_exec, base_stor);
+            let (_est_fee, est_reserve) =
+                names_backend::estimate_ata_create_fee(base_exec, base_stor);
 
-            // Check funding BEFORE creating a new account in storage.json / settings.json so an
-            // unfunded wallet never leaves behind an empty keypair.
-            let account_balance = match saved_acct {
-                Some(acct) => self.wallet_native_balance(&acct)?,
-                None => 0,
-            };
-            let shortfall = fund_target.saturating_sub(account_balance);
-            let mut funder_for_step1: Option<AccountId> = None;
-
-            if shortfall > 0 {
-                let total_needed = shortfall.saturating_add(transfer_reserve);
-                let funder = accounts
-                    .iter()
-                    .filter(|a| !a.private && saved_acct != Some(a.id))
-                    .max_by_key(|a| a.balance.unwrap_or(0))
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "No account in this wallet folder has enough LEZ for the set-up fee ({}).",
-                            display::amount(total_needed)
-                        )
-                    })?;
-                let have = funder.balance.unwrap_or(0);
-                if have < total_needed {
-                    let short = total_needed.saturating_sub(have);
+            // Pick fee payer: owner if it covers the fee, else the highest-LEZ public account.
+            let owner_acct = accounts
+                .iter()
+                .find(|a| !a.private && a.id == owner)
+                .cloned();
+            let richest = accounts
+                .iter()
+                .filter(|a| !a.private)
+                .max_by_key(|a| a.balance.unwrap_or(0))
+                .cloned();
+            let fee_payer = match (&owner_acct, &richest) {
+                (Some(o), _) if o.balance.unwrap_or(0) >= est_reserve => o.clone(),
+                (_, Some(r)) => r.clone(),
+                (Some(o), None) => o.clone(),
+                (None, None) => {
                     return Err(format!(
-                        "Setting up {label} needs {} (including network fee) from {}, which holds {}. Add at least {} first, then press Add {label} again.",
-                        display::amount(total_needed),
-                        short_code(&b58(&funder.id)),
-                        display::amount(have),
-                        display::amount(short),
+                        "No account in this wallet folder has enough LEZ for the set-up fee ({}).",
+                        display::amount(est_reserve)
                     ));
                 }
-                funder_for_step1 = Some(funder.id);
-            }
-
-            // Ensure the token is persisted (and visible) in `added_tokens`.
-            let entry_idx = if let Some(idx) = existing_idx {
-                self.settings.added_tokens[idx].hidden = false;
-                idx
-            } else {
-                self.settings.added_tokens.push(AddedToken {
-                    definition: def_b58.clone(),
-                    name: name.clone().unwrap_or_default(),
-                    symbol: listed
-                        .as_ref()
-                        .map(|t| t.symbol.clone())
-                        .unwrap_or_default(),
-                    decimals: listed.as_ref().map_or(0, |t| t.decimals),
-                    total_supply: def.total_supply.to_string(),
-                    token_program: tp_b58.clone(),
-                    account: String::new(),
-                    hidden: false,
-                });
-                self.save_settings()?;
-                self.settings.added_tokens.len() - 1
             };
 
-            let (acct, resumed) = match saved_acct {
-                Some(acct) => {
-                    self.save_settings()?;
-                    (acct, true)
+            let (needed, have) = match self.wallet_estimate_ata_create_fee(owner, id, fee_payer.id)
+            {
+                Ok(Some(fee)) => {
+                    if let Some(reason) = fee.revert_reason {
+                        return Err(format!(
+                            "Setting up your {label} account would revert ({reason}); nothing was sent."
+                        ));
+                    }
+                    (
+                        fee.needed(),
+                        fee.available
+                            .unwrap_or_else(|| fee_payer.balance.unwrap_or(0)),
+                    )
                 }
-                None => {
-                    let created = self.create_wallet_public_account(&id, &label)?;
-                    self.settings.added_tokens[entry_idx].account = b58(&created);
-                    self.save_settings()?;
-                    self.book.remember(&created, &label);
-                    self.save_book();
-                    (created, false)
-                }
+                _ => (est_reserve, fee_payer.balance.unwrap_or(0)),
             };
-
-            let mut did_step1 = false;
-            let mut step_1_tx = Value::Null;
-
-            if let Some(funder_id) = funder_for_step1 {
-                if let Ok(mut slot) = progress.lock() {
-                    *slot = WalletSendState::Running {
-                        step: Some(1),
-                        steps: Some(2),
-                        step_label: Some(format!(
-                            "Step 1 of 2: Moving {} set-up fee to your new {label} account…",
-                            display::amount(shortfall)
-                        )),
-                    };
-                }
-                step_1_tx = self.wallet_native_transfer(funder_id, acct, shortfall)?;
-                did_step1 = true;
+            if have < needed {
+                let short = needed.saturating_sub(have);
+                return Err(format!(
+                    "Setting up your {label} account needs {} from {}, which holds {}. Add at least {} first, then try again.",
+                    display::amount(needed),
+                    short_code(&b58(&fee_payer.id)),
+                    display::amount(have),
+                    display::amount(short),
+                ));
             }
 
             if let Ok(mut slot) = progress.lock() {
                 *slot = WalletSendState::Running {
-                    step: Some(if did_step1 { 2 } else { 1 }),
-                    steps: Some(if did_step1 { 2 } else { 1 }),
-                    step_label: Some(if did_step1 {
-                        format!("Step 2 of 2: Setting up the {label} holding…")
-                    } else {
-                        format!("Setting up the {label} holding…")
-                    }),
+                    step: Some(1),
+                    steps: Some(1),
+                    step_label: Some(format!("Setting up your {label} account…")),
                 };
             }
-            let step_2_tx = self.wallet_token_init(canonical, id, acct)?;
+            let (created_ata, tx) =
+                self.wallet_create_token_account(ata_prog, canonical, owner, id, fee_payer.id)?;
+            remember_token(&mut self.settings);
+            self.save_settings()?;
             self.forget_reads();
             Ok(ok(json!({
                 "definition": def_b58,
@@ -2595,118 +2730,49 @@ impl Module {
                 "symbol": listed.as_ref().map(|t| t.symbol.clone()),
                 "decimals": listed.as_ref().map_or(0, |t| t.decimals),
                 "total_supply": def.total_supply.to_string(),
-                "account": b58(&acct),
-                "account_hex": hex::encode(acct),
+                "owner": b58(&owner),
+                "account": b58(&created_ata),
+                "account_hex": hex::encode(created_ata),
+                "is_ata": true,
                 "already_ready": false,
-                "resumed": resumed,
-                "did_step1": did_step1,
-                "step_1_tx": step_1_tx,
-                "step_2_tx": step_2_tx,
-                "tx": step_2_tx,
+                "tx": tx,
             })))
         })
     }
 
-    fn create_wallet_public_account(
+    fn wallet_estimate_ata_create_fee(
         &mut self,
-        #[allow(unused_variables)] def_id: &AccountId,
-        #[allow(unused_variables)] label: &str,
-    ) -> Result<AccountId, String> {
+        #[allow(unused_variables)] owner: AccountId,
+        #[allow(unused_variables)] definition: AccountId,
+        #[allow(unused_variables)] fee_payer: AccountId,
+    ) -> Result<Option<vesting_sdk::FeeEstimate>, String> {
         #[cfg(feature = "lez")]
         {
             if let AppBackend::Wallet(backend) = self.client()?.backend_mut() {
-                let acct = backend.create_public_account().map_err(|e| e.to_string())?;
-                self.forget_reads();
-                return Ok(acct);
-            }
-            Err("not in wallet-folder mode".into())
-        }
-        #[cfg(not(feature = "lez"))]
-        {
-            let mut synthetic = *def_id;
-            synthetic[0] ^= 0xA5;
-            synthetic[31] = synthetic[31].wrapping_add(1);
-            let hex_id = hex::encode(synthetic);
-            if !self.settings.accounts.iter().any(|a| a.id == hex_id) {
-                self.settings.accounts.push(TestAccount {
-                    id: hex_id,
-                    private: false,
-                    balance: "0".to_string(),
-                });
-                self.save_settings()?;
-            }
-            self.forget_reads();
-            Ok(synthetic)
-        }
-    }
-
-    fn wallet_native_balance(&mut self, account: &AccountId) -> Result<u128, String> {
-        #[cfg(feature = "lez")]
-        {
-            if let AppBackend::Wallet(backend) = self.client()?.backend() {
                 return backend
-                    .balances(*account, None)
-                    .map(|(n, _)| n)
+                    .estimate_create_token_account_fee(owner, definition, fee_payer)
+                    .map(Some)
                     .map_err(|e| e.to_string());
             }
         }
-        let accounts = self.wallet_accounts()?;
-        Ok(accounts
-            .iter()
-            .find(|a| !a.private && a.id == *account)
-            .and_then(|a| a.balance)
-            .unwrap_or(0))
+        Ok(None)
     }
 
-    fn wallet_native_transfer(
+    fn wallet_create_token_account(
         &mut self,
-        from: AccountId,
-        to: AccountId,
-        amount: u128,
-    ) -> Result<Value, String> {
-        #[cfg(feature = "lez")]
-        {
-            if let AppBackend::Wallet(backend) = self.client()?.backend_mut() {
-                backend
-                    .native_transfer(from, to, amount)
-                    .map_err(|e| e.to_string())?;
-                return Ok(self.tx());
-            }
-            Err("not in wallet-folder mode".into())
-        }
-        #[cfg(not(feature = "lez"))]
-        {
-            #[cfg(test)]
-            self.test_setup_transfers
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let from_hex = hex::encode(from);
-            let to_hex = hex::encode(to);
-            if let Some(a) = self.settings.accounts.iter_mut().find(|a| a.id == from_hex) {
-                let bal: u128 = a.balance.parse().unwrap_or(0);
-                a.balance = bal.saturating_sub(amount).to_string();
-            }
-            if let Some(a) = self.settings.accounts.iter_mut().find(|a| a.id == to_hex) {
-                let bal: u128 = a.balance.parse().unwrap_or(0);
-                a.balance = bal.saturating_add(amount).to_string();
-            }
-            self.save_settings()?;
-            Ok(json!({ "hash": "test-step1", "block": 1 }))
-        }
-    }
-
-    fn wallet_token_init(
-        &mut self,
+        #[allow(unused_variables)] ata_program: AccountId,
         #[allow(unused_variables)] token_program: AccountId,
-        #[allow(unused_variables)] definition: AccountId,
-        #[allow(unused_variables)] account: AccountId,
-    ) -> Result<Value, String> {
+        owner: AccountId,
+        definition: AccountId,
+        #[allow(unused_variables)] fee_payer: AccountId,
+    ) -> Result<(AccountId, Value), String> {
         #[cfg(feature = "lez")]
         {
             if let AppBackend::Wallet(backend) = self.client()?.backend_mut() {
-                backend
-                    .token_init(token_program, definition, account)
+                let ata = backend
+                    .create_token_account(owner, definition, fee_payer)
                     .map_err(|e| e.to_string())?;
-                return Ok(self.tx());
+                return Ok((ata, self.tx()));
             }
             Err("not in wallet-folder mode".into())
         }
@@ -2717,9 +2783,18 @@ impl Module {
                 .test_fail_next_token_init
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                return Err("Simulated Step 2 holding init failure.".into());
+                return Err("Simulated ATA Create failure.".into());
             }
-            Ok(json!({ "hash": "test-step2", "block": 2 }))
+            #[cfg(test)]
+            self.test_setup_transfers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+                ata_program,
+                token_program,
+                owner,
+                definition,
+            );
+            Ok((ata, json!({ "hash": "test-ata-create", "block": 1 })))
         }
     }
 
@@ -2889,9 +2964,40 @@ impl Module {
                     "balance": h.balance.to_string(),
                     "balance_display": shown,
                     "total_supply": h.total_supply.map(|s| s.to_string()),
+                    "is_ata": h.is_ata,
+                    "owner": h.owner.map(hex::encode),
+                    "owner_base58": h.owner.map(|o| b58(&o)),
                 })
             })
             .collect()
+    }
+
+    fn known_token_definitions_for(&self, token_program: Option<AccountId>) -> Vec<AccountId> {
+        let mut defs: Vec<AccountId> = Vec::new();
+        let tp_b58 = token_program.map(|p| b58(&p));
+        for t in &self.settings.added_tokens {
+            if t.hidden {
+                continue;
+            }
+            let matches_tp = match &tp_b58 {
+                Some(tp) => t.token_program.is_empty() || t.token_program == *tp,
+                None => true,
+            };
+            if !matches_tp {
+                continue;
+            }
+            if let Some(id) = names::parse_address(&t.definition) {
+                if !defs.contains(&id) {
+                    defs.push(id);
+                }
+            }
+        }
+        for &id in self.token_names.keys() {
+            if id != [0u8; 32] && !defs.contains(&id) {
+                defs.push(id);
+            }
+        }
+        defs
     }
 
     fn holdings_wallet_for(
@@ -2906,16 +3012,55 @@ impl Module {
         let Some(program) = net.program else {
             return Ok((token_program, Vec::new()));
         };
-        let holdings = names_backend::token_holdings_rpc(&rpc, &program, token_program, accounts)?;
+        let mut holdings =
+            names_backend::token_holdings_rpc(&rpc, &program, token_program, accounts)?;
+        if let (Some(ata_prog), Some(tp)) = (net.ata_program, token_program) {
+            let owners: Vec<AccountId> = accounts
+                .iter()
+                .filter(|a| !a.private)
+                .map(|a| a.id)
+                .collect();
+            let defs = self.known_token_definitions_for(Some(tp));
+            if !owners.is_empty() && !defs.is_empty() {
+                if let Ok(atas) =
+                    names_backend::ata_holdings_rpc(&rpc, &ata_prog, &tp, &owners, &defs)
+                {
+                    holdings.extend(atas);
+                }
+            }
+        }
         Ok((token_program, self.format_holdings(&holdings)))
     }
 
     /// The holdings rows of the shared public accounts under the token program of the
     /// deployment open now (`self.client`), and that token program.
     fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
+        let defs_snapshot =
+            self.known_token_definitions_for(self.network.as_ref().and_then(|n| n.token_program));
         let backend = self.names_backend()?;
         let token_program = backend.token_program();
-        let holdings = backend.token_holdings()?;
+        let ata_program = backend.ata_program();
+        let mut holdings = backend.token_holdings()?;
+        if let (Some(ata_prog), Some(tp)) = (ata_program, token_program) {
+            let owners: Vec<AccountId> = backend
+                .accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| !a.private)
+                .map(|a| a.id)
+                .collect();
+            if !owners.is_empty() && !defs_snapshot.is_empty() {
+                if let Ok(atas) = names_backend::ata_holdings_rpc(
+                    backend.rpc(),
+                    &ata_prog,
+                    &tp,
+                    &owners,
+                    &defs_snapshot,
+                ) {
+                    holdings.extend(atas);
+                }
+            }
+        }
         Ok((token_program, self.format_holdings(&holdings)))
     }
 
@@ -3922,11 +4067,17 @@ impl Module {
                             "Enter the token's definition address (base58, or 64 hex characters).",
                         )?
                         .to_string();
+                    let owner = args
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let id = Self::parse_token_definition_arg(&definition)?;
                     if let Err(refusal_json) = self.fetch_canonical_token(&id)? {
                         return Ok(refusal_json);
                     }
-                    (WalletSendPlan::AddToken { definition }, None)
+                    (WalletSendPlan::AddToken { definition, owner }, None)
                 }
                 _ => unreachable!(),
             };
@@ -4010,8 +4161,8 @@ impl Module {
                             id,
                             new_beneficiary,
                         } => worker.transfer_beneficiary(id, &new_beneficiary),
-                        WalletSendPlan::AddToken { definition } => {
-                            worker.setup_token_worker(&definition, &progress)
+                        WalletSendPlan::AddToken { definition, owner } => {
+                            worker.setup_token_worker(&definition, owner.as_deref(), &progress)
                         }
                     }
                 }));
@@ -4477,9 +4628,9 @@ impl Module {
                 "claim_call is for Names Wallet; this module signs with a wallet folder".into(),
             );
         }
+        let mine = self.wallet_accounts()?;
         if let Some(to) = to {
-            let shared = self.wallet_accounts()?;
-            if !shared.iter().any(|a| !a.private && a.id == to) {
+            if !mine.iter().any(|a| !a.private && a.id == to) {
                 return Err(
                     "that account hasn't been shared with Vest: share it in Names Wallet first"
                         .into(),
@@ -4487,7 +4638,6 @@ impl Module {
             }
         }
         let schedule = self.schedule(id)?;
-        let mine = self.wallet_accounts()?;
         if !mine
             .iter()
             .any(|a| !a.private && a.id == schedule.beneficiary)
@@ -4512,11 +4662,21 @@ impl Module {
         let code = short_code(call["schedule_address_base58"].as_str().unwrap_or(""));
         call["amount_display"] = json!(shown);
         call["token_name"] = json!(token_name);
+        let resolved_to_b58 = call["to"]
+            .as_str()
+            .unwrap_or("")
+            .trim_start_matches("Public/")
+            .to_string();
         if call["needs_holding"] == true {
             let token_shown = token_name
                 .clone()
                 .unwrap_or_else(|| format!("token {}", short_code(&b58(&schedule.token))));
-            call["setup"]["summary"] = if to == schedule.beneficiary {
+            call["setup"]["summary"] = if call["needs_ata"] == true {
+                json!(format!(
+                    "Set up your {token_shown} account ({}), so it can receive {shown} from Vest schedule {code}",
+                    short_code(&resolved_to_b58)
+                ))
+            } else if to == schedule.beneficiary {
                 json!(format!(
                     "Set up a {token_shown} holding on this account, so it can receive {shown} from Vest schedule {code}"
                 ))
@@ -4529,14 +4689,22 @@ impl Module {
             call["summary"] = call["setup"]["summary"].clone();
             return Ok(ok(call));
         }
-        call["summary"] = if to == schedule.beneficiary {
+        let dest_is_beneficiary = call["to_hex"]
+            .as_str()
+            .and_then(names::parse_address)
+            .is_none_or(|d| d == schedule.beneficiary);
+        call["summary"] = if dest_is_beneficiary {
             json!(format!(
                 "Claim {shown} from Vest schedule {code} to this account"
             ))
         } else {
+            let dest_label = call["to_hex"]
+                .as_str()
+                .and_then(names::parse_address)
+                .map(|d| self.book.display(&d))
+                .unwrap_or_else(|| short_code(&resolved_to_b58));
             json!(format!(
-                "Claim {shown} from Vest schedule {code} to your account {}",
-                self.book.display(&to)
+                "Claim {shown} from Vest schedule {code} to your account {dest_label}"
             ))
         };
         Ok(ok(call))

@@ -11,7 +11,7 @@ lez = [
     "guard",
     "dep:logos-rpc",
     "dep:anyhow", "dep:lee_core", "dep:lee", "dep:common", "dep:wallet",
-    "dep:vesting-program", "dep:token_core", "dep:clap", "dep:sequencer_service_rpc", "dep:sequencer_service_protocol", "dep:tokio", "dep:url", "dep:serde", "dep:serde_json",
+    "dep:vesting-program", "dep:token_core", "dep:ata_core", "dep:clap", "dep:sequencer_service_rpc", "dep:sequencer_service_protocol", "dep:tokio", "dep:url", "dep:serde", "dep:serde_json",
     "dep:risc0-zkvm", "dep:risc0-binfmt",
 ]
 
@@ -20,7 +20,7 @@ lez = [
 # A local relay in front of a public RPC: pacing, retries on HTTP 429, plain-word errors
 # (`vesting_sdk::rpc_guard`); the Basecamp module and the CLI route every request through it.
 guard = ["dep:ureq", "dep:serde_json"]
-names = ["dep:logos-lns", "dep:logos-rpc", "dep:logos-accounts", "dep:aes-gcm", "dep:bs58", "dep:serde", "dep:serde_json"]
+names = ["dep:logos-lns", "dep:logos-rpc", "dep:logos-accounts", "dep:lee_core", "dep:ata_core", "dep:aes-gcm", "dep:bs58", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 vesting-core = { path = "../core" }
@@ -38,6 +38,7 @@ borsh = { version = "1", features = ["derive"] }
 
 # LEZ v0.4.1, pinned to upstream commit 347821138182b9daf09b5a8472ef003d959f51b2 (tag v0.4.1).
 anyhow = { version = "1", optional = true }
+ata_core = { git = "https://github.com/logos-blockchain/lez-programs.git", rev = "06c539b599dccde382947aaa22b3ae21274283b4", optional = true }
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"], optional = true }
 # `prove`: private claims are proven in-process (RISC0_PROVER=local), never through an external r0vm.
 lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["prove"], optional = true }

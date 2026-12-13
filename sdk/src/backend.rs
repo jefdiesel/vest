@@ -3,7 +3,17 @@
 //! `LezBackend` (feature `lez`) implements it on the chain; the CLI and the Basecamp module's
 //! tests supply a JSON-file implementation, and the SDK's tests an in-memory one.
 
-use vesting_core::{Amount, Event, Schedule, Timestamp};
+use vesting_core::{AccountId, Amount, Event, Schedule, Timestamp};
+
+/// Resolved token-holding account for `(owner, definition)` under the one-account-per-token rule:
+/// (a) `owner` itself if it already holds `definition`, else (b) the deterministic fixed account
+/// (ATA PDA under the network's ATA program), whether or not it has been created on chain yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenAccount {
+    pub account: AccountId,
+    pub exists: bool,
+    pub balance: Amount,
+}
 
 /// Backend-local handle for a schedule. The chain backend will map this to a
 /// program account address.
@@ -160,5 +170,40 @@ pub trait Backend {
             self.submit(event)?;
         }
         Ok(())
+    }
+
+    /// Resolve the token-holding account for `(owner, definition)`:
+    /// (a) `owner` itself if it holds `definition`, else (b) the fixed ATA account (exists or not).
+    /// Returns `Ok(None)` on local/in-memory backends that have no token/ATA program.
+    fn token_account_for(
+        &self,
+        _owner: AccountId,
+        _definition: AccountId,
+    ) -> Result<Option<TokenAccount>, BackendError> {
+        Ok(None)
+    }
+
+    /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+    /// report its fee without sending anything. `Ok(None)` when this backend charges no fees.
+    fn estimate_create_token_account_fee(
+        &mut self,
+        _owner: AccountId,
+        _definition: AccountId,
+        _fee_payer: AccountId,
+    ) -> Result<Option<FeeEstimate>, BackendError> {
+        Ok(None)
+    }
+
+    /// Create the fixed token account (ATA) for `(owner, definition)` via `ata_core::Message::Create`,
+    /// with `fee_payer` signing and paying the public transaction fee. Returns the ATA account id.
+    fn create_token_account(
+        &mut self,
+        _owner: AccountId,
+        _definition: AccountId,
+        _fee_payer: AccountId,
+    ) -> Result<AccountId, BackendError> {
+        Err(BackendError::Io(
+            "creating a fixed token account requires the LEZ backend".into(),
+        ))
     }
 }

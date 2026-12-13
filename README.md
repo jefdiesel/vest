@@ -16,6 +16,7 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | RPC | `https://testnet.lez.logos.co` |
 | Vest program id | `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (updatable; every new schedule) |
 | Token program id | `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` (Logos's official token program) |
+| ATA program id | `CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ` (one fixed receive account per owner & token) |
 | Earlier Vest (read, claim, cancel only) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on its token program `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` (VESTTEST) |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
@@ -49,10 +50,13 @@ Build the CLI with `--features vesting-cli/lez` (see [Build and test](#build-and
 ```sh
 V="target/release/vesting --profile lez-testnet --wallet ./my-wallet"
 $V create --creator <addr> --beneficiary <addr> --token 0000000000000000000000000000000000000000000000000000000000000000 --total 1000000 --kind linear --start <ms> --end <ms>
-$V claim 0 --yes   # or: --to-private <private-addr>  |  $V cancel 0
+$V token-account <token-def> --owner <addr>         # print the fixed receive address (ATA) & status
+$V token-account <token-def> --owner <addr> --create # quote the fee via dry run and create the fixed account
+$V claim 0 --yes                                     # public: uses token_account_for for token schedules; or --to <public-addr> / --to-private <private-addr>
+$V cancel 0
 ```
 
-`--profile lez-testnet` fills in the RPC, zone id, Vest program id, canonical token program id, and LNS registry from `networks/lez-testnet.json`. Pass a canonical token definition address to `--token` (instead of the zero address) for a token schedule.
+`--profile lez-testnet` fills in the RPC, zone id, Vest program id, canonical token program id, ATA program id (`programs.ata`), and LNS registry from `networks/lez-testnet.json`. Pass a canonical token definition address to `--token` (instead of the zero address) for a token schedule. On the receiving side, default public token claims route to `token_account_for(beneficiary, token)` (the beneficiary account itself if it holds that token, else its fixed ATA; override explicitly with `claim <id> --to <public account>`). On the paying side, Vest `Create` spends from an ordinary account holding the token (not directly from a fixed ATA without changing `program/`).
 
 ### Live evidence
 

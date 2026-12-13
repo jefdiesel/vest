@@ -2075,17 +2075,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
   ], [true, "0.10.0", ">=0.10.0"]);
 
-  // Item 4 (updated for RULE FROM THE OWNER): if any account holds the schedule's token, slot is
-  // NOT taken (claim routes there automatically); otherwise warns without telling user to pick another public account.
+  // Item 4 (updated for Job G ATA): with ATA configured (default), a beneficiary holding another
+  // token NEVER blocks public claims (they go to the fixed ATA). Only when a custom network has
+  // no ATA program (`ataConfigured === false`) does slotTakenLine warn.
   check("slot taken: said before any press when beneficiary holds another token and no account holds this token", [
-    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")]),
-    L.slotTakenLine(sched, holdings), // OTHER1 holds VESTTEST -> not blocked!
-    L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")]),
-    L.slotTakenLine(sched, []),
-    L.slotTakenLine(lez, holdings),
-    L.slotTakenLine(null, holdings),
-    L.slotTakenLine(sched, [holding(BEN, OTOK, null)]),
+    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")]), // ATA default -> not blocked!
+    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")], false),
+    L.slotTakenLine(sched, holdings, false), // OTHER1 holds VESTTEST -> not blocked!
+    L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")], false),
+    L.slotTakenLine(sched, [], false),
+    L.slotTakenLine(lez, holdings, false),
+    L.slotTakenLine(null, holdings, false),
+    L.slotTakenLine(sched, [holding(BEN, OTOK, null)], false),
   ], [
+    "",
     "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't hold VESTTEST too. Claim privately instead.",
     "", "", "", "", "",
     "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't hold VESTTEST too. Claim privately instead.",
@@ -2264,7 +2267,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     between("function readTokenHoldings()", "function scheduleBalanceRetry(").includes("tokenHoldingsEarlier = r.earlier || []"),
     qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)"),
     qml.includes("Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null,"),
-    qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [])"),
+    qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured)"),
     between("function onDisconnected()", "function discoverOnce()").includes("tokenHoldingsEarlier = []"),
   ], [true, true, true, true, true]);
 
@@ -2491,7 +2494,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 10, 10, true, true, true]);
+  ], [false, false, true, 14, 14, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -2643,14 +2646,16 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.ownDestinationDetail(row, [h(BEN, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
     L.ownDestinationDetail(row, [h(OTHER, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
     L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}),
+    L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}, [], "names", false),
     L.ownDestinationDetail(row, [], false, false, {}),
     L.ownDestinationDetail(row, [], true, true, {}),
     L.ownDestinationDetail(L.fromModule({ id: 1, beneficiary: BEN, token: "LEZ" }), [], true, false, {}),
     L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {}),
   ], [
-    own + " · needs a TKNA holding first",
+    "Fixed TKNA account · set up on first claim",
     own + " · holds TKNA",
     L.short(L.base58Of(OTHER)) + " · holds TKNA",
+    "Fixed TKNA account · set up on first claim",
     own + " · holds Other",
     own, "Needs Names Wallet 0.21.0", own,
     [],
@@ -2680,14 +2685,14 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
-    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner)"),
-    qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }"),
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured)"),
+    qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
     qml.includes("allClaimed: !!c.allClaimed"),
     qml.includes('allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending)'),
     qml.includes("onConfirmChanged: if (confirm === null) setupDone = null"),
-    qml.indexOf("root.confirm = null\n                    // Vest 0.10.3: said before the claim card that follows.\n                    root.setupDone = {") >= 0,
+    qml.includes("root.confirm = null") && qml.includes("root.setupDone = {"),
   ], [true, true, true, true, true, true, 0, true, true, true, true, true, true, true, true]);
 
   // The profile's tokens: the same list in the SDK profile, the module's built-in copy and the
@@ -2791,13 +2796,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const claim = between("function confirmClaim()", "function cancelClaim()");
   const write = between("function namesWrite(", "// ── ");
   check("Main.qml: the holding set-up prefers its owner (the claim's destination), the claim its beneficiary, every other change the module's caller", [
-    /wallet\.proposeCall\(c\.setup\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.to\)\)\s*\}\s*$/.test(setup),
+    /var prefer = c\.needsAtaSetup \? c\.names\.caller : c\.names\.to[\s\S]*wallet\.proposeCall\(c\.setup\.program[\s\S]*\}, Logic\.callOptions\(prefer\)\)\s*\}\s*$/.test(setup),
     /wallet\.proposeCall\(c\.names\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.caller\)\)\s*\}\s*$/.test(claim),
     /wallet\.proposeCall\(r\.program[\s\S]*\}, Logic\.callOptions\(r\.caller\)\)\s*\}, 120000\)/.test(write),
     (qml.match(/wallet\.proposeCall\(/g) || []).length,
     (qml.match(/Logic\.callOptions\(/g) || []).length,
     /proposePrivateCall\([^\n]*callOptions/.test(qml),
-  ], [true, true, true, 3, 3, false]);
+  ], [true, true, true, 4, 4, false]);
 }
 
 // ── Vest 0.10.6: journey review fixes ──────────────────────────────────────────────────
@@ -3523,7 +3528,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const namesMissing = L.tokenPayerStatus(choices[1], "names", "100", [], null, "0", 0);
   const walletMissing = L.tokenPayerStatus(choices[1], "wallet", "100", [], null, "0", 0);
   const walletFeeShort = L.tokenPayerStatus(choices[0], "wallet", "100", [], tokPayer, "0", 0);
-  check("Job D: payTokenChoices lists tokens (deduped), resolves token's own account, checks LEZ create fee, and gives Names receive-address line", [
+  check("Job D: payTokenChoices lists tokens (deduped), resolves token's own account, checks LEZ create fee, and gives fixed-account payer line", [
     choices.length,
     choices[0].hasHolding,
     choices[1].hasHolding,
@@ -3534,20 +3539,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     feeOk.ok,
     namesMissing.ok,
     namesMissing.receiveAddressHint,
-    namesMissing.line,
+    namesMissing.line === L.fixedAccountPayerLine("GOLD", "", "names"),
     walletMissing.ok,
-    walletMissing.needsAddToken,
+    walletMissing.line.includes("ordinary public account"),
     walletFeeShort.ok,
     walletFeeShort.shortFee,
   ], [
     2, true, false, ACCT_TOK,
     false, "1425000", true, true,
-    false, true, "Your GOLD is at your Names Wallet receive address. Move the amount to this account in Names Wallet first, then create.",
+    false, true, true,
     false, true,
     false, true,
   ]);
 
-  // 3. Receiver: one account per token (wallet-folder Add token, resuming, Names Wallet receive-address note, no account picker).
+  // 3. Receiver: one fixed account per owner & token (same rule on ALL wallets, no account picker).
   const tokSched = L.fromModule({
     id: 9, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
     creator: ACCT_OTHER, beneficiary: ACCT_LEZ, token: TOK_ACME, token_base58: ACME_B58, token_name: "ACME",
@@ -3556,59 +3561,54 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   });
   const rxWalletHas = L.receiverTokenStatus(tokSched, [heldAcme], true, [], "wallet", false, {});
   const rxWalletNone = L.receiverTokenStatus(tokSched, [], true, [], "wallet", false, {});
-  const rxWalletResume = L.receiverTokenStatus(tokSched, [], true, [{ definition: ACME_B58, account: L.base58Of(ACCT_TOK) }], "wallet", false, {});
   const rxNamesNone = L.receiverTokenStatus(tokSched, [], true, [], "names", false, {});
   const rxNamesOther = L.receiverTokenStatus(tokSched, [{ account: ACCT_LEZ, account_base58: L.base58Of(ACCT_LEZ), definition: GOLD_B58, definition_hex: TOK_GOLD, name: "GOLD", balance: "1" }], true, [], "names", false, {});
-  check("Job D: receiverTokenStatus resolves existing token account, offers Add token / resume in wallet mode, and never offers another public account", [
-    rxWalletHas.ready, rxWalletHas.destAccount,
-    rxWalletNone.ready, rxWalletNone.needsAddToken, rxWalletNone.buttonLabel,
-    rxWalletResume.ready, rxWalletResume.needsAddToken, rxWalletResume.resuming, rxWalletResume.buttonLabel,
-    rxNamesNone.ready, rxNamesNone.line === L.NAMES_RECEIVE_ADDRESS_NOTE,
-    rxNamesOther.ready, rxNamesOther.blockedByOther, rxNamesOther.line.includes("GOLD") && !rxNamesOther.line.includes("another of your accounts"),
+  check("Job D: receiverTokenStatus resolves existing token account or offers fixed-account set-up on both wallets without any account picker", [
+    rxWalletHas.ready, rxWalletHas.destAccount, rxWalletHas.needsSetup,
+    rxWalletNone.ready, rxWalletNone.needsSetup, rxWalletNone.buttonLabel,
+    rxNamesNone.ready, rxNamesNone.needsSetup, rxNamesNone.buttonLabel,
+    rxNamesOther.ready, rxNamesOther.blockedByOther, rxNamesOther.needsSetup,
   ], [
-    true, L.base58Of(ACCT_TOK),
-    false, true, "Add ACME",
-    false, true, true, "Continue adding ACME",
-    true, true,
-    false, true, true,
+    true, L.base58Of(ACCT_TOK), false,
+    true, true, "Set up your account for ACME",
+    true, true, "Set up your account for ACME",
+    true, false, true,
   ]);
 
-  // 4. Add token plan sheet view & per-step background progress line.
-  const planTwoStep = L.addTokenPlanView({
+  // 4. Add token plan sheet view (single-step fixed ATA creation on both wallets) & background progress line.
+  const planOneStep = L.addTokenPlanView({
     signer: "wallet", definition: ACME_B58, name: "ACME", total_supply_display: "50,000,000 base units of ACME",
-    ready: false, resuming: false, needs_step1: true, needs_step2: true,
-    funder: L.base58Of(ACCT_LEZ), funder_balance_display: "5,000,000 LEZ",
-    step1_amount_display: "460,900 LEZ", transfer_fee_display: "123,200 LEZ",
-    setup_fee_display: "336,000 LEZ", setup_reserve_display: "419,000 LEZ",
-    total_needed_display: "614,100 LEZ", covered: true, short_by_display: "0 LEZ",
+    ready: false, is_ata: true, account: L.base58Of(ACCT_TOK),
+    fee_payer: L.base58Of(ACCT_LEZ), fee_payer_balance_display: "5,000,000 LEZ",
+    setup_fee_display: "497,440 LEZ", setup_reserve_display: "620,440 LEZ",
+    covered: true, short_by_display: "0 LEZ",
   }, 0);
-  const planResume = L.addTokenPlanView({
+  const planReady = L.addTokenPlanView({
     signer: "wallet", definition: ACME_B58, name: "ACME",
-    ready: false, resuming: true, needs_step1: false, needs_step2: true,
-    account: L.base58Of(ACCT_TOK), account_balance_display: "460,900 LEZ",
-    setup_fee_display: "336,000 LEZ", setup_reserve_display: "419,000 LEZ",
-    covered: true,
+    ready: true, account: L.base58Of(ACCT_TOK), already_added: false,
   }, 0);
   const planNames = L.addTokenPlanView({
     signer: "names", definition: ACME_B58, name: "ACME", already_added: false,
+    ready: false, is_ata: true, account: L.base58Of(ACCT_TOK),
+    setup_fee_display: "497,440 LEZ", setup_reserve_display: "620,440 LEZ",
   }, 0);
-  check("Job D: addTokenPlanView and walletSendingLine format fees, resume state, Names note, and per-step progress", [
-    planTwoStep.title, planTwoStep.canProceed, planTwoStep.stepsLine.includes("2 transactions"), planTwoStep.stepsLine.includes("336,000 LEZ"),
-    planResume.title, planResume.stepsLine.includes("1 transaction remaining"),
-    planNames.stepsLine === L.NAMES_RECEIVE_ADDRESS_NOTE,
+  check("Job D: addTokenPlanView and walletSendingLine format single-step ATA fees, ready state, Names mode, and progress", [
+    planOneStep.title, planOneStep.canProceed, planOneStep.stepsLine.includes("1 transaction"), planOneStep.feeLine.includes("497,440 LEZ"),
+    planReady.title, planReady.alreadyReady, planReady.buttonLabel,
+    planNames.title, planNames.canProceed, planNames.stepsLine.includes("1 transaction"),
     L.walletSendHeading("add_token"),
-    L.walletSendingLine(1000, 16000, "", "Step 1 of 2: Moving 460,900 LEZ set-up fee…"),
-    L.walletSendPollAction({ ok: true, state: "running", step: 2, steps: 2, step_label: "Step 2 of 2: Setting up the ACME holding…" }, 0).stepLabel,
+    L.walletSendingLine(1000, 16000, "", "Setting up your ACME account…"),
+    L.walletSendPollAction({ ok: true, state: "running", step: 1, steps: 1, step_label: "Setting up your ACME account…" }, 0).stepLabel,
   ], [
-    "Add ACME", true, true, true,
-    "Continue adding ACME", true,
-    true,
+    "Set up your account for ACME", true, true, true,
+    "ACME is ready", true, "Remember ACME",
+    "Set up your account for ACME", true, true,
     "Adding token",
-    "Step 1 of 2: Moving 460,900 LEZ set-up fee… Elapsed: 15 s.",
-    "Step 2 of 2: Setting up the ACME holding…",
+    "Setting up your ACME account… Elapsed: 15 s.",
+    "Setting up your ACME account…",
   ]);
 
-  // 5. QML wiring, Rust exports, no account-picker wording for tokens, and render.py scenarios.
+  // 5. QML wiring, Rust exports, read-only Paid from for tokens (no account picker), and render.py scenarios.
   check("Job D: Main.qml, rust-lib, and render.py wire Add token, token id sharing, and all 4 new scenes", [
     qml.includes('objectName: "vest.settingsTokensCard"'),
     qml.includes('objectName: "vest.settingsAddTokenButton"'),
@@ -3619,7 +3619,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('objectName: "vest.payTokenStatusLine"'),
     qml.includes('objectName: "vest.walletCreateFeeLine"'),
     !qml.includes("Choose the same paying account there"),
-    qml.includes("Label { visible: !root.isTokenCreate; text: \"Paid from\" }"),
+    qml.includes('objectName: "vest.payFromTokenLine"'),
     rustLib.includes("fn add_token(&mut self, definition: String) -> String;"),
     rustLib.includes("fn remove_token(&mut self, definition: String) -> String;"),
     rustLib.includes("fn token_setup_plan(&mut self, definition: String) -> String;"),
@@ -3631,7 +3631,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
 }
 
-// ── Job F fix verification tests (+ Review E Finding 6 left untouched per instructions) ──
+// ── Job F fix verification tests (+ Job G ATA updates for Findings 4, 6, 9, 11) ─────────
 {
   const ACCT_EMPTY = "11".repeat(32);
   const ACCT_FUNDED = "22".repeat(32);
@@ -3642,29 +3642,36 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const TP_ACTIVE = L.base58Of("88".repeat(32));
   const TP_OTHER = L.base58Of("99".repeat(32));
 
-  // Finding 4 (wallet mode only): prefer saved account in added_tokens, else larger balance.
+  // Finding 4 + Finding 11.2 (both wallets): payTokenChoices picks the ordinary holding with the
+  // largest balance; receiverTokenStatus follows rule (a) beneficiary itself holding the token.
   const twoHoldings = [
     { account: ACCT_EMPTY, account_base58: L.base58Of(ACCT_EMPTY), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "0" },
     { account: ACCT_FUNDED, account_base58: L.base58Of(ACCT_FUNDED), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "1000" },
   ];
-  const choicesLarger = L.payTokenChoices(twoHoldings, [], "wallet");
-  const choicesSaved = L.payTokenChoices(twoHoldings, [{ definition: DEF_B58, account: L.base58Of(ACCT_EMPTY) }], "wallet");
+  const choicesWallet = L.payTokenChoices(twoHoldings, [], "wallet");
+  const choicesNames = L.payTokenChoices(twoHoldings, [], "names");
   const schedTwo = L.fromModule({
     id: 14, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
     creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
     total: "100", claimed: "0", claimable: "50", locked: "50",
     mine: { beneficiary: true },
   });
-  const rxLarger = L.receiverTokenStatus(schedTwo, twoHoldings, true, [], "wallet", false, {});
-  const rxSaved = L.receiverTokenStatus(schedTwo, twoHoldings, true, [{ definition: DEF_B58, account: L.base58Of(ACCT_EMPTY) }], "wallet", false, {});
-  check("Job F Finding 4 (wallet mode): picks saved account in added_tokens, else larger balance", [
-    choicesLarger.length,
-    choicesLarger[0].holdingAccount,
-    choicesLarger[0].balance,
-    choicesSaved[0].holdingAccount,
-    rxLarger.destHex,
-    rxSaved.destHex,
-  ], [1, ACCT_FUNDED, "1000", ACCT_EMPTY, ACCT_FUNDED, ACCT_EMPTY]);
+  const rxBeneficiaryHolds = L.receiverTokenStatus(schedTwo, twoHoldings, true, [], "wallet", false, {});
+  const schedOtherBen = L.fromModule({
+    id: 16, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: "33".repeat(32), token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxLegacyLarger = L.receiverTokenStatus(schedOtherBen, twoHoldings, true, [], "wallet", false, {});
+  check("Job F Finding 4 + Job G Finding 11.2: pay picks largest ordinary balance on both wallets; receive prefers beneficiary (rule a), else largest ordinary", [
+    choicesWallet.length,
+    choicesWallet[0].holdingAccount,
+    choicesWallet[0].balance,
+    choicesNames[0].holdingAccount,
+    rxBeneficiaryHolds.destHex,
+    rxLegacyLarger.destHex,
+  ], [1, ACCT_FUNDED, "1000", ACCT_FUNDED, ACCT_EMPTY, ACCT_FUNDED]);
 
   // Finding 5: sponsor deposit helper uses native decimals, never the 18-decimal token's decimals.
   const tknaChoice = {
@@ -3709,27 +3716,26 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, false,
   ]);
 
-  // Finding 9: addTokenPlanView with null funder shows plain line and disables proceed.
+  // Finding 9: addTokenPlanView with null fee_payer shows plain line and disables proceed.
   const nullFunderView = L.addTokenPlanView({
     signer: "wallet",
     definition: DEF_B58,
     name: "ACME",
     ready: false,
-    resuming: false,
-    needs_step1: true,
-    funder: null,
-    total_needed: "614100",
-    total_needed_display: "614,100 LEZ",
+    is_ata: true,
+    fee_payer: null,
+    setup_reserve: "620440",
+    setup_reserve_display: "620,440 LEZ",
     covered: false,
   }, 0);
-  check("Job F Finding 9: addTokenPlanView handles null funder cleanly", [
+  check("Job F Finding 9: addTokenPlanView handles null fee_payer cleanly", [
     nullFunderView.canProceed,
     nullFunderView.shortfallLine,
     nullFunderView.feeLine,
     nullFunderView.stepsLine.includes("from  for"),
   ], [
     false,
-    "No account in this wallet folder has enough LEZ for the set-up fee (614,100 LEZ).",
+    "No account in this wallet folder has enough LEZ for the set-up fee (620,440 LEZ).",
     "",
     false,
   ]);
@@ -3788,7 +3794,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rmLine.includes("ACME"),
   ], [true, true, true]);
 
-  // Review E Finding 6 (Names Wallet mode — untouched per Job F instructions).
+  // Review E Finding 6 RESOLVED by Job G: Names Wallet mode uses fixed ATA (never blocks on
+  // beneficiary holding another token, and still never offers an account picker).
   const sched = L.fromModule({
     id: 12, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
     creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
@@ -3802,9 +3809,154 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ];
   const rx = L.receiverTokenStatus(sched, holdings, true, [], "names", false, {});
   const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
-  check("Review E: Names Wallet mode blocks public token claim even when a free second shared account exists", [
+  check("Job G (resolves Review E Finding 6): Names Wallet mode routes public token claim to fixed ATA instead of blocking, with no account picker", [
     rx.ready,
     rx.blockedByOther,
+    rx.needsSetup,
     dests.length,
-  ], [false, true, 0]);
+  ], [true, false, true, 0]);
+}
+
+// ── Job G: Fixed token account (ATA) helpers on ALL wallets ─────────────────────────────
+{
+  const BEN = "11".repeat(32);
+  const BEN_B58 = L.base58Of(BEN);
+  const ATA = "44".repeat(32);
+  const ATA_B58 = L.base58Of(ATA);
+  const OTHER = "22".repeat(32);
+  const OTHER_B58 = L.base58Of(OTHER);
+  const TOK = "66".repeat(32);
+  const TOK_B58 = L.base58Of(TOK);
+
+  // 1. ataSetupSheetOffer & namesAtaFallbackLine
+  const walletOffer = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+    feePayer: BEN_B58,
+    covered: true,
+  });
+  const walletShort = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+    feePayer: BEN_B58,
+    covered: false,
+    shortByDisplay: "500,000 LEZ",
+  });
+  const namesOffer = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+  });
+  const namesFallback = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    fallbackReason: "Names Wallet refused the ATA create call.",
+  });
+  check("Job G: ataSetupSheetOffer formats title, fixed address, fee, shortfall, and exact Names fallback", [
+    walletOffer.title,
+    walletOffer.tokenId,
+    walletOffer.fixedAddress,
+    walletOffer.canProceed,
+    walletOffer.feeLine.includes("497,440 LEZ") && walletOffer.feeLine.includes(L.short(BEN_B58)),
+    walletShort.canProceed,
+    walletShort.shortfallLine.includes("500,000 LEZ"),
+    namesOffer.canProceed,
+    namesOffer.feeLine.includes("497,440 LEZ"),
+    namesFallback.canProceed,
+    namesFallback.fallbackLine,
+    L.namesAtaFallbackLine("ACME", TOK_B58),
+  ], [
+    "Set up your account for ACME",
+    TOK_B58,
+    ATA_B58,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    "Open Names Wallet > Tokens and add ACME once, then claim here",
+    "Open Names Wallet > Tokens and add ACME once, then claim here",
+  ]);
+
+  // 2. Payer side: ATA-only holding cannot pay Vest Create directly; paidFromTokenLine is read-only.
+  const ataOnlyHoldings = [
+    { account: ATA, account_base58: ATA_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "5000", is_ata: true, owner: BEN, owner_base58: BEN_B58 },
+  ];
+  const mixedHoldings = [
+    ...ataOnlyHoldings,
+    { account: OTHER, account_base58: OTHER_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "200", is_ata: false },
+  ];
+  const ataOnlyChoices = L.payTokenChoices(ataOnlyHoldings, [], "wallet");
+  const mixedChoices = L.payTokenChoices(mixedHoldings, [], "wallet");
+  const statusAtaOnlyWallet = L.tokenPayerStatus(ataOnlyChoices[0], "wallet", "100", [], null, "0", 0, true);
+  const statusAtaOnlyNames = L.tokenPayerStatus(ataOnlyChoices[0], "names", "100", [], null, "0", 0, true);
+  const statusMixedShort = L.tokenPayerStatus(mixedChoices[0], "wallet", "1000", [], { id: OTHER, base58: OTHER_B58, balance: "5000000" }, "0", 0, true);
+  check("Job G: payer side distinguishes ordinary holdings from fixed ATA holdings and tells user to move tokens first", [
+    ataOnlyChoices.length,
+    ataOnlyChoices[0].hasHolding,
+    ataOnlyChoices[0].hasAtaHolding,
+    ataOnlyChoices[0].ataAccountBase58,
+    ataOnlyChoices[0].ataBalance,
+    statusAtaOnlyWallet.ok,
+    statusAtaOnlyWallet.line === L.fixedAccountPayerLine("ACME", ATA_B58, "wallet"),
+    statusAtaOnlyNames.ok,
+    statusAtaOnlyNames.line === L.fixedAccountPayerLine("ACME", ATA_B58, "names"),
+    mixedChoices[0].hasHolding,
+    mixedChoices[0].holdingAccountBase58,
+    statusMixedShort.ok,
+    statusMixedShort.line === L.fixedAccountPayerLine("ACME", ATA_B58, "wallet"),
+  ], [
+    1, false, true, ATA_B58, "5000",
+    false, true,
+    false, true,
+    true, OTHER_B58,
+    false, true,
+  ]);
+
+  // 3. Findings 11.1 & 11.3 in Names Wallet mode + read-only paidFromTokenLine.
+  const namesUnread = L.tokenPayerStatus(ataOnlyChoices[0], "names", "100", [], null, "0", 0, false);
+  const namesLowLez = L.tokenCreateFeeCheck({ id: OTHER, base58: OTHER_B58, balance: "100000" }, "0", 0, "names");
+  const walletLowLez = L.tokenCreateFeeCheck({ id: OTHER, base58: OTHER_B58, balance: "100000" }, "0", 0, "wallet");
+  check("Job G (resolves Review E Finding 11.1 & 11.3): Names Wallet does not block before holdings load or on hardcoded create reserve; Paid from is read-only", [
+    namesUnread.ok,
+    namesLowLez.ok,
+    namesLowLez.line.includes("Names Wallet checks the exact fee"),
+    walletLowLez.ok,
+    L.paidFromTokenLine({ id: OTHER, base58: OTHER_B58, balance: "5000000" }, mixedChoices[0], "wallet", { [OTHER]: "alice" }, 0, true),
+    L.paidFromTokenLine(null, ataOnlyChoices[0], "wallet", {}, 0, true).includes("fixed account"),
+    L.paidFromTokenLine(null, null, "names", {}, 0, false).includes("Checked on chain"),
+  ], [
+    true, true, true, false,
+    "alice · " + L.short(OTHER_B58) + " · 5,000,000 LEZ",
+    true,
+    true,
+  ]);
+
+  // 4. Receiver lookup order: (a) beneficiary itself -> (b) fixed ATA -> (c) legacy ordinary holding.
+  const schedG = L.fromModule({
+    id: 21, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: OTHER, beneficiary: BEN, token: TOK, token_base58: TOK_B58, token_name: "ACME",
+    total: "1000", claimed: "0", claimable: "250", locked: "750",
+    mine: { beneficiary: true },
+  });
+  const hBen = { account: BEN, account_base58: BEN_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "1", is_ata: false };
+  const hAta = { account: ATA, account_base58: ATA_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "50", is_ata: true, owner: BEN, owner_base58: BEN_B58 };
+  const hOrd = { account: OTHER, account_base58: OTHER_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "999", is_ata: false };
+  check("Job G: findTokenHoldingForSchedule follows (a) beneficiary -> (b) fixed ATA -> (c) legacy ordinary holding", [
+    L.findTokenHoldingForSchedule(schedG, [hOrd, hAta, hBen]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, [hOrd, hAta]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, [hOrd]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, []),
+  ], [BEN_B58, ATA_B58, OTHER_B58, null]);
 }

@@ -214,6 +214,79 @@ pub(crate) fn resolve_claim_destination<Id: Copy, Priv>(
     }
 }
 
+/// Derive the deterministic fixed token account (ATA PDA) and its 32-byte PDA seed for
+/// `(ata_program, token_program, owner, definition)`.
+#[cfg(any(feature = "names", feature = "lez"))]
+pub fn derive_token_account(
+    ata_program: [u8; 32],
+    token_program: [u8; 32],
+    owner: [u8; 32],
+    definition: [u8; 32],
+) -> ([u8; 32], [u8; 32]) {
+    let ata_id = lee_core::account::AccountId::new(ata_program);
+    let seed = ata_core::compute_ata_seed(
+        lee_core::account::AccountId::new(token_program),
+        lee_core::account::AccountId::new(owner),
+        lee_core::account::AccountId::new(definition),
+    );
+    let account = ata_core::get_associated_token_account_id(&ata_id, &seed);
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(seed.as_ref());
+    (account.into_value(), seed_bytes)
+}
+
+/// Encode `ata_core::Message::Create { token_program_id, owner, definition }` as Borsh bytes.
+#[cfg(any(feature = "names", feature = "lez"))]
+pub fn encode_ata_create(
+    token_program: [u8; 32],
+    owner: [u8; 32],
+    definition: [u8; 32],
+) -> Vec<u8> {
+    borsh::to_vec(&ata_core::Message::Create {
+        token_program_id: lee_core::account::AccountId::new(token_program),
+        owner: lee_core::account::AccountId::new(owner),
+        definition: lee_core::account::AccountId::new(definition),
+    })
+    .expect("borsh")
+}
+
+/// Resolve the token-holding account for `(owner, definition)` under the one-account-per-token
+/// rule:
+/// (a) `owner` itself if `owner_holding` holds `definition`,
+/// (b) else `ata_account` (the fixed ATA PDA), reporting whether `ata_holding` exists and its
+/// balance.
+pub fn resolve_token_account(
+    owner: [u8; 32],
+    definition: [u8; 32],
+    owner_holding: Option<([u8; 32], u128)>,
+    ata_account: [u8; 32],
+    ata_holding: Option<([u8; 32], u128)>,
+) -> crate::TokenAccount {
+    if let Some((def, balance)) = owner_holding {
+        if def == definition {
+            return crate::TokenAccount {
+                account: owner,
+                exists: true,
+                balance,
+            };
+        }
+    }
+    if let Some((def, balance)) = ata_holding {
+        if def == definition {
+            return crate::TokenAccount {
+                account: ata_account,
+                exists: true,
+                balance,
+            };
+        }
+    }
+    crate::TokenAccount {
+        account: ata_account,
+        exists: false,
+        balance: 0,
+    }
+}
+
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
 /// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
 /// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
@@ -224,8 +297,11 @@ pub const SEQ_POLL_MAX_RETRIES: u64 = 15;
 
 #[cfg(feature = "lez")]
 mod backend_impl {
-    use super::{SEQ_POLL_MAX_RETRIES, SEQ_TX_POLL_MAX_BLOCKS};
-    use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
+    use super::{
+        derive_token_account, encode_ata_create, resolve_token_account, SEQ_POLL_MAX_RETRIES,
+        SEQ_TX_POLL_MAX_BLOCKS,
+    };
+    use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
     use lee::privacy_preserving_transaction::circuit::ProgramCatalog;
     use lee::program::Program;
     use lee_core::account::{AccountId, Actor};
@@ -281,6 +357,7 @@ mod backend_impl {
         zone_id: Option<[u8; 32]>,
         program: AccountId,
         token_program: Option<AccountId>,
+        ata_program: Option<AccountId>,
         sponsor: Option<Sponsor>,
         clock_elf: Option<PathBuf>,
         map_path: PathBuf,
@@ -381,6 +458,7 @@ mod backend_impl {
                 zone_id: None,
                 program: AccountId::new(program),
                 token_program: None,
+                ata_program: None,
                 sponsor: None,
                 clock_elf,
                 map_path: map_path.to_path_buf(),
@@ -451,6 +529,15 @@ mod backend_impl {
         /// The 0.4 token program for token schedules (`--token` other than zero).
         pub fn set_token_program(&mut self, program: [u8; 32]) {
             self.token_program = Some(AccountId::new(program));
+        }
+
+        /// Logos's Associated Token Account (ATA) program (`programs.ata` in the network profile).
+        pub fn set_ata_program(&mut self, program: [u8; 32]) {
+            self.ata_program = Some(AccountId::new(program));
+        }
+
+        pub fn ata_program(&self) -> Option<[u8; 32]> {
+            self.ata_program.map(AccountId::into_value)
         }
 
         /// Fee sponsorship of private claims for new token schedules.
@@ -1632,6 +1719,140 @@ mod backend_impl {
             self.runtime_send(accounts, message, vec![token_program], fee_payer)
         }
 
+        /// Resolve the token-holding account for `(owner, definition)` by this order:
+        /// (a) `owner` itself if it already holds `definition`,
+        /// (b) else the fixed ATA PDA under `ata_program` (whether or not it exists on chain).
+        pub fn token_account_for(
+            &self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+        ) -> Result<TokenAccount, BackendError> {
+            let token_program = self.token_program.ok_or_else(|| {
+                BackendError::Io(
+                    "token_account_for needs --token-program (or network profile)".into(),
+                )
+            })?;
+            let ata_program = self.ata_program.ok_or_else(|| {
+                BackendError::Io(
+                    "token_account_for needs --ata-program (or network profile programs.ata)"
+                        .into(),
+                )
+            })?;
+            let wallet = self.wallet()?;
+            let decode_holding = |bytes: &[u8]| match token_core::TokenState::decode(bytes) {
+                Some(token_core::TokenState::Holding(h)) => {
+                    Some((h.definition_id.into_value(), h.balance))
+                }
+                _ => None,
+            };
+            let owner_state = self.runtime.block_on(Self::public_state(
+                &wallet,
+                AccountId::new(owner),
+                token_program,
+            ))?;
+            let owner_holding = decode_holding(&owner_state);
+            if let Some((def, balance)) = owner_holding {
+                if def == definition {
+                    return Ok(TokenAccount {
+                        account: owner,
+                        exists: true,
+                        balance,
+                    });
+                }
+            }
+            let (ata, _seed) = derive_token_account(
+                ata_program.into_value(),
+                token_program.into_value(),
+                owner,
+                definition,
+            );
+            let ata_state = self.runtime.block_on(Self::public_state(
+                &wallet,
+                AccountId::new(ata),
+                token_program,
+            ))?;
+            let ata_holding = decode_holding(&ata_state);
+            Ok(resolve_token_account(
+                owner,
+                definition,
+                owner_holding,
+                ata,
+                ata_holding,
+            ))
+        }
+
+        fn build_create_token_account_tx(
+            &self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<([u8; 32], Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError>
+        {
+            let token_program = self.token_program.ok_or_else(|| {
+                BackendError::Io(
+                    "create_token_account needs --token-program (or network profile)".into(),
+                )
+            })?;
+            let ata_program = self.ata_program.ok_or_else(|| {
+                BackendError::Io(
+                    "create_token_account needs --ata-program (or network profile programs.ata)"
+                        .into(),
+                )
+            })?;
+            let owner_id = AccountId::new(owner);
+            let def_id = AccountId::new(definition);
+            let payer_id = AccountId::new(fee_payer);
+            let wallet = self.wallet()?;
+            Self::ensure_public_role(&wallet, owner_id, "owner")?;
+            Self::ensure_public_role(&wallet, payer_id, "fee_payer")?;
+            let (ata, _seed) = derive_token_account(
+                ata_program.into_value(),
+                token_program.into_value(),
+                owner,
+                definition,
+            );
+            let mut accounts = vec![
+                Self::identity(&wallet, payer_id).select_program_actor_state(ata_program),
+                Self::nosign(AccountId::new(ata), token_program),
+                Self::nosign(def_id, token_program),
+            ];
+            dedup_mentions(&mut accounts);
+            drop(wallet);
+            let message = encode_ata_create(token_program.into_value(), owner, definition);
+            let programs = vec![ata_program, token_program];
+            Ok((ata, accounts, message, programs))
+        }
+
+        /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+        /// return its fee estimate without submitting anything.
+        pub fn estimate_create_token_account_fee(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<FeeEstimate, BackendError> {
+            let (_ata, accounts, message, programs) =
+                self.build_create_token_account_tx(owner, definition, fee_payer)?;
+            let report = self
+                .runtime
+                .block_on(self.simulate_tx(accounts, message, programs, None))?;
+            self.fee_estimate(&report)
+        }
+
+        /// Create the fixed token account (ATA) for `(owner, definition)` via
+        /// `ata_core::Message::Create`. Anyone may create it; `fee_payer` signs and pays the fee.
+        pub fn create_token_account(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<[u8; 32], BackendError> {
+            let (ata, accounts, message, programs) =
+                self.build_create_token_account_tx(owner, definition, fee_payer)?;
+            self.runtime_send(accounts, message, programs, None)?;
+            Ok(ata)
+        }
+
         /// The wallet's accounts: `(account, private, native balance)`. Public accounts are the
         /// ones it can sign for; private ones are those it holds the keys of. A balance that
         /// cannot be read is reported as 0.
@@ -1933,6 +2154,36 @@ mod backend_impl {
             };
             self.fee_estimate(&report).map(Some)
         }
+
+        fn token_account_for(
+            &self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+        ) -> Result<Option<TokenAccount>, BackendError> {
+            if self.token_program.is_none() || self.ata_program.is_none() {
+                return Ok(None);
+            }
+            LezBackend::token_account_for(self, owner, definition).map(Some)
+        }
+
+        fn estimate_create_token_account_fee(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<Option<FeeEstimate>, BackendError> {
+            LezBackend::estimate_create_token_account_fee(self, owner, definition, fee_payer)
+                .map(Some)
+        }
+
+        fn create_token_account(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<[u8; 32], BackendError> {
+            LezBackend::create_token_account(self, owner, definition, fee_payer)
+        }
     }
 
     #[cfg(test)]
@@ -2223,5 +2474,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pub_ok, (beneficiary, None));
+    }
+
+    #[test]
+    fn resolve_token_account_prefers_owner_holding_else_fixed_ata() {
+        let owner = [0x11; 32];
+        let def = [0x22; 32];
+        let other_def = [0x33; 32];
+        let ata = [0x44; 32];
+
+        // (a) Owner holds this token -> returns owner (even if ATA also exists).
+        let got = super::resolve_token_account(owner, def, Some((def, 500)), ata, Some((def, 100)));
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: owner,
+                exists: true,
+                balance: 500,
+            }
+        );
+
+        // (b) Owner holds another token, ATA exists -> returns ATA with its balance.
+        let got =
+            super::resolve_token_account(owner, def, Some((other_def, 999)), ata, Some((def, 250)));
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: ata,
+                exists: true,
+                balance: 250,
+            }
+        );
+
+        // (b) Neither owner nor ATA holds this token -> returns fixed ATA with exists = false.
+        let got = super::resolve_token_account(owner, def, None, ata, None);
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: ata,
+                exists: false,
+                balance: 0,
+            }
+        );
+    }
+
+    #[cfg(feature = "names")]
+    #[test]
+    fn derive_token_account_is_deterministic_and_encodes_ata_create() {
+        let profile = crate::network::default_profile();
+        let ata_prog = profile
+            .ata
+            .expect("built-in testnet profile has programs.ata");
+        let tok_prog = profile
+            .token
+            .expect("built-in testnet profile has programs.token");
+        let owner = crate::names::parse_address("C9AWKV37TC5Nq9LJp961Yv31qY6qBxhyZQsbutsa7aQm")
+            .expect("owner base58");
+        let def = crate::names::parse_address("HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb")
+            .expect("TKNA base58");
+
+        let (ata1, seed1) = super::derive_token_account(ata_prog, tok_prog, owner, def);
+        let (ata2, seed2) = super::derive_token_account(ata_prog, tok_prog, owner, def);
+        assert_eq!(ata1, ata2);
+        assert_eq!(seed1, seed2);
+        assert_ne!(ata1, owner);
+        assert_ne!(ata1, def);
+
+        // Matches logos_accounts::derive_pda(&ata_prog, &seed1).
+        let pda = logos_accounts::derive_pda(&logos_accounts::AccountId::new(ata_prog), &seed1);
+        assert_eq!(ata1, pda.into_value());
+
+        // Different owner or different definition yields a different fixed account.
+        let (ata_other_owner, _) = super::derive_token_account(ata_prog, tok_prog, [0x99; 32], def);
+        assert_ne!(ata1, ata_other_owner);
+
+        // Borsh encoding of ata_core::Message::Create roundtrips cleanly.
+        let bytes = super::encode_ata_create(tok_prog, owner, def);
+        assert_eq!(bytes.len(), 1 + 32 + 32 + 32);
+        let decoded: ata_core::Message = borsh::from_slice(&bytes).expect("decode ata Create");
+        assert_eq!(
+            decoded,
+            ata_core::Message::Create {
+                token_program_id: lee_core::account::AccountId::new(tok_prog),
+                owner: lee_core::account::AccountId::new(owner),
+                definition: lee_core::account::AccountId::new(def),
+            }
+        );
     }
 }

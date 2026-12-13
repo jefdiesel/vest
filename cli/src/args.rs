@@ -78,6 +78,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub token_program: Option<AccountArg>,
 
+    /// Logos's Associated Token Account (ATA) program (`programs.ata` in the network profile).
+    #[arg(long, global = true)]
+    pub ata_program: Option<AccountArg>,
+
     /// Token schedules on LEZ: native LEZ the creator deposits to sponsor private-claim fees.
     #[arg(long, global = true, default_value_t = 0)]
     pub sponsor_deposit: u128,
@@ -160,6 +164,9 @@ pub enum Command {
     /// payer can pay it, the next unlock. Sends nothing.
     Summary {
         schedule: u64,
+        /// Summarise a public claim to an explicit public account (instead of the default destination).
+        #[arg(long, conflicts_with = "to_private")]
+        to: Option<AccountArg>,
         /// Summarise a private claim to this private account instead of a public claim.
         #[arg(long)]
         to_private: Option<AccountArg>,
@@ -171,6 +178,9 @@ pub enum Command {
     /// Claim everything currently vested.
     Claim {
         schedule: u64,
+        /// Claim publicly to an explicit public account (default token claims go to `token_account_for`).
+        #[arg(long, conflicts_with = "to_private")]
+        to: Option<AccountArg>,
         /// Claim to this private account instead of a public one.
         #[arg(long)]
         to_private: Option<AccountArg>,
@@ -254,6 +264,22 @@ pub enum Command {
         definition: AccountArg,
         #[arg(long)]
         account: AccountArg,
+    },
+
+    /// Print the fixed token account (receive address) for `<definition>` and `[--owner]`,
+    /// optionally creating it on chain with `--create` (fee shown via dry run first).
+    TokenAccount {
+        /// Token definition account (base58, hex or LNS name).
+        definition: AccountArg,
+        /// Owner public account (defaults to the wallet's first public account on LEZ).
+        #[arg(long)]
+        owner: Option<AccountArg>,
+        /// Create the fixed token account on chain via `ata_core::Message::Create`.
+        #[arg(long)]
+        create: bool,
+        /// Fee payer public account for `--create` (defaults to `--owner`).
+        #[arg(long)]
+        fee_payer: Option<AccountArg>,
     },
 
     /// LEZ: native (and with --token-program, token) balance of an account.

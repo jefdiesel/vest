@@ -566,3 +566,163 @@ fn token_batch_over_60_is_refused_statically_while_60_and_native_61_succeed() {
         .collect();
     assert_eq!(client.create_batch(sixty_one_native).unwrap().len(), 61);
 }
+
+#[test]
+fn client_token_account_for_routes_default_public_token_claims_and_creates_ata() {
+    use vesting_sdk::{FeeEstimate, FeePayer, TokenAccount};
+
+    struct AtaMockBackend {
+        inner: MemoryBackend,
+        ata_addr: [u8; 32],
+        ata_exists: bool,
+        owner_holds_token: bool,
+        public_claim_target: Option<[u8; 32]>,
+        last_public_dest: Option<[u8; 32]>,
+        created_calls: Vec<([u8; 32], [u8; 32], [u8; 32])>,
+    }
+
+    impl Backend for AtaMockBackend {
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+            self.inner.load(id)
+        }
+        fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+            self.inner.store(id, schedule)
+        }
+        fn next_id(&mut self) -> ScheduleId {
+            self.inner.next_id()
+        }
+        fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+            self.inner.list()
+        }
+        fn set_public_claim_target(&mut self, target: [u8; 32]) {
+            self.public_claim_target = Some(target);
+        }
+        fn clear_public_claim_target(&mut self) {
+            self.public_claim_target = None;
+        }
+        fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
+            if matches!(
+                event,
+                Event::Claimed {
+                    to_private: false,
+                    ..
+                }
+            ) {
+                self.last_public_dest = Some(self.public_claim_target.take().unwrap_or(B));
+            }
+            self.inner.submit(event)
+        }
+        fn token_account_for(
+            &self,
+            owner: [u8; 32],
+            _definition: [u8; 32],
+        ) -> Result<Option<TokenAccount>, BackendError> {
+            if self.owner_holds_token {
+                Ok(Some(TokenAccount {
+                    account: owner,
+                    exists: true,
+                    balance: 77,
+                }))
+            } else {
+                Ok(Some(TokenAccount {
+                    account: self.ata_addr,
+                    exists: self.ata_exists,
+                    balance: if self.ata_exists { 10 } else { 0 },
+                }))
+            }
+        }
+        fn estimate_create_token_account_fee(
+            &mut self,
+            _owner: [u8; 32],
+            _definition: [u8; 32],
+            _fee_payer: [u8; 32],
+        ) -> Result<Option<FeeEstimate>, BackendError> {
+            Ok(Some(FeeEstimate {
+                fee: 500_000,
+                reserve: 625_000,
+                payer: FeePayer::Caller,
+                available: Some(2_000_000),
+                revert_reason: None,
+            }))
+        }
+        fn create_token_account(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<[u8; 32], BackendError> {
+            self.created_calls.push((owner, definition, fee_payer));
+            self.ata_exists = true;
+            Ok(self.ata_addr)
+        }
+    }
+
+    let tok = [0x88; 32];
+    let ata = [0x99; 32];
+    let mut client = Client::new(AtaMockBackend {
+        inner: MemoryBackend::new(500),
+        ata_addr: ata,
+        ata_exists: false,
+        owner_holds_token: false,
+        public_claim_target: None,
+        last_public_dest: None,
+        created_calls: Vec::new(),
+    });
+
+    // Before creation: fixed account does not exist yet.
+    let before = client.token_account_for(B, tok).unwrap().unwrap();
+    assert_eq!(
+        before,
+        TokenAccount {
+            account: ata,
+            exists: false,
+            balance: 0,
+        }
+    );
+
+    // Dry-run fee estimate, then create ATA paid by A.
+    let fee = client
+        .estimate_create_token_account_fee(B, tok, A)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fee.fee, 500_000);
+    assert_eq!(fee.covered(), Some(true));
+    let created = client.create_token_account(B, tok, A).unwrap();
+    assert_eq!(created, ata);
+    assert_eq!(client.backend().created_calls, vec![(B, tok, A)]);
+
+    // After creation: exists = true, and default claim_public routes to the fixed ATA.
+    let (id_tok, _, _) = client
+        .create(CreateParams {
+            token: tok,
+            ..linear_params(1_000, 0, 1_000)
+        })
+        .unwrap();
+    client.claim_public(id_tok, B).unwrap();
+    assert_eq!(client.backend().last_public_dest, Some(ata));
+
+    // When owner itself holds the token (rule a): claim_public pays owner directly.
+    client.backend_mut().owner_holds_token = true;
+    let (id_tok2, _, _) = client
+        .create(CreateParams {
+            token: tok,
+            ..linear_params(1_000, 0, 1_000)
+        })
+        .unwrap();
+    client.claim_public(id_tok2, B).unwrap();
+    assert_eq!(client.backend().last_public_dest, Some(B));
+
+    // Native LEZ schedule still claims to beneficiary directly regardless of ATA.
+    client.backend_mut().owner_holds_token = false;
+    let (id_native, _, _) = client
+        .create(CreateParams {
+            token: [0; 32],
+            ..linear_params(1_000, 0, 1_000)
+        })
+        .unwrap();
+    client.claim_public(id_native, B).unwrap();
+    assert_eq!(client.backend().last_public_dest, Some(B));
+}

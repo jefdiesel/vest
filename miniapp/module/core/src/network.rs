@@ -32,6 +32,9 @@ pub struct Network {
     pub rpc: String,
     pub program: Option<AccountId>,
     pub token_program: Option<AccountId>,
+    /// Logos Associated Token Account (ATA) program (`programs.ata`): gives every (owner, token)
+    /// pair one fixed receive account under the token program.
+    pub ata_program: Option<AccountId>,
     /// True when the network profile (or official testnet RPC) pins `token_program` and refuses
     /// client-side overrides (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
     pub token_program_pinned: bool,
@@ -282,6 +285,7 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         }
     };
     let token_program = program(&file, "token")?;
+    let ata_program = program(&file, "ata")?;
     let vesting = program(&file, "vesting")?;
     // The network's own program is never also an earlier one; each earlier one once.
     let mut earlier: Vec<Legacy> = Vec::new();
@@ -299,6 +303,7 @@ pub fn parse(text: &str, source: &str) -> Result<Network, String> {
         rpc: text_field("rpc"),
         program: vesting,
         token_program,
+        ata_program,
         token_program_pinned: token_program.is_some(),
         lns_registry,
         vesting_floor: file
@@ -496,6 +501,13 @@ mod tests {
         // An earlier deployment's view keeps the list (tokens are by definition).
         let old = parse_address("H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN").unwrap();
         assert_eq!(net.earlier(&old).unwrap().tokens, net.tokens);
+        // The built-in testnet profile pins the ATA program next to the token program and
+        // preserves it across earlier deployments.
+        assert_eq!(
+            net.ata_program,
+            parse_address("CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ")
+        );
+        assert_eq!(net.earlier(&old).unwrap().ata_program, net.ata_program);
     }
 
     #[test]

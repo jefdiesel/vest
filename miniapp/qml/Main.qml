@@ -72,7 +72,6 @@ Item {
     property bool walletSendResumeChecked: false
     property bool walletSendResumeInFlight: false
     property int walletSendResumeTries: 0
-    property var removeTokenConfirm: null      // {definition, label, pendingAccount} when removing a pending token
     readonly property bool walletWriteStarting: isWalletSigner() && busy && (
         workingOn === "create" || workingOn === "claim" || workingOn === "transfer" || workingOn === "add_token"
         || workingOn.indexOf("cancel:") === 0 || workingOn.indexOf("irrevocable:") === 0 || workingOn.indexOf("milestone:") === 0
@@ -294,8 +293,9 @@ Item {
     readonly property var activeToken: isTokenCreate ? Logic.createTokenInfo(selectedPayToken || selectedHolding, customTokenCheck, customTokenField.text) : null
     readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnit(activeToken) : "LEZ"
     readonly property int activeTokenDecimals: activeToken ? activeToken.decimals : 0
+    readonly property bool ataConfigured: info && info.network ? !!info.network.ata_program : true
     readonly property var payTokenStatus: isTokenCreate && selectedPayToken
-        ? Logic.tokenPayerStatus(selectedPayToken, activeSigner, "", [], tokenPayerAccount, Logic.sponsorDepositBase(cSponsorOn, sponsorDepositField.text, nativeDecimals), nativeDecimals)
+        ? Logic.tokenPayerStatus(selectedPayToken, activeSigner, "", [], tokenPayerAccount, Logic.sponsorDepositBase(cSponsorOn, sponsorDepositField.text, nativeDecimals), nativeDecimals, tokenHoldingsLoaded)
         : null
     readonly property bool privateSupported: isWalletSigner() ? true : Logic.privateClaimSupported(wallet.features)
     readonly property bool privateReady: isWalletSigner() ? privateAccountList.length > 0 : Logic.privateClaimReady(wallet.features, accounts)
@@ -326,10 +326,10 @@ Item {
     readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
     readonly property bool isTokenSelected: !!(selected && !Logic.isNative(selected.token))
     readonly property var receiverToken: isTokenSelected
-        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names)
+        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured)
         : null
     readonly property var otherDestinations: (isWalletSigner() || isTokenSelected) ? [] : Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
-    readonly property string slotTakenText: isTokenSelected && !isWalletSigner() ? Logic.slotTakenLine(selected, selectedHoldings || []) : ""
+    readonly property string slotTakenText: isTokenSelected && !isWalletSigner() ? Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured) : ""
     readonly property bool destChoicesShown: hasSigner && (privateReady || otherDestinations.length > 0)
     readonly property var chosenOther: claimDest.indexOf("Public/") === 0
         ? (otherDestinations.filter(function(d) { return d.id === claimDest })[0] || null) : null
@@ -467,6 +467,7 @@ Item {
             checking: false,
             plan: null,
             error: "",
+            fallbackLine: "",
             working: false
         }
         if (pre !== "") checkAddToken(pre)
@@ -502,27 +503,6 @@ Item {
         if (!sheetNow.plan) { checkAddToken(sheetNow.input); return }
         var plan = sheetNow.plan
         var label = Logic.tokenInfo(plan).name || Logic.short(plan.definition || "")
-        if (!isWalletSigner()) {
-            addTokenSheet = Object.assign({}, sheetNow, { working: true, error: "" })
-            call("add_token", [plan.definition], function(r) {
-                if (!r.ok) {
-                    if (addTokenSheet) addTokenSheet = Object.assign({}, addTokenSheet, { working: false, error: r.error || "Couldn't add token." })
-                    return
-                }
-                if (Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
-                var src = sheetNow.source
-                addTokenSheet = null
-                resultAt = src === "pay" ? "create" : (src === "receive" ? "claim" : "settings")
-                resultFor = src === "receive" && selected ? String(selected.id) : ""
-                say("Added " + label + ". " + Logic.NAMES_RECEIVE_ADDRESS_NOTE)
-                if (src === "pay") {
-                    cAssetMode = "holding"
-                    cTokenDef = plan.definition
-                }
-                readTokenHoldings()
-            }, 30000)
-            return
-        }
         if (plan.ready === true) {
             addTokenSheet = Object.assign({}, sheetNow, { working: true, error: "" })
             call("add_token", [plan.definition], function(r) {
@@ -544,6 +524,64 @@ Item {
             }, 30000)
             return
         }
+        if (!isWalletSigner()) {
+            if (!plan.setup || !Logic.namesReachesTokens(wallet.features)) {
+                addTokenSheet = Object.assign({}, sheetNow, {
+                    working: false,
+                    error: "",
+                    fallbackLine: Logic.namesAtaFallbackLine(label, plan.definition)
+                })
+                return
+            }
+            addTokenSheet = Object.assign({}, sheetNow, { working: true, error: "", fallbackLine: "" })
+            var preferSigner = plan.owner ? ("Public/" + plan.owner) : ""
+            wallet.proposeCall(plan.setup.program, plan.setup.accounts_json, plan.setup.instruction_hex, plan.setup.summary || ("Set up your " + label + " account"), {
+                sent: function() {},
+                update: function() {},
+                done: function(v) {
+                    if (v.state === "done") {
+                        call("add_token", [plan.definition], function(r) {
+                            if (r && r.ok && Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
+                            var src = sheetNow.source
+                            addTokenSheet = null
+                            resultAt = src === "pay" ? "create" : (src === "receive" ? "claim" : "settings")
+                            resultFor = src === "receive" && selected ? String(selected.id) : ""
+                            var tx = Logic.requestTx(v)
+                            say("Set up " + label + (plan.account ? " at " + Logic.short(plan.account) : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                            if (src === "pay") {
+                                cAssetMode = "holding"
+                                cTokenDef = plan.definition
+                            }
+                            readTokenHoldings()
+                        }, 30000)
+                    } else if (Logic.isSentWaiting(v)) {
+                        addTokenSheet = null
+                        resultAt = sheetNow.source === "pay" ? "create" : (sheetNow.source === "receive" ? "claim" : "settings")
+                        say(Logic.sentWaitingLine(v), false, "Once it has landed, your fixed " + label + " account is ready.", false, Logic.requestTx(v), true)
+                    } else {
+                        if (addTokenSheet) {
+                            addTokenSheet = Object.assign({}, addTokenSheet, {
+                                working: false,
+                                error: Logic.sendFailedLine(v, "setting up your " + label + " account"),
+                                fallbackLine: Logic.isSendFailure(v) ? Logic.namesAtaFallbackLine(label, plan.definition) : ""
+                            })
+                        }
+                    }
+                },
+                failed: function(e) {
+                    var m = Logic.namesCallError(e && e.error)
+                    lastDetail = m.detail
+                    if (addTokenSheet) {
+                        addTokenSheet = Object.assign({}, addTokenSheet, {
+                            working: false,
+                            error: "",
+                            fallbackLine: Logic.namesAtaFallbackLine(label, plan.definition)
+                        })
+                    }
+                }
+            }, Logic.callOptions(preferSigner))
+            return
+        }
         if (plan.covered === false) return
         var src = sheetNow.source
         startWalletSend("add_token", { definition: plan.definition }, {
@@ -556,7 +594,7 @@ Item {
                 var acct = r.account ? Logic.short(r.account) : ""
                 var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
                 addTokenSheet = null
-                say("Added " + label + (acct ? " on account " + acct : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
+                say("Set up " + label + (acct ? " at " + acct : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                     src === "receive" ? "You can now press Check claim to receive your tokens." : "", false, tx, true)
                 if (src === "pay" && r.definition) {
                     cAssetMode = "holding"
@@ -578,8 +616,7 @@ Item {
             resultFor = ""
             if (!r.ok) { say(r.error || "Couldn't remove token.", true); return }
             if (Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
-            if (r.kept_account) say("Removed from this list. Account " + Logic.short(r.kept_account) + " is kept and will be reused if you add this token again.")
-            else say("Removed token from this list.")
+            say("Removed token from this list.")
             syncSelectedToken()
             readTokenHoldings()
         }, 30000)
@@ -1292,6 +1329,7 @@ Item {
     /// Vt2 item 5: the pressed link itself says "… copied" (Logic.copyLinkText with `key`); no
     /// line at the page's bottom, and a result kept from a send stays.
     function copy(text, key) {
+        if (!text) return
         copySilent(text)
         copiedKey = key
     }
@@ -1637,7 +1675,54 @@ Item {
     function beginWalletPublicClaim(s) {
         var isTok = !Logic.isNative(s.token)
         var tokDest = isTok && receiverToken && receiverToken.destAccount ? receiverToken.destAccount : ""
+        if (isTok && receiverToken && receiverToken.needsSetup) {
+            var tokB58 = Logic.base58Of(s.token_base58 || s.token)
+            var ownerB58 = Logic.base58Of(s.beneficiary)
+            busy = true
+            workingOn = "summary"
+            readChain()
+            call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
+                busy = false
+                workingOn = ""
+                if (!Logic.sameSelection(s, root.selected, root.receiving)) return
+                if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check your token account.", true); return }
+                // Resume safely: if the fixed account already exists on chain, go straight to the claim.
+                if (r.ready === true && r.account) {
+                    startWalletPublicClaimSummary(s, "Public/" + r.account, r.account)
+                    return
+                }
+                var offer = Logic.ataSetupSheetOffer(r)
+                confirm = {
+                    id: String(s.id),
+                    walletSigner: true,
+                    isPrivate: false,
+                    isToken: true,
+                    needsHolding: true,
+                    needsAtaSetup: true,
+                    plan: r,
+                    tokenBase58: r.definition || tokB58,
+                    ownerBase58: ownerB58,
+                    ataAccount: r.account || "",
+                    ataFallback: "",
+                    offer: offer,
+                    snapshot: Logic.scheduleSnapshot(s),
+                    amountDisplay: s.claimable_display,
+                    destAccount: r.account || "",
+                    to: r.account ? ("Public/" + r.account) : "",
+                    approveAs: "",
+                    feePayer: r.fee_payer || s.beneficiary,
+                    feeText: offer.feeLine,
+                    fee: { ok: offer.canProceed, message: offer.shortfallLine }
+                }
+            }, 120000)
+            return
+        }
         var toArg = tokDest !== "" ? ("Public/" + tokDest) : ""
+        startWalletPublicClaimSummary(s, toArg, tokDest)
+    }
+
+    function startWalletPublicClaimSummary(s, toArg, tokDest) {
+        var isTok = !Logic.isNative(s.token)
         busy = true
         workingOn = "summary"
         readChain()
@@ -1658,7 +1743,7 @@ Item {
                 snapshot: Logic.scheduleSnapshot(s),
                 amount: sum.claimable || "",
                 amountDisplay: sum.claimable_display || s.claimable_display,
-                destAccount: tokDest !== "" ? (receiverToken && receiverToken.destHex ? receiverToken.destHex : tokDest) : s.beneficiary,
+                destAccount: tokDest !== "" ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest) : s.beneficiary,
                 to: toArg,
                 approveAs: "",
                 feePayer: s.beneficiary,
@@ -1666,6 +1751,34 @@ Item {
                 fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
             }
         }, 120000)
+    }
+
+    function confirmWalletAtaSetup(c) {
+        if (!c || !c.tokenBase58) return
+        var sid = String(c.id || "")
+        var label = c.offer ? c.offer.label : Logic.short(c.tokenBase58)
+        startWalletSend("add_token", { definition: c.tokenBase58, owner: c.ownerBase58 || "" }, {
+            workingOn: "setup",
+            resultAt: "claim",
+            resultFor: sid,
+            scheduleId: sid,
+            fallbackError: "Couldn't set up your " + label + " account.",
+            onDone: function(r) {
+                var acct = r.account || c.ataAccount || ""
+                var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+                confirm = null
+                setupDone = { id: sid, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
+                say("Set up your " + label + " account" + (acct ? " (" + Logic.short(acct) + ")" : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                readTokenHoldings()
+                if (root.selected && String(root.selected.id) === sid) {
+                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct)
+                }
+            },
+            onFailed: function(r) {
+                var err = (r && r.error) || ("Couldn't set up your " + label + " account.")
+                say(err, true, "", false, "", true)
+            }
+        })
     }
 
     function beginWalletPrivateClaim(s, privateAccount) {
@@ -2157,8 +2270,26 @@ Item {
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var dest = to !== "" ? (r.to_hex || to) : s.beneficiary
-            // No holding of the token yet: offer its set-up first; the claim follows once it lands.
+            // No holding of the token yet: offer one-sheet fixed account set-up first; claim follows once it lands.
             if (r.needs_holding === true) {
+                if (r.needs_ata === true) {
+                    var ataOffer = Logic.ataSetupSheetOffer({
+                        tokenName: r.token_name,
+                        tokenBase58: r.token_base58,
+                        ataAccount: r.ata_account,
+                        feeDisplay: r.setup_fee_display,
+                        reserveDisplay: r.setup_reserve_display,
+                        feePayer: Logic.base58Of(s.beneficiary),
+                        covered: true
+                    })
+                    confirm = { id: String(s.id), isPrivate: false, isToken: true, needsHolding: true, needsAtaSetup: true, setup: r.setup,
+                                tokenBase58: r.token_base58 || "", ataAccount: r.ata_account || "", ataFallback: "",
+                                offer: ataOffer, snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
+                                destAccount: r.ata_account || dest, to: r.to || to, approveAs: r.caller_hex || s.beneficiary,
+                                feePayer: r.caller_hex || s.beneficiary, feeText: ataOffer.feeLine,
+                                fee: { ok: true, message: "Names Wallet confirms the exact network fee before you approve." } }
+                    return
+                }
                 confirm = { id: String(s.id), isPrivate: false, needsHolding: true, setup: r.setup,
                             offer: to !== "" ? Logic.holdingSetupOfferFor(r, Logic.labelled(dest, root.names)) : Logic.holdingSetupOffer(r),
                             snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display, destAccount: dest,
@@ -2249,8 +2380,10 @@ Item {
     /// The holding set-up a public token claim needs first (Names Wallet 0.21): one approval in
     /// Names Wallet; once it has landed, the claim is checked again and offered.
     function setupHolding() {
-        if (!confirm || !confirm.needsHolding || !confirm.setup) return
+        if (!confirm || !confirm.needsHolding) return
         var c = confirm
+        if (c.walletSigner && c.needsAtaSetup) { confirmWalletAtaSetup(c); return }
+        if (!c.setup) return
         var sid = String(c.id || "")
         resultAt = "claim"
         resultFor = sid
@@ -2259,8 +2392,7 @@ Item {
         workingOn = "setup"
         setupDone = null
         var token = Logic.setupTokenName(c.names)
-        // Vest 0.10.5: the holding's owner approves the set-up (the claim's destination), so Names
-        // Wallet 0.22 ticks that account on its sheet.
+        var prefer = c.needsAtaSetup ? c.names.caller : c.names.to
         wallet.proposeCall(c.setup.program, c.setup.accounts_json, c.setup.instruction_hex, c.setup.summary, {
             sent: function(v, watch) { root.claimWatch = watch; root.claimRequest = v },
             update: function(v) { root.claimRequest = v },
@@ -2274,16 +2406,20 @@ Item {
                 var tx = Logic.requestTx(v)
                 if (v.state === "done") {
                     root.confirm = null
-                    // Vest 0.10.3: said before the claim card that follows.
-                    root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }
-                    root.say((c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                    // Vest 0.10.3+: said before the claim card that follows.
+                    root.setupDone = { id: sid, line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }
+                    root.say((c.needsAtaSetup ? "Your fixed " + token + " account" : (c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding")) + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                    root.readTokenHoldings()
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
                     root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx, true)
                 } else {
                     var setupBad = Logic.isSendFailure(v)
-                    root.say(Logic.sendFailedLine(v, "the " + token + " holding set-up"), setupBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", setupBad)
+                    if (c.needsAtaSetup && setupBad && root.confirm && String(root.confirm.id) === sid) {
+                        root.confirm = Object.assign({}, root.confirm, { ataFallback: Logic.namesAtaFallbackLine(token, c.tokenBase58) })
+                    }
+                    root.say(Logic.sendFailedLine(v, "the " + token + " account set-up"), setupBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", setupBad)
                 }
             },
             failed: function(e) {
@@ -2295,9 +2431,13 @@ Item {
                 root.resultFor = sid
                 var m = Logic.namesCallError(e.error)
                 root.lastDetail = m.detail
-                root.say(m.line, true)
+                if (c.needsAtaSetup && root.confirm && String(root.confirm.id) === sid) {
+                    root.confirm = Object.assign({}, root.confirm, { ataFallback: Logic.namesAtaFallbackLine(token, c.tokenBase58) })
+                } else {
+                    root.say(m.line, true)
+                }
             }
-        }, Logic.callOptions(c.names.to))
+        }, Logic.callOptions(prefer))
     }
 
     function confirmClaim() {
@@ -2665,12 +2805,13 @@ Item {
                 p.tranches,
                 payer,
                 root.cSponsorOn ? p.sponsorDeposit : "0",
-                root.nativeDecimals
+                root.nativeDecimals,
+                root.tokenHoldingsLoaded
             )
             tokenFeeCheck = tokStatus.feeCheck || Logic.tokenCreateFeeCheck(payer, root.cSponsorOn ? p.sponsorDeposit : "0", root.nativeDecimals, root.activeSigner)
             if (!tokStatus.ok) { say(tokStatus.line, true); return }
-            if (!payer) {
-                say("No account in this wallet holds this token yet. Add the token first.", true)
+            if (!payer && (root.isWalletSigner() || root.tokenHoldingsLoaded)) {
+                say("No ordinary account in this wallet holds this token yet. Move tokens to an ordinary public account first, then create.", true)
                 return
             }
         }
@@ -3485,7 +3626,7 @@ Item {
                         objectName: "vest.receiveAddTokenSheet"
                         visible: root.addTokenSheet !== null && root.addTokenSheet.source === "receive"
                     }
-                    // Beneficiary slot taken (Names Wallet mode only; never tells user to choose another public account).
+                    // Beneficiary slot taken (only on custom networks without ATA configured).
                     Body {
                         objectName: "vest.slotTakenLine"
                         visible: root.slotTakenText !== "" && !(root.isTokenSelected && root.receiverToken && root.receiverToken.blockedByOther)
@@ -3500,7 +3641,7 @@ Item {
                         enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: root.isTokenSelected ? ("Public · " + Logic.scheduleTokenName(root.selected) + " account") : "My public account"
-                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner)
+                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && (root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === "")
                         opacity: root.publicTokenClaimBlocked || (root.isTokenSelected ? !(root.receiverToken && root.receiverToken.ready) : root.slotTakenText !== "") ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -3611,6 +3752,52 @@ Item {
                         text: root.confirm && root.confirm.needsHolding ? root.confirm.offer.line : ""
                         color: look.ink
                     }
+                    // Fixed token account (ATA) set-up sheet details: token id, fixed address, fee + Copy links.
+                    FactRow {
+                        objectName: "vest.ataSetupTokenRow"
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup)
+                        look: root.look; key: "Token ID"; monospace: true
+                        value: root.confirm && root.confirm.needsAtaSetup && root.confirm.offer ? root.confirm.offer.tokenLine : ""
+                    }
+                    FactRow {
+                        objectName: "vest.ataSetupAddressRow"
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup && root.confirm.ataAccount)
+                        look: root.look; key: "Fixed address"; monospace: true
+                        value: root.confirm && root.confirm.needsAtaSetup ? (root.confirm.ataAccount || "") : ""
+                    }
+                    Flow {
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup)
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Link {
+                            objectName: "vest.ataSetupCopyToken"
+                            look: root.look
+                            visible: !!(root.confirm && root.confirm.tokenBase58)
+                            text: Logic.copyLinkText("Copy token id", "Token id", root.copiedKey === "ataTok:" + (root.confirm ? root.confirm.tokenBase58 : ""))
+                            onPressed: root.copy(root.confirm ? root.confirm.tokenBase58 : "", "ataTok:" + (root.confirm ? root.confirm.tokenBase58 : ""))
+                        }
+                        Link {
+                            objectName: "vest.ataSetupCopyAddress"
+                            look: root.look
+                            visible: !!(root.confirm && root.confirm.ataAccount)
+                            text: Logic.copyLinkText("Copy fixed address", "Fixed address", root.copiedKey === "ataAddr:" + (root.confirm ? root.confirm.ataAccount : ""))
+                            onPressed: root.copy(root.confirm ? root.confirm.ataAccount : "", "ataAddr:" + (root.confirm ? root.confirm.ataAccount : ""))
+                        }
+                    }
+                    Body {
+                        objectName: "vest.ataSetupFallbackLine"
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup && root.confirm.ataFallback)
+                        color: look.ink
+                        font.weight: Font.Medium
+                        text: root.confirm && root.confirm.ataFallback ? root.confirm.ataFallback : ""
+                    }
+                    Body {
+                        objectName: "vest.ataSetupWalletProgress"
+                        visible: !!(root.confirm && root.confirm.needsAtaSetup && root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
+                        color: look.ink
+                        font.weight: Font.Medium
+                        text: root.walletSendJob !== null ? Logic.walletSendingLine(root.walletSendJob.startedAt, root.tick, root.walletSendJob.pollNote, root.walletSendJob.stepLabel) : ""
+                    }
                     Body {
                         objectName: "vest.claimDriftNote"
                         visible: !!(root.confirm && root.confirm.vestsOverTime)
@@ -3619,6 +3806,7 @@ Item {
                             : "This is the amount now. It grows every minute, so Names Wallet may show slightly more."
                     }
                     FactRow {
+                        visible: !(root.confirm && root.confirm.needsAtaSetup)
                         look: root.look; key: "Receives"
                         value: root.confirm
                             ? (root.confirm.isPrivate
@@ -3743,11 +3931,13 @@ Item {
                         spacing: 8
                         Action {
                             objectName: "vest.setupHoldingButton"
-                            visible: !!(root.confirm && root.confirm.needsHolding)
+                            visible: !!(root.confirm && root.confirm.needsHolding && !root.confirm.ataFallback)
                             look: root.look; strong: true; changes: true; busy: root.busy
-                            label: root.confirm && root.confirm.needsHolding ? root.confirm.offer.button : ""
+                            enabledNow: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
+                            enabled: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
+                            label: root.confirm && root.confirm.needsHolding ? (root.confirm.offer.buttonLabel || root.confirm.offer.button || "") : ""
                             busyLabel: "Working…"
-                            working: root.workingOn === "setup"
+                            working: root.workingOn === "setup" || (root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
                             onPressed: root.setupHolding()
                         }
                         Action {
@@ -3944,7 +4134,9 @@ Item {
                         label: Logic.holdingLabel(modelData)
                         detail: modelData.hasHolding
                             ? (modelData.balance_display || Logic.tokenAmountOf(modelData.balance, modelData))
-                            : (root.isWalletSigner() ? "Not set up yet" : "At Names Wallet receive address")
+                            : (modelData.hasAtaHolding
+                                ? ("Fixed account · " + (modelData.ataBalanceDisplay || "ready to receive"))
+                                : "Not set up yet")
                         chosen: root.cAssetMode === "holding" && root.cTokenDef === modelData.definition
                         onPressed: { root.cAssetMode = "holding"; root.cTokenDef = modelData.definition }
                     }
@@ -4042,8 +4234,14 @@ Item {
                         font.pixelSize: look.px(14)
                     }
                 }
-                // "Paid from" account picker is for LEZ only; tokens each use their own dedicated account.
-                Label { visible: !root.isTokenCreate; text: "Paid from" }
+                // "Paid from": account picker for LEZ; plain read-only line for tokens (never a choice).
+                Label { text: "Paid from" }
+                Body {
+                    objectName: "vest.payFromTokenLine"
+                    visible: root.isTokenCreate
+                    color: look.ink
+                    text: Logic.paidFromTokenLine(root.tokenPayerAccount, root.selectedPayToken, root.activeSigner, root.names, root.nativeDecimals, root.tokenHoldingsLoaded)
+                }
                 Body { visible: !root.isTokenCreate && root.publicAccounts.length === 0; text: "Your wallet has no public account to pay from." }
                 Repeater {
                     model: !root.isTokenCreate ? root.publicAccounts : []
@@ -4683,9 +4881,9 @@ Item {
                         Body {
                             text: tokRow.modelData.hasHolding
                                 ? ("Held on " + Logic.short(tokRow.modelData.holdingAccountBase58) + " · " + (tokRow.modelData.balance_display || Logic.tokenAmountOf(tokRow.modelData.balance, tokRow.modelData)))
-                                : (root.isWalletSigner()
-                                    ? (tokRow.modelData.pendingAccount ? ("Account " + Logic.short(tokRow.modelData.pendingAccount) + " created · holding set-up incomplete") : "Not set up in this wallet yet")
-                                    : Logic.NAMES_RECEIVE_ADDRESS_NOTE)
+                                : (tokRow.modelData.hasAtaHolding
+                                    ? ("Fixed account " + Logic.short(tokRow.modelData.ataAccountBase58) + " · " + (tokRow.modelData.ataBalanceDisplay || "ready to receive"))
+                                    : "Not set up yet")
                         }
                         Flow {
                             Layout.fillWidth: true
@@ -4697,8 +4895,8 @@ Item {
                             }
                             Link {
                                 look: root.look
-                                visible: root.isWalletSigner() && !tokRow.modelData.hasHolding && root.addTokenSheet === null
-                                text: tokRow.modelData.pendingAccount ? "Continue set-up" : "Set up holding"
+                                visible: !tokRow.modelData.hasHolding && !tokRow.modelData.hasAtaHolding && root.addTokenSheet === null
+                                text: "Set up account"
                                 onPressed: root.openAddToken("settings", tokRow.modelData.definition)
                             }
                             Link {
@@ -4708,46 +4906,7 @@ Item {
                                     && !(root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
                                     && root.workingOn !== "add_token"
                                 text: "Remove"
-                                onPressed: {
-                                    if (!tokRow.modelData.hasHolding && tokRow.modelData.pendingAccount) {
-                                        root.removeTokenConfirm = {
-                                            definition: tokRow.modelData.definition,
-                                            label: Logic.tokenNameOf(tokRow.modelData) || Logic.short(tokRow.modelData.definition),
-                                            pendingAccount: tokRow.modelData.pendingAccount
-                                        }
-                                    } else {
-                                        root.removeTokenConfirm = null
-                                        root.removeAddedToken(tokRow.modelData.definition)
-                                    }
-                                }
-                            }
-                        }
-                        Sheet {
-                            objectName: "vest.removeTokenConfirmSheet"
-                            visible: root.removeTokenConfirm !== null && root.removeTokenConfirm.definition === tokRow.modelData.definition
-                            Body {
-                                color: look.ink
-                                text: root.removeTokenConfirm ? Logic.removePendingTokenLine(root.removeTokenConfirm.label, root.removeTokenConfirm.pendingAccount) : ""
-                            }
-                            Flow {
-                                Layout.fillWidth: true
-                                spacing: 8
-                                Action {
-                                    objectName: "vest.confirmRemovePendingToken"
-                                    look: root.look; strong: true; changes: true; busy: root.busy
-                                    label: "Remove from list"
-                                    onPressed: {
-                                        var def = root.removeTokenConfirm ? root.removeTokenConfirm.definition : ""
-                                        root.removeTokenConfirm = null
-                                        if (def !== "") root.removeAddedToken(def)
-                                    }
-                                }
-                                Action {
-                                    objectName: "vest.cancelRemovePendingToken"
-                                    look: root.look
-                                    label: "Cancel"
-                                    onPressed: root.removeTokenConfirm = null
-                                }
+                                onPressed: root.removeAddedToken(tokRow.modelData.definition)
                             }
                         }
                     }
@@ -4779,6 +4938,7 @@ Item {
                 FactRow { look: root.look; key: "Zone"; value: root.info && root.info.network ? root.info.network.zone_id || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Vest program"; value: root.info && root.info.network ? root.info.network.program || "" : ""; monospace: true }
                 FactRow { look: root.look; key: "Token program"; value: root.info && root.info.network ? root.info.network.token_program || "" : ""; monospace: true }
+                FactRow { look: root.look; key: "ATA program"; visible: !!(root.info && root.info.network && root.info.network.ata_program); value: root.info && root.info.network ? root.info.network.ata_program || "" : ""; monospace: true }
                 // Vt1 item 4: the earlier deployment, whose schedules are still listed, claimed and cancelled.
                 Repeater {
                     model: Logic.earlierVestLines(root.info ? root.info.network : null, root.schedules)
@@ -5225,9 +5385,7 @@ Item {
         readonly property bool runningHere: root.walletSendJob !== null && root.walletSendJob.kind === "add_token"
         Heading { text: ats.view ? ats.view.title : "Add token" }
         Body {
-            text: root.isWalletSigner()
-                ? "Paste the token's definition address. Vest checks it on the chain, creates a dedicated account for it in your wallet folder, moves the set-up fee there, and sets up its holding."
-                : "Paste the token's definition address. Vest checks it on the chain and remembers it so it appears in Paying out and Receiving."
+            text: "Paste the token's definition address. Vest checks it on the chain and sets up your fixed receive account for it in 1 transaction."
         }
         Label { text: "Token definition address" }
         Field {
@@ -5264,6 +5422,36 @@ Item {
             visible: ats.view !== null
             look: root.look; key: "Token"; monospace: true
             value: ats.view ? ats.view.tokenLine : ""
+        }
+        FactRow {
+            objectName: ats.visible ? "vest.addTokenAddressLine" : ""
+            visible: ats.view !== null && ats.view.fixedAddress !== ""
+            look: root.look; key: "Fixed address"; monospace: true
+            value: ats.view ? ats.view.fixedAddress : ""
+        }
+        Flow {
+            visible: ats.view !== null && (ats.view.tokenId !== "" || ats.view.fixedAddress !== "")
+            Layout.fillWidth: true
+            spacing: 12
+            Link {
+                look: root.look
+                visible: ats.view !== null && ats.view.tokenId !== ""
+                text: Logic.copyLinkText("Copy token id", "Token id", root.copiedKey === "atsTok:" + (ats.view ? ats.view.tokenId : ""))
+                onPressed: root.copy(ats.view ? ats.view.tokenId : "", "atsTok:" + (ats.view ? ats.view.tokenId : ""))
+            }
+            Link {
+                look: root.look
+                visible: ats.view !== null && ats.view.fixedAddress !== ""
+                text: Logic.copyLinkText("Copy fixed address", "Fixed address", root.copiedKey === "atsAddr:" + (ats.view ? ats.view.fixedAddress : ""))
+                onPressed: root.copy(ats.view ? ats.view.fixedAddress : "", "atsAddr:" + (ats.view ? ats.view.fixedAddress : ""))
+            }
+        }
+        Body {
+            objectName: ats.visible ? "vest.addTokenFallbackLine" : ""
+            visible: !!(root.addTokenSheet && root.addTokenSheet.fallbackLine)
+            color: look.ink
+            font.weight: Font.Medium
+            text: root.addTokenSheet && root.addTokenSheet.fallbackLine ? root.addTokenSheet.fallbackLine : ""
         }
         FactRow {
             objectName: ats.visible ? "vest.addTokenSupplyLine" : ""

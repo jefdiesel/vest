@@ -24,7 +24,7 @@ pub mod time_window;
 /// Shared plain-words fee lines and privacy disclosure.
 pub mod words;
 
-pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
+pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
 pub use client::{
     check_token_batch_limit, pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary,
     MAX_TOKEN_BATCH, MAX_TOKEN_BATCH_MSG,

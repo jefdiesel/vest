@@ -1891,18 +1891,89 @@ export function tokenDetailText(s) {
 }
 
 /// Plain line shown to the payer for every token schedule (receipt and managed list).
-export const TOKEN_SHARE_HINT = "The receiver adds this token in Vest (Add token) to claim it."
+export const TOKEN_SHARE_HINT = "The receiver's fixed account for this token is set up on first claim if needed."
 
-/// One-line explanation in Names Wallet mode (Names derives one receive address per token,
-/// which Vest cannot create or read today; set-up runs at claim time).
-export const NAMES_RECEIVE_ADDRESS_NOTE = "Names Wallet keeps each token at its own receive address, which Vest can't create or read yet. Set-up runs at claim time."
+/// Plain line shown in Names Wallet mode when the Names module cannot sign an ATA Create call.
+export function namesAtaFallbackLine(tokenName, tokenBase58) {
+    var nm = clean(tokenName || "").trim()
+    if (nm === "" || nm.toUpperCase() === TOKEN) nm = short(String(tokenBase58 || "")) || "this token"
+    return "Open Names Wallet > Tokens and add " + nm + " once, then claim here"
+}
 
-/// Plain line shown in Names Wallet mode when a payer selects an added token whose holding on
-/// the account is missing or short.
-export function namesReceiveAddressPayerLine(tokenName) {
+/// One-line note explaining fixed token accounts (receive addresses) under the ATA program.
+export const NAMES_RECEIVE_ADDRESS_NOTE = "Each token uses one fixed receive account per owner, created with one approval when needed."
+
+/// Plain line shown when a payer's tokens are only in their fixed account (ATA) and must be
+/// moved to an ordinary token account before Vest can create a schedule (Vest `Create` cannot
+/// spend directly from an ATA PDA without changing `program/`).
+export function fixedAccountPayerLine(tokenName, ataAccount, signer) {
     var nm = clean(tokenName || "").trim()
     if (nm === "" || nm.toUpperCase() === TOKEN) nm = "token"
-    return "Your " + nm + " is at your Names Wallet receive address. Move the amount to this account in Names Wallet first, then create."
+    var addr = ataAccount ? " (" + short(ataAccount) + ")" : ""
+    if (signer === "wallet")
+        return "Your " + nm + " is in your fixed account" + addr + ". Move the amount to an ordinary token account first, then create."
+    return "Your " + nm + " is at your Names Wallet receive address" + addr + ". Move the amount to a token account in Names Wallet first, then create."
+}
+
+/// Backwards-compatible alias for Names Wallet receive-address payer line.
+export function namesReceiveAddressPayerLine(tokenName, ataAccount) {
+    return fixedAccountPayerLine(tokenName, ataAccount || "", "names")
+}
+
+/// Plain read-only "Paid from" line for token schedules (never a picker / choice).
+export function paidFromTokenLine(payerAccount, tokenChoice, signer, names, nativeDecimals, holdingsLoaded) {
+    if (payerAccount) {
+        var label = labelled(payerAccount.id || payerAccount.base58, names)
+        var hasBal = payerAccount.balance !== null && payerAccount.balance !== undefined && payerAccount.balance !== ""
+        return hasBal ? label + " · " + lezText(payerAccount.balance, nativeDecimals) : label
+    }
+    if (tokenChoice && tokenChoice.hasAtaHolding) {
+        var addr = tokenChoice.ataAccountBase58 ? " (" + short(tokenChoice.ataAccountBase58) + ")" : ""
+        return "No ordinary token account yet — tokens are in your fixed account" + addr
+    }
+    if (signer !== "wallet" && holdingsLoaded === false)
+        return "Checked on chain when you create in Names Wallet"
+    return "No ordinary account holds this token yet"
+}
+
+/// One-sheet offer "Set up your account for <token>" shown on ALL wallets (Names Wallet signer
+/// and LEZ wallet folder) before claiming when `token_account_for(beneficiary, token)` does not
+/// exist yet. Shows token id, fixed address, fee, and one approval button (plus the Names Wallet
+/// fallback line if the Names signer cannot sign an ATA Create).
+export function ataSetupSheetOffer(info) {
+    var x = info || {}
+    var tokName = clean(x.tokenName || x.token_name || x.symbol || x.name || "").trim()
+    var tokId = String(x.tokenBase58 || x.token_base58 || x.definition || "").trim()
+    var label = (tokName !== "" && tokName.toUpperCase() !== TOKEN) ? tokName : (short(tokId) || "this token")
+    var fixed = String(x.ataAccount || x.ata_account || x.account || "").trim()
+    var feeDisp = String(x.feeDisplay || x.setup_fee_display || "").trim()
+    var resDisp = String(x.reserveDisplay || x.setup_reserve_display || "").trim()
+    var payer = String(x.feePayer || x.fee_payer || "").trim()
+    var payerBal = String(x.feePayerBalanceDisplay || x.fee_payer_balance_display || "").trim()
+    var feeLine = ""
+    if (feeDisp !== "") {
+        feeLine = "About " + feeDisp
+        if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
+        if (payer !== "") feeLine += " · paid from " + short(payer) + (payerBal !== "" ? " (holds " + payerBal + ")" : "")
+    }
+    var shortfallLine = x.covered === false
+        ? ("Needs at least " + (x.shortByDisplay || x.short_by_display || "") + " more LEZ"
+            + (payer !== "" ? " in " + short(payer) : "") + ".")
+        : ""
+    var fallback = x.fallbackReason ? namesAtaFallbackLine(label, tokId) : ""
+    return {
+        title: "Set up your account for " + label,
+        label: label,
+        tokenLine: tokenFullLine(tokName, tokId),
+        tokenId: tokId,
+        fixedAddress: fixed,
+        feeLine: feeLine,
+        shortfallLine: shortfallLine,
+        buttonLabel: "Set up your account for " + label,
+        canProceed: x.covered !== false && fallback === "" && fixed !== "",
+        fallbackLine: fallback,
+        line: "Your fixed " + label + " account isn't set up yet. One approval creates it, then your claim goes straight into it."
+    }
 }
 
 /// Full token display: "<name> · <id>" (or "<id>" when unnamed), never spoofing "LEZ".
@@ -2026,51 +2097,70 @@ export function pickPreferredHolding(candidates, savedAccount) {
     return best
 }
 
-function savedAccountForToken(addedTokens, defB58, defHex) {
-    var list = addedTokens || []
-    var hexLower = String(defHex || "").trim().toLowerCase()
-    for (var i = 0; i < list.length; i++) {
-        var t = list[i]
-        if (!t || !t.account) continue
-        var tDef = String(t.definition || base58Of(t.definition_hex || "")).trim()
-        var tHex = String(t.definition_hex || "").trim().toLowerCase()
-        if ((defB58 !== "" && tDef === defB58) || (hexLower !== "" && tHex === hexLower))
-            return String(t.account).trim()
-    }
-    return ""
-}
-
 /// Unified token choices for "What to pay": lists tokens (never accounts), combining every token
-/// held across any of the wallet's public accounts with every persisted added token (even at zero
-/// balance), deduplicated by token definition base58.
-/// In wallet-folder mode (or when `signer !== "names"`), when two accounts hold the same token,
-/// uses the account saved for that token in `addedTokens`, else the one with the larger balance.
+/// held across ordinary public accounts (`!h.is_ata`), fixed ATA holdings (`h.is_ata`), and every
+/// persisted added token, deduplicated by token definition base58.
+/// On BOTH wallets, when multiple ordinary accounts hold the same token, picks the holding with
+/// the largest balance (no account picker). Fixed ATA holdings are recorded separately
+/// (`hasAtaHolding`, `ataAccountBase58`, `ataBalance`) because Vest `Create` requires an ordinary
+/// holding account.
 export function payTokenChoices(holdings, addedTokens, signer) {
     var byDef = {}
-    var groups = {}
+    var ordinaryGroups = {}
+    var ataGroups = {}
     var order = []
+    var register = function(defB58) {
+        if (order.indexOf(defB58) < 0) order.push(defB58)
+    }
     ;(holdings || []).forEach(function(h) {
         if (!h) return
         var defB58 = String(h.definition || base58Of(h.definition_hex || "")).trim()
         if (defB58 === "") return
-        if (!groups[defB58]) {
-            groups[defB58] = []
-            order.push(defB58)
+        register(defB58)
+        if (h.is_ata) {
+            if (!ataGroups[defB58]) ataGroups[defB58] = []
+            ataGroups[defB58].push(h)
+        } else {
+            if (!ordinaryGroups[defB58]) ordinaryGroups[defB58] = []
+            ordinaryGroups[defB58].push(h)
         }
-        groups[defB58].push(h)
     })
     var out = []
     order.forEach(function(defB58) {
-        var list = groups[defB58]
-        var picked = signer === "names"
-            ? list[0]
-            : pickPreferredHolding(list, savedAccountForToken(addedTokens, defB58, list[0].definition_hex))
-        var row = Object.assign({}, picked, {
-            definition: defB58,
-            hasHolding: true,
-            holdingAccount: String(picked.account || ""),
-            holdingAccountBase58: String(picked.account_base58 || base58Of(picked.account || ""))
-        })
+        var ordList = ordinaryGroups[defB58] || []
+        var ataList = ataGroups[defB58] || []
+        var pickedOrd = ordList.length ? pickPreferredHolding(ordList, "") : null
+        var pickedAta = ataList.length ? pickPreferredHolding(ataList, "") : null
+        var row
+        if (pickedOrd) {
+            row = Object.assign({}, pickedOrd, {
+                definition: defB58,
+                hasHolding: true,
+                holdingAccount: String(pickedOrd.account || ""),
+                holdingAccountBase58: String(pickedOrd.account_base58 || base58Of(pickedOrd.account || "")),
+                hasAtaHolding: !!pickedAta,
+                ataAccount: pickedAta ? String(pickedAta.account || "") : "",
+                ataAccountBase58: pickedAta ? String(pickedAta.account_base58 || base58Of(pickedAta.account || "")) : "",
+                ataBalance: pickedAta ? String(pickedAta.balance || "0") : "0",
+                ataBalanceDisplay: pickedAta ? (pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)) : ""
+            })
+        } else if (pickedAta) {
+            row = Object.assign({}, pickedAta, {
+                definition: defB58,
+                balance: "0",
+                balance_display: tokenAmountOf("0", pickedAta),
+                hasHolding: false,
+                holdingAccount: "",
+                holdingAccountBase58: "",
+                hasAtaHolding: true,
+                ataAccount: String(pickedAta.account || ""),
+                ataAccountBase58: String(pickedAta.account_base58 || base58Of(pickedAta.account || "")),
+                ataBalance: String(pickedAta.balance || "0"),
+                ataBalanceDisplay: pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)
+            })
+        } else {
+            return
+        }
         byDef[defB58] = row
         out.push(row)
     })
@@ -2094,7 +2184,12 @@ export function payTokenChoices(holdings, addedTokens, signer) {
             total_supply: t.total_supply || "",
             total_supply_display: t.total_supply_display || "",
             hasHolding: false,
-            pendingAccount: String(t.account || ""),
+            hasAtaHolding: false,
+            ataAccount: "",
+            ataAccountBase58: "",
+            ataBalance: "0",
+            ataBalanceDisplay: "",
+            pendingAccount: "",
             holdingAccount: "",
             holdingAccountBase58: ""
         }
@@ -2170,6 +2265,21 @@ export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals, 
     if (above(need, have)) {
         var shortBy = subBig(need, have)
         var shortByDisplay = lezText(shortBy, decimals)
+        if (signer === "names") {
+            return {
+                ok: true,
+                known: true,
+                checking: false,
+                need: need,
+                needDisplay: needDisplay,
+                feeDisplay: feeDisplay,
+                have: have,
+                haveDisplay: haveDisplay,
+                shortBy: shortBy,
+                shortByDisplay: shortByDisplay,
+                line: "Create fee (about " + feeDisplay + ") is paid by " + acctLabel + " (holds " + haveDisplay + "); Names Wallet checks the exact fee before you approve."
+            }
+        }
         return {
             ok: false,
             known: true,
@@ -2217,19 +2327,41 @@ function subBig(a, b) {
     return out.reverse().join("")
 }
 
-/// Status and blocking decision when paying out a selected token (respects both Names Wallet
-/// receive-address rule and LEZ wallet-folder one-account-per-token rule).
-export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, payerAccount, sponsorDepositBase, decimals) {
+/// Status and blocking decision when paying out a selected token (same rule on all wallets:
+/// Vest `Create` spends from an ordinary account holding the token; if tokens sit only in the
+/// payer's fixed ATA account, shows a plain line saying to move them to an ordinary token account
+/// first. In Names Wallet mode when `holdingsLoaded === false`, does not falsely block custom
+/// tokens — `create_call` verifies on chain).
+export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, payerAccount, sponsorDepositBase, decimals, holdingsLoaded) {
     if (!tokenChoice) return { ok: true, line: "", receiveAddressHint: false, needsAddToken: false, shortFee: false }
+    if (signer !== "wallet" && holdingsLoaded === false) {
+        return {
+            ok: true,
+            checking: false,
+            line: "",
+            receiveAddressHint: false,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
     var name = tokenNameOf(tokenChoice) || short(tokenChoice.definition || "")
     var needTok = tranchesBase && tranchesBase.length
         ? sumAmounts(tranchesBase.map(function(t) { return String(t || "0") }))
         : String(amountBase || "0")
     var holdingShort = !tokenChoice.hasHolding || (above(needTok, "0") && above(needTok, String(tokenChoice.balance || "0")))
+    if (!tokenChoice.hasHolding && tokenChoice.hasAtaHolding) {
+        return {
+            ok: false,
+            line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
+            receiveAddressHint: true,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
     if (signer !== "wallet" && holdingShort) {
         return {
             ok: false,
-            line: namesReceiveAddressPayerLine(name),
+            line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
             receiveAddressHint: true,
             needsAddToken: false,
             shortFee: false
@@ -2238,13 +2370,22 @@ export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, 
     if (signer === "wallet" && !tokenChoice.hasHolding) {
         return {
             ok: false,
-            line: "You don't have a " + name + " account set up in this wallet yet. Add " + name + " to create one and set up its holding first.",
+            line: "No ordinary account in this wallet holds " + name + " yet. Move " + name + " to an ordinary public account first, then create.",
             receiveAddressHint: false,
-            needsAddToken: true,
+            needsAddToken: false,
             shortFee: false
         }
     }
     if (above(needTok, "0") && above(needTok, String(tokenChoice.balance || "0"))) {
+        if (tokenChoice.hasAtaHolding && above(String(tokenChoice.ataBalance || "0"), "0")) {
+            return {
+                ok: false,
+                line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
+                receiveAddressHint: true,
+                needsAddToken: false,
+                shortFee: false
+            }
+        }
         var info = tokenInfo(tokenChoice)
         return {
             ok: false,
@@ -2277,76 +2418,70 @@ export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, 
     }
 }
 
-/// Format the one-action Add token confirmation view from `token_setup_plan` reply.
+/// Format the one-action Add token confirmation view from `token_setup_plan` reply (single-step
+/// fixed ATA creation on both wallet-folder and Names Wallet modes).
 export function addTokenPlanView(plan, decimals) {
     var p = plan || {}
     var info = tokenInfo(p)
     var label = info.name || short(p.definition || "")
     var full = tokenFullLine(info.name, p.definition || "")
     var supply = p.total_supply_display || (p.total_supply ? tokenAmountOf(p.total_supply, p) : "")
-    if (p.signer === "names") {
-        return {
-            title: "Add " + label,
-            tokenLine: full,
-            supplyLine: supply,
-            stepsLine: NAMES_RECEIVE_ADDRESS_NOTE,
-            feeLine: "",
-            shortfallLine: "",
-            canProceed: true,
-            buttonLabel: p.already_added ? "Already added" : "Add " + label,
-            isNames: true,
-            alreadyReady: !!p.ready
-        }
-    }
+    var acct = String(p.account || "").trim()
+    var isNames = p.signer === "names"
     if (p.ready === true) {
         return {
             title: label + " is ready",
             tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
             supplyLine: supply,
-            stepsLine: "Your wallet already holds " + label + " on " + short(p.account || "") + ".",
+            stepsLine: "Your wallet already has an account for " + label + (acct ? " (" + short(acct) + ")" : "") + ".",
             feeLine: "",
             shortfallLine: "",
-            canProceed: false,
-            buttonLabel: "Already set up",
-            isNames: false,
+            canProceed: !p.already_added,
+            buttonLabel: p.already_added ? "Already added" : "Remember " + label,
+            isNames: isNames,
             alreadyReady: true
         }
     }
-    var hasFunder = !!(p.funder && String(p.funder).trim() !== "")
-    var neededDisplay = p.total_needed_display || lezText(p.total_needed || "0", decimals)
-    if (p.needs_step1 && !hasFunder) {
+    var feeDisp = p.setup_fee_display || lezText(p.setup_fee || "0", decimals)
+    var resDisp = p.setup_reserve_display || lezText(p.setup_reserve || "0", decimals)
+    var hasPayer = !!(p.fee_payer && String(p.fee_payer).trim() !== "")
+    if (!isNames && !hasPayer) {
         return {
-            title: p.resuming ? "Continue adding " + label : "Add " + label,
+            title: "Set up your account for " + label,
             tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
             supplyLine: supply,
-            stepsLine: "Setting up " + label + " needs a public account in this wallet folder with at least " + neededDisplay + ".",
+            stepsLine: "Setting up your fixed " + label + " account needs a public account in this wallet folder with at least " + resDisp + ".",
             feeLine: "",
-            shortfallLine: "No account in this wallet folder has enough LEZ for the set-up fee (" + neededDisplay + ").",
+            shortfallLine: "No account in this wallet folder has enough LEZ for the set-up fee (" + resDisp + ").",
             canProceed: false,
-            buttonLabel: p.resuming ? "Continue adding " + label : "Add " + label,
+            buttonLabel: "Set up your account for " + label,
             isNames: false,
             alreadyReady: false
         }
     }
-    var stepsLine = p.needs_step1
-        ? "Vest creates a new account for " + label + " and runs 2 transactions (each waits for a block): 1) move " + (p.step1_amount_display || "") + " from " + short(p.funder || "") + " for the set-up fee (transfer fee about " + (p.transfer_fee_display || "") + "); 2) set up the " + label + " holding (about " + (p.setup_fee_display || "") + ", reserve " + (p.setup_reserve_display || "") + ")."
-        : "Your " + label + " account (" + short(p.account || "") + ") already holds the set-up fee. 1 transaction remaining: set up the " + label + " holding (about " + (p.setup_fee_display || "") + ", reserve " + (p.setup_reserve_display || "") + ")."
-    var feeLine = p.needs_step1
-        ? "Total from " + short(p.funder || "") + ": about " + neededDisplay + " (holds " + (p.funder_balance_display || "") + ")."
-        : "Paid from " + short(p.account || "") + " (holds " + (p.account_balance_display || "") + ")."
-    var shortfallLine = p.covered === false
-        ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.funder || "") + " (holds " + (p.funder_balance_display || "") + ", needs " + neededDisplay + ")."
-        : ""
+    var stepsLine = "Creates your fixed " + label + " account" + (acct ? " (" + short(acct) + ")" : "") + " in 1 transaction so you can receive " + label + " claims."
+    var feeLine = isNames
+        ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
+        : "Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ")."
+    var shortfallLine = (!isNames && p.covered === false)
+        ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ", needs " + resDisp + ")."
+        : (p.revert_reason ? "Simulation reverted: " + clean(p.revert_reason) : "")
     return {
-        title: p.resuming ? "Continue adding " + label : "Add " + label,
+        title: "Set up your account for " + label,
         tokenLine: full,
+        tokenId: String(p.definition || ""),
+        fixedAddress: acct,
         supplyLine: supply,
         stepsLine: stepsLine,
         feeLine: feeLine,
         shortfallLine: shortfallLine,
-        canProceed: p.covered !== false,
-        buttonLabel: p.resuming ? "Continue adding " + label : "Add " + label,
-        isNames: false,
+        canProceed: isNames ? true : p.covered !== false,
+        buttonLabel: "Set up your account for " + label,
+        isNames: isNames,
         alreadyReady: false
     }
 }
@@ -2903,35 +3038,59 @@ export function holdingsForSchedule(s, current, earlier, loaded, currentProgram)
     return entry.holdings
 }
 
-/// Find ANY public account in `holdings` that already holds `s`'s token (the receiver's dedicated
-/// account for that token). In wallet-folder mode, when two accounts hold the same token, prefer
-/// the account saved for that token in `addedTokens`, else the one with the larger balance.
+/// Find the holding account for `s`'s token in `holdings` under the one-account-per-token rule:
+/// (a) the beneficiary account itself if it holds `s`'s token,
+/// (b) the fixed ATA holding for `(beneficiary, s.token)` if it exists,
+/// (c) any other ordinary account in `holdings` holding `s`'s token (highest balance wins).
+/// Same rule on ALL wallets (Names Wallet signer and LEZ wallet folder).
 export function findTokenHoldingForSchedule(s, holdings, addedTokens, signer) {
     if (!s || isNative(s.token)) return null
     var def = String(s.token_base58 || s.token || "").trim()
-    if (signer !== "wallet") return findHolding(holdings || [], def)
     var defLower = def.toLowerCase()
     var defB58 = base58Of(def)
+    var benB58 = base58Of(s.beneficiary || "")
+    var benLower = String(s.beneficiary || "").trim().toLowerCase()
     var matches = (holdings || []).filter(function(h) {
         if (!h) return false
         return String(h.definition || "").trim() === defB58
             || String(h.definition_hex || "").trim().toLowerCase() === defLower
             || (s.token && String(h.definition_hex || "").trim().toLowerCase() === String(s.token).toLowerCase())
     })
-    return pickPreferredHolding(matches, savedAccountForToken(addedTokens, defB58, s.token))
+    if (matches.length === 0) return null
+    // (a) Beneficiary itself holding the token.
+    for (var i = 0; i < matches.length; i++) {
+        var h = matches[i]
+        if (h.is_ata) continue
+        var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+        var hHex = String(h.account || "").trim().toLowerCase()
+        if ((benB58 !== "" && hB58 === benB58) || (benLower !== "" && hHex === benLower)) return h
+    }
+    // (b) Fixed ATA for this beneficiary.
+    for (var j = 0; j < matches.length; j++) {
+        var a = matches[j]
+        if (!a.is_ata) continue
+        var oB58 = String(a.owner_base58 || base58Of(a.owner || "")).trim()
+        var oHex = String(a.owner || "").trim().toLowerCase()
+        if (oB58 === "" && oHex === "") return a
+        if ((benB58 !== "" && oB58 === benB58) || (benLower !== "" && oHex === benLower)) return a
+    }
+    // (c) Any existing ordinary holding (e.g., from old Add token or another shared account).
+    var ordinary = matches.filter(function(m) { return !m.is_ata })
+    if (ordinary.length) return pickPreferredHolding(ordinary, "")
+    return pickPreferredHolding(matches, "")
 }
 
-/// Receiver status for a token schedule under the one-account-per-token rule:
-/// - If any account in the wallet already holds this token -> public claims go there automatically.
-/// - Else in wallet-folder mode -> for earlier-deployment tokens, explains it can be claimed
-///   privately (never offers Add token); for current-deployment tokens, offers the single
-///   "Add <name>" step (or resumes it).
-/// - Else in Names Wallet mode -> explains Names Wallet's receive address in one line and leaves
-///   set-up to the existing claim step (or private claim if the shared account holds another token).
-export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names) {
+/// Receiver status for a token schedule under the one-account-per-token rule (same on ALL wallets):
+/// - If the user already has an account holding this token (beneficiary itself, fixed ATA, or
+///   existing ordinary holding) -> public claims go straight to it.
+/// - Else for an earlier-deployment token in wallet-folder mode -> can be claimed privately.
+/// - Else -> `needsSetup: true` and `ready: !blocked` so pressing "Check claim" opens the one
+///   sheet "Set up your account for <token>" (showing token id, fixed address, fee; one approval;
+///   then the claim). Never blocks on beneficiary holding another token when ATA is configured!
+export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured) {
     if (!s || isNative(s.token)) return null
+    var hasAta = ataConfigured !== false
     var token = scheduleTokenName(s)
-    var tokenB58 = s.token_base58 || s.tokenBase58 || base58Of(s.token || "")
     if (!loaded) {
         return {
             ready: false,
@@ -2939,6 +3098,7 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             destAccount: "",
             destHex: "",
             needsAddToken: false,
+            needsSetup: false,
             resuming: false,
             blockedByOther: false,
             buttonLabel: "",
@@ -2953,66 +3113,46 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             loading: false,
             destAccount: acctB58,
             destHex: String(existing.account || ""),
+            isAta: !!existing.is_ata,
             needsAddToken: false,
+            needsSetup: false,
             resuming: false,
             blockedByOther: false,
             buttonLabel: "",
             line: "Public claims go to your " + token + " account (" + short(acctB58) + ")."
         }
     }
-    if (signer === "wallet") {
-        if (isEarlier(s)) {
-            return {
-                ready: false,
-                loading: false,
-                destAccount: "",
-                destHex: "",
-                needsAddToken: false,
-                resuming: false,
-                pendingAccount: "",
-                blockedByOther: false,
-                buttonLabel: "",
-                line: token + " is from an earlier Vest deployment and this wallet has no holding for it. It can be claimed privately."
-            }
-        }
-        var added = null
-        var list = addedTokens || []
-        for (var i = 0; i < list.length; i++) {
-            if (list[i] && (String(list[i].definition || "") === tokenB58 || (list[i].definition_hex && String(list[i].definition_hex).toLowerCase() === String(s.token || "").toLowerCase()))) {
-                added = list[i]
-                break
-            }
-        }
-        var pendingAcct = added && added.account ? String(added.account) : ""
-        if (pendingAcct !== "") {
-            return {
-                ready: false,
-                loading: false,
-                destAccount: "",
-                destHex: "",
-                needsAddToken: true,
-                resuming: true,
-                pendingAccount: pendingAcct,
-                blockedByOther: false,
-                buttonLabel: "Continue adding " + token,
-                line: "Your " + token + " account (" + short(pendingAcct) + ") was created, but its holding isn't set up yet. Continue adding " + token + " to finish setting it up before claiming publicly."
-            }
-        }
+    if (signer === "wallet" && isEarlier(s)) {
         return {
             ready: false,
             loading: false,
             destAccount: "",
             destHex: "",
-            needsAddToken: true,
+            needsAddToken: false,
+            needsSetup: false,
             resuming: false,
             pendingAccount: "",
             blockedByOther: false,
-            buttonLabel: "Add " + token,
-            line: "You don't have a " + token + " account set up in this wallet yet. Add " + token + " to create one and set up its holding before claiming publicly."
+            buttonLabel: "",
+            line: token + " is from an earlier Vest deployment and this wallet has no holding for it. It can be claimed privately."
         }
     }
-    // Names Wallet mode: no account picker; leave set-up to the existing claim step, unless the
-    // shared beneficiary account already holds a different token.
+    if (hasAta) {
+        return {
+            ready: !blocked,
+            loading: false,
+            destAccount: "",
+            destHex: "",
+            needsAddToken: false,
+            needsSetup: true,
+            resuming: false,
+            pendingAccount: "",
+            blockedByOther: false,
+            buttonLabel: "Set up your account for " + token,
+            line: "You don't have a " + token + " account yet. Press Check claim to set up your fixed " + token + " account (one approval), then claim."
+        }
+    }
+    // Custom network without ATA program configured: fall back to beneficiary-slot check.
     var other = beneficiarySlotTaken(s, holdings)
     if (other) {
         return {
@@ -3021,11 +3161,12 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             destAccount: "",
             destHex: "",
             needsAddToken: false,
+            needsSetup: false,
             resuming: false,
             blockedByOther: true,
             otherToken: holdingTokenName(other),
             buttonLabel: "",
-            line: "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(other) + ", so it can't hold " + token + " too. " + NAMES_RECEIVE_ADDRESS_NOTE + " Claim privately instead."
+            line: "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(other) + ", so it can't hold " + token + " too. Claim privately instead."
         }
     }
     return {
@@ -3034,11 +3175,11 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
         destAccount: base58Of(s.beneficiary),
         destHex: String(s.beneficiary || ""),
         needsAddToken: false,
+        needsSetup: true,
         resuming: false,
         blockedByOther: false,
-        needsNamesSetup: true,
         buttonLabel: "",
-        line: NAMES_RECEIVE_ADDRESS_NOTE
+        line: ""
     }
 }
 
@@ -3053,9 +3194,10 @@ export function beneficiarySlotTaken(s, holdings) {
     return mine[0]
 }
 
-/// Item 4: the sentence on the claim card before any press ("" when the account can receive).
-/// Never tells the user to pick another public account for a token.
-export function slotTakenLine(s, holdings) {
+/// Item 4: the sentence on the claim card before any press ("" when the account can receive,
+/// or whenever the network configures ATA so the fixed account never collides with another token).
+export function slotTakenLine(s, holdings, ataConfigured) {
+    if (ataConfigured !== false) return ""
     var h = beneficiarySlotTaken(s, holdings)
     if (!h) return ""
     var token = scheduleTokenName(s)
@@ -3063,9 +3205,9 @@ export function slotTakenLine(s, holdings) {
         + ", so it can't hold " + token + " too. Claim privately instead."
 }
 
-/// Vest 0.10.3: the detail of the public claim choice: for a token schedule, names the token's
-/// dedicated account if held, otherwise its setup state. Never tells the user to pick another account.
-export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer) {
+/// Vest 0.10.3+: the detail of the public claim choice: for a token schedule, names the holding
+/// account if one exists, otherwise notes the fixed account will be set up on first claim.
+export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured) {
     if (!s) return ""
     if (blocked) return "Needs Names Wallet 0.21.0"
     var label = labelled(s.beneficiary, names)
@@ -3076,6 +3218,7 @@ export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedT
         var acctLabel = labelled(existing.account || existing.account_base58, names)
         return acctLabel + " · holds " + token
     }
+    if (ataConfigured !== false) return "Fixed " + token + " account · set up on first claim"
     var mine = holdingsForAccount(holdings, s.beneficiary)
     if (!mine.length) return label + " · needs a " + token + " holding first"
     return label + " · holds " + holdingTokenName(mine[0])

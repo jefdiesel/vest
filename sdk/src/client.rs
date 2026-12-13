@@ -1,6 +1,6 @@
 //! Full lifecycle API for modules built on the vesting program.
 
-use crate::backend::{Backend, FeeEstimate, ScheduleId};
+use crate::backend::{Backend, FeeEstimate, ScheduleId, TokenAccount};
 use crate::error::SdkError;
 use vesting_core::{
     cancel, claim, claimable, create, create_batch, make_irrevocable, next_unlock,
@@ -268,12 +268,61 @@ impl<B: Backend> Client<B> {
         Ok((after, amount, event))
     }
 
-    /// Claim to a public account (the beneficiary's own account).
+    /// Resolve the token-holding account for `(owner, definition)`:
+    /// (a) `owner` itself if it holds `definition`, else (b) the fixed ATA account (exists or not).
+    pub fn token_account_for(
+        &self,
+        owner: AccountId,
+        definition: AccountId,
+    ) -> Result<Option<TokenAccount>, SdkError> {
+        self.backend
+            .token_account_for(owner, definition)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+    /// report its fee without sending anything.
+    pub fn estimate_create_token_account_fee(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<Option<FeeEstimate>, SdkError> {
+        self.backend
+            .estimate_create_token_account_fee(owner, definition, fee_payer)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Create the fixed token account (ATA) for `(owner, definition)`, paid by `fee_payer`.
+    pub fn create_token_account(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<AccountId, SdkError> {
+        self.backend
+            .create_token_account(owner, definition, fee_payer)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Claim to a public account: for a native LEZ schedule, pays the beneficiary directly; for a
+    /// token schedule when the backend resolves `token_account_for(caller, token)`, pays that
+    /// account (either `caller` itself if it holds the token, or the fixed ATA receive account).
     pub fn claim_public(
         &mut self,
         id: ScheduleId,
         caller: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
+        let state = self.schedule(id)?;
+        if state.token != [0u8; 32] {
+            if let Some(ta) = self
+                .backend
+                .token_account_for(caller, state.token)
+                .map_err(|error| SdkError::Backend(error.to_string()))?
+            {
+                return self.claim_public_to(id, caller, ta.account);
+            }
+        }
         self.backend.clear_public_claim_target();
         self.claim(id, caller, false)
     }

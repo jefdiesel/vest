@@ -64,6 +64,41 @@ pub fn holding_setup_call(token_program: &AccountId, definition: &AccountId) -> 
     })
 }
 
+/// The Names Wallet `propose_call` arguments that create the fixed token account (ATA PDA) for
+/// `(owner, definition)` under `token_program` via `ata_program` (`ata_core::Message::Create`).
+/// Uses the same `call_reaches_tokens` PDA shape (`{account, seed, program}`) that `create_call`
+/// uses for schedule holdings.
+pub fn ata_create_call(
+    ata_program: &AccountId,
+    token_program: &AccountId,
+    owner: &AccountId,
+    definition: &AccountId,
+) -> Value {
+    let (ata, seed) =
+        vesting_sdk::lez::derive_token_account(*ata_program, *token_program, *owner, *definition);
+    let message = vesting_sdk::lez::encode_ata_create(*token_program, *owner, *definition);
+    let tok_prog = base58(token_program);
+    let ata_b58 = base58(&ata);
+    let accounts = json!([
+        {
+            "account": ata_b58,
+            "seed": hex::encode(seed),
+            "program": tok_prog,
+        },
+        {
+            "account": base58(definition),
+            "program": tok_prog,
+        },
+    ]);
+    json!({
+        "program": base58(ata_program),
+        "accounts_json": accounts.to_string(),
+        "instruction_hex": hex::encode(message),
+        "ata_account": ata_b58,
+        "ata_account_hex": hex::encode(ata),
+    })
+}
+
 /// Exact plain-language message shown when a token or token schedule is not from the network's
 /// canonical token program (`docs/CANONICAL-TOKEN-DESIGN.md` §2).
 pub const NON_CANONICAL_TOKEN_MSG: &str =
@@ -193,7 +228,7 @@ impl BorshDeserialize for TokenState {
     }
 }
 
-/// One token holding of a shared public account, with its definition's name when readable.
+/// One token holding of a public account (ordinary or fixed ATA), with its definition's name when readable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountTokenHolding {
     pub account: AccountId,
@@ -201,6 +236,11 @@ pub struct AccountTokenHolding {
     pub name: Option<String>,
     pub balance: u128,
     pub total_supply: Option<u128>,
+    /// True when this holding sits at the deterministic fixed ATA address for `(owner, definition)`
+    /// rather than directly on an ordinary public account.
+    pub is_ata: bool,
+    /// For fixed ATA holdings (`is_ata == true`), the public owner account the ATA belongs to.
+    pub owner: Option<AccountId>,
 }
 
 /// Raw actor state bytes for `(account, program)` via `rpc`, returning empty bytes when none.
@@ -322,7 +362,105 @@ pub fn token_holdings_rpc(
             name,
             balance: holding.balance,
             total_supply: def.as_ref().map(|d| d.total_supply),
+            is_ata: false,
+            owner: None,
         });
+    }
+    Ok(out)
+}
+
+/// Resolve `token_account_for(owner, definition)` over JSON-RPC:
+/// (a) `owner` itself if it holds `definition`,
+/// (b) else the fixed ATA account under `ata_program` (exists or not).
+pub fn token_account_for_rpc(
+    rpc: &RpcClient,
+    ata_program: Option<&AccountId>,
+    token_program: &AccountId,
+    owner: &AccountId,
+    definition: &AccountId,
+) -> Result<Option<vesting_sdk::TokenAccount>, String> {
+    let owner_holding =
+        match token_state_rpc(rpc, owner, token_program).map_err(|e| e.to_string())? {
+            Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
+            _ => None,
+        };
+    if let Some((def, bal)) = owner_holding {
+        if def == *definition {
+            return Ok(Some(vesting_sdk::TokenAccount {
+                account: *owner,
+                exists: true,
+                balance: bal,
+            }));
+        }
+    }
+    let Some(ata_prog) = ata_program else {
+        return Ok(None);
+    };
+    let (ata, _seed) =
+        vesting_sdk::lez::derive_token_account(*ata_prog, *token_program, *owner, *definition);
+    let ata_holding = match token_state_rpc(rpc, &ata, token_program).map_err(|e| e.to_string())? {
+        Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
+        _ => None,
+    };
+    Ok(Some(vesting_sdk::lez::resolve_token_account(
+        *owner,
+        *definition,
+        owner_holding,
+        ata,
+        ata_holding,
+    )))
+}
+
+/// Read existing fixed ATA holdings for each `(owner, definition)` pair under `(ata_program,
+/// token_program)`. Only ATAs that actually exist on chain are returned (`is_ata: true`).
+pub fn ata_holdings_rpc(
+    rpc: &RpcClient,
+    ata_program: &AccountId,
+    token_program: &AccountId,
+    owners: &[AccountId],
+    definitions: &[AccountId],
+) -> Result<Vec<AccountTokenHolding>, String> {
+    let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut seen_atas: Vec<AccountId> = Vec::new();
+    for owner in owners {
+        for definition in definitions {
+            let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+                *ata_program,
+                *token_program,
+                *owner,
+                *definition,
+            );
+            if seen_atas.contains(&ata) {
+                continue;
+            }
+            seen_atas.push(ata);
+            let holding = match token_state_rpc(rpc, &ata, token_program) {
+                Ok(Some(TokenState::Holding(h))) if *h.definition_id.value() == *definition => h,
+                _ => continue,
+            };
+            let def = if let Some(cached) = defs.get(definition) {
+                cached.clone()
+            } else {
+                let fetched = token_definition_rpc(rpc, token_program, definition)
+                    .ok()
+                    .flatten();
+                defs.insert(*definition, fetched.clone());
+                fetched
+            };
+            let name = def
+                .as_ref()
+                .and_then(|d| crate::display::clean_token_name(&d.name));
+            out.push(AccountTokenHolding {
+                account: ata,
+                definition: *definition,
+                name,
+                balance: holding.balance,
+                total_supply: def.as_ref().map(|d| d.total_supply),
+                is_ata: true,
+                owner: Some(*owner),
+            });
+        }
     }
     Ok(out)
 }
@@ -416,6 +554,7 @@ pub struct NamesBackend {
     rpc: RpcClient,
     program: [u8; 32],
     token_program: Option<[u8; 32]>,
+    ata_program: Option<[u8; 32]>,
     /// Cached canonical token program read once from the write-once config PDA `(C, V)`.
     /// Only an initialized value is cached; uninitialized config always re-checks and fails closed.
     canonical_token_cache: std::sync::Mutex<Option<[u8; 32]>>,
@@ -526,11 +665,22 @@ fn fee_and_reserve(
 
 /// Estimated `(fee, reserve)` for `token_core::Message::InitializeHolding`.
 /// Measured 2026-12-13 on LEZ v0.4.1 testnet at base fee 8: ~336,000 LEZ fee, ~418,000 reserve.
+#[allow(dead_code)]
 pub(crate) fn estimate_holding_setup_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
     fee_and_reserve(41_500, 500, base_fee_exec, base_fee_stor)
 }
 
+/// Estimated `(fee, reserve)` for `ata_core::Message::Create` (creates the fixed token account
+/// PDA and chains to `token_core::Message::InitializeHolding`).
+/// In wallet-folder mode, `LezBackend::estimate_create_token_account_fee` runs a live dry run;
+/// this head-base-fee estimate (~61,500 cycles / 680 bytes; ~497,440 LEZ fee / ~620,440 reserve
+/// at base fee 8) is used when no local wallet dry run is available (Names Wallet mode / tests).
+pub(crate) fn estimate_ata_create_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
+    fee_and_reserve(61_500, 680, base_fee_exec, base_fee_stor)
+}
+
 /// Estimated `(fee, reserve)` for a public native LEZ transfer (`native_token::Message::Transfer`).
+#[allow(dead_code)]
 pub(crate) fn estimate_native_transfer_fee(
     base_fee_exec: u128,
     base_fee_stor: u128,
@@ -583,12 +733,22 @@ impl NamesBackend {
             rpc,
             program,
             token_program,
+            ata_program: None,
             canonical_token_cache: std::sync::Mutex::new(None),
             map_path: map_path.to_path_buf(),
             map,
             accounts,
             caller: None,
         })
+    }
+
+    pub fn set_ata_program(&mut self, ata_program: Option<[u8; 32]>) {
+        self.ata_program = ata_program;
+    }
+
+    #[allow(dead_code)]
+    pub fn ata_program(&self) -> Option<[u8; 32]> {
+        self.ata_program
     }
 
     pub fn token_program(&self) -> Option<[u8; 32]> {
@@ -837,6 +997,8 @@ impl NamesBackend {
                 name,
                 balance: holding.balance,
                 total_supply: def.as_ref().map(|d| d.total_supply),
+                is_ata: false,
+                owner: None,
             });
         }
         Ok(out)
@@ -869,12 +1031,6 @@ impl NamesBackend {
         caller: AccountId,
         to: AccountId,
     ) -> Result<Value, String> {
-        // The destination's own entry: the signer when it claims to itself, else its address.
-        let dest = if to == caller {
-            "signer".to_string()
-        } else {
-            base58(&to)
-        };
         let address = self.address(id).map_err(|e| e.to_string())?;
         let state = self
             .state_of(&address)
@@ -887,25 +1043,15 @@ impl NamesBackend {
         let now = self.try_now().map_err(|e| e.to_string())?;
         let (_, amount, _event) =
             vesting_core::claim(&schedule, caller, now, false).map_err(|e| e.message())?;
-        // Pass raw chain clock `now` (not `event.at = max(now, last_time)`): the program applies
-        // `state.effective_time(as_of)` on chain, while `.timestamp_window(now..)` stays valid
-        // even if canonical time steps backwards below `schedule.last_time`.
-        let instruction = Instruction::ClaimAsOf {
-            schedule: lee(address),
-            to: lee(to),
-            to_private: false,
-            as_of: now,
-        };
-        let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
         let s = base58(&address);
+        let mut effective_to = to;
         let mut answer = json!({
             "program": base58(&self.program),
-            "instruction_hex": hex::encode(message),
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
             "caller_hex": hex::encode(caller),
-            "to": format!("Public/{}", base58(&to)),
-            "to_hex": hex::encode(to),
+            "to": format!("Public/{}", base58(&effective_to)),
+            "to_hex": hex::encode(effective_to),
             "schedule_address": hex::encode(address),
             "schedule_address_base58": s,
             "as_of": now,
@@ -913,6 +1059,11 @@ impl NamesBackend {
         });
         let accounts = match state.asset {
             Asset::Native => {
+                let dest = if effective_to == caller {
+                    "signer".to_string()
+                } else {
+                    base58(&effective_to)
+                };
                 json!([s, { "account": s, "balance": true }, { "account": dest, "balance": true }])
             }
             Asset::Token {
@@ -924,31 +1075,98 @@ impl NamesBackend {
                 answer["token"] = json!(hex::encode(definition.value()));
                 answer["token_base58"] = json!(base58(definition.value()));
                 answer["token_program"] = json!(tok_prog);
-                // The claim lands in the destination's holding of this token: set it up first if
-                // there is none (the chain refuses with "recipient has no token holding").
-                match self
-                    .token_state_of(&to, program.value())
-                    .map_err(|e| e.to_string())?
-                {
-                    None => {
-                        answer["needs_holding"] = json!(true);
-                        answer["setup"] = holding_setup_call(program.value(), definition.value());
-                        if let Some(fields) = answer.as_object_mut() {
-                            fields.remove("instruction_hex");
+                let def_id = *definition.value();
+                let tp_id = *program.value();
+                // Resolve destination under the one-account-per-token rule:
+                // (a) `to` itself if it already holds `definition`,
+                // (b) else, when claiming for `caller` (or directly to the fixed ATA) and the
+                //     network configures `ata_program`, use the fixed ATA PDA for `(caller, def)`:
+                //     if it exists, claim straight into it; if not, offer one-approval ATA Create.
+                let to_state = self
+                    .token_state_of(&to, &tp_id)
+                    .map_err(|e| e.to_string())?;
+                let to_holds_it = matches!(
+                    to_state,
+                    Some(TokenState::Holding(ref h)) if h.definition_id == definition
+                );
+                if !to_holds_it {
+                    if let Some(ata_prog) = self.ata_program {
+                        let (ata, _seed) =
+                            vesting_sdk::lez::derive_token_account(ata_prog, tp_id, caller, def_id);
+                        if to == caller || to == ata {
+                            effective_to = ata;
+                            answer["to"] = json!(format!("Public/{}", base58(&ata)));
+                            answer["to_hex"] = json!(hex::encode(ata));
+                            answer["ata_account"] = json!(base58(&ata));
+                            answer["ata_account_hex"] = json!(hex::encode(ata));
+                            let ata_state = if to == ata {
+                                to_state
+                            } else {
+                                self.token_state_of(&ata, &tp_id)
+                                    .map_err(|e| e.to_string())?
+                            };
+                            let ata_exists = matches!(
+                                ata_state,
+                                Some(TokenState::Holding(ref h)) if h.definition_id == definition
+                            );
+                            if !ata_exists {
+                                let (base_exec, base_stor) = head_base_fees_rpc(&self.rpc);
+                                let (setup_fee, setup_reserve) =
+                                    estimate_ata_create_fee(base_exec, base_stor);
+                                answer["needs_holding"] = json!(true);
+                                answer["needs_ata"] = json!(true);
+                                answer["setup"] =
+                                    ata_create_call(&ata_prog, &tp_id, &caller, &def_id);
+                                answer["setup_fee"] = json!(setup_fee.to_string());
+                                answer["setup_fee_display"] =
+                                    json!(crate::display::amount(setup_fee));
+                                answer["setup_reserve"] = json!(setup_reserve.to_string());
+                                answer["setup_reserve_display"] =
+                                    json!(crate::display::amount(setup_reserve));
+                                return Ok(answer);
+                            }
+                        } else {
+                            match to_state {
+                                None => {
+                                    answer["needs_holding"] = json!(true);
+                                    answer["setup"] = holding_setup_call(&tp_id, &def_id);
+                                    return Ok(answer);
+                                }
+                                Some(TokenState::Holding(holding)) => {
+                                    return Err(format!(
+                                        "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
+                                        base58(holding.definition_id.value())
+                                    ));
+                                }
+                                Some(TokenState::Definition(_)) => {
+                                    return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                                }
+                            }
                         }
-                        return Ok(answer);
-                    }
-                    Some(TokenState::Holding(holding)) if holding.definition_id == definition => {}
-                    Some(TokenState::Holding(holding)) => {
-                        return Err(format!(
-                            "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
-                            base58(holding.definition_id.value())
-                        ));
-                    }
-                    Some(TokenState::Definition(_)) => {
-                        return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                    } else {
+                        match to_state {
+                            None => {
+                                answer["needs_holding"] = json!(true);
+                                answer["setup"] = holding_setup_call(&tp_id, &def_id);
+                                return Ok(answer);
+                            }
+                            Some(TokenState::Holding(holding)) => {
+                                return Err(format!(
+                                    "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
+                                    base58(holding.definition_id.value())
+                                ));
+                            }
+                            Some(TokenState::Definition(_)) => {
+                                return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                            }
+                        }
                     }
                 }
+                let dest = if effective_to == caller {
+                    "signer".to_string()
+                } else {
+                    base58(&effective_to)
+                };
                 let cfg_b58 = base58(&config_address(&lee(self.program)).into_value());
                 // Exact actor order of sdk/src/lez.rs::send_op for a public claim (the root actor
                 // (caller, vesting) is prepended by Names Wallet's propose_call).
@@ -969,6 +1187,17 @@ impl NamesBackend {
                 Value::Array(accounts)
             }
         };
+        // Pass raw chain clock `now` (not `event.at = max(now, last_time)`): the program applies
+        // `state.effective_time(as_of)` on chain, while `.timestamp_window(now..)` stays valid
+        // even if canonical time steps backwards below `schedule.last_time`.
+        let instruction = Instruction::ClaimAsOf {
+            schedule: lee(address),
+            to: lee(effective_to),
+            to_private: false,
+            as_of: now,
+        };
+        let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
+        answer["instruction_hex"] = json!(hex::encode(message));
         answer["accounts_json"] = json!(accounts.to_string());
         Ok(answer)
     }
@@ -1543,6 +1772,24 @@ impl Backend for NamesBackend {
         _items: &[(ScheduleId, Schedule, Event)],
     ) -> Result<(), BackendError> {
         Err(io(NOT_YET))
+    }
+
+    fn token_account_for(
+        &self,
+        owner: AccountId,
+        definition: AccountId,
+    ) -> Result<Option<vesting_sdk::TokenAccount>, BackendError> {
+        let Some(tp) = self.token_program else {
+            return Ok(None);
+        };
+        token_account_for_rpc(
+            &self.rpc,
+            self.ata_program.as_ref(),
+            &tp,
+            &owner,
+            &definition,
+        )
+        .map_err(io)
     }
 }
 

@@ -622,6 +622,8 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
         );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
+    // Beneficiary holds another token ([7; 32]), not [5; 32]: with programs.ata configured,
+    // claim_call resolves to the fixed ATA for (beneficiary, [5; 32]) instead of stranding the user.
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -632,19 +634,25 @@ fn names_wallet_refuses_what_it_cant_sign_in_plain_words() {
             }),
         ),
     );
+    // Fixed ATA does not exist yet -> offers one-approval ATA Create.
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
     assert_eq!(parse(module.import_schedule(&hex_id(0x45)))["ok"], true);
     parse(module.set_accounts(
         &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])) }]).to_string(),
     ));
     let answer = parse(module.claim_call(0));
-    assert_eq!(answer["ok"], false, "{answer}");
-    assert!(
-        answer["error"]
-            .as_str()
-            .unwrap()
-            .contains("holds another token"),
-        "{answer}"
-    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["needs_holding"], true, "{answer}");
+    assert_eq!(answer["needs_ata"], true, "{answer}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, [2; 32], [6; 32]);
+    assert_eq!(answer["ata_account"], names::base58(&expected_ata));
+    assert_eq!(answer["setup"]["program"], names::base58(&ata_prog));
 }
 
 /// The clock entry Names Wallet 0.18 takes, with the LEZ v0.4.1 clock's ids (read on the official
@@ -2504,8 +2512,7 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
         ])
     );
 
-    // No holding of the token yet: the holding set-up to approve first (the CLI's token-init),
-    // never a claim the chain would refuse.
+    // No holding of the token yet: offers one-approval ATA Create for the fixed receive address.
     for _ in 0..2 {
         rpc.push_ok(
             "getAccountView",
@@ -2513,29 +2520,84 @@ fn names_wallet_builds_a_public_token_claim_call_matching_the_cli() {
         );
     }
     rpc.push_ok("getAccountView", clock_answer(400));
-    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // beneficiary empty
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // fixed ATA empty
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
     let first = parse(module.claim_call(0));
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["needs_holding"], true);
+    assert_eq!(first["needs_ata"], true);
     assert!(
         first.get("instruction_hex").is_none(),
-        "no claim is offered before the holding: {first}"
+        "no claim is offered before the fixed account exists: {first}"
     );
-    assert_eq!(first["setup"]["program"], tpb);
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, expected_seed) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, [2; 32], tok_def);
+    assert_eq!(first["ata_account"], names::base58(&expected_ata));
+    assert_eq!(first["setup"]["program"], names::base58(&ata_prog));
     assert_eq!(
         first["setup"]["accounts_json"],
-        json!([names::base58(&tok_def)]).to_string()
+        json!([
+            {
+                "account": names::base58(&expected_ata),
+                "seed": hex::encode(expected_seed),
+                "program": tpb,
+            },
+            {
+                "account": names::base58(&tok_def),
+                "program": tpb,
+            },
+        ])
+        .to_string()
     );
     assert_eq!(
         first["setup"]["instruction_hex"],
-        format!("01{}", hex::encode(tok_def))
+        hex::encode(vesting_sdk::lez::encode_ata_create(
+            tok_prog, [2; 32], tok_def
+        ))
     );
     assert!(
         first["setup"]["summary"]
             .as_str()
             .unwrap()
-            .starts_with("Set up a VESTTEST holding on this account"),
+            .starts_with("Set up your VESTTEST account"),
         "{first}"
+    );
+
+    // Once the fixed ATA exists on chain (safe resume), claim_call goes straight to ClaimAsOf paying the ATA.
+    for _ in 0..2 {
+        rpc.push_ok(
+            "getAccountView",
+            schedule_answer(&program, &schedule, asset),
+        );
+    }
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } })); // beneficiary empty
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 0),
+    ); // fixed ATA exists!
+    let resumed = parse(module.claim_call(0));
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert!(resumed.get("needs_holding").is_none(), "{resumed}");
+    assert_eq!(
+        resumed["to"],
+        format!("Public/{}", names::base58(&expected_ata))
+    );
+    let resumed_accts: Value =
+        serde_json::from_str(resumed["accounts_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        resumed_accts,
+        json!([
+            sb,
+            { "account": sb, "program": tpb },
+            cfg_b58,
+            { "account": names::base58(&expected_ata), "program": tpb },
+        ])
     );
 }
 
@@ -4129,8 +4191,10 @@ fn add_token_validates_bad_address_wrong_program_duplicate_and_persists() {
     assert_eq!(saved.added_tokens[0].total_supply, "50000000");
 
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
-    rpc.push_ok("getAccountView", Value::Null);
-    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null); // ordinary acct 1
+    rpc.push_ok("getAccountView", Value::Null); // ordinary acct 2
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA (acct 1, GOLD)
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA (acct 2, GOLD)
     let th = parse(module.token_holdings());
     assert_eq!(th["ok"], true, "{th}");
     assert_eq!(th["holdings"].as_array().unwrap().len(), 0);
@@ -4152,6 +4216,7 @@ fn wallet_add_token_plan_and_resumable_background_setup() {
     let tok_prog = [0x55u8; 32];
     let tok_def = [0x64u8; 32];
     let def_b58 = names::base58(&tok_def);
+    let owner = [1u8; 32];
     module.set_wallet_rpc(RpcClient::new(rpc.clone()));
     let configured = parse(
         module.configure(
@@ -4171,35 +4236,41 @@ fn wallet_add_token_plan_and_resumable_background_setup() {
         ),
     );
     assert_eq!(configured["ok"], true, "{configured}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
 
-    // token_setup_plan quotes setup + transfer fees and finds the LEZ-holding funder account.
+    // token_setup_plan returns the deterministic fixed ATA, 1-step fee quote, and fee payer.
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    // resolve_token_account_for: owner (1), fixed ATA, other ordinary acct (2)
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
     rpc.push_ok(
         "getFeeState",
         json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
     );
-    // find_holding_account_for (2 public accounts, neither holds ACME)
-    rpc.push_ok("getAccountView", Value::Null);
-    rpc.push_ok("getAccountView", Value::Null);
     let plan = parse(module.token_setup_plan(&def_b58));
     assert_eq!(plan["ok"], true, "{plan}");
     assert_eq!(plan["signer"], "wallet");
     assert_eq!(plan["ready"], false);
-    assert_eq!(plan["resuming"], false);
-    assert_eq!(plan["needs_step1"], true);
-    assert_eq!(plan["needs_step2"], true);
-    assert_eq!(plan["setup_fee"], "336000");
-    assert_eq!(plan["setup_reserve"], "419000");
+    assert_eq!(plan["is_ata"], true);
+    assert_eq!(plan["account"], names::base58(&expected_ata));
+    assert_eq!(plan["owner"], names::base58(&owner));
+    assert_eq!(plan["fee_payer"], names::base58(&owner));
+    assert_eq!(plan["setup_fee"], "497440");
+    assert_eq!(plan["setup_reserve"], "620440");
     assert_eq!(plan["covered"], true);
 
-    // Run background add_token job (creates a new account, funds it in step 1, initializes holding in step 2).
+    // Run background add_token job (creates fixed ATA in 1 transaction; creates 0 new ordinary accounts).
     // Parent validation in wallet_send_start:
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
-    // Worker fetch_canonical_token + find_holding_account_for (2 accts) + getFeeState:
+    // Worker fetch_canonical_token + resolve_token_account_for (owner, ata, acct2) + getFeeState:
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    rpc.push_ok("getAccountView", Value::Null);
     rpc.push_ok("getAccountView", Value::Null);
     rpc.push_ok("getAccountView", Value::Null);
     rpc.push_ok(
@@ -4223,33 +4294,35 @@ fn wallet_add_token_plan_and_resumable_background_setup() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(done["state"], "done", "{done}");
-    let created_acct = done["result"]["account"].as_str().unwrap().to_string();
-    assert!(!created_acct.is_empty(), "{done}");
-    assert_eq!(done["result"]["resumed"], false);
-    assert_eq!(done["result"]["did_step1"], true);
+    assert_eq!(done["result"]["account"], names::base58(&expected_ata));
+    assert_eq!(done["result"]["is_ata"], true);
+    assert_eq!(done["result"]["already_ready"], false);
+    assert_eq!(
+        module.settings.accounts.len(),
+        2,
+        "must not create a new ordinary account"
+    );
     assert_eq!(module.settings.added_tokens.len(), 1);
-    assert_eq!(module.settings.added_tokens[0].account, created_acct);
+    assert_eq!(module.settings.added_tokens[0].definition, def_b58);
 
-    // Simulate Step 1 landed (account exists in wallet with enough LEZ) and Step 2 did not:
-    // running add_token again MUST resume the same account (no second account) and skip Step 1!
+    // Safe resume: once the fixed ATA exists on chain, token_setup_plan reports ready=true
+    // and points straight to the fixed ATA (no second tx needed).
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    rpc.push_ok("getAccountView", Value::Null); // owner holds none
     rpc.push_ok(
-        "getFeeState",
-        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 0),
+    ); // fixed ATA exists!
+    let ready_plan = parse(module.token_setup_plan(&def_b58));
+    assert_eq!(ready_plan["ok"], true, "{ready_plan}");
+    assert_eq!(ready_plan["ready"], true, "{ready_plan}");
+    assert_eq!(ready_plan["is_ata"], true, "{ready_plan}");
+    assert_eq!(
+        ready_plan["account"],
+        names::base58(&expected_ata),
+        "{ready_plan}"
     );
-    // find_holding_account_for (3 public accounts now, none holding ACME yet)
-    rpc.push_ok("getAccountView", Value::Null);
-    rpc.push_ok("getAccountView", Value::Null);
-    rpc.push_ok("getAccountView", Value::Null);
-    // account_holds_other_token on saved_acct
-    rpc.push_ok("getAccountView", Value::Null);
-    let resume_plan = parse(module.token_setup_plan(&def_b58));
-    assert_eq!(resume_plan["ok"], true, "{resume_plan}");
-    assert_eq!(resume_plan["resuming"], true, "{resume_plan}");
-    assert_eq!(resume_plan["account"], created_acct, "{resume_plan}");
-    assert_eq!(resume_plan["needs_step1"], false, "{resume_plan}");
-    assert_eq!(resume_plan["needs_step2"], true, "{resume_plan}");
 }
 
 #[test]
@@ -4314,7 +4387,7 @@ fn setup_token_checks_funder_lez_before_creating_account() {
     assert_eq!(configured["ok"], true, "{configured}");
     assert_eq!(module.settings.accounts.len(), 1);
 
-    // Parent validation + worker fetch_canonical_token + find_holding_account_for (1 acct) + getFeeState.
+    // Parent validation + worker fetch_canonical_token + resolve_token_account_for (owner + ATA) + getFeeState.
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok(
         "getAccountView",
@@ -4325,7 +4398,8 @@ fn setup_token_checks_funder_lez_before_creating_account() {
         "getAccountView",
         token_definition_answer(&tok_prog, "BROKE"),
     );
-    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null); // owner holding check
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA holding check
     rpc.push_ok(
         "getFeeState",
         json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
@@ -4350,7 +4424,7 @@ fn setup_token_checks_funder_lez_before_creating_account() {
     assert_eq!(
         module.settings.accounts.len(),
         1,
-        "must not create a new account before verifying funder LEZ"
+        "must not create a new account when funder LEZ is too low"
     );
     assert!(module.settings.added_tokens.is_empty());
     let on_disk: Settings =
@@ -4358,7 +4432,7 @@ fn setup_token_checks_funder_lez_before_creating_account() {
     assert_eq!(on_disk.accounts.len(), 1);
     assert!(on_disk.added_tokens.is_empty());
 
-    // Also test with 0 public accounts (only a private account): null funder gives plain message.
+    // Also test with 0 public accounts (only a private account): gives plain message.
     let reconf = parse(
         module.configure(
             &json!({
@@ -4381,10 +4455,6 @@ fn setup_token_checks_funder_lez_before_creating_account() {
         "getAccountView",
         token_definition_answer(&tok_prog, "BROKE"),
     );
-    rpc.push_ok(
-        "getFeeState",
-        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
-    );
     let started2 =
         parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
     assert_eq!(started2["ok"], true, "{started2}");
@@ -4403,7 +4473,7 @@ fn setup_token_checks_funder_lez_before_creating_account() {
         done2["result"]["error"]
             .as_str()
             .unwrap_or("")
-            .contains("No account in this wallet folder has enough LEZ for the set-up fee"),
+            .contains("No public account in this wallet folder."),
         "{done2}"
     );
     assert_eq!(module.settings.accounts.len(), 1);
@@ -4418,6 +4488,7 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
     let tok_prog = [0x55u8; 32];
     let tok_def = [0x72u8; 32];
     let def_b58 = names::base58(&tok_def);
+    let owner = [1u8; 32];
     module.set_wallet_rpc(RpcClient::new(rpc.clone()));
     let configured = parse(
         module.configure(
@@ -4429,15 +4500,19 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
                 "program": hex::encode(own),
                 "token_program": hex::encode(tok_prog),
                 "accounts": [
-                    { "id": hex_id(1), "private": false, "balance": "5000000" },
+                    { "id": hex::encode(owner), "private": false, "balance": "5000000" },
                 ],
             })
             .to_string(),
         ),
     );
     assert_eq!(configured["ok"], true, "{configured}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
+    let expected_ata_b58 = names::base58(&expected_ata);
 
-    // Attempt 1: Step 1 succeeds (creates account A1 and moves set-up LEZ), Step 2 fails.
+    // Attempt 1: single-step ATA Create fails cleanly (no new wallet account, no stray entry).
     module
         .test_fail_next_token_init
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4451,7 +4526,8 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
         "getAccountView",
         token_definition_answer(&tok_prog, "STALE"),
     );
-    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for (1 acct)
+    rpc.push_ok("getAccountView", Value::Null); // owner holding check
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA holding check
     rpc.push_ok(
         "getFeeState",
         json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
@@ -4460,7 +4536,6 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
         parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
     assert_eq!(started1["ok"], true, "{started1}");
 
-    // Wait for worker 1 to fail WITHOUT calling wallet_send_status (simulating poll giveup).
     for _ in 0..200 {
         if !module.wallet_send_running() {
             break;
@@ -4472,56 +4547,34 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
         module
             .test_setup_transfers
             .load(std::sync::atomic::Ordering::SeqCst),
-        1
+        0
     );
 
     let on_disk_1: Settings =
         serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(on_disk_1.added_tokens.len(), 1);
-    let acct_a1 = on_disk_1.added_tokens[0].account.clone();
-    assert!(!acct_a1.is_empty());
-    assert_eq!(on_disk_1.accounts.len(), 2);
+    assert!(on_disk_1.added_tokens.is_empty());
+    assert_eq!(on_disk_1.accounts.len(), 1);
 
-    // 1. Calling token_setup_plan BEFORE wallet_send_status reloads settings.json and sees resuming=true, needs_step1=false.
+    // 1. token_setup_plan returns the deterministic fixed ATA address and fee estimate.
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok(
         "getAccountView",
         token_definition_answer(&tok_prog, "STALE"),
     );
+    rpc.push_ok("getAccountView", Value::Null); // owner
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA
     rpc.push_ok(
         "getFeeState",
         json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
     );
-    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for acct 1
-    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for A1
-    rpc.push_ok("getAccountView", Value::Null); // account_holds_other_token(A1)
     let plan = parse(module.token_setup_plan(&def_b58));
     assert_eq!(plan["ok"], true, "{plan}");
-    assert_eq!(plan["resuming"], true, "{plan}");
-    assert_eq!(plan["needs_step1"], false, "{plan}");
-    assert_eq!(plan["account"], acct_a1, "{plan}");
+    assert_eq!(plan["ready"], false, "{plan}");
+    assert_eq!(plan["is_ata"], true, "{plan}");
+    assert_eq!(plan["account"], expected_ata_b58, "{plan}");
+    assert_eq!(plan["covered"], true, "{plan}");
 
-    // 2. Non-network configure (e.g., guide_done) reloads added_tokens and does NOT erase A1.
-    let conf_guide =
-        parse(module.configure(&json!({ "guide_done": ["Public/example"] }).to_string()));
-    assert_eq!(conf_guide["ok"], true, "{conf_guide}");
-    let after_guide: Settings =
-        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(after_guide.added_tokens.len(), 1);
-    assert_eq!(after_guide.added_tokens[0].account, acct_a1);
-
-    // 3. Removing the pending token hides it from the visible list without forgetting A1 on disk.
-    let removed = parse(module.remove_token(&def_b58));
-    assert_eq!(removed["ok"], true, "{removed}");
-    assert_eq!(removed["kept_account"], acct_a1, "{removed}");
-    assert_eq!(removed["added_tokens"].as_array().unwrap().len(), 0);
-    let after_remove: Settings =
-        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(after_remove.added_tokens.len(), 1);
-    assert!(after_remove.added_tokens[0].hidden);
-    assert_eq!(after_remove.added_tokens[0].account, acct_a1);
-
-    // 4. Retry add_token (still without ever polling job 1): reuses A1, skips Step 1, finishes Step 2.
+    // 2. Retry add_token: creates the fixed ATA in 1 step and remembers the token id cleanly.
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok(
         "getAccountView",
@@ -4532,9 +4585,8 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
         "getAccountView",
         token_definition_answer(&tok_prog, "STALE"),
     );
-    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for acct 1
-    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for A1
-    rpc.push_ok("getAccountView", Value::Null); // account_holds_other_token(A1)
+    rpc.push_ok("getAccountView", Value::Null); // owner
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA
     rpc.push_ok(
         "getFeeState",
         json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
@@ -4554,24 +4606,75 @@ fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfe
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(done2["state"], "done", "{done2}");
-    assert_eq!(done2["result"]["account"], acct_a1, "{done2}");
-    assert_eq!(done2["result"]["resumed"], true, "{done2}");
-    assert_eq!(done2["result"]["did_step1"], false, "{done2}");
+    assert_eq!(done2["result"]["account"], expected_ata_b58, "{done2}");
+    assert_eq!(done2["result"]["is_ata"], true, "{done2}");
+    assert_eq!(done2["result"]["already_ready"], false, "{done2}");
+    assert_eq!(
+        module
+            .test_setup_transfers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 
-    // Exactly ONE new account created (total 2: funder + A1) and ONE set-up transfer across both attempts.
+    // Non-network configure (e.g., guide_done) preserves added_tokens.
+    let conf_guide =
+        parse(module.configure(&json!({ "guide_done": ["Public/example"] }).to_string()));
+    assert_eq!(conf_guide["ok"], true, "{conf_guide}");
+    let after_guide: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(after_guide.accounts.len(), 1);
+    assert_eq!(after_guide.added_tokens.len(), 1);
+    assert!(after_guide.added_tokens[0].account.is_empty());
+
+    // 3. Safe resume: if fixed ATA already landed on chain, running add_token again does NOT send
+    // a second ATA Create transaction.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // owner
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 0), // fixed ATA already exists!
+    );
+    let started3 =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started3["ok"], true, "{started3}");
+    let job_id3 = started3["job"].as_str().unwrap().to_string();
+    let mut done3 = Value::Null;
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(&job_id3));
+        if st["state"] == "done" || st["state"] == "failed" {
+            done3 = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(done3["state"], "done", "{done3}");
+    assert_eq!(done3["result"]["already_ready"], true, "{done3}");
+    assert_eq!(done3["result"]["account"], expected_ata_b58, "{done3}");
     assert_eq!(
         module
             .test_setup_transfers
             .load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "must perform exactly ONE set-up transfer across failed Step 2 + retry"
+        "must not send a second ATA Create when the fixed account already exists on chain"
     );
+
+    // 4. Removing the token cleanly drops it from added_tokens (no hidden tombstone).
+    let removed = parse(module.remove_token(&def_b58));
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removed["added_tokens"].as_array().unwrap().len(), 0);
     let final_disk: Settings =
         serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(final_disk.accounts.len(), 2);
-    assert_eq!(final_disk.added_tokens.len(), 1);
-    assert!(!final_disk.added_tokens[0].hidden);
-    assert_eq!(final_disk.added_tokens[0].account, acct_a1);
+    assert_eq!(final_disk.accounts.len(), 1);
+    assert!(final_disk.added_tokens.is_empty());
 }
 
 #[test]
@@ -4749,7 +4852,6 @@ fn wallet_find_holding_account_prefers_saved_account_else_larger_balance() {
     let own = [0x99u8; 32];
     let tok_prog = [0x55u8; 32];
     let tok_def = [0x74u8; 32];
-    let def_b58 = names::base58(&tok_def);
     let acct1 = [1u8; 32];
     let acct2 = [2u8; 32];
     module.set_wallet_rpc(RpcClient::new(rpc.clone()));
@@ -4772,7 +4874,7 @@ fn wallet_find_holding_account_prefers_saved_account_else_larger_balance() {
     );
     assert_eq!(configured["ok"], true, "{configured}");
 
-    // Case 1: no saved account in added_tokens -> chooses acct2 (balance 500 > 10).
+    // Case 1: picks the holding with the larger balance (acct2: 500 > 10).
     rpc.push_ok(
         "getAccountView",
         token_holding_answer(&tok_prog, tok_def, 10),
@@ -4786,23 +4888,109 @@ fn wallet_find_holding_account_prefers_saved_account_else_larger_balance() {
         .unwrap();
     assert_eq!(picked, Some(acct2));
 
-    // Case 2: acct1 is saved for this token in added_tokens -> prefers acct1 even if acct2 has more.
-    module.settings.added_tokens.push(AddedToken {
-        definition: def_b58,
-        token_program: b58(&tok_prog),
-        account: b58(&acct1),
-        ..Default::default()
-    });
+    // Case 2: resolve_token_account_for follows rule (a) owner itself -> rule (b) fixed ATA ->
+    // legacy ordinary account -> missing fixed ATA.
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, acct1, tok_def);
+    // (a) owner itself holds token -> returns acct1, exists=true, is_ata=false.
     rpc.push_ok(
         "getAccountView",
         token_holding_answer(&tok_prog, tok_def, 10),
     );
+    let got_a = module
+        .resolve_token_account_for(&acct1, &tok_def, &tok_prog, Some(&ata_prog))
+        .unwrap();
+    assert_eq!(got_a, (acct1, true, false, 10));
+
+    // (b) owner empty, fixed ATA exists -> returns expected_ata, exists=true, is_ata=true.
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 250),
+    );
+    let got_b = module
+        .resolve_token_account_for(&acct1, &tok_def, &tok_prog, Some(&ata_prog))
+        .unwrap();
+    assert_eq!(got_b, (expected_ata, true, true, 250));
+
+    // (c) owner & ATA empty, legacy ordinary acct2 holds it -> keeps working via acct2.
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
     rpc.push_ok(
         "getAccountView",
         token_holding_answer(&tok_prog, tok_def, 500),
     );
-    let picked_saved = module
-        .find_holding_account_for(&tok_def, &tok_prog)
+    let got_c = module
+        .resolve_token_account_for(&acct1, &tok_def, &tok_prog, Some(&ata_prog))
         .unwrap();
-    assert_eq!(picked_saved, Some(acct1));
+    assert_eq!(got_c, (acct2, true, false, 500));
+
+    // (d) none holds it -> returns fixed ATA with exists=false.
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    let got_d = module
+        .resolve_token_account_for(&acct1, &tok_def, &tok_prog, Some(&ata_prog))
+        .unwrap();
+    assert_eq!(got_d, (expected_ata, false, true, 0));
+}
+
+#[test]
+fn token_holdings_reports_existing_ata_with_owner_and_is_ata_flag() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x75u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    let owner = [1u8; 32];
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex::encode(owner), "private": false, "balance": "5000000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    module.settings.added_tokens.push(AddedToken {
+        definition: def_b58.clone(),
+        name: "ACME".into(),
+        token_program: b58(&tok_prog),
+        ..Default::default()
+    });
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (expected_ata, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
+
+    // 1. config_answer, 2. ordinary owner account (no holding), 3. fixed ATA holding (777 ACME),
+    // 4. token definition lookup for ACME.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 777),
+    );
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+
+    let th = parse(module.token_holdings());
+    assert_eq!(th["ok"], true, "{th}");
+    let rows = th["holdings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{th}");
+    assert_eq!(rows[0]["account_base58"], names::base58(&expected_ata));
+    assert_eq!(rows[0]["definition"], def_b58);
+    assert_eq!(rows[0]["balance"], "777");
+    assert_eq!(rows[0]["is_ata"], true);
+    assert_eq!(rows[0]["owner_base58"], names::base58(&owner));
 }

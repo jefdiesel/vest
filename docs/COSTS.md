@@ -32,8 +32,14 @@ being re-measured** (full 2026-12-06 live log in
 | Signal milestone | 75,610 | 672 | 610,256 | from 2026-12-06 on the earlier program, being re-measured |
 | Transfer beneficiary | 77,839 | 700 | 628,312 | from 2026-12-06 on the earlier program, being re-measured |
 | Make irrevocable | 75,236 | 668 | 607,232 | from 2026-12-06 on the earlier program, being re-measured |
+| Create fixed token account (`ata_core::Message::Create`, `CvZx4r…`) | ~61,500 *(est.)* | ~680 *(est.)* | ~497,440 *(est.; ~620,440 reserve)* | estimated at base fee 8 (`names_backend::estimate_ata_create_fee`); CLI `--create` and wallet-folder `token_setup_plan` quote the exact fee via live dry run (`LezBackend::estimate_create_token_account_fee`); live testnet dry-run measurement pending a host with risc0 kernels |
 
 Notes:
+- **ATA Create (`ata_core::Message::Create`):** One-time public transaction per `(owner, token)`
+  creating the deterministic receive account under `programs.ata` (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`).
+  The fee payer is an ordinary public account with LEZ (no separate transfer step is needed).
+  `vesting token-account <def> --create` and the Basecamp wallet-folder confirmation sheet always
+  dry-run the exact transaction first and show the simulated fee before sending.
 - Cancel, signal, transfer, make irrevocable and create read the clock (a call to the clock and
   its reply), which is most of the difference to a claim, which is sent "as of" a time and reads no
   clock.
