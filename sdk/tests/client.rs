@@ -438,3 +438,131 @@ fn non_canonical_token_program_error_has_stable_code_and_plain_message() {
     assert_eq!(uninit.code(), 1002);
     assert!(uninit.message().contains("not initialized"));
 }
+
+#[test]
+fn client_clears_public_claim_target_when_destination_is_caller() {
+    #[derive(Default)]
+    struct TrackingBackend {
+        inner: MemoryBackend,
+        public_claim_target: Option<AccountId>,
+        fail_estimate: bool,
+        last_public_dest: Option<AccountId>,
+    }
+
+    impl Backend for TrackingBackend {
+        fn now(&self) -> Timestamp {
+            self.inner.now()
+        }
+        fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+            self.inner.load(id)
+        }
+        fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+            self.inner.store(id, schedule)
+        }
+        fn next_id(&mut self) -> ScheduleId {
+            self.inner.next_id()
+        }
+        fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+            self.inner.list()
+        }
+        fn set_caller(&mut self, caller: [u8; 32]) {
+            self.inner.set_caller(caller);
+        }
+        fn set_public_claim_target(&mut self, target: [u8; 32]) {
+            self.public_claim_target = Some(target);
+        }
+        fn clear_public_claim_target(&mut self) {
+            self.public_claim_target = None;
+        }
+        fn estimate_fee(
+            &mut self,
+            _id: ScheduleId,
+            _state: &Schedule,
+            _event: &Event,
+        ) -> Result<Option<FeeEstimate>, BackendError> {
+            if self.fail_estimate {
+                return Err(BackendError::Io("transient RPC failure".into()));
+            }
+            let _ = self.public_claim_target.take();
+            Ok(None)
+        }
+        fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
+            if matches!(
+                event,
+                Event::Claimed {
+                    to_private: false,
+                    ..
+                }
+            ) {
+                self.last_public_dest = Some(self.public_claim_target.take().unwrap_or(B));
+            }
+            self.inner.submit(event)
+        }
+    }
+
+    let mut backend = TrackingBackend {
+        inner: MemoryBackend::new(500),
+        ..Default::default()
+    };
+    backend.fail_estimate = true;
+    let mut client = Client::new(backend);
+    let (id1, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+    let (id2, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+    let (id3, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+
+    // 1. Even if a backend left public_claim_target set after a failed pre_claim_summary,
+    // Client::claim_public clears it so payout goes to the caller (B), not C.
+    assert!(client
+        .pre_claim_summary(id1, B, AccountRef::public(C))
+        .is_err());
+    client.claim_public(id2, B).unwrap();
+    assert_eq!(client.backend().last_public_dest, Some(B));
+
+    // 2. Client::claim_public_to(id, B, B) also clears any stale public_claim_target.
+    assert!(client
+        .pre_claim_summary(id1, B, AccountRef::public(C))
+        .is_err());
+    client.claim_public_to(id3, B, B).unwrap();
+    assert_eq!(client.backend().last_public_dest, Some(B));
+
+    // 3. pre_claim_summary with destination == caller clears a stale public_claim_target.
+    assert!(client
+        .pre_claim_summary(id1, B, AccountRef::public(C))
+        .is_err());
+    assert!(client
+        .pre_claim_summary(id1, B, AccountRef::public(B))
+        .is_err());
+    assert_eq!(client.backend().public_claim_target, None);
+}
+
+#[test]
+fn token_batch_over_60_is_refused_statically_while_60_and_native_61_succeed() {
+    let mut client = Client::new(MemoryBackend::new(100));
+    let token_row = || CreateParams {
+        token: [0x55; 32],
+        ..linear_params(1_000, 0, 1_000)
+    };
+
+    // 61 token schedules: statically refused before core/backend.
+    let too_many: Vec<CreateParams> = (0..61).map(|_| token_row()).collect();
+    let err = client.create_batch(too_many).unwrap_err();
+    assert_eq!(
+        err.message(),
+        "A token batch carries at most 60 schedules (the chain fits 63). Split the batch."
+    );
+    assert_eq!(err.code(), 1003);
+    assert!(client.list().is_empty());
+
+    // 60 token schedules: allowed.
+    let sixty_tokens: Vec<CreateParams> = (0..60).map(|_| token_row()).collect();
+    assert_eq!(client.create_batch(sixty_tokens).unwrap().len(), 60);
+
+    // 61 native schedules: allowed (native limit remains MAX_BATCH = 120).
+    let sixty_one_native: Vec<CreateParams> = (0..61)
+        .map(|_| CreateParams {
+            token: [0; 32],
+            ..linear_params(1_000, 0, 1_000)
+        })
+        .collect();
+    assert_eq!(client.create_batch(sixty_one_native).unwrap().len(), 61);
+}

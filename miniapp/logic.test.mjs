@@ -2680,7 +2680,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
-    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)"),
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner)"),
     qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
@@ -3530,7 +3530,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     tokPayer.id,
     feeShort.ok,
     feeShort.shortBy,
-    feeShort.line.includes("Move at least 1,154,000 LEZ to it first."),
+    feeShort.line.includes("Move at least 1,425,000 LEZ to it first."),
     feeOk.ok,
     namesMissing.ok,
     namesMissing.receiveAddressHint,
@@ -3541,7 +3541,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     walletFeeShort.shortFee,
   ], [
     2, true, false, ACCT_TOK,
-    false, "1154000", true, true,
+    false, "1425000", true, true,
     false, true, "Your GOLD is at your Names Wallet receive address. Move the amount to this account in Names Wallet first, then create.",
     false, true,
     false, true,
@@ -3629,4 +3629,182 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     renderPy.includes('"receiver-needs-holding"'),
     renderPy.includes('"payer-token-receive-address"'),
   ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
+}
+
+// ── Job F fix verification tests (+ Review E Finding 6 left untouched per instructions) ──
+{
+  const ACCT_EMPTY = "11".repeat(32);
+  const ACCT_FUNDED = "22".repeat(32);
+  const TOK_DEF = "64".repeat(32);
+  const DEF_B58 = L.base58Of(TOK_DEF);
+  const OTHER_DEF = "65".repeat(32);
+  const OTHER_B58 = L.base58Of(OTHER_DEF);
+  const TP_ACTIVE = L.base58Of("88".repeat(32));
+  const TP_OTHER = L.base58Of("99".repeat(32));
+
+  // Finding 4 (wallet mode only): prefer saved account in added_tokens, else larger balance.
+  const twoHoldings = [
+    { account: ACCT_EMPTY, account_base58: L.base58Of(ACCT_EMPTY), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "0" },
+    { account: ACCT_FUNDED, account_base58: L.base58Of(ACCT_FUNDED), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "1000" },
+  ];
+  const choicesLarger = L.payTokenChoices(twoHoldings, [], "wallet");
+  const choicesSaved = L.payTokenChoices(twoHoldings, [{ definition: DEF_B58, account: L.base58Of(ACCT_EMPTY) }], "wallet");
+  const schedTwo = L.fromModule({
+    id: 14, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxLarger = L.receiverTokenStatus(schedTwo, twoHoldings, true, [], "wallet", false, {});
+  const rxSaved = L.receiverTokenStatus(schedTwo, twoHoldings, true, [{ definition: DEF_B58, account: L.base58Of(ACCT_EMPTY) }], "wallet", false, {});
+  check("Job F Finding 4 (wallet mode): picks saved account in added_tokens, else larger balance", [
+    choicesLarger.length,
+    choicesLarger[0].holdingAccount,
+    choicesLarger[0].balance,
+    choicesSaved[0].holdingAccount,
+    rxLarger.destHex,
+    rxSaved.destHex,
+  ], [1, ACCT_FUNDED, "1000", ACCT_EMPTY, ACCT_FUNDED, ACCT_EMPTY]);
+
+  // Finding 5: sponsor deposit helper uses native decimals, never the 18-decimal token's decimals.
+  const tknaChoice = {
+    definition: DEF_B58, definition_hex: TOK_DEF, name: "Token A", symbol: "TKNA", decimals: 18,
+    balance: "5000000000000000000", hasHolding: true, holdingAccount: ACCT_FUNDED, holdingAccountBase58: L.base58Of(ACCT_FUNDED),
+  };
+  const payer20M = { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: "20000000" };
+  const sponsorNative = L.sponsorDepositBase(true, "12000000", 0);
+  const sponsorOff = L.sponsorDepositBase(false, "12000000", 0);
+  const statusSponsored = L.tokenPayerStatus(tknaChoice, "wallet", "", [], payer20M, sponsorNative, 0);
+  check("Job F Finding 5: sponsorDepositBase scales by nativeDecimals, not activeTokenDecimals", [
+    sponsorNative,
+    sponsorOff,
+    statusSponsored.ok,
+    statusSponsored.feeCheck.need,
+  ], ["12000000", "0", true, "13995000"]);
+
+  // Finding 3 residue: 2026-12-13 constants & unread balance says "checking" in wallet mode (Names mode unchanged).
+  const unreadWallet = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0, "wallet");
+  const unreadNames = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0, "names");
+  const unreadStatusWallet = L.tokenPayerStatus(tknaChoice, "wallet", "", [], { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0);
+  const borderShort = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: "1700000" }, "0", 0, "wallet");
+  check("Job F Finding 3 residue: 2026-12-13 fee constants and unread-balance checking state (wallet only)", [
+    L.MEASURED_TOKEN_CREATE_FEE,
+    L.MEASURED_TOKEN_CREATE_RESERVE,
+    L.MEASURED_TOKEN_CREATE_SPONSOR_RESERVE,
+    L.MEASURED_NATIVE_CREATE_FEE,
+    L.MEASURED_NATIVE_CREATE_RESERVE,
+    borderShort.ok,
+    unreadWallet.ok,
+    unreadWallet.checking,
+    unreadWallet.line.toLowerCase().includes("checking"),
+    unreadStatusWallet.ok,
+    unreadStatusWallet.checking,
+    unreadNames.ok,
+    unreadNames.checking,
+  ], [
+    "1521856", "1925000", "1995000", "734968", "941000",
+    false,
+    false, true, true,
+    false, true,
+    true, false,
+  ]);
+
+  // Finding 9: addTokenPlanView with null funder shows plain line and disables proceed.
+  const nullFunderView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF_B58,
+    name: "ACME",
+    ready: false,
+    resuming: false,
+    needs_step1: true,
+    funder: null,
+    total_needed: "614100",
+    total_needed_display: "614,100 LEZ",
+    covered: false,
+  }, 0);
+  check("Job F Finding 9: addTokenPlanView handles null funder cleanly", [
+    nullFunderView.canProceed,
+    nullFunderView.shortfallLine,
+    nullFunderView.feeLine,
+    nullFunderView.stepsLine.includes("from  for"),
+  ], [
+    false,
+    "No account in this wallet folder has enough LEZ for the set-up fee (614,100 LEZ).",
+    "",
+    false,
+  ]);
+
+  // Finding 10: walletProvingLock locks during start-in-flight.
+  const startLock = L.walletProvingLock(null, null, true);
+  check("Job F Finding 10: walletProvingLock locks while wallet send start is in flight", [
+    startLock.proving,
+    startLock.canChangeSigner,
+    startLock.canCloseFolder,
+    startLock.canSaveNetwork,
+  ], [true, false, false, false]);
+
+  // Finding 12: earlier-deployment token schedule with no holding in wallet mode does not offer Add token.
+  const earlierTokSched = L.fromModule({
+    id: 15, earlier: true, program: L.base58Of("aa".repeat(32)), token_program: TP_OTHER,
+    kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "VESTTEST",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxEarlier = L.receiverTokenStatus(earlierTokSched, [], true, [], "wallet", false, {});
+  check("Job F Finding 12: earlier-deployment token schedule in wallet mode does not offer Add token", [
+    rxEarlier.ready,
+    rxEarlier.needsAddToken,
+    rxEarlier.buttonLabel,
+    rxEarlier.line.toLowerCase().includes("privately"),
+  ], [false, false, "", true]);
+
+  // Finding 13: self-payment warning checks tokenPayerAccount for token creates, creatorAccount for native creates.
+  const acctCreator = { id: ACCT_EMPTY, base58: L.base58Of(ACCT_EMPTY) };
+  const acctToken = { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED) };
+  check("Job F Finding 13: isSelfPayment checks tokenPayerAccount for token creates", [
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_EMPTY) }, true, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_FUNDED) }, true, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_EMPTY) }, false, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_FUNDED) }, false, acctCreator, acctToken),
+  ], [false, true, true, false]);
+
+  // Finding 15: filterAddedTokens filters by active network's token_program and omits hidden rows.
+  const filteredAdded = L.filterAddedTokens([
+    { definition: DEF_B58, token_program: TP_ACTIVE },
+    { definition: OTHER_B58, token_program: TP_OTHER },
+    { definition: DEF_B58, token_program: TP_ACTIVE, hidden: true },
+  ], TP_ACTIVE);
+  check("Job F Finding 15: filterAddedTokens filters by token_program and hides removed pending entries", [
+    filteredAdded.length,
+    filteredAdded[0].definition,
+  ], [1, DEF_B58]);
+
+  // Finding 1 (QML remove confirmation line): explains pending account holds LEZ and is reused on re-add.
+  const rmLine = L.removePendingTokenLine("ACME", L.base58Of(ACCT_EMPTY));
+  check("Job F Finding 1: removePendingTokenLine explains LEZ and reuse on re-add", [
+    rmLine.includes("LEZ"),
+    rmLine.includes("reused"),
+    rmLine.includes("ACME"),
+  ], [true, true, true]);
+
+  // Review E Finding 6 (Names Wallet mode — untouched per Job F instructions).
+  const sched = L.fromModule({
+    id: 12, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const holdings = [{ account: ACCT_EMPTY, account_base58: L.base58Of(ACCT_EMPTY), definition: OTHER_B58, definition_hex: OTHER_DEF, name: "OTHER", balance: "5" }];
+  const accounts = [
+    { id: ACCT_EMPTY, base58: L.base58Of(ACCT_EMPTY), private: false },
+    { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), private: false },
+  ];
+  const rx = L.receiverTokenStatus(sched, holdings, true, [], "names", false, {});
+  const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
+  check("Review E: Names Wallet mode blocks public token claim even when a free second shared account exists", [
+    rx.ready,
+    rx.blockedByOther,
+    dests.length,
+  ], [false, true, 0]);
 }

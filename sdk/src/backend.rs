@@ -123,6 +123,10 @@ pub trait Backend {
     /// for private claims and by backends that do not distinguish destination from beneficiary.
     fn set_public_claim_target(&mut self, _target: [u8; 32]) {}
 
+    /// Clear any previously queued public claim destination so a subsequent claim pays the
+    /// beneficiary directly.
+    fn clear_public_claim_target(&mut self) {}
+
     /// The chain's current clock timestamp for the next `ClaimAsOf` (distinct from `event.at`,
     /// which applies `max(now, state.last_time)`). When the canonical clock steps backwards below
     /// `last_time`, passing `now` keeps `.timestamp_window(as_of..)` immediately valid while the

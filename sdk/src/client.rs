@@ -8,6 +8,27 @@ use vesting_core::{
     Timestamp,
 };
 
+/// The most token schedules one create batch may carry. Measured maximum on LEZ v0.4.1
+/// (2026-12-13, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
+/// margin for heavier schedule kinds (cliff, milestone).
+pub const MAX_TOKEN_BATCH: usize = 60;
+
+/// Plain-language refusal when a token batch exceeds [`MAX_TOKEN_BATCH`].
+pub const MAX_TOKEN_BATCH_MSG: &str =
+    "A token batch carries at most 60 schedules (the chain fits 63). Split the batch.";
+
+/// Static check for token batches next to `core::MAX_BATCH`: refuses any batch containing at
+/// least one non-native token schedule with more than [`MAX_TOKEN_BATCH`] schedules.
+pub fn check_token_batch_limit(params: &[CreateParams]) -> Result<(), SdkError> {
+    if params.len() > MAX_TOKEN_BATCH && params.iter().any(|p| p.token != [0u8; 32]) {
+        return Err(SdkError::TokenBatchTooLarge {
+            count: params.len(),
+            max: MAX_TOKEN_BATCH,
+        });
+    }
+    Ok(())
+}
+
 /// Account kinds, modelled locally until LEZ exposes them in a shared crate.
 ///
 /// The kind a caller declares is only a first check: `claim_private` refuses a target declared
@@ -87,8 +108,11 @@ pub fn pre_claim_summary<B: Backend>(
         // backend's next claim.
         if to_private {
             backend.set_claim_target(destination.id);
+            backend.clear_public_claim_target();
         } else if destination.id != caller {
             backend.set_public_claim_target(destination.id);
+        } else {
+            backend.clear_public_claim_target();
         }
         backend.set_caller(caller);
         backend.set_claim_as_of(now);
@@ -164,6 +188,7 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: Vec<CreateParams>,
     ) -> Result<Vec<(ScheduleId, Schedule, Event)>, SdkError> {
+        check_token_batch_limit(&params)?;
         let now = self.try_now()?;
         let (states, events) = create_batch(params, now)?;
         let mut created = Vec::with_capacity(states.len());
@@ -249,6 +274,7 @@ impl<B: Backend> Client<B> {
         id: ScheduleId,
         caller: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
+        self.backend.clear_public_claim_target();
         self.claim(id, caller, false)
     }
 
@@ -267,6 +293,8 @@ impl<B: Backend> Client<B> {
         self.backend.set_claim_as_of(now);
         if destination != caller {
             self.backend.set_public_claim_target(destination);
+        } else {
+            self.backend.clear_public_claim_target();
         }
         self.record(id, &next, event.clone())?;
         let after = self.schedule(id)?;

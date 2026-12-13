@@ -3426,8 +3426,12 @@ fn close_wallet_and_configure_refuse_while_private_claim_proving() {
         assert_eq!(refused["error"], PROVING_IN_PROGRESS, "{refused}");
     }
 
-    // Once the job finishes, empty-id status is idle and close_wallet succeeds.
+    // Once the job finishes, the first empty-id status delivers "done" (and syncs), the second is "idle", and close_wallet succeeds.
     *state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true, "amount": "500" }));
+    let delivered = parse(module.claim_private_status(""));
+    assert_eq!(delivered["ok"], true, "{delivered}");
+    assert_eq!(delivered["status"], "done", "{delivered}");
+    assert_eq!(delivered["amount"], "500", "{delivered}");
     let idle = parse(module.claim_private_status(""));
     assert_eq!(idle["ok"], true, "{idle}");
     assert_eq!(idle["status"], "idle", "{idle}");
@@ -4277,4 +4281,528 @@ fn claim_public_to_and_wallet_send_claim_with_explicit_public_destination() {
     let claimed = parse(module.claim_public_to(0, &token_acct));
     assert_eq!(claimed["ok"], true, "{claimed}");
     assert_eq!(claimed["amount"], "500");
+}
+
+// ── Job F fix verification tests ────────────────────────────────────────────────────────────
+
+#[test]
+fn setup_token_checks_funder_lez_before_creating_account() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x71u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex_id(1), "private": false, "balance": "100" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    assert_eq!(module.settings.accounts.len(), 1);
+
+    // Parent validation + worker fetch_canonical_token + find_holding_account_for (1 acct) + getFeeState.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "BROKE"),
+    );
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "BROKE"),
+    );
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+
+    let started =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started["ok"], true, "{started}");
+    let job_id = started["job"].as_str().unwrap().to_string();
+
+    let mut done = Value::Null;
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(&job_id));
+        if st["state"] == "done" || st["state"] == "failed" {
+            done = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Fails for insufficient LEZ without creating any new account or persisting an entry.
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(
+        module.settings.accounts.len(),
+        1,
+        "must not create a new account before verifying funder LEZ"
+    );
+    assert!(module.settings.added_tokens.is_empty());
+    let on_disk: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk.accounts.len(), 1);
+    assert!(on_disk.added_tokens.is_empty());
+
+    // Also test with 0 public accounts (only a private account): null funder gives plain message.
+    let reconf = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "accounts": [
+                    { "id": hex_id(3), "private": true, "balance": "5000000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(reconf["ok"], true, "{reconf}");
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "BROKE"),
+    );
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "BROKE"),
+    );
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    let started2 =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started2["ok"], true, "{started2}");
+    let job_id2 = started2["job"].as_str().unwrap().to_string();
+    let mut done2 = Value::Null;
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(&job_id2));
+        if st["state"] == "done" || st["state"] == "failed" {
+            done2 = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(done2["state"], "failed", "{done2}");
+    assert!(
+        done2["result"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No account in this wallet folder has enough LEZ for the set-up fee"),
+        "{done2}"
+    );
+    assert_eq!(module.settings.accounts.len(), 1);
+}
+
+#[test]
+fn setup_token_retry_after_failed_step2_reuses_single_account_and_single_transfer() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x72u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex_id(1), "private": false, "balance": "5000000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // Attempt 1: Step 1 succeeds (creates account A1 and moves set-up LEZ), Step 2 fails.
+    module
+        .test_fail_next_token_init
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for (1 acct)
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    let started1 =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started1["ok"], true, "{started1}");
+
+    // Wait for worker 1 to fail WITHOUT calling wallet_send_status (simulating poll giveup).
+    for _ in 0..200 {
+        if !module.wallet_send_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!module.wallet_send_running());
+    assert_eq!(
+        module
+            .test_setup_transfers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let on_disk_1: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk_1.added_tokens.len(), 1);
+    let acct_a1 = on_disk_1.added_tokens[0].account.clone();
+    assert!(!acct_a1.is_empty());
+    assert_eq!(on_disk_1.accounts.len(), 2);
+
+    // 1. Calling token_setup_plan BEFORE wallet_send_status reloads settings.json and sees resuming=true, needs_step1=false.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for acct 1
+    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for A1
+    rpc.push_ok("getAccountView", Value::Null); // account_holds_other_token(A1)
+    let plan = parse(module.token_setup_plan(&def_b58));
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["resuming"], true, "{plan}");
+    assert_eq!(plan["needs_step1"], false, "{plan}");
+    assert_eq!(plan["account"], acct_a1, "{plan}");
+
+    // 2. Non-network configure (e.g., guide_done) reloads added_tokens and does NOT erase A1.
+    let conf_guide =
+        parse(module.configure(&json!({ "guide_done": ["Public/example"] }).to_string()));
+    assert_eq!(conf_guide["ok"], true, "{conf_guide}");
+    let after_guide: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(after_guide.added_tokens.len(), 1);
+    assert_eq!(after_guide.added_tokens[0].account, acct_a1);
+
+    // 3. Removing the pending token hides it from the visible list without forgetting A1 on disk.
+    let removed = parse(module.remove_token(&def_b58));
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removed["kept_account"], acct_a1, "{removed}");
+    assert_eq!(removed["added_tokens"].as_array().unwrap().len(), 0);
+    let after_remove: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(after_remove.added_tokens.len(), 1);
+    assert!(after_remove.added_tokens[0].hidden);
+    assert_eq!(after_remove.added_tokens[0].account, acct_a1);
+
+    // 4. Retry add_token (still without ever polling job 1): reuses A1, skips Step 1, finishes Step 2.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "STALE"),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for acct 1
+    rpc.push_ok("getAccountView", Value::Null); // find_holding_account_for A1
+    rpc.push_ok("getAccountView", Value::Null); // account_holds_other_token(A1)
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    let started2 =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started2["ok"], true, "{started2}");
+    let job_id2 = started2["job"].as_str().unwrap().to_string();
+
+    let mut done2 = Value::Null;
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(&job_id2));
+        if st["state"] == "done" || st["state"] == "failed" {
+            done2 = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(done2["state"], "done", "{done2}");
+    assert_eq!(done2["result"]["account"], acct_a1, "{done2}");
+    assert_eq!(done2["result"]["resumed"], true, "{done2}");
+    assert_eq!(done2["result"]["did_step1"], false, "{done2}");
+
+    // Exactly ONE new account created (total 2: funder + A1) and ONE set-up transfer across both attempts.
+    assert_eq!(
+        module
+            .test_setup_transfers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must perform exactly ONE set-up transfer across failed Step 2 + retry"
+    );
+    let final_disk: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(final_disk.accounts.len(), 2);
+    assert_eq!(final_disk.added_tokens.len(), 1);
+    assert!(!final_disk.added_tokens[0].hidden);
+    assert_eq!(final_disk.added_tokens[0].account, acct_a1);
+}
+
+#[test]
+fn claim_private_status_empty_delivers_finished_job_once_and_syncs() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    assert_eq!(
+        parse(module.create(&create_row("1000", linear(0, 1000))))["ok"],
+        true
+    );
+    let started = parse(module.claim_private_start(0, &hex_id(5)));
+    assert_eq!(started["ok"], true, "{started}");
+    let job_id = started["job"].as_str().unwrap().to_string();
+
+    // Wait for background private claim to finish without polling by job id.
+    for _ in 0..200 {
+        if !module.private_claim_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!module.private_claim_running());
+
+    // First empty-id status call delivers the finished result and runs sync_after_worker().
+    let status = parse(module.claim_private_status(""));
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["status"], "done", "{status}");
+    assert_eq!(status["job"], job_id, "{status}");
+    assert_eq!(status["amount"], "500", "{status}");
+
+    // Parent was synced by sync_after_worker() and sees the updated claimed amount.
+    let listed = parse(module.list());
+    assert_eq!(listed["schedules"][0]["claimed"], "500", "{listed}");
+
+    // Second empty-id status call returns idle: delivered exactly once.
+    let again = parse(module.claim_private_status(""));
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["status"], "idle", "{again}");
+}
+
+#[test]
+fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    assert_eq!(
+        parse(module.create(&create_row("1000", linear(0, 1000))))["ok"],
+        true
+    );
+
+    // 1. While a wallet send job is running, every direct write and import_schedule refuses with SEND_ALREADY_RUNNING.
+    let send_state = Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+        step: None,
+        steps: None,
+        step_label: None,
+    }));
+    module.wallet_send_jobs.insert(
+        "ws-busy".to_string(),
+        WalletSendJob {
+            kind: "create".to_string(),
+            schedule_id: None,
+            started_ms: now_epoch_ms(),
+            state: Arc::clone(&send_state),
+            refreshed_parent: false,
+        },
+    );
+    let tok_b58 = names::base58(&[0x77; 32]);
+    let checks: Vec<(&str, String)> = vec![
+        ("create", module.create(&create_row("500", linear(0, 1000)))),
+        (
+            "create_batch",
+            module.create_batch(
+                &json!([
+                    serde_json::from_str::<Value>(&create_row("500", linear(0, 1000))).unwrap()
+                ])
+                .to_string(),
+            ),
+        ),
+        ("claim_public", module.claim_public(0)),
+        ("claim_public_to", module.claim_public_to(0, &hex_id(2))),
+        ("claim_private", module.claim_private(0, &hex_id(3))),
+        ("cancel", module.cancel(0)),
+        ("make_irrevocable", module.make_irrevocable(0)),
+        ("signal_milestone", module.signal_milestone(0, 0)),
+        (
+            "transfer_beneficiary",
+            module.transfer_beneficiary(0, &hex_id(4)),
+        ),
+        ("import_schedule", module.import_schedule(&hex_id(9))),
+        ("add_token", module.add_token(&tok_b58)),
+        ("remove_token", module.remove_token(&tok_b58)),
+    ];
+    for (name, raw) in checks {
+        let r = parse(raw);
+        assert_eq!(r["ok"], false, "{name}: {r}");
+        assert_eq!(r["busy"], true, "{name}: {r}");
+        assert_eq!(r["sending"], true, "{name}: {r}");
+        assert_eq!(r["error"], SEND_ALREADY_RUNNING, "{name}: {r}");
+    }
+    *send_state.lock().unwrap() = WalletSendState::Done(json!({ "ok": true }));
+
+    // 2. While a private claim is proving, direct writes and import_schedule refuse with PROVING_IN_PROGRESS.
+    let prov_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    module.private_claim_jobs.insert(
+        "pc-busy".to_string(),
+        PrivateClaimJob {
+            schedule_id: 0,
+            started_ms: now_epoch_ms(),
+            state: Arc::clone(&prov_state),
+            refreshed_parent: false,
+        },
+    );
+    for (name, raw) in [
+        ("create", module.create(&create_row("500", linear(0, 1000)))),
+        ("claim_public", module.claim_public(0)),
+        ("import_schedule", module.import_schedule(&hex_id(9))),
+    ] {
+        let r = parse(raw);
+        assert_eq!(r["ok"], false, "{name}: {r}");
+        assert_eq!(r["proving"], true, "{name}: {r}");
+        assert_eq!(r["error"], PROVING_IN_PROGRESS, "{name}: {r}");
+    }
+    *prov_state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true }));
+}
+
+#[test]
+fn settings_filters_added_tokens_by_network_token_program() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    let tp_active = [0x55u8; 32];
+    let tp_other = [0x66u8; 32];
+    let def_a = names::base58(&[0x71; 32]);
+    let def_b = names::base58(&[0x72; 32]);
+    let def_hidden = names::base58(&[0x73; 32]);
+    let _ = module.configure(
+        &json!({
+            "signer": "wallet",
+            "rpc": "http://127.0.0.1:9",
+            "token_program": hex::encode(tp_active),
+        })
+        .to_string(),
+    );
+    module.settings.added_tokens = vec![
+        AddedToken {
+            definition: def_a.clone(),
+            name: "ACTIVE".into(),
+            token_program: b58(&tp_active),
+            ..Default::default()
+        },
+        AddedToken {
+            definition: def_b,
+            name: "OTHERNET".into(),
+            token_program: b58(&tp_other),
+            ..Default::default()
+        },
+        AddedToken {
+            definition: def_hidden,
+            name: "HIDDEN".into(),
+            token_program: b58(&tp_active),
+            account: names::base58(&[0x44; 32]),
+            hidden: true,
+            ..Default::default()
+        },
+    ];
+    let s = parse(module.settings());
+    let list = s["settings"]["added_tokens"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{s}");
+    assert_eq!(list[0]["definition"], def_a, "{s}");
+}
+
+#[test]
+fn wallet_find_holding_account_prefers_saved_account_else_larger_balance() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x74u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    let acct1 = [1u8; 32];
+    let acct2 = [2u8; 32];
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex::encode(acct1), "private": false, "balance": "5000000" },
+                    { "id": hex::encode(acct2), "private": false, "balance": "5000000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // Case 1: no saved account in added_tokens -> chooses acct2 (balance 500 > 10).
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 10),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 500),
+    );
+    let picked = module
+        .find_holding_account_for(&tok_def, &tok_prog)
+        .unwrap();
+    assert_eq!(picked, Some(acct2));
+
+    // Case 2: acct1 is saved for this token in added_tokens -> prefers acct1 even if acct2 has more.
+    module.settings.added_tokens.push(AddedToken {
+        definition: def_b58,
+        token_program: b58(&tok_prog),
+        account: b58(&acct1),
+        ..Default::default()
+    });
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 10),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 500),
+    );
+    let picked_saved = module
+        .find_holding_account_for(&tok_def, &tok_prog)
+        .unwrap();
+    assert_eq!(picked_saved, Some(acct1));
 }

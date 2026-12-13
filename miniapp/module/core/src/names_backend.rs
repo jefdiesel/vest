@@ -539,6 +539,9 @@ pub(crate) fn estimate_native_transfer_fee(
 }
 
 /// Estimated `(fee, reserve)` for creating one token schedule (`docs/COSTS.md`).
+/// Measured 2026-12-13 on current program `Ag79c…` at base fee 8: 189,164 cycles / 1,068 bytes
+/// (linear, fee 1,521,856), 191,554 cycles / 1,104 bytes (3 milestones, fee 1,541,264);
+/// sponsorship adds ~6,810 cycles and ~162 bytes.
 #[allow(dead_code)]
 pub(crate) fn estimate_token_create_fee(
     sponsored: bool,
@@ -546,9 +549,9 @@ pub(crate) fn estimate_token_create_fee(
     base_fee_stor: u128,
 ) -> (u128, u128) {
     let (cycles, wire_bytes) = if sponsored {
-        (171_382, 1_165)
+        (198_364, 1_266)
     } else {
-        (164_572, 1_003)
+        (191_554, 1_104)
     };
     fee_and_reserve(cycles, wire_bytes, base_fee_exec, base_fee_stor)
 }

@@ -194,6 +194,10 @@ pub struct Settings {
     pub accounts: Vec<TestAccount>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One token remembered by "Add token" in `settings.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -213,6 +217,10 @@ pub struct AddedToken {
     /// Wallet-folder mode: the dedicated public account (base58) created for this token, saved
     /// before Step 1 / Step 2 so setup resumes without creating a second account.
     pub account: String,
+    /// True when the user removed the token from the UI list while it still has a saved
+    /// pending/dedicated account; hidden from lists but preserved so re-adding reuses `account`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -336,6 +344,12 @@ pub struct Module {
     earlier: std::collections::BTreeMap<AccountId, Client<AppBackend>>,
     /// Tests: the Names signer of an earlier deployment reads the chain through this client.
     earlier_chain_client: Option<RpcClient>,
+    /// Tests: fail the next simulated `wallet_token_init` (Step 2) once to test retry resume.
+    #[cfg(test)]
+    test_fail_next_token_init: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: count simulated Step 1 transfers across parent and worker threads.
+    #[cfg(test)]
+    test_setup_transfers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn ok(mut value: Value) -> String {
@@ -534,6 +548,12 @@ impl Module {
             token_names: std::collections::BTreeMap::new(),
             earlier: std::collections::BTreeMap::new(),
             earlier_chain_client: None,
+            #[cfg(test)]
+            test_fail_next_token_init: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            #[cfg(test)]
+            test_setup_transfers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1162,6 +1182,51 @@ impl Module {
             .map_err(|e| format!("could not save the settings: {e}"))
     }
 
+    /// Reload `added_tokens` (and test-mode accounts) from `settings.json` on disk so the parent
+    /// never overwrites or makes decisions on a stale copy after a worker updated it.
+    fn reload_added_tokens_from_disk(&mut self) {
+        if let Ok(bytes) = std::fs::read(self.dir.join("settings.json")) {
+            if let Ok(saved) = serde_json::from_slice::<Settings>(&bytes) {
+                #[allow(unused_mut)]
+                let mut changed = saved.added_tokens != self.settings.added_tokens;
+                self.settings.added_tokens = saved.added_tokens;
+                #[cfg(not(feature = "lez"))]
+                {
+                    if !saved.accounts.is_empty() && saved.accounts != self.settings.accounts {
+                        changed = true;
+                        self.settings.accounts = saved.accounts;
+                    }
+                }
+                if changed {
+                    self.accounts_cache = None;
+                    if let Some(AppBackend::Wallet(backend)) =
+                        self.client.as_mut().map(|c| c.backend_mut())
+                    {
+                        backend.reload_after_external_write();
+                        #[cfg(not(feature = "lez"))]
+                        if !self.settings.accounts.is_empty() {
+                            let parsed: Vec<WalletAccount> = self
+                                .settings
+                                .accounts
+                                .iter()
+                                .filter_map(|a| {
+                                    Some(WalletAccount {
+                                        id: names::parse_address(&a.id)?,
+                                        private: a.private,
+                                        balance: a.balance.parse::<u128>().ok(),
+                                    })
+                                })
+                                .collect();
+                            if !parsed.is_empty() {
+                                backend.set_accounts(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn sync_after_worker(&mut self) {
         self.forget_reads();
         if let Ok(bytes) = std::fs::read(self.dir.join("settings.json")) {
@@ -1521,9 +1586,11 @@ impl Module {
     /// The settings (password left out), the network in use and whether it is open.
     pub fn settings(&mut self) -> String {
         let network = self.effective_network();
+        let net_tp = network.as_ref().ok().and_then(|n| n.token_program);
         let mut settings = serde_json::to_value(&self.settings).unwrap_or_default();
         if let Some(map) = settings.as_object_mut() {
             map.remove("accounts");
+            map.insert("added_tokens".into(), json!(self.added_tokens_for(net_tp)));
         }
         let net = match network {
             Ok(net) => {
@@ -1597,6 +1664,9 @@ impl Module {
                 return Self::fail_sending();
             }
         }
+        // Reload added_tokens from disk before merging so a stale parent copy can never erase a
+        // token account saved by a background add_token worker.
+        self.reload_added_tokens_from_disk();
         let prev_wallet_dir = self.settings.wallet_dir.clone();
         let wallet_action = patch.get("signer").and_then(Value::as_str) == Some("wallet")
             || patch.get("wallet_dir").is_some()
@@ -1801,9 +1871,10 @@ impl Module {
             .added_tokens
             .iter()
             .filter(|t| {
-                tp_b58.as_ref().is_none_or(|tp| {
-                    t.token_program.is_empty() || t.token_program == *tp
-                })
+                !t.hidden
+                    && tp_b58.as_ref().is_none_or(|tp| {
+                        t.token_program.is_empty() || t.token_program == *tp
+                    })
             })
             .map(|t| {
                 let def_id = names::parse_address(&t.definition);
@@ -1872,6 +1943,10 @@ impl Module {
     /// even at zero balance. Validates the address, reads name and supply from the chain, refuses
     /// anything not made with the network's token program (existing message), and refuses duplicates.
     pub fn add_token(&mut self, definition: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
+        self.reload_added_tokens_from_disk();
         answer(|| {
             let id = Self::parse_token_definition_arg(definition)?;
             let (canonical, def) = match self.fetch_canonical_token(&id)? {
@@ -1888,7 +1963,9 @@ impl Module {
                 .or_else(|| name.clone())
                 .unwrap_or_else(|| short_code(&def_b58));
             if self.settings.added_tokens.iter().any(|t| {
-                t.definition == def_b58 && (t.token_program.is_empty() || t.token_program == tp_b58)
+                !t.hidden
+                    && t.definition == def_b58
+                    && (t.token_program.is_empty() || t.token_program == tp_b58)
             }) {
                 return Ok(json!({
                     "ok": false,
@@ -1904,21 +1981,49 @@ impl Module {
             let existing_account = self
                 .find_holding_account_for(&id, &canonical)
                 .unwrap_or(None);
-            let entry = AddedToken {
-                definition: def_b58.clone(),
-                name: name.clone().unwrap_or_default(),
-                symbol: listed
+            let entry = if let Some(hidden_entry) =
+                self.settings.added_tokens.iter_mut().find(|t| {
+                    t.hidden
+                        && t.definition == def_b58
+                        && (t.token_program.is_empty() || t.token_program == tp_b58)
+                }) {
+                hidden_entry.hidden = false;
+                hidden_entry.name = name.clone().unwrap_or_default();
+                hidden_entry.symbol = listed
                     .as_ref()
                     .map(|t| t.symbol.clone())
-                    .unwrap_or_default(),
-                decimals: listed.as_ref().map_or(0, |t| t.decimals),
-                total_supply: def.total_supply.to_string(),
-                token_program: tp_b58.clone(),
-                account: existing_account.map(|a| b58(&a)).unwrap_or_default(),
+                    .unwrap_or_default();
+                hidden_entry.decimals = listed.as_ref().map_or(0, |t| t.decimals);
+                hidden_entry.total_supply = def.total_supply.to_string();
+                hidden_entry.token_program = tp_b58.clone();
+                if let Some(acct) = existing_account {
+                    hidden_entry.account = b58(&acct);
+                }
+                hidden_entry.clone()
+            } else {
+                let entry = AddedToken {
+                    definition: def_b58.clone(),
+                    name: name.clone().unwrap_or_default(),
+                    symbol: listed
+                        .as_ref()
+                        .map(|t| t.symbol.clone())
+                        .unwrap_or_default(),
+                    decimals: listed.as_ref().map_or(0, |t| t.decimals),
+                    total_supply: def.total_supply.to_string(),
+                    token_program: tp_b58.clone(),
+                    account: existing_account.map(|a| b58(&a)).unwrap_or_default(),
+                    hidden: false,
+                };
+                self.settings.added_tokens.push(entry.clone());
+                entry
             };
-            self.settings.added_tokens.push(entry.clone());
             self.save_settings()?;
             let supply_display = display::amount_of_named(def.total_supply, &id, name.as_deref());
+            let acct_out = if !entry.account.is_empty() {
+                Some(entry.account.clone())
+            } else {
+                existing_account.map(|a| b58(&a))
+            };
             Ok(ok(json!({
                 "token": {
                     "definition": entry.definition,
@@ -1929,7 +2034,7 @@ impl Module {
                     "total_supply": entry.total_supply,
                     "total_supply_display": supply_display,
                     "token_program": tp_b58,
-                    "account": existing_account.map(|a| b58(&a)),
+                    "account": acct_out,
                     "holding_ready": existing_account.is_some(),
                 },
                 "added_tokens": self.added_tokens_for(Some(canonical)),
@@ -1938,7 +2043,13 @@ impl Module {
     }
 
     /// Remove a remembered token from `settings.json` (never deletes any wallet keys or holdings).
+    /// When the entry holds a saved dedicated/pending account (e.g., Step 1 landed), the entry is
+    /// hidden from the UI list rather than deleted so a later re-add reuses that account and its LEZ.
     pub fn remove_token(&mut self, definition: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
+        self.reload_added_tokens_from_disk();
         answer(|| {
             let id = Self::parse_token_definition_arg(definition)?;
             let def_b58 = b58(&id);
@@ -1947,25 +2058,42 @@ impl Module {
                 None => self.effective_network().ok(),
             };
             let tp_b58 = own.as_ref().and_then(|n| n.token_program).map(|p| b58(&p));
-            let before = self.settings.added_tokens.len();
-            self.settings.added_tokens.retain(|t| {
-                !(t.definition == def_b58
+            let mut found = false;
+            let mut kept_account: Option<String> = None;
+            let mut next = Vec::with_capacity(self.settings.added_tokens.len());
+            for mut t in std::mem::take(&mut self.settings.added_tokens) {
+                let matches = !t.hidden
+                    && t.definition == def_b58
                     && tp_b58
                         .as_ref()
-                        .is_none_or(|tp| t.token_program.is_empty() || t.token_program == *tp))
-            });
-            if self.settings.added_tokens.len() == before {
+                        .is_none_or(|tp| t.token_program.is_empty() || t.token_program == *tp);
+                if matches {
+                    found = true;
+                    if !t.account.is_empty() {
+                        kept_account = Some(t.account.clone());
+                        t.hidden = true;
+                        next.push(t);
+                    }
+                } else {
+                    next.push(t);
+                }
+            }
+            self.settings.added_tokens = next;
+            if !found {
                 return Err("That token is not in your added tokens list.".into());
             }
             self.save_settings()?;
             Ok(ok(json!({
                 "removed": def_b58,
+                "kept_account": kept_account,
                 "added_tokens": self.added_tokens_for(own.and_then(|n| n.token_program)),
             })))
         })
     }
 
     /// Find a public account in the active wallet that already holds `definition` under `token_program`.
+    /// In wallet-folder mode, when two accounts hold the same token, prefer the account saved for
+    /// that token in `added_tokens`, else the one with the larger token balance.
     fn find_holding_account_for(
         &mut self,
         definition: &AccountId,
@@ -1992,16 +2120,43 @@ impl Module {
         let Some(rpc) = self.rpc_for_net(&net)? else {
             return Ok(None);
         };
+        let mut matches: Vec<(AccountId, u128)> = Vec::new();
         for a in accounts.iter().filter(|a| !a.private) {
             if let Ok(Some(names_backend::TokenState::Holding(h))) =
                 names_backend::token_state_rpc(&rpc, &a.id, token_program)
             {
                 if *h.definition_id.value() == *definition {
-                    return Ok(Some(a.id));
+                    matches.push((a.id, h.balance));
                 }
             }
         }
-        Ok(None)
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let def_b58 = b58(definition);
+        let tp_b58 = b58(token_program);
+        let saved_acct: Option<AccountId> = self
+            .settings
+            .added_tokens
+            .iter()
+            .find(|t| {
+                t.definition == def_b58
+                    && (t.token_program.is_empty() || t.token_program == tp_b58)
+                    && !t.account.is_empty()
+            })
+            .and_then(|t| names::parse_address(t.account.trim()));
+        if let Some(saved) = saved_acct {
+            if matches.iter().any(|(id, _)| *id == saved) {
+                return Ok(Some(saved));
+            }
+        }
+        let mut best = matches[0];
+        for &(id, bal) in matches.iter().skip(1) {
+            if bal > best.1 {
+                best = (id, bal);
+            }
+        }
+        Ok(Some(best.0))
     }
 
     /// Check if `account` holds a different token (or is a token definition) under `token_program`.
@@ -2036,6 +2191,7 @@ impl Module {
     /// and the exact setup/transfer fees. In Names Wallet mode, returns the token metadata and a
     /// one-line explanation that Names Wallet keeps tokens at its own receive address.
     pub fn token_setup_plan(&mut self, definition: &str) -> String {
+        self.reload_added_tokens_from_disk();
         answer(|| {
             let id = Self::parse_token_definition_arg(definition)?;
             let (canonical, def) = match self.fetch_canonical_token(&id)? {
@@ -2056,7 +2212,9 @@ impl Module {
                 .unwrap_or_else(|| short_code(&def_b58));
             let supply_display = display::amount_of_named(def.total_supply, &id, name.as_deref());
             let already_added = self.settings.added_tokens.iter().any(|t| {
-                t.definition == def_b58 && (t.token_program.is_empty() || t.token_program == tp_b58)
+                !t.hidden
+                    && t.definition == def_b58
+                    && (t.token_program.is_empty() || t.token_program == tp_b58)
             });
 
             if self.names_mode() {
@@ -2230,6 +2388,7 @@ impl Module {
         progress: &std::sync::Arc<std::sync::Mutex<WalletSendState>>,
     ) -> String {
         self.forget_reads();
+        self.reload_added_tokens_from_disk();
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
         }
@@ -2259,32 +2418,31 @@ impl Module {
                 self.token_names.insert(id, name.clone());
             }
 
-            // Ensure the token is persisted in `added_tokens`.
-            let entry_idx = if let Some(idx) = self.settings.added_tokens.iter().position(|t| {
+            let existing_idx = self.settings.added_tokens.iter().position(|t| {
                 t.definition == def_b58 && (t.token_program.is_empty() || t.token_program == tp_b58)
-            }) {
-                idx
-            } else {
-                self.settings.added_tokens.push(AddedToken {
-                    definition: def_b58.clone(),
-                    name: name.clone().unwrap_or_default(),
-                    symbol: listed
-                        .as_ref()
-                        .map(|t| t.symbol.clone())
-                        .unwrap_or_default(),
-                    decimals: listed.as_ref().map_or(0, |t| t.decimals),
-                    total_supply: def.total_supply.to_string(),
-                    token_program: tp_b58.clone(),
-                    account: String::new(),
-                });
-                self.save_settings()?;
-                self.settings.added_tokens.len() - 1
-            };
+            });
 
             // Already have an account holding this token? Record it and finish without sending.
             if let Some(existing) = self.find_holding_account_for(&id, &canonical)? {
                 let acct_b58 = b58(&existing);
-                self.settings.added_tokens[entry_idx].account = acct_b58.clone();
+                if let Some(idx) = existing_idx {
+                    self.settings.added_tokens[idx].account = acct_b58.clone();
+                    self.settings.added_tokens[idx].hidden = false;
+                } else {
+                    self.settings.added_tokens.push(AddedToken {
+                        definition: def_b58.clone(),
+                        name: name.clone().unwrap_or_default(),
+                        symbol: listed
+                            .as_ref()
+                            .map(|t| t.symbol.clone())
+                            .unwrap_or_default(),
+                        decimals: listed.as_ref().map_or(0, |t| t.decimals),
+                        total_supply: def.total_supply.to_string(),
+                        token_program: tp_b58.clone(),
+                        account: acct_b58.clone(),
+                        hidden: false,
+                    });
+                }
                 self.save_settings()?;
                 return Ok(ok(json!({
                     "definition": def_b58,
@@ -2303,22 +2461,12 @@ impl Module {
             }
 
             let accounts = self.wallet_accounts()?;
-            let saved_acct: Option<AccountId> =
-                names::parse_address(self.settings.added_tokens[entry_idx].account.trim())
-                    .filter(|acct| accounts.iter().any(|a| !a.private && a.id == *acct))
-                    .filter(|acct| !self.account_holds_other_token(acct, &id, &canonical));
-
-            let (acct, resumed) = match saved_acct {
-                Some(acct) => (acct, true),
-                None => {
-                    let created = self.create_wallet_public_account(&id, &label)?;
-                    self.settings.added_tokens[entry_idx].account = b58(&created);
-                    self.save_settings()?;
-                    self.book.remember(&created, &label);
-                    self.save_book();
-                    (created, false)
-                }
-            };
+            let saved_acct: Option<AccountId> = existing_idx
+                .and_then(|idx| {
+                    names::parse_address(self.settings.added_tokens[idx].account.trim())
+                })
+                .filter(|acct| accounts.iter().any(|a| !a.private && a.id == *acct))
+                .filter(|acct| !self.account_holds_other_token(acct, &id, &canonical));
 
             let net = match &self.network {
                 Some(net) => net.clone(),
@@ -2337,21 +2485,29 @@ impl Module {
             let (_transfer_fee, transfer_reserve) =
                 names_backend::estimate_native_transfer_fee(base_exec, base_stor);
 
-            let account_balance = self.wallet_native_balance(&acct)?;
+            // Check funding BEFORE creating a new account in storage.json / settings.json so an
+            // unfunded wallet never leaves behind an empty keypair.
+            let account_balance = match saved_acct {
+                Some(acct) => self.wallet_native_balance(&acct)?,
+                None => 0,
+            };
             let shortfall = fund_target.saturating_sub(account_balance);
-            let mut did_step1 = false;
-            let mut step_1_tx = Value::Null;
+            let mut funder_for_step1: Option<AccountId> = None;
 
             if shortfall > 0 {
-                let refreshed_accounts = self.wallet_accounts()?;
-                let funder = refreshed_accounts
+                let total_needed = shortfall.saturating_add(transfer_reserve);
+                let funder = accounts
                     .iter()
-                    .filter(|a| !a.private && a.id != acct)
+                    .filter(|a| !a.private && saved_acct != Some(a.id))
                     .max_by_key(|a| a.balance.unwrap_or(0))
                     .cloned()
-                    .ok_or("No public account with LEZ is available in this wallet to pay the set-up fee.")?;
+                    .ok_or_else(|| {
+                        format!(
+                            "No account in this wallet folder has enough LEZ for the set-up fee ({}).",
+                            display::amount(total_needed)
+                        )
+                    })?;
                 let have = funder.balance.unwrap_or(0);
-                let total_needed = shortfall.saturating_add(transfer_reserve);
                 if have < total_needed {
                     let short = total_needed.saturating_sub(have);
                     return Err(format!(
@@ -2362,6 +2518,50 @@ impl Module {
                         display::amount(short),
                     ));
                 }
+                funder_for_step1 = Some(funder.id);
+            }
+
+            // Ensure the token is persisted (and visible) in `added_tokens`.
+            let entry_idx = if let Some(idx) = existing_idx {
+                self.settings.added_tokens[idx].hidden = false;
+                idx
+            } else {
+                self.settings.added_tokens.push(AddedToken {
+                    definition: def_b58.clone(),
+                    name: name.clone().unwrap_or_default(),
+                    symbol: listed
+                        .as_ref()
+                        .map(|t| t.symbol.clone())
+                        .unwrap_or_default(),
+                    decimals: listed.as_ref().map_or(0, |t| t.decimals),
+                    total_supply: def.total_supply.to_string(),
+                    token_program: tp_b58.clone(),
+                    account: String::new(),
+                    hidden: false,
+                });
+                self.save_settings()?;
+                self.settings.added_tokens.len() - 1
+            };
+
+            let (acct, resumed) = match saved_acct {
+                Some(acct) => {
+                    self.save_settings()?;
+                    (acct, true)
+                }
+                None => {
+                    let created = self.create_wallet_public_account(&id, &label)?;
+                    self.settings.added_tokens[entry_idx].account = b58(&created);
+                    self.save_settings()?;
+                    self.book.remember(&created, &label);
+                    self.save_book();
+                    (created, false)
+                }
+            };
+
+            let mut did_step1 = false;
+            let mut step_1_tx = Value::Null;
+
+            if let Some(funder_id) = funder_for_step1 {
                 if let Ok(mut slot) = progress.lock() {
                     *slot = WalletSendState::Running {
                         step: Some(1),
@@ -2372,7 +2572,7 @@ impl Module {
                         )),
                     };
                 }
-                step_1_tx = self.wallet_native_transfer(funder.id, acct, shortfall)?;
+                step_1_tx = self.wallet_native_transfer(funder_id, acct, shortfall)?;
                 did_step1 = true;
             }
 
@@ -2476,6 +2676,9 @@ impl Module {
         }
         #[cfg(not(feature = "lez"))]
         {
+            #[cfg(test)]
+            self.test_setup_transfers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let from_hex = hex::encode(from);
             let to_hex = hex::encode(to);
             if let Some(a) = self.settings.accounts.iter_mut().find(|a| a.id == from_hex) {
@@ -2509,6 +2712,13 @@ impl Module {
         }
         #[cfg(not(feature = "lez"))]
         {
+            #[cfg(test)]
+            if self
+                .test_fail_next_token_init
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("Simulated Step 2 holding init failure.".into());
+            }
             Ok(json!({ "hash": "test-step2", "block": 2 }))
         }
     }
@@ -3104,6 +3314,9 @@ impl Module {
     /// `Client::create`. Input: one schedule (`creator`, `beneficiary`, `token` ("LEZ" or a
     /// token definition), `total`, `kind`, flags, authorities); accounts may be names.
     pub fn create(&mut self, input: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.forget_reads();
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
@@ -3151,6 +3364,9 @@ impl Module {
 
     /// `Client::create_batch`: a JSON array of schedules (one creator), one transaction.
     pub fn create_batch(&mut self, input: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.forget_reads();
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
@@ -3231,12 +3447,18 @@ impl Module {
 
     /// `Client::claim_public`, by the schedule's beneficiary.
     pub fn claim_public(&mut self, id: u64) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.claim_public_here(id, None))
     }
 
     /// `Client::claim_public_to`, by the schedule's beneficiary, paying a specific public account
     /// (e.g., the receiver's dedicated account for a token).
     pub fn claim_public_to(&mut self, id: u64, to: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         let to_owned = to.trim().to_string();
         if to_owned.is_empty() {
             return self.claim_public(id);
@@ -3281,6 +3503,9 @@ impl Module {
     /// comes from the wallet (a private account it holds), never from the view, and the claim's
     /// fee is simulated first: a claim whose private destination couldn't pay is not sent.
     pub fn claim_private(&mut self, id: u64, target: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.claim_private_here(id, target))
     }
 
@@ -3380,7 +3605,18 @@ impl Module {
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut worker = Module::new(&dir);
+                    let has_disk_settings = dir.join("settings.json").exists();
+                    let disk_added_tokens = worker.settings.added_tokens;
+                    #[cfg(not(feature = "lez"))]
+                    let disk_accounts = worker.settings.accounts;
                     worker.settings = settings;
+                    if has_disk_settings {
+                        worker.settings.added_tokens = disk_added_tokens;
+                        #[cfg(not(feature = "lez"))]
+                        if !disk_accounts.is_empty() {
+                            worker.settings.accounts = disk_accounts;
+                        }
+                    }
                     worker.password = password;
                     #[cfg(not(feature = "lez"))]
                     {
@@ -3436,7 +3672,7 @@ impl Module {
     /// Status of a background private claim started with [`Self::claim_private_start`]:
     /// `status` is `"running"`, `"done"` (with `amount`, `amount_display`, `tx`, `tx_hash`),
     /// `"failed"` (with `error`, optional `code` and `detail`), or `"idle"` when `job_id` is
-    /// empty and no private claim is currently proving.
+    /// empty and there is neither a running proof nor an undelivered finished proof.
     pub fn claim_private_status(&mut self, job_id: &str) -> String {
         let trimmed = job_id.trim();
         let key = if trimmed.is_empty() {
@@ -3450,7 +3686,32 @@ impl Module {
                         .unwrap_or(false)
                 })
                 .map(|(k, _)| k.clone());
-            match running_key {
+            let picked = running_key.or_else(|| {
+                self.private_claim_jobs
+                    .iter()
+                    .filter(|(_, job)| {
+                        !job.refreshed_parent
+                            && job
+                                .state
+                                .lock()
+                                .map(|s| !matches!(*s, PrivateClaimState::Running))
+                                .unwrap_or(true)
+                    })
+                    .max_by(|(ka, ja), (kb, jb)| {
+                        let seq = |k: &str| {
+                            k.strip_prefix("pc-")
+                                .and_then(|n| n.parse::<u64>().ok())
+                                .unwrap_or(0)
+                        };
+                        (ja.started_ms, seq(ka.as_str()), ka.as_str()).cmp(&(
+                            jb.started_ms,
+                            seq(kb.as_str()),
+                            kb.as_str(),
+                        ))
+                    })
+                    .map(|(k, _)| k.clone())
+            });
+            match picked {
                 Some(k) => k,
                 None => return ok(json!({ "status": "idle" })),
             }
@@ -3466,27 +3727,21 @@ impl Module {
                 })
                 .to_string();
             };
-            let guard = match job.state.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    return ok(json!({
-                        "job": key,
-                        "schedule_id": job.schedule_id,
-                        "status": "failed",
-                        "started_ms": job.started_ms,
-                        "elapsed_ms": now_epoch_ms().saturating_sub(job.started_ms),
-                        "error": "Private claim proving stopped unexpectedly.",
-                    }));
-                }
-            };
-            let snapshot = match &*guard {
-                PrivateClaimState::Running => None,
-                PrivateClaimState::Done(val) => Some(Ok(val.clone())),
-                PrivateClaimState::Failed {
-                    error,
-                    code,
-                    detail,
-                } => Some(Err((error.clone(), *code, detail.clone()))),
+            let snapshot = match job.state.lock() {
+                Ok(guard) => match &*guard {
+                    PrivateClaimState::Running => None,
+                    PrivateClaimState::Done(val) => Some(Ok(val.clone())),
+                    PrivateClaimState::Failed {
+                        error,
+                        code,
+                        detail,
+                    } => Some(Err((error.clone(), *code, detail.clone()))),
+                },
+                Err(_) => Some(Err((
+                    "Private claim proving stopped unexpectedly.".to_string(),
+                    None,
+                    None,
+                ))),
             };
             let needs_refresh = snapshot.is_some() && !job.refreshed_parent;
             if needs_refresh {
@@ -3548,6 +3803,7 @@ impl Module {
     /// the network to include the transaction never blocks the module's read queue.
     /// Validates identically to the direct method before spawning the worker.
     pub fn wallet_send_start(&mut self, kind: &str, args_json: &str) -> String {
+        self.reload_added_tokens_from_disk();
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
         }
@@ -3705,10 +3961,25 @@ impl Module {
             let caching = self.caching;
             let token_names = self.token_names.clone();
             let progress = std::sync::Arc::clone(&state);
+            #[cfg(test)]
+            let test_fail_next_token_init = std::sync::Arc::clone(&self.test_fail_next_token_init);
+            #[cfg(test)]
+            let test_setup_transfers = std::sync::Arc::clone(&self.test_setup_transfers);
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut worker = Module::new(&dir);
+                    let has_disk_settings = dir.join("settings.json").exists();
+                    let disk_added_tokens = worker.settings.added_tokens;
+                    #[cfg(not(feature = "lez"))]
+                    let disk_accounts = worker.settings.accounts;
                     worker.settings = settings;
+                    if has_disk_settings {
+                        worker.settings.added_tokens = disk_added_tokens;
+                        #[cfg(not(feature = "lez"))]
+                        if !disk_accounts.is_empty() {
+                            worker.settings.accounts = disk_accounts;
+                        }
+                    }
                     worker.password = password;
                     #[cfg(not(feature = "lez"))]
                     {
@@ -3719,6 +3990,11 @@ impl Module {
                     worker.guard_local = guard_local;
                     worker.caching = caching;
                     worker.token_names = token_names;
+                    #[cfg(test)]
+                    {
+                        worker.test_fail_next_token_init = test_fail_next_token_init;
+                        worker.test_setup_transfers = test_setup_transfers;
+                    }
                     match plan {
                         WalletSendPlan::Create { payload } => worker.create(&payload),
                         WalletSendPlan::Claim { id, to } => match to {
@@ -3907,6 +4183,9 @@ impl Module {
 
     /// `Client::cancel`, by the schedule's cancel authority.
     pub fn cancel(&mut self, id: u64) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.cancel_here(id))
     }
 
@@ -3940,6 +4219,9 @@ impl Module {
 
     /// `Client::make_irrevocable`, by the schedule's cancel authority.
     pub fn make_irrevocable(&mut self, id: u64) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.make_irrevocable_here(id))
     }
 
@@ -3974,6 +4256,9 @@ impl Module {
 
     /// `Client::signal_milestone`, by the schedule's milestone authority.
     pub fn signal_milestone(&mut self, id: u64, index: u64) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.signal_milestone_here(id, index))
     }
 
@@ -4007,6 +4292,9 @@ impl Module {
 
     /// `Client::transfer_beneficiary`, by the schedule's beneficiary.
     pub fn transfer_beneficiary(&mut self, id: u64, new_beneficiary: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.routed(id, |m, id| m.transfer_beneficiary_here(id, new_beneficiary))
     }
 
@@ -4061,6 +4349,9 @@ impl Module {
     /// A schedule of an earlier deployment gets that deployment's id (`earlier`, `number`,
     /// `program`); the network's own program is tried first.
     pub fn import_schedule(&mut self, account: &str) -> String {
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         self.forget_reads();
         answer(|| {
             let (sched_part, hinted_token) = Self::parse_schedule_code_input(account);

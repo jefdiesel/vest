@@ -33,7 +33,7 @@ Item {
     property var info: null                    // `settings`: network, connection, signer
     onInfoChanged: {
         if (info && info.settings && Array.isArray(info.settings.added_tokens) && addedTokens.length === 0)
-            addedTokens = info.settings.added_tokens
+            addedTokens = Logic.filterAddedTokens(info.settings.added_tokens, info.network ? info.network.token_program : "")
     }
     property real effectiveTime: 0             // `now`: the network's clock
     property real effectiveTimeAt: 0           // this computer's time when effectiveTime was read (countdowns)
@@ -72,7 +72,12 @@ Item {
     property bool walletSendResumeChecked: false
     property bool walletSendResumeInFlight: false
     property int walletSendResumeTries: 0
-    readonly property var provingLock: Logic.walletProvingLock(walletPrivateJob, walletSendJob)
+    property var removeTokenConfirm: null      // {definition, label, pendingAccount} when removing a pending token
+    readonly property bool walletWriteStarting: isWalletSigner() && busy && (
+        workingOn === "create" || workingOn === "claim" || workingOn === "transfer" || workingOn === "add_token"
+        || workingOn.indexOf("cancel:") === 0 || workingOn.indexOf("irrevocable:") === 0 || workingOn.indexOf("milestone:") === 0
+    )
+    readonly property var provingLock: Logic.walletProvingLock(walletPrivateJob, walletSendJob, walletWriteStarting)
     readonly property bool walletSendInlineShown: walletSendJob !== null && (
         (walletSendJob.kind === "create" && tab === "pay")
         || (walletSendJob.kind === "claim" && receiving && confirm !== null && String(confirm.id) === walletSendJob.scheduleId)
@@ -272,7 +277,7 @@ Item {
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
     // One account per token: "What to pay" lists tokens across all wallet accounts + added tokens.
-    readonly property var payTokens: Logic.payTokenChoices(tokenHoldings, addedTokens)
+    readonly property var payTokens: Logic.payTokenChoices(tokenHoldings, addedTokens, activeSigner)
     readonly property var creatorHoldings: Logic.holdingsForAccount(tokenHoldings, cCreator)
     readonly property var selectedPayToken: cAssetMode === "holding"
         ? Logic.findHolding(payTokens, cTokenDef)
@@ -290,7 +295,7 @@ Item {
     readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnit(activeToken) : "LEZ"
     readonly property int activeTokenDecimals: activeToken ? activeToken.decimals : 0
     readonly property var payTokenStatus: isTokenCreate && selectedPayToken
-        ? Logic.tokenPayerStatus(selectedPayToken, activeSigner, "", [], tokenPayerAccount, cSponsorOn ? amountOf(sponsorDepositField.text) : "0", nativeDecimals)
+        ? Logic.tokenPayerStatus(selectedPayToken, activeSigner, "", [], tokenPayerAccount, Logic.sponsorDepositBase(cSponsorOn, sponsorDepositField.text, nativeDecimals), nativeDecimals)
         : null
     readonly property bool privateSupported: isWalletSigner() ? true : Logic.privateClaimSupported(wallet.features)
     readonly property bool privateReady: isWalletSigner() ? privateAccountList.length > 0 : Logic.privateClaimReady(wallet.features, accounts)
@@ -334,6 +339,7 @@ Item {
     // C11: Create's grey look and whether it takes a press are the same test.
     readonly property bool createAllowed: isWalletSigner()
         ? Logic.createAllowed(true, "", cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
+            && !(isTokenCreate && payTokenStatus && payTokenStatus.checking)
         : (activeSigner === "names"
             ? Logic.createAllowed(namesCanCall, Logic.tokenWriteProblem(wallet.features, isTokenCreate, "create"),
                 cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
@@ -447,7 +453,7 @@ Item {
     }
 
     function syncSelectedToken() {
-        if (cAssetMode === "holding" && !Logic.findHolding(Logic.payTokenChoices(tokenHoldings, addedTokens), cTokenDef)) {
+        if (cAssetMode === "holding" && !Logic.findHolding(Logic.payTokenChoices(tokenHoldings, addedTokens, activeSigner), cTokenDef)) {
             cAssetMode = "lez"
             cTokenDef = ""
         }
@@ -520,6 +526,10 @@ Item {
         if (plan.ready === true) {
             addTokenSheet = Object.assign({}, sheetNow, { working: true, error: "" })
             call("add_token", [plan.definition], function(r) {
+                if (!r.ok && !r.duplicate) {
+                    if (addTokenSheet) addTokenSheet = Object.assign({}, addTokenSheet, { working: false, error: r.error || "Couldn't add token." })
+                    return
+                }
                 if (r.ok && Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
                 var src = sheetNow.source
                 addTokenSheet = null
@@ -562,9 +572,14 @@ Item {
     }
 
     function removeAddedToken(defB58) {
+        if (walletSendJob !== null && walletSendJob.kind === "add_token") return
         call("remove_token", [defB58], function(r) {
-            if (!r.ok) { resultAt = "settings"; say(r.error || "Couldn't remove token.", true); return }
+            resultAt = "settings"
+            resultFor = ""
+            if (!r.ok) { say(r.error || "Couldn't remove token.", true); return }
             if (Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
+            if (r.kept_account) say("Removed from this list. Account " + Logic.short(r.kept_account) + " is kept and will be reused if you add this token again.")
+            else say("Removed token from this list.")
             syncSelectedToken()
             readTokenHoldings()
         }, 30000)
@@ -812,13 +827,13 @@ Item {
         var patch = { signer: "wallet", wallet_dir: dir, password: pw }
         call("configure", [JSON.stringify(patch)], function(r) {
             walletOpening = false
-            busy = false
-            workingOn = ""
             var outcome = Logic.walletOpenOutcome(r)
             if (outcome.proving || outcome.sending) {
                 walletError = outcome.error
+                if (walletPrivateJob === null && walletSendJob === null) { busy = false; workingOn = "" }
                 return
             }
+            if (walletPrivateJob === null && walletSendJob === null) { busy = false; workingOn = "" }
             if (r.network) info = r
             if (!outcome.ok) {
                 walletError = outcome.error
@@ -852,13 +867,14 @@ Item {
         resultFor = ""
         lastDetail = ""
         call("close_wallet", [], function(r) {
-            busy = false
-            workingOn = ""
             if (!r.ok) {
+                if (!(r.proving || r.sending || walletPrivateJob !== null || walletSendJob !== null)) { busy = false; workingOn = "" }
                 walletError = r.error || "Couldn't stop using this wallet folder."
                 say(walletError, true)
                 return
             }
+            busy = false
+            workingOn = ""
             walletPrivatePollTimer.stop()
             walletProvingResumeTimer.stop()
             walletPrivateJob = null
@@ -908,13 +924,14 @@ Item {
             busy = true
             workingOn = "walletClose"
             call("close_wallet", [], function(r) {
-                busy = false
-                workingOn = ""
                 if (!r.ok) {
+                    if (!(r.proving || r.sending || walletPrivateJob !== null || walletSendJob !== null)) { busy = false; workingOn = "" }
                     walletError = r.error || "Couldn't switch to Names Wallet."
                     say(walletError, true)
                     return
                 }
+                busy = false
+                workingOn = ""
                 walletPrivatePollTimer.stop()
                 walletProvingResumeTimer.stop()
                 walletPrivateJob = null
@@ -1315,12 +1332,12 @@ Item {
             lns_registry: lnsField.text.trim(), clock_elf: clockField.text.trim()
         }
         call("configure", [JSON.stringify(patch)], function(r) {
-            busy = false
-            workingOn = ""
             if (r.proving || r.sending) {
+                if (walletPrivateJob === null && walletSendJob === null) { busy = false; workingOn = "" }
                 say(r.error || provingLock.reason, true)
                 return
             }
+            if (walletPrivateJob === null && walletSendJob === null) { busy = false; workingOn = "" }
             resetScan()
             scanSeen = null
             if (r.network) info = r
@@ -1734,7 +1751,8 @@ Item {
                 if (kind === "claim") confirm = null
                 resultAt = m.resultAt || ""
                 resultFor = m.resultFor || ""
-                say(r.error || m.fallbackError || "Couldn't send this transaction.", true, "", false, "", true)
+                if (m.onFailed) m.onFailed(r)
+                else say(r.error || m.fallbackError || "Couldn't send this transaction.", true, "", false, "", true)
                 return
             }
             walletSendTokenSeq += 1
@@ -1771,6 +1789,7 @@ Item {
         resultAt = j.resultAt || ""
         resultFor = j.resultFor || ""
         if (next.action === "unknown" || next.action === "giveup") {
+            if (j.kind === "add_token") addTokenSheet = null
             say(next.error || Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
             refreshAfterWalletWrite()
             return
@@ -1787,6 +1806,7 @@ Item {
         } else {
             if (res && res.detail) lastDetail = String(res.detail)
             if (Logic.walletWriteUnclear(res)) {
+                if (j.kind === "add_token") addTokenSheet = null
                 say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
             } else if (j.onFailed) {
                 j.onFailed(res)
@@ -2647,7 +2667,7 @@ Item {
                 root.cSponsorOn ? p.sponsorDeposit : "0",
                 root.nativeDecimals
             )
-            tokenFeeCheck = tokStatus.feeCheck || Logic.tokenCreateFeeCheck(payer, root.cSponsorOn ? p.sponsorDeposit : "0", root.nativeDecimals)
+            tokenFeeCheck = tokStatus.feeCheck || Logic.tokenCreateFeeCheck(payer, root.cSponsorOn ? p.sponsorDeposit : "0", root.nativeDecimals, root.activeSigner)
             if (!tokStatus.ok) { say(tokStatus.line, true); return }
             if (!payer) {
                 say("No account in this wallet holds this token yet. Add the token first.", true)
@@ -3480,7 +3500,7 @@ Item {
                         enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: root.isTokenSelected ? ("Public · " + Logic.scheduleTokenName(root.selected) + " account") : "My public account"
-                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)
+                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && (root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === "")
                         opacity: root.publicTokenClaimBlocked || (root.isTokenSelected ? !(root.receiverToken && root.receiverToken.ready) : root.slotTakenText !== "") ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -3952,7 +3972,7 @@ Item {
                 Body {
                     objectName: "vest.payTokenStatusLine"
                     visible: root.isTokenCreate && root.payTokenStatus !== null && root.payTokenStatus.line !== ""
-                    color: root.payTokenStatus && !root.payTokenStatus.ok ? look.alarm : look.dim
+                    color: root.payTokenStatus && !root.payTokenStatus.ok && !root.payTokenStatus.checking ? look.alarm : look.dim
                     text: root.payTokenStatus ? root.payTokenStatus.line : ""
                 }
                 Action {
@@ -4112,7 +4132,7 @@ Item {
                         textFormat: Text.PlainText
                         visible: root.payee !== null
                         Layout.fillWidth: true
-                        text: root.payee ? root.payee.text + (root.payee.ok && (root.payee.base58 || root.payee.account) && (findById(root.publicAccounts, root.cCreator) || {}).base58 === (root.payee.base58 || root.payee.account) ? " That is the paying account itself: you would pay yourself." : "") : ""
+                        text: root.payee ? root.payee.text + (Logic.isSelfPayment(root.payee, root.isTokenCreate, findById(root.publicAccounts, root.cCreator), root.tokenPayerAccount) ? " That is the paying account itself: you would pay yourself." : "") : ""
                         color: !root.payee || root.payee.checking || (root.isWalletSigner() && root.payee.proceed) ? look.dim : root.payee.ok ? look.ink : look.alarm
                         font.family: look.sans
                         font.pixelSize: look.px(14)
@@ -4682,10 +4702,52 @@ Item {
                                 onPressed: root.openAddToken("settings", tokRow.modelData.definition)
                             }
                             Link {
+                                objectName: "vest.settingsRemoveToken-" + tokRow.index
                                 look: root.look
                                 visible: root.addedTokens.some(function(t) { return t && t.definition === tokRow.modelData.definition })
+                                    && !(root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
+                                    && root.workingOn !== "add_token"
                                 text: "Remove"
-                                onPressed: root.removeAddedToken(tokRow.modelData.definition)
+                                onPressed: {
+                                    if (!tokRow.modelData.hasHolding && tokRow.modelData.pendingAccount) {
+                                        root.removeTokenConfirm = {
+                                            definition: tokRow.modelData.definition,
+                                            label: Logic.tokenNameOf(tokRow.modelData) || Logic.short(tokRow.modelData.definition),
+                                            pendingAccount: tokRow.modelData.pendingAccount
+                                        }
+                                    } else {
+                                        root.removeTokenConfirm = null
+                                        root.removeAddedToken(tokRow.modelData.definition)
+                                    }
+                                }
+                            }
+                        }
+                        Sheet {
+                            objectName: "vest.removeTokenConfirmSheet"
+                            visible: root.removeTokenConfirm !== null && root.removeTokenConfirm.definition === tokRow.modelData.definition
+                            Body {
+                                color: look.ink
+                                text: root.removeTokenConfirm ? Logic.removePendingTokenLine(root.removeTokenConfirm.label, root.removeTokenConfirm.pendingAccount) : ""
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Action {
+                                    objectName: "vest.confirmRemovePendingToken"
+                                    look: root.look; strong: true; changes: true; busy: root.busy
+                                    label: "Remove from list"
+                                    onPressed: {
+                                        var def = root.removeTokenConfirm ? root.removeTokenConfirm.definition : ""
+                                        root.removeTokenConfirm = null
+                                        if (def !== "") root.removeAddedToken(def)
+                                    }
+                                }
+                                Action {
+                                    objectName: "vest.cancelRemovePendingToken"
+                                    look: root.look
+                                    label: "Cancel"
+                                    onPressed: root.removeTokenConfirm = null
+                                }
                             }
                         }
                     }
@@ -4769,13 +4831,15 @@ Item {
                     text: root.provingLock.reason
                 }
                 Action { objectName: "vest.saveNetworkButton"; look: root.look; label: "Save network settings"; busyLabel: "Saving…"; working: root.workingOn === "settings"; changes: true; busy: root.busy; enabledNow: root.provingLock.canSaveNetwork; onPressed: root.saveNetwork() }
-                ResultLines { objectName: "vest.settingsResult"; active: root.resultAt === "settings" }
             }
+
+            ResultLines { objectName: "vest.settingsResult"; active: root.tab === "settings" && root.resultAt === "settings" }
 
             // The result of the last step, and what happens next.
             ResultLines {
                 objectName: "vest.pageResult"
                 active: root.resultAt === ""
+                    || (root.resultAt === "settings" && root.tab !== "settings")
                     || (root.resultAt === "claim" && !(root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
                     || (root.resultAt === "transfer" && !(root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor)))
                     || (root.resultAt === "manage" && !(root.tab === "pay" && root.mySchedules.some(function(s) { return String(s.id) === root.resultFor })))

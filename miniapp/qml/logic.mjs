@@ -1949,33 +1949,133 @@ export function parseScheduleCode(raw) {
     return { ok: true, account: checked.account, token: token, error: "" }
 }
 
-/// Measured token-create fee & reserve on LEZ v0.4.1 (docs/COSTS.md: 1,324,600 fee / 1,653,744
-/// reserve unsponsored; 1,380,376 fee / 1,723,144 reserve with claim-fee sponsorship).
-export const MEASURED_TOKEN_CREATE_FEE = "1324600"
-export const MEASURED_TOKEN_CREATE_RESERVE = "1654000"
-export const MEASURED_TOKEN_CREATE_SPONSOR_RESERVE = "1724000"
+/// Measured 2026-12-13 on LEZ v0.4.1 current program Ag79c… at base fee 8 (docs/COSTS.md):
+/// token create fee 1,521,856 (linear, 189,164 cycles / 1,068 bytes), 1,524,680 (cliff,
+/// 189,509 cycles / 1,076 bytes), 1,541,264 (3 milestones, 191,554 cycles / 1,104 bytes);
+/// native create fee 734,968 / 737,688 / 754,120.
+/// Reserves apply the wallet's 25% declared-gas headroom on execution cycles plus wire bytes
+/// (1,924,376 for 3-milestone token create; 940,832 for 3-milestone native create), rounded up
+/// to the next 1,000 LEZ so cliff/milestone never under-reserve; sponsorship adds ~6,810 cycles
+/// and ~162 bytes (+70,000 reserve).
+export const MEASURED_TOKEN_CREATE_FEE = "1521856"
+export const MEASURED_TOKEN_CREATE_RESERVE = "1925000"
+export const MEASURED_TOKEN_CREATE_SPONSOR_RESERVE = "1995000"
+export const MEASURED_NATIVE_CREATE_FEE = "734968"
+export const MEASURED_NATIVE_CREATE_RESERVE = "941000"
+
+/// Native LEZ sponsor deposit in base units (always native decimals, never the paid token's
+/// decimals), or "0" when sponsorship is turned off.
+export function sponsorDepositBase(sponsorOn, text, nativeDecimals) {
+    return sponsorOn ? toBase(text, nativeDecimals) : "0"
+}
+
+/// Filter persisted `added_tokens` to visible entries matching the active network's token program
+/// (keeping entries that have no `token_program` recorded).
+export function filterAddedTokens(addedTokens, tokenProgram) {
+    var list = Array.isArray(addedTokens) ? addedTokens : []
+    var tp = String(tokenProgram || "").trim()
+    return list.filter(function(t) {
+        if (!t || t.hidden) return false
+        var entryTp = String(t.token_program || "").trim()
+        return tp === "" || entryTp === "" || entryTp === tp
+    })
+}
+
+/// Confirmation line when removing an added token that already has a pending dedicated account
+/// (Step 1 may have moved LEZ there; removing hides the row but keeps the account for re-add).
+export function removePendingTokenLine(label, pendingAccount) {
+    var name = clean(label) || "this token"
+    var acct = pendingAccount ? " (" + short(pendingAccount) + ")" : ""
+    return "Your " + name + " account" + acct + " holds LEZ for set-up and will be reused if you add " + name + " again. Remove " + name + " from this list?"
+}
+
+/// Whether the Pay form's resolved beneficiary is the paying account itself (token's own account
+/// for token creates, chosen creator account for native LEZ creates).
+export function isSelfPayment(payee, isTokenCreate, creatorAccount, tokenPayerAccount) {
+    if (!payee || !payee.ok) return false
+    var payeeAddr = String(payee.base58 || payee.account || "").trim()
+    if (payeeAddr === "") return false
+    var payer = isTokenCreate ? tokenPayerAccount : creatorAccount
+    if (!payer) return false
+    var payerB58 = String(payer.base58 || base58Of(payer.id || "")).trim()
+    return payerB58 !== "" && payerB58 === payeeAddr
+}
+
+/// Wallet-folder mode: when multiple accounts hold the same token, prefer the account saved for
+/// that token in `added_tokens`, else the holding with the larger balance.
+export function pickPreferredHolding(candidates, savedAccount) {
+    var list = (candidates || []).filter(function(h) { return !!h })
+    if (list.length === 0) return null
+    if (list.length === 1) return list[0]
+    var saved = String(savedAccount || "").trim()
+    if (saved !== "") {
+        var savedLower = saved.toLowerCase()
+        var savedB58 = base58Of(saved)
+        for (var i = 0; i < list.length; i++) {
+            var h = list[i]
+            var hHex = String(h.account || "").trim().toLowerCase()
+            var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+            if ((hHex !== "" && hHex === savedLower) || (hB58 !== "" && hB58 === savedB58))
+                return h
+        }
+    }
+    var best = list[0]
+    for (var j = 1; j < list.length; j++) {
+        if (above(String(list[j].balance || "0"), String(best.balance || "0"))) best = list[j]
+    }
+    return best
+}
+
+function savedAccountForToken(addedTokens, defB58, defHex) {
+    var list = addedTokens || []
+    var hexLower = String(defHex || "").trim().toLowerCase()
+    for (var i = 0; i < list.length; i++) {
+        var t = list[i]
+        if (!t || !t.account) continue
+        var tDef = String(t.definition || base58Of(t.definition_hex || "")).trim()
+        var tHex = String(t.definition_hex || "").trim().toLowerCase()
+        if ((defB58 !== "" && tDef === defB58) || (hexLower !== "" && tHex === hexLower))
+            return String(t.account).trim()
+    }
+    return ""
+}
 
 /// Unified token choices for "What to pay": lists tokens (never accounts), combining every token
 /// held across any of the wallet's public accounts with every persisted added token (even at zero
 /// balance), deduplicated by token definition base58.
-export function payTokenChoices(holdings, addedTokens) {
+/// In wallet-folder mode (or when `signer !== "names"`), when two accounts hold the same token,
+/// uses the account saved for that token in `addedTokens`, else the one with the larger balance.
+export function payTokenChoices(holdings, addedTokens, signer) {
     var byDef = {}
-    var out = []
+    var groups = {}
+    var order = []
     ;(holdings || []).forEach(function(h) {
         if (!h) return
         var defB58 = String(h.definition || base58Of(h.definition_hex || "")).trim()
-        if (defB58 === "" || byDef[defB58]) return
-        var row = Object.assign({}, h, {
+        if (defB58 === "") return
+        if (!groups[defB58]) {
+            groups[defB58] = []
+            order.push(defB58)
+        }
+        groups[defB58].push(h)
+    })
+    var out = []
+    order.forEach(function(defB58) {
+        var list = groups[defB58]
+        var picked = signer === "names"
+            ? list[0]
+            : pickPreferredHolding(list, savedAccountForToken(addedTokens, defB58, list[0].definition_hex))
+        var row = Object.assign({}, picked, {
             definition: defB58,
             hasHolding: true,
-            holdingAccount: String(h.account || ""),
-            holdingAccountBase58: String(h.account_base58 || base58Of(h.account || ""))
+            holdingAccount: String(picked.account || ""),
+            holdingAccountBase58: String(picked.account_base58 || base58Of(picked.account || ""))
         })
         byDef[defB58] = row
         out.push(row)
     })
     ;(addedTokens || []).forEach(function(t) {
-        if (!t) return
+        if (!t || t.hidden) return
         var defB58 = String(t.definition || base58Of(t.definition_hex || "")).trim()
         if (defB58 === "") return
         if (byDef[defB58]) {
@@ -2021,9 +2121,12 @@ export function tokenCreateAccount(tokenChoice, accounts) {
 }
 
 /// Check whether a token's paying account holds enough LEZ to pay the create network fee (plus
-/// optional sponsor deposit). Returns { ok, known, need, needDisplay, feeDisplay, have, haveDisplay,
-/// shortBy, shortByDisplay, line }.
-export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals) {
+/// optional sponsor deposit). Returns { ok, known, checking, need, needDisplay, feeDisplay, have,
+/// haveDisplay, shortBy, shortByDisplay, line }.
+/// In wallet-folder mode (default when `signer !== "names"`), an unread balance returns
+/// `ok: false, checking: true` so Create stays off until the balance is read. Names Wallet mode
+/// keeps `ok: true` when unread so Names Wallet's own approval sheet remains unchanged.
+export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals, signer) {
     var sponsor = String(sponsorDepositBase || "0").trim()
     if (!/^\d+$/.test(sponsor)) sponsor = "0"
     var sponsored = above(sponsor, "0")
@@ -2032,9 +2135,25 @@ export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals) 
     var feeDisplay = lezText(MEASURED_TOKEN_CREATE_FEE, decimals)
     var needDisplay = lezText(need, decimals)
     if (!payerAccount || payerAccount.balance === null || payerAccount.balance === undefined || payerAccount.balance === "") {
+        if (signer === "names") {
+            return {
+                ok: true,
+                known: false,
+                checking: false,
+                need: need,
+                needDisplay: needDisplay,
+                feeDisplay: feeDisplay,
+                have: "",
+                haveDisplay: "",
+                shortBy: "0",
+                shortByDisplay: lezText("0", decimals),
+                line: "Create fee (about " + feeDisplay + ", reserves " + needDisplay + ") is paid by this token's account."
+            }
+        }
         return {
-            ok: true,
+            ok: false,
             known: false,
+            checking: true,
             need: need,
             needDisplay: needDisplay,
             feeDisplay: feeDisplay,
@@ -2042,7 +2161,7 @@ export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals) 
             haveDisplay: "",
             shortBy: "0",
             shortByDisplay: lezText("0", decimals),
-            line: "Create fee (about " + feeDisplay + ", reserves " + needDisplay + ") is paid by this token's account."
+            line: "Checking this token's account balance for the create fee (about " + feeDisplay + ", reserves " + needDisplay + ")…"
         }
     }
     var have = String(payerAccount.balance)
@@ -2054,6 +2173,7 @@ export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals) 
         return {
             ok: false,
             known: true,
+            checking: false,
             need: need,
             needDisplay: needDisplay,
             feeDisplay: feeDisplay,
@@ -2067,6 +2187,7 @@ export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals) 
     return {
         ok: true,
         known: true,
+        checking: false,
         need: need,
         needDisplay: needDisplay,
         feeDisplay: feeDisplay,
@@ -2133,19 +2254,21 @@ export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, 
             shortFee: false
         }
     }
-    var feeCheck = tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals)
+    var feeCheck = tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals, signer)
     if (!feeCheck.ok) {
         return {
             ok: false,
+            checking: !!feeCheck.checking,
             line: feeCheck.line,
             receiveAddressHint: false,
             needsAddToken: false,
-            shortFee: true,
+            shortFee: !feeCheck.checking,
             feeCheck: feeCheck
         }
     }
     return {
         ok: true,
+        checking: false,
         line: feeCheck.line,
         receiveAddressHint: false,
         needsAddToken: false,
@@ -2189,14 +2312,30 @@ export function addTokenPlanView(plan, decimals) {
             alreadyReady: true
         }
     }
+    var hasFunder = !!(p.funder && String(p.funder).trim() !== "")
+    var neededDisplay = p.total_needed_display || lezText(p.total_needed || "0", decimals)
+    if (p.needs_step1 && !hasFunder) {
+        return {
+            title: p.resuming ? "Continue adding " + label : "Add " + label,
+            tokenLine: full,
+            supplyLine: supply,
+            stepsLine: "Setting up " + label + " needs a public account in this wallet folder with at least " + neededDisplay + ".",
+            feeLine: "",
+            shortfallLine: "No account in this wallet folder has enough LEZ for the set-up fee (" + neededDisplay + ").",
+            canProceed: false,
+            buttonLabel: p.resuming ? "Continue adding " + label : "Add " + label,
+            isNames: false,
+            alreadyReady: false
+        }
+    }
     var stepsLine = p.needs_step1
         ? "Vest creates a new account for " + label + " and runs 2 transactions (each waits for a block): 1) move " + (p.step1_amount_display || "") + " from " + short(p.funder || "") + " for the set-up fee (transfer fee about " + (p.transfer_fee_display || "") + "); 2) set up the " + label + " holding (about " + (p.setup_fee_display || "") + ", reserve " + (p.setup_reserve_display || "") + ")."
         : "Your " + label + " account (" + short(p.account || "") + ") already holds the set-up fee. 1 transaction remaining: set up the " + label + " holding (about " + (p.setup_fee_display || "") + ", reserve " + (p.setup_reserve_display || "") + ")."
     var feeLine = p.needs_step1
-        ? "Total from " + short(p.funder || "") + ": about " + (p.total_needed_display || "") + " (holds " + (p.funder_balance_display || "") + ")."
+        ? "Total from " + short(p.funder || "") + ": about " + neededDisplay + " (holds " + (p.funder_balance_display || "") + ")."
         : "Paid from " + short(p.account || "") + " (holds " + (p.account_balance_display || "") + ")."
     var shortfallLine = p.covered === false
-        ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.funder || "") + " (holds " + (p.funder_balance_display || "") + ", needs " + (p.total_needed_display || "") + ")."
+        ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.funder || "") + " (holds " + (p.funder_balance_display || "") + ", needs " + neededDisplay + ")."
         : ""
     return {
         title: p.resuming ? "Continue adding " + label : "Add " + label,
@@ -2765,15 +2904,28 @@ export function holdingsForSchedule(s, current, earlier, loaded, currentProgram)
 }
 
 /// Find ANY public account in `holdings` that already holds `s`'s token (the receiver's dedicated
-/// account for that token). Returns the holding row or null.
-export function findTokenHoldingForSchedule(s, holdings) {
+/// account for that token). In wallet-folder mode, when two accounts hold the same token, prefer
+/// the account saved for that token in `addedTokens`, else the one with the larger balance.
+export function findTokenHoldingForSchedule(s, holdings, addedTokens, signer) {
     if (!s || isNative(s.token)) return null
-    return findHolding(holdings || [], s.token_base58 || s.token)
+    var def = String(s.token_base58 || s.token || "").trim()
+    if (signer !== "wallet") return findHolding(holdings || [], def)
+    var defLower = def.toLowerCase()
+    var defB58 = base58Of(def)
+    var matches = (holdings || []).filter(function(h) {
+        if (!h) return false
+        return String(h.definition || "").trim() === defB58
+            || String(h.definition_hex || "").trim().toLowerCase() === defLower
+            || (s.token && String(h.definition_hex || "").trim().toLowerCase() === String(s.token).toLowerCase())
+    })
+    return pickPreferredHolding(matches, savedAccountForToken(addedTokens, defB58, s.token))
 }
 
 /// Receiver status for a token schedule under the one-account-per-token rule:
 /// - If any account in the wallet already holds this token -> public claims go there automatically.
-/// - Else in wallet-folder mode -> offers the single "Add <name>" step (or resumes it).
+/// - Else in wallet-folder mode -> for earlier-deployment tokens, explains it can be claimed
+///   privately (never offers Add token); for current-deployment tokens, offers the single
+///   "Add <name>" step (or resumes it).
 /// - Else in Names Wallet mode -> explains Names Wallet's receive address in one line and leaves
 ///   set-up to the existing claim step (or private claim if the shared account holds another token).
 export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names) {
@@ -2793,7 +2945,7 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             line: "Checking your wallet for a " + token + " account…"
         }
     }
-    var existing = findTokenHoldingForSchedule(s, holdings)
+    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
     if (existing) {
         var acctB58 = String(existing.account_base58 || base58Of(existing.account || ""))
         return {
@@ -2809,6 +2961,20 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
         }
     }
     if (signer === "wallet") {
+        if (isEarlier(s)) {
+            return {
+                ready: false,
+                loading: false,
+                destAccount: "",
+                destHex: "",
+                needsAddToken: false,
+                resuming: false,
+                pendingAccount: "",
+                blockedByOther: false,
+                buttonLabel: "",
+                line: token + " is from an earlier Vest deployment and this wallet has no holding for it. It can be claimed privately."
+            }
+        }
         var added = null
         var list = addedTokens || []
         for (var i = 0; i < list.length; i++) {
@@ -2899,12 +3065,12 @@ export function slotTakenLine(s, holdings) {
 
 /// Vest 0.10.3: the detail of the public claim choice: for a token schedule, names the token's
 /// dedicated account if held, otherwise its setup state. Never tells the user to pick another account.
-export function ownDestinationDetail(s, holdings, loaded, blocked, names) {
+export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer) {
     if (!s) return ""
     if (blocked) return "Needs Names Wallet 0.21.0"
     var label = labelled(s.beneficiary, names)
     if (isNative(s.token) || !loaded) return label
-    var existing = findTokenHoldingForSchedule(s, holdings)
+    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
     var token = scheduleTokenName(s)
     if (existing) {
         var acctLabel = labelled(existing.account || existing.account_base58, names)
@@ -3252,9 +3418,9 @@ export function walletSendHeading(kind) {
 }
 
 /// Controls disabled while a wallet-folder private claim is proving or a send is in progress.
-export function walletProvingLock(job, sendJob) {
+export function walletProvingLock(job, sendJob, startingSend) {
     var proving = !!(job && job.job)
-    var sending = !!(sendJob && (sendJob.job || sendJob.pendingStart))
+    var sending = !!(sendJob && (sendJob.job || sendJob.pendingStart)) || !!startingSend
     var locked = proving || sending
     return {
         proving: locked,

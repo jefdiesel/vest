@@ -1212,6 +1212,11 @@ mod backend_impl {
             items: &[(ScheduleId, Schedule)],
             preflight_batch: bool,
         ) -> Result<(), BackendError> {
+            if items.len() > crate::MAX_TOKEN_BATCH
+                && items.iter().any(|(_, s)| s.token != [0u8; 32])
+            {
+                return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
+            }
             if preflight_batch && !self.dry_run {
                 let (sim_accounts, sim_message, sim_programs) = self.build_create_tx(items)?;
                 let report = self.runtime.block_on(self.simulate_tx(
@@ -1312,6 +1317,9 @@ mod backend_impl {
             state: &Schedule,
             event: &Event,
         ) -> Result<(), BackendError> {
+            let public_target = self.public_claim_target.take();
+            let claim_target = self.claim_target.take();
+            let claim_as_of = self.claim_as_of.take();
             let address = self.address_of(id)?;
             let wallet = self.wallet()?;
             let chain = self
@@ -1341,15 +1349,15 @@ mod backend_impl {
             let fee_payer = None;
             let instruction = match event {
                 Event::Claimed { to_private, at, .. } => {
-                    // The queued targets are used up by this claim either way. Private claims
-                    // resolve via `resolve_claim_destination` (PR3); public claims go to
-                    // `public_claim_target` when explicitly set (e.g., a token's dedicated
-                    // account), else the beneficiary's own account.
-                    let public_target = self.public_claim_target.take();
+                    // The queued targets were already taken at the top of `send_op` so an early
+                    // error can never leave a stale target behind. Private claims resolve via
+                    // `resolve_claim_destination` (PR3); public claims go to `public_target`
+                    // when explicitly set (e.g., a token's dedicated account), else the
+                    // beneficiary's own account.
                     let (target, private) = super::resolve_claim_destination(
                         *to_private,
                         AccountId::new(state.beneficiary),
-                        self.claim_target.take(),
+                        claim_target,
                         |t| wallet.resolve_private_account(t),
                     )?;
                     let destination = match private {
@@ -1411,7 +1419,7 @@ mod backend_impl {
                             dest
                         }
                     };
-                    let as_of = self.claim_as_of.take().map_or(*at, |now| now.min(*at));
+                    let as_of = claim_as_of.map_or(*at, |now| now.min(*at));
                     Instruction::ClaimAsOf {
                         schedule: address,
                         to: destination,
@@ -1868,6 +1876,10 @@ mod backend_impl {
             self.public_claim_target = Some(AccountId::new(target));
         }
 
+        fn clear_public_claim_target(&mut self) {
+            self.public_claim_target = None;
+        }
+
         fn set_claim_as_of(&mut self, as_of: Timestamp) {
             self.claim_as_of = Some(as_of);
         }
@@ -1920,6 +1932,114 @@ mod backend_impl {
                 }
             };
             self.fee_estimate(&report).map(Some)
+        }
+    }
+
+    #[cfg(test)]
+    mod lez_tests {
+        use super::*;
+        use vesting_core::{CreateParams, ScheduleKind};
+
+        fn temp_lez_backend(tag: &str) -> (LezBackend, PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vest-sdk-lez-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("storage.json"), b"{}").unwrap();
+            let map_path = dir.join("map.json");
+            let backend = LezBackend::open_with_password(
+                "http://127.0.0.1:9",
+                &dir,
+                [0xAA; 32],
+                None,
+                &map_path,
+                Some(String::new()),
+            )
+            .unwrap();
+            (backend, dir)
+        }
+
+        fn dummy_schedule(token: [u8; 32]) -> Schedule {
+            let (state, _) = vesting_core::create(
+                CreateParams {
+                    creator: [0x01; 32],
+                    beneficiary: [0x02; 32],
+                    token,
+                    total: 1_000,
+                    kind: ScheduleKind::Linear {
+                        start: 0,
+                        end: 1_000,
+                    },
+                    cancelable: Some(true),
+                    transferable: Some(false),
+                    cancel_authority: None,
+                    milestone_authority: None,
+                },
+                500,
+            )
+            .unwrap();
+            state
+        }
+
+        #[test]
+        fn send_op_takes_claim_targets_and_as_of_before_first_error() {
+            let (mut backend, dir) = temp_lez_backend("send-op-take");
+            let state = dummy_schedule([0; 32]);
+            let event = Event::Claimed {
+                amount: 500,
+                claimed_total: 500,
+                at: 500,
+                to_private: false,
+            };
+
+            backend.set_public_claim_target([0x33; 32]);
+            backend.set_claim_target([0x44; 32]);
+            backend.set_claim_as_of(500);
+            assert!(backend.public_claim_target.is_some());
+            assert!(backend.claim_target.is_some());
+            assert!(backend.claim_as_of.is_some());
+
+            // Schedule id 999 is absent from the map, so `self.address_of(id)?` fails immediately.
+            let err = backend.send_op(999, &state, &event).unwrap_err();
+            assert!(matches!(err, BackendError::NotFound(999)), "{err:?}");
+            assert!(
+                backend.public_claim_target.is_none(),
+                "public_claim_target must be taken before the first `?`"
+            );
+            assert!(
+                backend.claim_target.is_none(),
+                "claim_target must be taken before the first `?`"
+            );
+            assert!(
+                backend.claim_as_of.is_none(),
+                "claim_as_of must be taken before the first `?`"
+            );
+
+            // `clear_public_claim_target` clears a queued public destination directly.
+            backend.set_public_claim_target([0x55; 32]);
+            assert!(backend.public_claim_target.is_some());
+            backend.clear_public_claim_target();
+            assert!(backend.public_claim_target.is_none());
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn send_create_statically_refuses_token_batch_over_60() {
+            let (mut backend, dir) = temp_lez_backend("token-batch");
+            let tok = dummy_schedule([0x77; 32]);
+            let items: Vec<(ScheduleId, Schedule)> = (0..61).map(|i| (i, tok.clone())).collect();
+            let err = backend.send_create(&items, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("backend I/O error: {}", crate::MAX_TOKEN_BATCH_MSG)
+            );
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

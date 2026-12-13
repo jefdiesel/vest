@@ -747,6 +747,7 @@ fn run<B: Backend>(
             for item in items {
                 params.push(item.into_params_with(&mut |text| ctx.resolve_text(text))?);
             }
+            vesting_sdk::check_token_batch_limit(&params).map_err(|e| e.message())?;
             let (states, events) = create_batch(params, now).map_err(core_error)?;
             let items: Vec<(ScheduleId, Schedule, Event)> = states
                 .into_iter()
@@ -1449,5 +1450,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, Some([0x55u8; 32]));
+    }
+
+    #[test]
+    fn create_batch_refuses_token_batch_over_60_and_allows_60_or_61_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = hex::encode([0x11u8; 32]);
+        let beneficiary = hex::encode([0x22u8; 32]);
+        let token = hex::encode([0x55u8; 32]);
+
+        let write_batch = |name: &str, count: usize, tok: &str| {
+            let rows: Vec<serde_json::Value> = (0..count)
+                .map(|_| {
+                    serde_json::json!({
+                        "creator": creator,
+                        "beneficiary": beneficiary,
+                        "token": tok,
+                        "total": "1000",
+                        "kind": { "type": "linear", "start": 1000, "end": 2000 },
+                        "cancelable": true,
+                        "transferable": false,
+                    })
+                })
+                .collect();
+            let path = dir.path().join(name);
+            fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+            path
+        };
+
+        let tok_61 = write_batch("tok61.json", 61, &token);
+        let cli_61 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            tok_61.to_str().unwrap(),
+        ]);
+        let err = execute(&cli_61).unwrap_err();
+        assert_eq!(
+            err,
+            "A token batch carries at most 60 schedules (the chain fits 63). Split the batch."
+        );
+
+        let tok_60 = write_batch("tok60.json", 60, &token);
+        let cli_60 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            tok_60.to_str().unwrap(),
+        ]);
+        assert_eq!(execute(&cli_60).unwrap().len(), 60);
+
+        let native = hex::encode([0u8; 32]);
+        let nat_61 = write_batch("nat61.json", 61, &native);
+        let cli_nat_61 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            nat_61.to_str().unwrap(),
+        ]);
+        assert_eq!(execute(&cli_nat_61).unwrap().len(), 61);
     }
 }
