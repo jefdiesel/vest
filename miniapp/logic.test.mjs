@@ -589,7 +589,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     ], [true, true, true, false]);
     check("Main.qml hides scanning line during scanProblem and clears scan state in saveNetwork", [
       qml.includes('visible: root.chainOpen && root.scanText !== "" && root.scanProblem === ""'),
-      /function saveNetwork\(\)[\s\S]{0,160}resetScan\(\)/.test(qml)
+      /function saveNetwork\(\)[\s\S]{0,1500}resetScan\(\)/.test(qml)
     ], [true, true]);
   }
 }
@@ -936,7 +936,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // N3 + guide link wrapping at 390 wide.
   check("N3: narrow 390px layout uses GridLayout in Choice/ImportRow/FactRow and wraps vest.guideLink", [
-    /component Choice:[\s\S]{0,900}GridLayout \{/.test(qml),
+    /component Choice:[\s\S]{0,1100}GridLayout \{/.test(qml),
     /component ImportRow: GridLayout \{/.test(qml),
     /objectName: "vest\.guideLink"[\s\S]{0,400}wrapMode: Text\.Wrap/.test(qml),
     /objectName: "vest\.guideLink"[\s\S]{0,400}Math\.min\(implicitWidth, parent\.width\)/.test(qml),
@@ -3029,4 +3029,96 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     '"wallet-folder-private-claim-short"',
     '"wallet-folder-proving"',
   ].every(s => renderPy.includes(s)), true);
+
+  // ── 0.11.0 review fixes ────────────────────────────────────────────────────────
+  const idleLock = L.walletProvingLock(null);
+  const activeLock = L.walletProvingLock({ job: "pc-1", scheduleId: "0", startedAt: 1000 });
+  check("0.11.0 fix 1: walletProvingLock gates signer, folder open/close, and network save while proving", [
+    idleLock.proving,
+    idleLock.canChangeSigner,
+    idleLock.canCloseFolder,
+    idleLock.canOpenFolder,
+    idleLock.canSaveNetwork,
+    idleLock.reason,
+    activeLock.proving,
+    activeLock.canChangeSigner,
+    activeLock.canCloseFolder,
+    activeLock.canOpenFolder,
+    activeLock.canSaveNetwork,
+    activeLock.reason.includes("proving"),
+  ], [false, true, true, true, true, "", true, false, false, false, false, true]);
+
+  check("0.11.0 fix 3: walletFolderError leaves macbook.local and missing network-file errors alone", [
+    L.walletFolderError("could not reach http://macbook.local:8080: connection refused"),
+    L.walletFolderError("/tmp/missing-net.json: No such file or directory"),
+  ], [
+    "could not reach http://macbook.local:8080: connection refused",
+    "/tmp/missing-net.json: No such file or directory",
+  ]);
+
+  const badPwReply = {
+    ok: false,
+    error: "Wrong password for this wallet folder.",
+    connected: true,
+    signer: "wallet",
+    wallet_open: false,
+    wallet_locked: true,
+    settings: { wallet_dir: "~/.lee/wallet" },
+  };
+  const badPwOutcome = L.walletOpenOutcome(badPwReply);
+  const badPwBanner = L.signerBanner({
+    hasSigner: false,
+    walletFolderLocked: badPwOutcome.locked,
+    walletDir: badPwReply.settings.wallet_dir,
+    namesState: "missing",
+    chainOpen: badPwOutcome.keepReadOnly,
+  });
+  check("0.11.0 fix 4: failed wallet open keeps read-only view, locked banner password field, and plain error", [
+    badPwOutcome.ok,
+    badPwOutcome.keepReadOnly,
+    badPwOutcome.locked,
+    badPwOutcome.error,
+    badPwBanner && badPwBanner.mode,
+    L.walletOpenOutcome({ ok: false, proving: true, error: "A private claim is still proving." }).proving,
+  ], [false, true, true, "Wrong password for this wallet folder.", "locked", true]);
+
+  const timeoutReply = L.reply("");
+  check("0.11.0 fix 5: walletClaimPollAction retries on timeout/transient errors and ends only on done/failed/unknown", [
+    L.walletClaimPollAction({ ok: true, status: "running" }).action,
+    L.walletClaimPollAction(timeoutReply).action,
+    L.walletClaimPollAction(timeoutReply).note,
+    L.walletClaimPollAction({ ok: false, error: "temporary hiccup" }).action,
+    L.walletClaimPollAction({ ok: false, unknown: true, error: "Unknown private claim job." }).action,
+    L.walletClaimPollAction({ ok: true, status: "done" }).action,
+    L.walletClaimPollAction({ ok: true, status: "failed", error: "reverted" }).action,
+    L.walletProvingLine(1000, 43000, L.WALLET_POLL_RETRY_LINE),
+  ], [
+    "running",
+    "retry",
+    "Still proving; checking again…",
+    "retry",
+    "unknown",
+    "done",
+    "failed",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 42 s. Still proving; checking again…",
+  ]);
+
+  check("0.11.0 fix 5: walletWriteUnclear detects timed-out or unclear replies vs explicit errors", [
+    L.walletWriteUnclear(timeoutReply),
+    L.walletWriteUnclear({ ok: false, error: "Request timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "" }),
+    L.walletWriteUnclear({ ok: false, error: "Not enough balance." }),
+    L.walletWriteUnclear({ ok: true }),
+  ], [true, true, true, false, false]);
+
+  check("0.11.0 fixes 1/4/5/7: QML proving locks, resume card, unclear write guard, and render.py lez() fixtures", [
+    qml.includes('objectName: "vest.settingsProvingLockLine"'),
+    qml.includes('objectName: "vest.networkProvingLockLine"'),
+    qml.includes('objectName: "vest.walletProvingCard"'),
+    qml.includes("maybeResumeWalletPrivateClaim()"),
+    qml.includes("Logic.walletOpenOutcome(r)"),
+    qml.includes("Logic.walletClaimPollAction(r)"),
+    qml.includes("Logic.WALLET_WRITE_UNCLEAR_LINE"),
+    !renderPy.includes('"31,333 LEZ"') && renderPy.includes('lez("31333")'),
+  ], [true, true, true, true, true, true, true, true]);
 }

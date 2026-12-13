@@ -22,6 +22,8 @@ Vest now opens directly on a working read-only view even when no wallet is insta
 - **Public claims to another public account:** Claiming to a different public account (`claim_call_to`) is available in Names Wallet mode; in wallet-folder mode public claims pay the schedule's beneficiary account directly.
 - **Batch create:** Batch schedule creation remains CLI-only (`vesting create-batch`).
 - **Local proving time:** Private claims prove on this computer (5–10 minutes on a recent Mac). Keep Vest open until the result appears.
+- **Closing Vest during a private claim's proof:** Closing Vest during a private claim's proof stops it; if that lands after the network accepted the claim but before the wallet saved, the wallet folder may not record the private note until it syncs again.
+- **Background scan while proving:** While a private claim proves, schedules found by the background scan are saved after the proof ends.
 
 ## Tests
 

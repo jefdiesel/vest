@@ -3233,12 +3233,12 @@ fn wallet_error_classification_and_home_expansion() {
     let _serial = lock();
     assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
     if let Ok(home) = std::env::var("HOME") {
-        assert_eq!(expand_home("~/.lee/wallet"), PathBuf::from(&home).join(".lee/wallet"));
+        assert_eq!(
+            expand_home("~/.lee/wallet"),
+            PathBuf::from(&home).join(".lee/wallet")
+        );
         assert_eq!(expand_home("~"), PathBuf::from(&home));
     }
-
-    let missing = classify_wallet_error("no wallet at /tmp/nope", None);
-    assert_eq!(missing, "No LEZ wallet folder found at that path.");
 
     let locked = classify_wallet_error("the wallet is encrypted: give its password", None);
     assert_eq!(
@@ -3250,14 +3250,264 @@ fn wallet_error_classification_and_home_expansion() {
     assert_eq!(wrong, "Wrong password for this wallet folder.");
     assert!(!wrong.contains("pw"));
 
-    let net = classify_wallet_error(
-        "https://rpc serves zone aa, not bb: check the RPC and the network",
-        None,
+    // Loose substrings like "mac" (macbook.local), "authentication", or "no such file"
+    // must never be rewritten into password or missing-folder errors.
+    let mac_rpc = "could not reach http://macbook.local:8080: connection refused";
+    assert_eq!(classify_wallet_error(mac_rpc, None), mac_rpc);
+    let auth_rpc = "authentication required on http://macbook.local:8080: no such file";
+    assert_eq!(classify_wallet_error(auth_rpc, None), auth_rpc);
+
+    // The decrypt step itself decides "wrong password" for an encrypted wallet.
+    assert_eq!(
+        classify_wallet_decrypt_error("unexpected storage error", Some("pw"), true),
+        "Wrong password for this wallet folder."
     );
     assert_eq!(
-        net,
-        "This network does not match the expected chain or zone. Check Network settings."
+        classify_wallet_decrypt_error(mac_rpc, Some("pw"), true),
+        mac_rpc
     );
+}
+
+#[test]
+fn names_mode_configure_error_is_unchanged() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    let mac_err = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "rpc": "http://macbook.local:8080",
+                "chain_id": "",
+                "zone_id": "",
+            })
+            .to_string(),
+        ),
+    );
+    let expected =
+        "http://macbook.local:8080 is not a local RPC: give its chain id or zone id (or a network file)";
+    assert_eq!(mac_err["ok"], false, "{mac_err}");
+    assert_eq!(mac_err["status"], expected, "{mac_err}");
+    assert_eq!(
+        mac_err["error"],
+        format!("Saved, but not connected: {expected}"),
+        "{mac_err}"
+    );
+
+    let missing_net = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "network_file": "/nonexistent/macbook-net.json",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(missing_net["ok"], false, "{missing_net}");
+    let err_text = missing_net["error"].as_str().unwrap_or("");
+    assert!(
+        err_text.starts_with("Saved, but not connected: "),
+        "{missing_net}"
+    );
+    assert!(
+        !err_text.contains("No LEZ wallet folder") && !err_text.contains("Wrong password"),
+        "{missing_net}"
+    );
+}
+
+#[test]
+fn wrong_wallet_password_keeps_readonly_view_and_locked_state() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    module.set_expected_wallet_password(Some("secret"));
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+
+    let bad = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex_id(0x99),
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "wrong",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(bad["connected"], true, "{bad}");
+    assert_eq!(bad["wallet_open"], false, "{bad}");
+    assert_eq!(bad["wallet_locked"], true, "{bad}");
+    assert_eq!(bad["has_password"], false, "{bad}");
+    assert_eq!(bad["settings"]["wallet_dir"], "/tmp/vest-test-wallet");
+    assert_eq!(bad["error"], "Wrong password for this wallet folder.");
+
+    // The read-only client stays connected so schedules remain readable.
+    rpc.push_ok("getAccountView", clock_answer(500));
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+
+    // Entering the right password unlocks the wallet folder cleanly.
+    let good = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "secret",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!(good["wallet_open"], true, "{good}");
+    assert_eq!(good["wallet_locked"], false, "{good}");
+}
+
+#[test]
+fn close_wallet_and_configure_refuse_while_private_claim_proving() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    let opened = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "pw",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(opened["ok"], true, "{opened}");
+
+    let state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    module.private_claim_jobs.insert(
+        "pc-live".to_string(),
+        PrivateClaimJob {
+            schedule_id: 7,
+            started_ms: now_epoch_ms(),
+            state: Arc::clone(&state),
+            refreshed_parent: false,
+        },
+    );
+
+    // Empty-id status returns the running job so a reloaded view can resume progress.
+    let resumed = parse(module.claim_private_status(""));
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["status"], "running", "{resumed}");
+    assert_eq!(resumed["job"], "pc-live", "{resumed}");
+    assert_eq!(resumed["schedule_id"], 7, "{resumed}");
+
+    // close_wallet and signer/folder/network configure changes are refused while proving.
+    let closed = parse(module.close_wallet());
+    assert_eq!(closed["ok"], false, "{closed}");
+    assert_eq!(closed["proving"], true, "{closed}");
+    assert_eq!(closed["error"], PROVING_IN_PROGRESS, "{closed}");
+    assert!(module.private_claim_jobs.contains_key("pc-live"));
+    assert_eq!(module.wallet_open, true);
+    assert!(module.password.is_some());
+
+    for patch in [
+        json!({ "signer": "names" }),
+        json!({ "wallet_dir": "/tmp/other-wallet" }),
+        json!({ "rpc": "http://127.0.0.1:99" }),
+    ] {
+        let refused = parse(module.configure(&patch.to_string()));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["proving"], true, "{refused}");
+        assert_eq!(refused["error"], PROVING_IN_PROGRESS, "{refused}");
+    }
+
+    // Once the job finishes, empty-id status is idle and close_wallet succeeds.
+    *state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true, "amount": "500" }));
+    let idle = parse(module.claim_private_status(""));
+    assert_eq!(idle["ok"], true, "{idle}");
+    assert_eq!(idle["status"], "idle", "{idle}");
+
+    let closed_after = parse(module.close_wallet());
+    assert_eq!(closed_after["ok"], true, "{closed_after}");
+    assert_eq!(closed_after["signer"], "names");
+    assert_eq!(closed_after["has_password"], false);
+}
+
+#[test]
+fn sponsor_is_cleared_after_create_and_create_batch() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+
+    // 1. Sponsored create sets sponsor for that call and clears it immediately after.
+    let sponsored_row = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(0x62),
+        "total": "1000", "kind": linear(0, 1000),
+        "cancelable": true, "transferable": true,
+        "sponsor_deposit": "500", "sponsor_per_claim": "100"
+    })
+    .to_string();
+    let r1 = parse(module.create(&sponsored_row));
+    assert_eq!(r1["ok"], true, "{r1}");
+
+    // 2. Unsponsored create right after must NOT inherit the earlier sponsor.
+    let unsponsored_row = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(0x62),
+        "total": "1000", "kind": linear(0, 1000),
+        "cancelable": true, "transferable": true
+    })
+    .to_string();
+    let r2 = parse(module.create(&unsponsored_row));
+    assert_eq!(r2["ok"], true, "{r2}");
+
+    // 3. A sponsored create that fails in the SDK must still clear sponsor afterwards.
+    let failing_sponsored = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(0x62),
+        "total": "1000", "kind": linear(1000, 500),
+        "cancelable": true, "transferable": true,
+        "sponsor_deposit": "800", "sponsor_per_claim": "200"
+    })
+    .to_string();
+    let r3 = parse(module.create(&failing_sponsored));
+    assert_eq!(r3["ok"], false, "{r3}");
+
+    // 4. create_batch sets sponsor for one batch and clears it before the next batch.
+    let sponsored_batch = json!([
+        {
+            "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(0x62),
+            "total": "1000", "kind": linear(0, 1000),
+            "sponsor_deposit": "600", "sponsor_per_claim": "150"
+        }
+    ])
+    .to_string();
+    let b1 = parse(module.create_batch(&sponsored_batch));
+    assert_eq!(b1["ok"], true, "{b1}");
+
+    let unsponsored_batch = json!([
+        {
+            "creator": hex_id(1), "beneficiary": hex_id(2), "token": hex_id(0x62),
+            "total": "1000", "kind": linear(0, 1000)
+        }
+    ])
+    .to_string();
+    let b2 = parse(module.create_batch(&unsponsored_batch));
+    assert_eq!(b2["ok"], true, "{b2}");
+
+    match module.client.as_ref().unwrap().backend() {
+        AppBackend::Wallet(b) => {
+            assert_eq!(b.sponsor(), None);
+            assert_eq!(
+                b.submitted_sponsors(),
+                &[
+                    Some((500, 100)),
+                    None,
+                    Some((600, 150)),
+                    None,
+                ]
+            );
+        }
+        AppBackend::Names(_) => panic!("expected wallet backend"),
+    }
 }
 
 #[test]
@@ -3286,7 +3536,13 @@ fn claim_private_start_and_status_run_to_done_and_failed() {
     let mut module = fresh(500, 0);
     module.create(&create_row("1000", linear(0, 1000)));
 
-    assert_eq!(parse(module.claim_private_status("pc-999"))["ok"], false);
+    let unknown = parse(module.claim_private_status("pc-999"));
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    assert_eq!(unknown["unknown"], true, "{unknown}");
+
+    let idle = parse(module.claim_private_status(""));
+    assert_eq!(idle["ok"], true, "{idle}");
+    assert_eq!(idle["status"], "idle", "{idle}");
 
     // Valid private account of the wallet -> starts immediately, then completes.
     let started = parse(module.claim_private_start(0, &hex_id(5)));

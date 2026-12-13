@@ -96,6 +96,8 @@ mod json {
         now: Timestamp,
         state: StateFile,
         accounts: Vec<WalletAccount>,
+        sponsor: Option<(u128, u128)>,
+        submitted_sponsors: Vec<Option<(u128, u128)>>,
     }
 
     impl JsonFileBackend {
@@ -121,7 +123,27 @@ mod json {
                 now,
                 state,
                 accounts,
+                sponsor: None,
+                submitted_sponsors: Vec::new(),
             })
+        }
+
+        pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
+            self.sponsor = Some((deposit, per_claim));
+        }
+
+        pub fn clear_sponsor(&mut self) {
+            self.sponsor = None;
+        }
+
+        #[allow(dead_code)]
+        pub fn sponsor(&self) -> Option<(u128, u128)> {
+            self.sponsor
+        }
+
+        #[allow(dead_code)]
+        pub fn submitted_sponsors(&self) -> &[Option<(u128, u128)>] {
+            &self.submitted_sponsors
         }
 
         fn flush(&self) -> Result<(), BackendError> {
@@ -173,6 +195,7 @@ mod json {
         fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
             let bytes = borsh::to_vec(event).map_err(|e| BackendError::Decode(e.to_string()))?;
             self.state.events.push(hex::encode(bytes));
+            self.submitted_sponsors.push(self.sponsor);
             self.flush()
         }
     }

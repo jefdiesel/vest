@@ -363,6 +363,19 @@ mod backend_impl {
             })
         }
 
+        /// Whether the wallet folder's `storage.json` is encrypted (never prompts on stdin).
+        pub fn wallet_is_encrypted(wallet_dir: &Path) -> Result<bool, BackendError> {
+            let wallet_storage = wallet_dir.join("storage.json");
+            if !wallet_storage.exists() {
+                return Err(BackendError::Io(format!(
+                    "no wallet at {}",
+                    wallet_dir.display()
+                )));
+            }
+            wallet::storage::Storage::is_encrypted(&wallet_storage)
+                .map_err(|e| BackendError::Io(e.to_string()))
+        }
+
         /// Measurements: turn the read caches (program catalog, schedule states) off.
         #[doc(hidden)]
         pub fn set_caching(&mut self, on: bool) {
@@ -406,6 +419,11 @@ mod backend_impl {
         /// Fee sponsorship of private claims for new token schedules.
         pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
             self.sponsor = Some(Sponsor { deposit, per_claim });
+        }
+
+        /// Clear any fee sponsorship set by [`Self::set_sponsor`].
+        pub fn clear_sponsor(&mut self) {
+            self.sponsor = None;
         }
 
         /// Simulate writes only; each reports the wallet's dry-run (cycles, bytes, fee) as an error.

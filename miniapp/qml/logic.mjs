@@ -439,7 +439,7 @@ export function reply(raw) {
     var said = typeof raw === "string" ? raw : JSON.stringify(raw)
     if (/module not connected|module not reachable|no such (module|method)|unknown (module|method)|method not found|module not found|not loaded|is not installed/i.test(said || ""))
         return { ok: false, missing: true, error: "The Vesting module isn't installed or isn't running (" + said + "). Install it and reopen the app." }
-    return { ok: false, error: "No answer from the Vesting module (it may still be busy, e.g. proving a private claim); try again." }
+    return { ok: false, unclear: true, error: "No answer from the Vesting module (it may still be busy, e.g. proving a private claim); try again." }
 }
 
 // ── Module data ──────────────────────────────────────────────────────────────────────
@@ -2569,6 +2569,9 @@ export const WALLET_FOLDER_HINT = "~/.lee/wallet"
 export const WALLET_FOLDER_WARNING = "Do not use the same wallet folder in another app at the same time."
 export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to use it."
 export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
+export const WALLET_PROVING_LOCK_LINE = "A private claim is still proving. Wait for it to finish before changing signers or network settings."
+export const WALLET_POLL_RETRY_LINE = "Still proving; checking again…"
+export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before sending again."
 
 /// Schedules shown in `category` ("claimable" | "unvested" | "closed").
 /// With a signer: only schedules paying your accounts (identical to 0.10.6).
@@ -2595,7 +2598,7 @@ export function walletFolderError(error) {
     var raw = clean(String(error || "")).trim()
     if (raw === "") return "Couldn't open the wallet folder."
     var low = raw.toLowerCase()
-    if (low.indexOf("no wallet at") >= 0 || low.indexOf("no lez wallet folder") >= 0 || low.indexOf("missing storage.json") >= 0 || low.indexOf("no such file") >= 0)
+    if (low.indexOf("no wallet at") >= 0 || low.indexOf("no lez wallet folder") >= 0 || low.indexOf("missing storage.json") >= 0)
         return "No LEZ wallet folder found at that path."
     if (low.indexOf("encrypted") >= 0 || low.indexOf("wallet folder is locked") >= 0 || low.indexOf("give its password") >= 0)
         return "This wallet folder is locked. Enter its password to open it."
@@ -2746,15 +2749,80 @@ export function walletPrivateCheck(summary, decimals, names) {
     }
 }
 
-/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time.
-export function walletProvingLine(startedAt, nowMs) {
+/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time,
+/// with an optional status note (e.g. "Still proving; checking again…" after a timed-out poll).
+export function walletProvingLine(startedAt, nowMs, note) {
     var start = num(startedAt)
     var now = num(nowMs)
     var secs = start > 0 && now > start ? Math.floor((now - start) / 1000) : 0
     var mins = Math.floor(secs / 60)
     var rem = secs % 60
     var elapsed = mins > 0 ? mins + " min " + rem + " s" : secs + " s"
-    return WALLET_PROVING_BASE + " Elapsed: " + elapsed + "."
+    var base = WALLET_PROVING_BASE + " Elapsed: " + elapsed + "."
+    var extra = note ? clean(String(note)).trim() : ""
+    return extra !== "" ? base + " " + extra : base
+}
+
+/// Controls disabled while a wallet-folder private claim is proving.
+export function walletProvingLock(job) {
+    var proving = !!(job && job.job)
+    return {
+        proving: proving,
+        canChangeSigner: !proving,
+        canCloseFolder: !proving,
+        canOpenFolder: !proving,
+        canSaveNetwork: !proving,
+        reason: proving ? WALLET_PROVING_LOCK_LINE : ""
+    }
+}
+
+/// Interpret the `configure` answer for opening a LEZ wallet folder:
+/// keeps the read-only view and locked password field when the module fell back cleanly.
+export function walletOpenOutcome(r) {
+    var x = r || {}
+    if (x.proving === true) {
+        return { ok: false, proving: true, keepReadOnly: false, locked: false, error: clean(x.error || WALLET_PROVING_LOCK_LINE) }
+    }
+    if (x.ok === true) {
+        return { ok: true, proving: false, keepReadOnly: false, locked: false, error: "" }
+    }
+    var keepReadOnly = x.connected === true
+    var locked = x.signer === "wallet" && x.wallet_open !== true && x.wallet_locked === true
+    return {
+        ok: false,
+        proving: false,
+        keepReadOnly: keepReadOnly,
+        locked: locked,
+        error: walletFolderError(x.error)
+    }
+}
+
+/// Classify one `claim_private_status` poll answer: transient poll errors or timeouts keep
+/// polling; only `done`, `failed`, or an explicit `unknown: true` from the module ends the job.
+export function walletClaimPollAction(r) {
+    var x = r || {}
+    if (x.ok === true) {
+        if (x.status === "done") return { action: "done" }
+        if (x.status === "failed") return { action: "failed", error: clean(x.error || "The private claim failed.") }
+        if (x.status === "running") return { action: "running" }
+        return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+    }
+    if (x.unknown === true) {
+        return { action: "unknown", error: clean(x.error || "Unknown private claim job.") }
+    }
+    return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+}
+
+/// Whether a direct wallet-folder write reply timed out or was unclear (may have been sent):
+/// do not offer the action again as if nothing was sent; tell the user to check the list.
+export function walletWriteUnclear(r) {
+    if (!r || typeof r !== "object") return true
+    if (r.ok === true) return false
+    if (r.unclear === true) return true
+    var err = String(r.error || "")
+    if (err.trim() === "") return true
+    if (/timed?\s*out|timeout|no answer from the vesting module|unreadable reply/i.test(err)) return true
+    return false
 }
 
 /// Confirmation sheet copy for wallet-folder direct writes (create, cancel, irrevocable, signal, transfer).
