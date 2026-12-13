@@ -571,6 +571,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ata_core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "lee_core",
+ "risc0-zkvm",
+]
+
+[[package]]
 name = "atomic-polyfill"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9305,6 +9314,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "ata_core",
  "borsh",
  "bs58",
  "clap",

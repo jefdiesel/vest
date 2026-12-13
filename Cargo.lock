@@ -573,7 +573,6 @@ dependencies = [
 [[package]]
 name = "ata_core"
 version = "0.1.0"
-source = "git+https://github.com/logos-blockchain/lez-programs.git?rev=06c539b599dccde382947aaa22b3ae21274283b4#06c539b599dccde382947aaa22b3ae21274283b4"
 dependencies = [
  "borsh",
  "lee_core",

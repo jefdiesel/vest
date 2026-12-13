@@ -38,7 +38,7 @@ borsh = { version = "1", features = ["derive"] }
 
 # LEZ v0.4.1, pinned to upstream commit 347821138182b9daf09b5a8472ef003d959f51b2 (tag v0.4.1).
 anyhow = { version = "1", optional = true }
-ata_core = { git = "https://github.com/logos-blockchain/lez-programs.git", rev = "06c539b599dccde382947aaa22b3ae21274283b4", optional = true }
+ata_core = { path = "../vendor/lez-programs-ata/core", optional = true }
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"], optional = true }
 # `prove`: private claims are proven in-process (RISC0_PROVER=local), never through an external r0vm.
 lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["prove"], optional = true }
