@@ -143,6 +143,7 @@ Item {
     property string creatorWanted: ""          // 0.9.2: the "Paid from" account to keep across a re-share
     property var cancelLanded: null            // 0.9.2: {id, code, tx, line} until a read shows what the cancel refunded
     property int privateClaimGen: 0            // bumped on cancel, new private claim or disconnect
+    property int publicFeeGen: 0               // bumped on cancel or new public claim fee quote
     property bool pendingResumeDone: false     // checked settings.pending_private_claim once
     property var sheet: null                   // a step that can't be undone: {kind, schedule}
     property string resultLine: ""
@@ -1994,12 +1995,26 @@ Item {
                             fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
                 return
             }
+            var payer = r.caller_hex || s.beneficiary
+            publicFeeGen += 1
+            var feeGen = publicFeeGen
             confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
-                        destAccount: dest, to: to, approveAs: to !== "" ? (r.caller_hex || s.beneficiary) : "",
-                        feePayer: r.caller_hex || s.beneficiary,
-                        fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
+                        destAccount: dest, to: to, approveAs: to !== "" ? payer : "",
+                        feePayer: payer,
+                        feeText: "Estimating the fee… " + Logic.publicFeeLine(Logic.labelled(payer, root.names)),
+                        fee: { ok: true, message: "", alarm: false } }
+            var payerArg = payer ? ("Public/" + Logic.base58Of(payer)) : ""
+            call("pre_claim_summary", [Logic.scheduleArg(s), payerArg], function(q) {
+                if (feeGen !== root.publicFeeGen || !root.confirm || root.confirm.isPrivate || root.confirm.walletSigner || root.confirm.needsHolding) return
+                var payerLabel = Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)
+                var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals)
+                root.confirm = Object.assign({}, root.confirm, {
+                    feeText: parsed.fee,
+                    fee: { ok: true, message: parsed.status, alarm: parsed.alarm }
+                })
+            }, 20000)
         }
         if (to !== "") call("claim_call_to", [Logic.scheduleArg(s), to], built, 120000)
         else call("claim_call", [Logic.scheduleArg(s)], built, 120000)
@@ -2169,6 +2184,7 @@ Item {
 
     function cancelClaim() {
         if (walletPrivateJob !== null || (walletSendJob !== null && walletSendJob.kind === "claim")) return
+        publicFeeGen += 1
         var hadRequest = false
         var scheduleId = confirm ? String(confirm.id || "") : (selected ? String(selected.id) : "")
         if (confirm && confirm.isPrivate) {
@@ -3394,7 +3410,7 @@ Item {
                     }
                     FactRow {
                         look: root.look; key: "Network fee"
-                        value: root.confirm && (root.confirm.isPrivate || root.confirm.walletSigner)
+                        value: root.confirm && (root.confirm.isPrivate || root.confirm.walletSigner || root.confirm.feeText)
                             ? (root.confirm.feeText || "Working out the fee…")
                             : root.confirm ? Logic.publicFeeLine(Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)) : ""
                     }
@@ -3412,11 +3428,11 @@ Item {
                         text: root.confirm && root.confirm.isPrivate ? Logic.privateFeeWaitLine(root.confirm.checkStartedAt, root.tick) : ""
                     }
                     Body {
-                        // A public claim in Names mode says the fee once (the row above); this line
-                        // is for the private fee check, wallet-folder fee check, and any refusal.
-                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok || (root.confirm.walletSigner && root.confirm.fee.message !== "")))
+                        objectName: "vest.feeCheckLine"
+                        // Private fee check, wallet-folder fee check, Names-mode public fee check when known, and any refusal.
+                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok || (!root.confirm.needsHolding && root.confirm.fee.message !== "")))
                         text: root.confirm ? root.confirm.fee.message : ""
-                        color: root.confirm && !root.confirm.fee.ok && !root.confirm.checkingFee ? look.alarm : look.dim
+                        color: root.confirm && (!root.confirm.fee.ok || root.confirm.fee.alarm) && !root.confirm.checkingFee ? look.alarm : look.dim
                     }
                     Body {
                         objectName: "vest.privateFeeLeaves"

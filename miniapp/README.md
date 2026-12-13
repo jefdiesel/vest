@@ -1,7 +1,6 @@
 # Vest mini-app for Basecamp
 
-The current packages are `vesting_ui` 0.11.0 and `vesting` 0.10.0 (LEZ v0.4.1, the official testnet) on macOS Apple silicon. Linux is
-to be rebuilt once from the final Mac version.
+The unreleased packages in this tree are `vesting_ui` 0.11.0 and `vesting` 0.10.0 (LEZ v0.4.1, the official testnet; last published release is `0.10.6`). Linux `.lgx` packages are to be rebuilt once from the final release tree.
 
 Two Basecamp packages:
 
@@ -37,13 +36,14 @@ The module's calls (`module/rust-lib/src/lib.rs`; each answers JSON `{"ok":true,
 | `settings()`, `configure(json)`, `close_wallet()` | The settings (never includes the password), the network in use, `connected`, `wallet_open`, and `wallet_locked`. `configure` saves settings (keeping `password` in memory only) and reconnects. `close_wallet` drops any opened wallet folder and wipes the in-memory password, returning to read-only / Names mode. |
 | `accounts()`, `token_holdings()`, `check_token(definition)` | The wallet's public and private accounts with native balances; public token holdings under the canonical token program (and earlier deployments); canonical token definition check. All three work in both Names Wallet mode and wallet-folder mode. |
 | `list()`, `now()` | `Client::list()` with the roles the wallet holds in each schedule (or canonical scanned schedules read-only when no signer is active); the chain's clock. |
-| `pre_claim_summary(id, private_target)` | `Client::pre_claim_summary`: claimable now, the **simulated fee** of the very claim (the wallet's dry run), fee reserve/shortfall, `fee_covered`, and for private targets the full `disclosure` text. |
+| `pre_claim_summary(id, private_target)` | `Client::pre_claim_summary`: claimable now, the **estimated/simulated fee** of the claim (the wallet's dry run in wallet-folder mode, or head `getFeeState` + paying account balance for public claims in Names Wallet mode when given `""` or `"Public/<payer>"`), fee reserve/shortfall, `fee_covered`, and for private targets the full `disclosure` text. |
 | `create(json)`, `create_batch(json)` | `Client::create`, `Client::create_batch` (wallet-folder mode). |
 | `claim_public(id)`, `claim_private(id, target)` | `Client::claim_public` / `claim_private` (wallet-folder mode). A private target must be a private account the wallet holds (else code 1001), and a claim whose fee payer cannot cover the simulated fee is not sent. |
+| `wallet_send_start(kind, args_json)`, `wallet_send_status(job)` | Non-blocking wallet-folder writes (`create`, `claim`, `cancel`, `make_irrevocable`, `signal_milestone`, `transfer`): starts the write on a background worker thread and returns `{job, kind, state, started_ms}` at once; status returns `running`, `done`, `failed`, or `idle`. |
 | `claim_private_start(id, target)`, `claim_private_status(job_id)` | Non-blocking wallet-folder private claim: starts proving in the background and returns `{job, status: "running", started_ms}` at once; status returns `running`, `done` (with `tx` / `tx_hash`), or `failed` (with `error`). Reuses `claim_private`. |
 | `cancel(id)`, `make_irrevocable(id)`, `signal_milestone(id, index)`, `transfer_beneficiary(id, to)` | The matching `Client` calls. |
 | `import_schedule(account)` | Gives a schedule account made elsewhere a local id, so its beneficiary sees it (the app's "Add a schedule by code", under Unvested). |
-| `discover(max_blocks)` | Finds schedules on the chain by itself (the chain has no lookup by beneficiary): reads at most `max_blocks` blocks (text; empty = 2000, at most 10000) after the last one read, from the program's first block (`programs.vesting.floor_block` of the network file, 38700 on the built-in network). One RPC call at a time, at least 1 s apart, and about 10 s per call. Blocks are `common::block::Block` (LEZ rc3); an actor whose program account is Vest's (compared as bytes) is an account to read, and an account holding a schedule is remembered with its last state. Schedules whose current beneficiary (or creator) is one of the wallet's accounts are imported, so `list()` shows them; a schedule touched again later is read again (a transfer to you or away from you). Answer: `{chain_id, from_block, to_block, tip, done, found, new, incoming, known, pending}`; `found` lists the schedules paying you that this call added (base58), `new` the same with their creator. The app calls it again until `done`, then every minute. State: `vesting-discover.json` in the module's folder, per chain id and program (another one starts over). |
+| `discover(max_blocks)` | Finds schedules on the chain by itself (the chain has no lookup by beneficiary): reads at most `max_blocks` blocks (text; empty = 2000, at most 10000) after the last one read, from the program's first block (`programs.vesting.floor_block` of the network file, `12604` on the built-in network). One RPC call at a time, at least 1 s apart, and about 10 s per call. Blocks are `common::block::Block` (LEZ v0.4.1); an actor whose program account is Vest's (compared as bytes) is an account to read, and an account holding a schedule is remembered with its last state. Schedules whose current beneficiary (or creator) is one of the wallet's accounts are imported, so `list()` shows them; a schedule touched again later is read again (a transfer to you or away from you). Answer: `{chain_id, from_block, to_block, tip, done, found, new, incoming, known, pending}`; `found` lists the schedules paying you that this call added (base58), `new` the same with their creator. The app calls it again until `done`, then every minute. State: `vesting-discover.json` in the module's folder, per chain id and program (another one starts over). |
 | `incoming(accounts_json)` | For another app (Names Wallet): the known schedules paying any of the accounts (a JSON array, base58 or hex), from the scan state only, no new scanning: `{to_block, tip, time, schedules: [{address, creator, beneficiary (hex, with *_base58), total_display, claimed_display, claimable_display (with the unit, e.g. "1,000 LEZ"), next_unlock_ms, status}]}`; status is `unvested` (nothing claimable now, more to come), `claimable` or `closed` (all claimed, or cancelled with nothing left). Times use the computer's clock. |
 | `resolve_name(name)` | An LNS name through the network's LNS registry (as the CLI resolves it). The app calls it for an address typed in the payout box, and for a name while the wallet isn't connected; with the wallet connected a name is looked up through the wallet instead (below). |
 | `set_accounts(json)`, `claim_call(id)` | Names Wallet mode: the accounts Names granted, and a public LEZ claim built as a Names `propose_call` (program, accounts, instruction, summary). |
@@ -64,14 +64,14 @@ Settings name an earlier program, it is refused in words that name the current o
 those rows "Earlier Vest (VESTTEST)" and refuses a built call whose `program` isn't the row's.
 
 When using **Names Wallet** (the default signer), the app talks to the person's wallet through
-the **Names Wallet SDK** 1.0.0: `qml/NamesWallet.qml` and `qml/NamesWalletSDK.mjs`, copied
+the **Names Wallet SDK** 1.1.0: `qml/NamesWallet.qml` and `qml/NamesWalletSDK.mjs`, copied
 unchanged from the Names repository's `sdk/qml/` (as the kit is copied; `logic.test.mjs` checks
 their hashes, so a new copy is a deliberate change). Vest never names a wallet module: the SDK
 finds the wallet among Basecamp's installed packages (`getWallet`: Names, or another wallet that
 declares the SDK; with several, the person chooses once and Vest remembers it; Settings shows the
 wallet in use and can change it). The SDK makes every wallet call (`get_config`, `request_access`,
-`granted_accounts`, `account_balances`, `propose_call`, `request_status`, `cancel_request`,
-`drop_access`, `resolve`), retries busy ones on a timer each, never sends a proposal twice, says
+`granted_accounts`, `account_balances`, `propose_call`, `propose_private_call`, `request_status`,
+`cancel_request`, `drop_access`, `resolve`), retries busy ones on a timer each, never sends a proposal twice, says
 each state in plain words, and takes the person to the wallet with Basecamp's navigation intent
 (`basecamp.apps.launch`, declared in `metadata.json` `uses`); the wallet brings them back once the
 request is answered. With Names Wallet connected, an LNS name typed in the payout box is looked up
@@ -81,7 +81,8 @@ it found.
 When using a **LEZ wallet folder** instead (chosen from the top banner or Settings), Vest's core
 module opens the local `storage.json` folder directly with an optional password kept in memory
 only. Every write shows Vest's own confirmation sheet first (with estimated fee, gas check, and
-privacy disclosure for private claims), and private claims run non-blockingly via
+privacy disclosure for private claims); non-private writes run on a background worker thread via
+`wallet_send_start` / `wallet_send_status`, and private claims prove in the background via
 `claim_private_start` / `claim_private_status`. **Trade-off:** Names Wallet keeps your keys in its
 own app and shows its own approval screen for every transaction; a LEZ wallet folder is opened by
 Vest itself so Vest can sign directly without installing another app. Vest keeps only its own words
@@ -107,7 +108,7 @@ unless it is local (`127.0.0.1`).
 
 ```sh
 node --test miniapp/logic.test.mjs                 # the view's logic
-cargo test -p vesting-module-core                  # every module call on the JSON test ledger (13 tests)
+cargo test -p vesting-module-core                  # module core unit tests (JSON ledger + mocked RPC)
 cargo build -p vesting-module-core --features lez  # the chain build of the module's core
 ```
 
@@ -138,13 +139,15 @@ loads: it lists every undefined symbol nothing provides (the plugin links with
 `-undefined dynamic_lookup`, so a missing library only shows at load) and dlopens it.
 
 `tools/render.py` renders `qml/Main.qml` offscreen at 1250x700 with a stand-in vesting module,
-wallet and package list (38 scenarios: first run, connecting, Names missing or on another
+wallet and package list (60 scenarios: first run, connecting, Names missing or on another
 network, read-only with no wallet installed, a wallet that speaks another SDK version, two wallets
-to choose from and the choice in Settings, the guides, no schedules, a schedule, a claim waiting in
-Names and its result, create, the payout box's lookup of an address and of a name through Names,
-the cancel confirmation, settings, a saved wallet folder locked after restart, wallet-folder setup,
-wallet-folder public claim confirmation, wallet-folder private claim confirmation covered and short
-of gas, and wallet-folder proving in progress) and fails on any QML error.
+to choose from and the choice in Settings, the guides, no schedules, a schedule, public claim
+confirmation with and without fee estimate, a claim waiting in Names and its result, create, the
+payout box's lookup of an address and of a name through Names, the cancel confirmation, settings,
+two-deployment and `TKNA` narrow views, a saved wallet folder locked after restart, wallet-folder
+setup, wallet-folder public claim confirmation, wallet-folder private claim confirmation covered
+and short of gas, wallet-folder proving, and wallet-folder background sending) and fails on any
+QML error.
 
 The screen uses the shared kit in `qml/kit/` (Look, Action, PageHeader, Field, DateTimeField,
 FactRow, TechDetails, Tick, Link, RunsOn, BackButton), copied unchanged from the Program Registry browser
@@ -158,7 +161,7 @@ sending back to the registry's kit).
 - Do not use the same LEZ wallet folder in another app or CLI at the same time as Vest; concurrent writers to `storage.json` can race or leave stale private state.
 - Batch creation (`create_batch`) remains CLI-only; the app creates one schedule per transaction.
 - In wallet-folder mode, public claims pay the schedule's beneficiary account directly (`claim_call_to` to another public account is Names Wallet mode only).
-- The module answers one call at a time (private proving in wallet-folder mode runs on a background thread via `claim_private_start` / `claim_private_status` so polling and UI reads stay responsive).
+- The module answers one call at a time; wallet-folder writes (`wallet_send_start` / `wallet_send_status`) and wallet-folder private proving (`claim_private_start` / `claim_private_status`) run on background worker threads so polling and UI reads stay responsive.
 - Schedule ids are local to the module's data folder. Vest discovers schedules automatically from the chain (`discover`); the schedule code (**Unvested**, **Add a schedule by code**) stays as a fallback.
 - Display maths use the module's chain time and match `vesting-core` exactly (fixed cases from `core/tests/unit.rs` in the Node tests; a decimal-limb fallback where QML has no BigInt).
 - Only the beneficiary address is public at creation (as the RFP specifies); commitment-based anonymous beneficiaries are not offered.

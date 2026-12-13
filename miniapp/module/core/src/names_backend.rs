@@ -28,13 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use vesting_core::{AccountId, Event, Schedule, Timestamp};
+use vesting_core::{AccountId, Event, Schedule, ScheduleKind, Timestamp};
 use vesting_program::{
     clock, config_address, schedule_seed, Asset, ConfigState, Instruction, NewSchedule,
     ScheduleState, Sponsor, CONFIG_STATE_TAG, CONFIG_VERSION,
 };
 use vesting_sdk::names::{base58, RpcClient};
-use vesting_sdk::{Backend, BackendError, ScheduleId};
+use vesting_sdk::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
 
 /// What the module's direct writes answer with Names Wallet as the signer: those go through
 /// Names Wallet as `propose_call`s (`create_call`, `claim_call`, `cancel_call`, ...), which the
@@ -227,8 +227,8 @@ pub fn read_on_chain_config_rpc(
     if bytes.is_empty() {
         return Ok(None);
     }
-    let cfg: ConfigState = borsh::from_slice(&bytes)
-        .map_err(|e| format!("could not decode vesting config: {e}"))?;
+    let cfg: ConfigState =
+        borsh::from_slice(&bytes).map_err(|e| format!("could not decode vesting config: {e}"))?;
     if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
         return Err(format!(
             "unexpected vesting config (tag={}, version={})",
@@ -335,8 +335,8 @@ pub fn clock_rpc(rpc: &RpcClient) -> Result<Timestamp, String> {
     let bytes = rpc
         .get_actor_state(&base58(&clock_account), &base58(&clock_program))
         .map_err(|e| format!("could not read the chain's clock: {e}"))?;
-    let (_, timestamp): (u64, u64) = borsh::from_slice(&bytes)
-        .map_err(|e| format!("could not read the chain's clock: {e}"))?;
+    let (_, timestamp): (u64, u64) =
+        borsh::from_slice(&bytes).map_err(|e| format!("could not read the chain's clock: {e}"))?;
     if timestamp == 0 {
         return Err("could not read the chain's clock".into());
     }
@@ -422,6 +422,77 @@ pub struct NamesBackend {
     map_path: PathBuf,
     map: IdMap,
     accounts: Vec<WalletAccount>,
+    /// Caller set by `Backend::set_caller` before `estimate_fee` (the paying account).
+    caller: Option<AccountId>,
+}
+
+/// Extract `(base_fee_exec, base_fee_stor)` from a LEZ `getFeeState` RPC reply.
+pub(crate) fn parse_fee_state(value: &Value) -> Result<(u128, u128), String> {
+    let root = value
+        .get("fee_state")
+        .or_else(|| value.get("base_fees"))
+        .unwrap_or(value);
+    let pick = |keys: &[&str]| -> Option<u128> {
+        for key in keys {
+            if let Some(v) = root.get(*key) {
+                match v {
+                    Value::Number(n) => {
+                        if let Some(u) = n.as_u64() {
+                            return Some(u128::from(u));
+                        }
+                    }
+                    Value::String(s) => {
+                        if let Ok(u) = s.trim().parse::<u128>() {
+                            return Some(u);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    };
+    let exec = pick(&[
+        "base_fee_exec",
+        "exec_base_fee",
+        "execution_base_fee",
+        "exec",
+    ])
+    .ok_or_else(|| "getFeeState answer has no execution base fee".to_string())?;
+    let stor = pick(&["base_fee_stor", "stor_base_fee", "storage_base_fee", "stor"])
+        .ok_or_else(|| "getFeeState answer has no storage base fee".to_string())?;
+    Ok((exec, stor))
+}
+
+/// Estimate `(fee_at_head, reserve_at_head)` for a public `ClaimAsOf` on LEZ v0.4.1 using the
+/// chain's head base fees and the measured cycle/wire profile (25% declared-gas headroom).
+pub(crate) fn estimate_public_claim_fee(
+    asset: &Asset,
+    has_float: bool,
+    is_milestone: bool,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let (cycles, wire_bytes): (u128, u128) = match asset {
+        Asset::Native => {
+            let c = if is_milestone { 57_417 } else { 58_462 };
+            (c, 709)
+        }
+        Asset::Token { .. } => {
+            let c = if has_float { 109_000 } else { 97_000 };
+            let b = if has_float { 950 } else { 880 };
+            (c, b)
+        }
+    };
+    let declared_gas = cycles.saturating_add(cycles.div_ceil(4));
+    let stor_cost = wire_bytes.saturating_mul(base_fee_stor);
+    let fee = cycles
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    let reserve = declared_gas
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    (fee, reserve)
 }
 
 fn io(error: impl ToString) -> BackendError {
@@ -455,6 +526,7 @@ impl NamesBackend {
             map_path: map_path.to_path_buf(),
             map,
             accounts,
+            caller: None,
         })
     }
 
@@ -1355,6 +1427,54 @@ impl Backend for NamesBackend {
 
     fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
         Err(io(NOT_YET))
+    }
+
+    fn set_caller(&mut self, caller: [u8; 32]) {
+        self.caller = Some(caller);
+    }
+
+    /// Quote a public claim's fee without a local signer using the chain's head `getFeeState`
+    /// and the paying account's native LEZ balance. Private claims in Names mode are quoted
+    /// directly by Names Wallet (`proposePrivateCall`).
+    fn estimate_fee(
+        &mut self,
+        id: ScheduleId,
+        state: &Schedule,
+        event: &Event,
+    ) -> Result<Option<FeeEstimate>, BackendError> {
+        let payer = self.caller.take().unwrap_or(state.beneficiary);
+        let Event::Claimed {
+            to_private: false, ..
+        } = event
+        else {
+            return Ok(None);
+        };
+        let address = self.address(id)?;
+        let chain = self.state_of(&address)?.ok_or(BackendError::NotFound(id))?;
+        self.verify_asset(&chain.asset).map_err(io)?;
+        let fee_state = self.rpc.get_fee_state().map_err(io)?;
+        let (base_fee_exec, base_fee_stor) = parse_fee_state(&fee_state).map_err(io)?;
+        let is_milestone = matches!(state.kind, ScheduleKind::Milestone { .. });
+        let (fee, reserve) = estimate_public_claim_fee(
+            &chain.asset,
+            chain.float > 0,
+            is_milestone,
+            base_fee_exec,
+            base_fee_stor,
+        );
+        let known_lez = self
+            .accounts
+            .iter()
+            .find(|a| !a.private && a.id == payer)
+            .and_then(|a| a.balance);
+        let available = self.native_balance_of(&payer).ok().or(known_lez);
+        Ok(Some(FeeEstimate {
+            fee,
+            reserve,
+            payer: FeePayer::Caller,
+            available,
+            revert_reason: None,
+        }))
     }
 
     fn submit_batch(

@@ -33,8 +33,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Mini-app and viewer logic (node)
-        run: node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs reference/faucet-miniapp/logic.test.mjs
+      - name: Mini-app, QML SDK and viewer logic (node)
+        run: node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs sdk/qml/VestSDK.test.mjs reference/faucet-miniapp/logic.test.mjs
 
   e2e:
     runs-on: ubuntu-24.04

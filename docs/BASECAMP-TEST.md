@@ -9,13 +9,16 @@ What this checks:
 
 Every write below is a real transaction on the official LEZ testnet (`lez-testnet`, `https://testnet.lez.logos.co`) with small amounts. Run it on a test Basecamp with nothing else at stake.
 
-A recorded run of an older Vest (2026-11-20): `docs/live/basecamp-clickthrough-20261120.md`.
+Recorded runs:
+- **Current program (`Ag79c…`, LEZ v0.4.1 testnet, Vest 0.11.0 wallet-folder signer, 2026-12-13):** `docs/live/basecamp-wallet-folder-20261213.md`.
+- **Earlier program (`H4BEP7…`, LEZ v0.4.1 testnet, Vest 0.8.1–0.9.4 + Names Wallet, 2026-12-07 to 2026-12-09):** `docs/live/basecamp-private-claim-20261207.md` and `docs/live/basecamp-app-tests-041.md`.
+- **Historical rc3 run (2026-11-20):** `docs/live/basecamp-clickthrough-20261120.md`.
 
 ## 0. Build and install from the git repository (no other app needed)
 
 ```sh
-git clone https://github.com/jefdiesel/vest-signer.git   # or use your local checkout
-cd vest-signer
+git clone https://github.com/jefdiesel/vest.git   # or use your local checkout
+cd vest
 (cd miniapp/module && nix build .#lgx-portable)
 (cd miniapp && nix build .#lgx-portable)
 ```
@@ -40,41 +43,41 @@ cd vest-signer
 
 ## 2. Names Wallet (default signer — regression check)
 
-Requires **Names** installed, opened once, on **lez-testnet** (`https://testnet.lez.logos.co` in Names: Settings → Network), with a public account holding a little LEZ (Names 0.18+ for paying out and transfers; Names 0.20+ for private claims).
+Requires **Names** installed, opened once, on **lez-testnet** (`https://testnet.lez.logos.co` in Names: Settings → Network), with a public account holding enough integer LEZ for fees (`native_decimals: 0` on `lez-testnet`: ~500,000–750,000 LEZ per public write/claim; ~6,200,000 LEZ reserve for a private claim). Names `0.18+` supports native LEZ writes; `0.20+` adds private claims; `0.21+` adds canonical token schedules; `0.22+` pre-ticks the signing account (`call_prefer`).
 
 1. **Connect:** Press **Connect Names Wallet** in the banner (or Settings). Basecamp switches to Names; tick your public account and press **Approve**. Basecamp returns to Vest; the banner disappears and your schedules load.
    - Negative check: Settings → **Disconnect Names Wallet**, then **Connect** and **Reject** in Names. Expected: `"You declined the connection in Names Wallet. Nothing was sent."` Connect again and approve.
-2. **Receive (public claim):** Open a claimable schedule, choose **My public account**, press **Check claim**, then **Claim in Names Wallet**. Approve in Names.
+2. **Receive (public claim):** Open a claimable schedule, choose **My public account**, press **Check claim**. Verify the sheet shows the claimable amount, numeric estimated fee (plus the Names Wallet approval note, or the non-blocking fallback if estimation fails), and fee check line. Then press **Claim in Names Wallet** and approve in Names.
    - Expected: `"Waiting for you to approve…"` → `"Claimed … LEZ · tx …"`, and Claimed goes up.
    - Negative check: paste an LNS name under **Add a schedule by code**; expected plain message saying it is a person's LNS name, not a schedule.
 3. **Receive (private claim, Names 0.20+):** Choose **A private account** (share one if prompted), press **Check claim**, verify estimated fee, gas reserve check, and privacy disclosure, then press **Claim privately** and approve in Names.
 4. **Payout LNS lookup:** On **Paying out**, type a registered LNS name (`Pays <name> · <address>`), an unregistered name (`No one holds the LNS name …`, red, Create stops), and a raw address (`Pays the address …`).
-5. **Paying out (Create / Milestone / Cancel):**
-   - Create an **Evenly** schedule (e.g. `0.001` LEZ, start yesterday, end in 2 days) to your Names account. Verify balance pre-check, Names approval, and receipt card with **Copy schedule code**.
-   - Create a two-milestone schedule (`0.0003` and `0.0007`), press **Unlock milestone 1**, then **Cancel schedule**. Confirm both in Names and check status lines.
+5. **Paying out (Create / Milestone / Cancel) & two-deployment split:**
+   - Create an **Evenly** schedule with whole-integer LEZ (e.g. `1000` LEZ, start yesterday, end in 2 days) to your Names account. Verify balance pre-check, Names approval, and receipt card with **Copy schedule code**. Verify it is created under current program `Ag79c…` (while any existing `H4BEP7…` schedules stay marked **Earlier Vest** and allow read/claim/cancel only).
+   - Create a two-milestone schedule (`300` and `700` LEZ), press **Unlock milestone 1**, then **Cancel schedule**. Confirm both in Names and check status lines.
 6. **Settings check:** Settings shows **Names Wallet** active and names the wallet in use.
 
 ## 3. LEZ wallet folder signer
 
-Prepare a **dedicated** test LEZ wallet folder (e.g. `~/.lee/vest-test-wallet`, not open in any other app or CLI at the same time) with a public account holding enough LEZ for a small schedule + fees, and a private account for the private claim test.
+Prepare a **dedicated** test LEZ wallet folder (e.g. `~/.lee/vest-test-wallet`, not open in any other app or CLI at the same time) with a public account holding enough integer LEZ for small schedules + fees (e.g. `20,000,000`–`30,000,000` test LEZ), and a private account for the private claim test.
 
 1. **Setup & error checks:** Press **Use a LEZ wallet folder** in the banner (or Settings).
    - Check the one-line warning is visible: do not use the same wallet folder in another app at the same time.
-   - Enter a missing path (e.g. `/tmp/does-not-exist-vest`) and press **Open**. Expected: one plain sentence saying the folder does not exist or has no wallet file.
-   - Enter an encrypted folder path with the wrong password (`"pw"`) and press **Open**. Expected: one plain sentence saying wrong password, and the password does not appear in the message or logs.
+   - Enter a missing path (e.g. `/tmp/does-not-exist-vest`) and press **Open**. Expected: `"No LEZ wallet folder found at that path."`
+   - Enter an encrypted folder path with the wrong password (`"pw"`) and press **Open**. Expected: `"Wrong password for this wallet folder."` and the password does not appear in the message or logs.
    - Enter the valid test folder path and real password, press **Open**. Expected: folder opens, banner clears, accounts and schedules load, and Settings shows the wallet folder active.
 2. **Locked after restart:** Quit and reopen Basecamp (or reload Vest).
-   - Expected: Vest remembers the wallet folder path and shows a **locked** banner (`Wallet folder is locked. Enter the password to use it.`) — not a red error — while schedules stay readable. Enter the password and press **Unlock** to resume signing.
-3. **Public claim (confirmation sheet):** Open a claimable schedule for your folder's beneficiary, choose **My public account**, press **Check claim**.
-   - Expected: `"Checking…"` at once, then Vest's own confirmation sheet showing the claimable amount, beneficiary account, and estimated fee. Nothing is signed until you press **Confirm claim**.
-   - Press **Confirm claim**; verify tx hash and updated Claimed amount.
+   - Expected: Vest remembers the wallet folder path and shows a **locked** banner (`Wallet folder locked: enter the password to use it.`) — not a red error — while schedules stay readable. Enter the password and press **Unlock** to resume signing.
+3. **Public claim (confirmation sheet & background send):** Open a claimable schedule for your folder's beneficiary, choose **My public account**, press **Check claim**.
+   - Expected: `"Checking…"` at once, then Vest's own confirmation sheet showing the claimable amount, beneficiary account, estimated fee, and `"Fee check: ok (holds …)"` (or an exact shortfall blocking the **Claim** button when the paying account holds too little LEZ). Nothing is signed until you press **Claim**.
+   - Press **Claim**; verify the background progress line (`"Sending… waiting for the network to include it. This can take a few minutes. Elapsed: …"`) while the UI stays responsive, then the tx hash and updated Claimed amount.
 4. **Private claim (gas check, disclosure, non-blocking proving):**
    - **Short of gas:** On an account with too little LEZ for the private claim fee reserve, choose **A private account** and press **Check claim**. Expected: sheet shows exact shortfall and blocks claiming.
    - **Covered:** On a funded beneficiary account, choose **A private account** and press **Check claim**. Expected: sheet shows claimable amount, estimated fee, leftover balance, and the full privacy disclosure from the module.
-   - Press **Confirm private claim**. Expected: UI stays responsive (does not freeze), shows `"Proving on this computer; this takes 5–10 minutes. Keep Vest open."` with ticking elapsed time, and ends with the transaction hash (or plain failure reason).
-5. **Create, milestone, cancel, make permanent, transfer (confirmation sheets):**
-   - On **Paying out**, fill a small **Evenly** schedule (or canonical token schedule) and press **Create schedule**. Expected: Vest shows its own confirmation sheet naming what will be sent and from which account before signing. Confirm and verify the receipt card.
-   - Under *Schedules you manage*, test **Unlock milestone**, **Cancel schedule**, **Make permanent**, and (on a transferable schedule) **Transfer beneficiary**: each opens Vest's confirmation sheet first before sending.
+   - Press **Claim privately**. Expected: UI stays responsive (does not freeze), shows `"Proving on this computer; this takes 5–10 minutes. Keep Vest open."` with ticking elapsed time, and ends with the transaction hash (or plain failure reason).
+5. **Create, milestone, cancel, make permanent, transfer (confirmation sheets & background sends):**
+   - On **Paying out**, fill a small **Evenly** schedule (whole-integer LEZ, e.g. `1000`, or a canonical token schedule) and press **Create schedule**. Expected: Vest shows its own confirmation sheet naming what will be sent and from which account before signing; after confirming, shows `"Sending… waiting for the network to include it. This can take a few minutes. Elapsed: …"` without freezing, then the receipt card (on current program `Ag79c…`).
+   - Under *Schedules you manage*, test **Unlock milestone**, **Cancel schedule**, **Make permanent**, and (on a transferable schedule) **Transfer beneficiary**: each opens Vest's confirmation sheet first before sending in the background.
 6. **Stop using this folder:** Open **Settings → Stop using this folder**.
    - Expected: Vest drops the opened wallet and in-memory password and returns cleanly to read-only (or Names Wallet if you choose to connect it).
 

@@ -19,11 +19,11 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | Earlier Vest (read, claim, cancel only) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on its token program `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` (VESTTEST) |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
-Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app 0.11.0, the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
+Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.0` / module `0.10.0` unreleased in this tree; last published release `0.10.6` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
 
 ### Basecamp mini-app (loads from git with no other app)
 
-You can load Vest in Basecamp directly from this git repository without installing any other app:
+You can load Vest in Basecamp directly from this git repository without installing any other app (`vesting_ui` `0.11.0` / `vesting` `0.10.0` is unreleased on this branch and built from source; the last published release with downloadable `.lgx` assets is `0.10.6`):
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git && cd vest
@@ -40,7 +40,7 @@ Vest opens straight into a working read-only view of schedules from the chain, w
 
 **Security trade-off:** Names Wallet keeps your keys in its own separate app and shows its own independent approval screen before signing. A LEZ wallet folder is opened directly by Vest's `vesting` core module, with confirmation shown inside Vest itself; do not use the same wallet folder in another app or CLI at the same time.
 
-Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); latest release notes: [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
+Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); upcoming 0.11.0 (unreleased) notes: [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
 
 ### CLI quick start (official testnet)
 
@@ -56,10 +56,11 @@ $V claim 0 --yes   # or: --to-private <private-addr>  |  $V cancel 0
 
 ### Live evidence
 
-- [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
-- [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
-- [`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md) — private native and token claims, schedule creation, and cancellation from the Vest Basecamp app through Names Wallet 0.20.0.
-- [`docs/live/basecamp-app-tests-041.md`](docs/live/basecamp-app-tests-041.md) — the app tested round by round inside a real Basecamp with real sends: what passed, what each round found, and what was fixed.
+- [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md) — **current program `Ag79c…`**, Vest 0.11.0 / module 0.10.0 in Basecamp 0.4.1 with a LEZ wallet folder and no Names Wallet installed: read-only start, password unlock, linear create, public claim (with fee check and 0-LEZ shortfall refusal), real-proof private claim (with disclosure and fee check), cancel, and background sends.
+- [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — *(earlier program `H4BEP7…`)* every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
+- [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — *(earlier program `H4BEP7…`)* all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
+- [`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md) — *(earlier program `H4BEP7…`)* private native and token claims, schedule creation, and cancellation from the Vest Basecamp app through Names Wallet 0.20.0.
+- [`docs/live/basecamp-app-tests-041.md`](docs/live/basecamp-app-tests-041.md) — *(earlier program `H4BEP7…`)* the app tested round by round inside a real Basecamp with real sends: what passed, what each round found, and what was fixed.
 
 ## What is here
 
@@ -88,7 +89,7 @@ As CI's unit job runs them (no risc0 toolchain needed):
 cargo fmt --all -- --check
 cargo test -p vesting-core -p vesting-sdk -p vesting-cli -p vesting-program -p idl-check \
   -p vesting-module-core -p logos-lns -p logos-rpc -p logos-accounts
-node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs reference/faucet-miniapp/logic.test.mjs
+node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs sdk/qml/VestSDK.test.mjs reference/faucet-miniapp/logic.test.mjs
 ```
 
 The program's guests and the LEZ backend need the risc0 toolchain (`rzup install rust`,
@@ -99,11 +100,11 @@ cargo build --release -p vesting-cli -p vesting-methods --features vesting-cli/l
 # guests: target/riscv-guest/vesting-methods/{vesting_guest,token_guest}/riscv32im-risc0-zkvm-elf/release/*.bin
 ```
 
-End to end, as CI runs it (needs a LEZ v0.4.1 `sequencer_service` built with `--features standalone`
-and its `networks/local.json`; dev-mode proofs):
+End to end, as CI runs it (`vesting-e2e` embeds an in-process LEZ v0.4.1 standalone sequencer,
+taking LEZ's `networks/local.json` and the built CLI/guest binaries; dev-mode proofs):
 
 ```sh
-SEQ_BIN=... LOCAL_JSON=... VESTING_BIN=target/release/vesting VESTING_ELF=... TOKEN_ELF=... \
+LOCAL_JSON=... VESTING_BIN=target/release/vesting VESTING_ELF=... TOKEN_ELF=... \
   RISC0_DEV_MODE=1 cargo test --release -p vesting-e2e -- --ignored --nocapture
 ```
 
@@ -227,7 +228,7 @@ use vesting_sdk::{AccountKind, AccountRef, Client};
 
 let mut client = Client::new(my_backend); // implements vesting_sdk::Backend
 let (id, _, _) = client.create(params)?;
-let summary = client.pre_claim_summary(id, AccountKind::Private)?;
+let summary = client.pre_claim_summary(id, beneficiary, AccountRef::private(shielded_account))?;
 client.claim_private(id, beneficiary, AccountRef::private(shielded_account))?;
 ```
 
@@ -291,8 +292,8 @@ smoke. Deployments are updatable (the header key stays in the deploying wallet) 
 
 | Chain | Program | Token program | Image | Notes |
 |---|---|---|---|---|
-| **Official LEZ v0.4.1 testnet**, deployed 2026-12-10 on Logos's official token program | `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` | `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; config `3AZ2rjYY…ABds1`; every new schedule (Vest app 0.11.0, [`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)) |
-| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 and 2026-12-07 (Vest 0.9.0) *(earlier: read, claim, cancel only)* | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)), canonical token program pinned to `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)) |
+| **Official LEZ v0.4.1 testnet**, deployed 2026-12-10 on Logos's official token program | `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` | `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | current, updatable; config `3AZ2rjYY…ABds1`; every new schedule ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md); live wallet-folder run [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md)) |
+| **Official LEZ v0.4.1 testnet** (`https://testnet.lez.logos.co`), deployed 2026-12-03, updated 2026-12-06 and 2026-12-07 (Vest 0.9.0) *(earlier: read, claim, cancel only)* | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` (`041ce26e…4e9`) | `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` | `1335ec31e2d9cfea39dedfd6a97444cc72bd6aa020d88b99c7c06a652ab553f0` (`657e2f3`) | earlier deployment (read, claim, cancel only), updatable; CLI live run ([`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md)), 25/25 indexer events ([`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)), Basecamp private claims ([`docs/live/basecamp-private-claim-20261207.md`](docs/live/basecamp-private-claim-20261207.md)), canonical token program pinned to `DtFUN7…` ([`docs/live/canonical-token-041-20261207.md`](docs/live/canonical-token-041-20261207.md)) |
 | Public rc3 demo chain (`lez.nameswallet.app`), 2026-11-20 *(historical)* | `1a0cd691626eed61f82296bfd9d89609453a8fa8c947994a70dd1cbaa661327d` | `FCvRhHFs…zqz` | `2feaa8d38d50ef1e5ba5269a7bff6f9983928b4fc627c4d0780c2342d6008ab6` | historical pre-0.4.1 demo; native smoke (`docs/live/pub-smoke-program-20261120.txt`) and token / private claim / batch run (`docs/live/pub-full-20261120.txt`) |
 
 Events: every transition emits one `ProgramEvent` (selector = first 8 bytes of
@@ -305,16 +306,20 @@ serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
 
 ## Mini-app and viewer
 
-- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.0`) and the `vesting_ui` app
-  (`0.11.0`). Without a wallet installed, Vest opens on a working read-only view of schedules from
-  the chain and offers a signer picker in the top banner and **Settings → Signing**:
+- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.0`, unreleased) and the
+  `vesting_ui` app (`0.11.0`, unreleased; last published release `0.10.6`). Without a wallet
+  installed, Vest opens on a working read-only view of schedules from the chain and offers a signer
+  picker in the top banner and **Settings → Signing**:
   - **Names Wallet (default when installed, via the Names Wallet SDK)**: keeps keys in its own app
     and shows its own approval screen before signing (0.18+ for LEZ create/cancel/milestone/transfer;
     0.20+ for private native and token claims; 0.21+ for token schedules; 0.22+ pre-ticks the signer).
   - **LEZ wallet folder (built-in, no extra app required)**: opens a local LEZ v0.4.1 wallet folder
     (for example `~/.lee/wallet`) inside the `vesting` module with the password held in memory only.
-    Every write shows Vest's own confirmation sheet first, and private claims run via a non-blocking
-    start/poll job with live elapsed time.
+    Every write shows Vest's own confirmation sheet first; all wallet-folder writes (`create`,
+    `claim`, `cancel`, `make_irrevocable`, `signal_milestone`, `transfer`) run on a background
+    worker thread (`wallet_send_start`/`wallet_send_status`), and private claims prove in the
+    background (`claim_private_start`/`claim_private_status`) with live elapsed time so Basecamp's
+    UI stays responsive.
   - **Still CLI-only**: batch creation (`vesting create-batch`).
   - Build and module calls: [`miniapp/README.md`](miniapp/README.md); for people:
     [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); install and click-through:
@@ -325,10 +330,11 @@ serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
 
 ## Known limits
 
-- **Canonical token restriction (Vest 0.9.0):** enforced in code (write-once config PDA `(C, V)`
-  set once by `(V, V)` via `InitConfig`, plus fail-closed client checks across SDK, CLI, Basecamp
-  module/UI, and web viewer; [`docs/CANONICAL-TOKEN-DESIGN.md`](docs/CANONICAL-TOKEN-DESIGN.md));
-  live testnet in-place upgrade and `init-config` are pending ([`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)).
+- **Canonical token restriction:** active on the official LEZ v0.4.1 testnet — `Ag79c…` is pinned
+  via its write-once config PDA `(C, V)` (`init-config` tx `c19bbbee…d611`, block `12614`) to
+  Logos's official token program `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`, and every client
+  (SDK, CLI, Basecamp module/UI, web viewer) fails closed against `(C, V)`
+  ([`docs/CANONICAL-TOKEN-DESIGN.md`](docs/CANONICAL-TOKEN-DESIGN.md)).
 - The token fee float of private token claims can be drawn by a beneficiary as plain LEZ (the
   program cannot tell a private destination from a public one on LEZ v0.4.1); the creator's loss is
   capped by the deposit. Details in [`docs/IDL.md`](docs/IDL.md).
@@ -338,5 +344,8 @@ serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
 - Schedule ids in the CLI and SDK are local; a beneficiary on another machine imports the
   schedule account (`vesting import <account>`). The Basecamp app discovers schedules automatically
   from the chain with schedule-code import as a fallback.
-- In Basecamp the module answers one call at a time, and a private claim is proven on the
-  machine (about 5 to 10 minutes on a recent Mac): other calls wait for it.
+- In Basecamp (`0.11.0`), wallet-folder writes (`wallet_send_start`/`wallet_send_status`) and
+  wallet-folder private claims (`claim_private_start`/`claim_private_status`, proving ~5 to 10
+  minutes on Apple silicon) run on background worker threads so cached accounts, schedule lists,
+  and status remain readable; starting a second write or switching signers/folders/networks is
+  locked until the active job finishes.

@@ -958,8 +958,11 @@ impl Module {
                         self.wallet_locked = false;
                     }
                     Err(error) => {
-                        let msg =
-                            classify_wallet_decrypt_error(&error, self.password.as_deref(), encrypted);
+                        let msg = classify_wallet_decrypt_error(
+                            &error,
+                            self.password.as_deref(),
+                            encrypted,
+                        );
                         self.wallet_open = false;
                         self.wallet_locked = encrypted;
                         self.password = None;
@@ -1889,8 +1892,7 @@ impl Module {
         let Some(program) = net.program else {
             return Ok((token_program, Vec::new()));
         };
-        let holdings =
-            names_backend::token_holdings_rpc(&rpc, &program, token_program, accounts)?;
+        let holdings = names_backend::token_holdings_rpc(&rpc, &program, token_program, accounts)?;
         Ok((token_program, self.format_holdings(&holdings)))
     }
 
@@ -2198,8 +2200,8 @@ impl Module {
     }
 
     /// `Client::pre_claim_summary`: claimable now, the simulated fee of the claim the
-    /// beneficiary would send, and whether its payer can pay it. `private_target` empty: a
-    /// public claim.
+    /// beneficiary would send, and whether its payer can pay it. `private_target` empty or
+    /// `"Public/<payer>"`: a public claim (with an explicit paying account when given).
     pub fn pre_claim_summary(&mut self, id: u64, private_target: &str) -> String {
         self.routed(id, |m, id| m.pre_claim_summary_here(id, private_target))
     }
@@ -2207,22 +2209,21 @@ impl Module {
     fn pre_claim_summary_here(&mut self, id: u64, private_target: &str) -> String {
         answer(|| {
             let state = self.schedule(id)?;
-            let dest_id = if private_target.trim().is_empty() {
+            let trimmed = private_target.trim();
+            let dest_id = if trimmed.is_empty() || trimmed.starts_with("Public/") {
                 None
             } else {
-                Some(self.resolve(private_target.trim())?.0)
+                Some(self.resolve(trimmed)?.0)
             };
-            let summary = self.summary(id, private_target)?;
+            let summary = self.summary(id, trimmed)?;
             let token_name = self.token_name(&state.token, None);
             let claimable_display =
                 display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
             let fee = summary.fee.as_ref();
             let amount = |value: Option<u128>| value.map(|v| v.to_string());
             let shown = |value: Option<u128>| value.map(display::amount);
-            let short_by = fee.and_then(|f| {
-                f.available
-                    .map(|have| f.needed().saturating_sub(have))
-            });
+            let short_by =
+                fee.and_then(|f| f.available.map(|have| f.needed().saturating_sub(have)));
             let is_private = summary.destination_kind == AccountKind::Private;
             let dest_label = match (is_private, dest_id) {
                 (true, Some(target)) => format!("Private/{}", b58(&target)),
@@ -2274,14 +2275,18 @@ impl Module {
 
     fn summary(&mut self, id: u64, private_target: &str) -> Result<PreClaimSummary, String> {
         let state = self.schedule(id)?;
-        let destination = if private_target.trim().is_empty() {
-            AccountRef::public(state.beneficiary)
+        let trimmed = private_target.trim();
+        let (caller, destination) = if trimmed.is_empty() {
+            (state.beneficiary, AccountRef::public(state.beneficiary))
+        } else if trimmed.starts_with("Public/") {
+            let (payer, _) = self.resolve(trimmed)?;
+            (payer, AccountRef::public(state.beneficiary))
         } else {
-            let (target, _) = self.resolve(private_target.trim())?;
-            AccountRef::private(target)
+            let (target, _) = self.resolve(trimmed)?;
+            (state.beneficiary, AccountRef::private(target))
         };
         self.client()?
-            .pre_claim_summary(id, state.beneficiary, destination)
+            .pre_claim_summary(id, caller, destination)
             .map_err(|e| e.message())
     }
 
@@ -2568,10 +2573,7 @@ impl Module {
                                     .and_then(Value::as_str)
                                     .unwrap_or("The private claim failed.")
                                     .to_string(),
-                                code: parsed
-                                    .get("code")
-                                    .and_then(Value::as_u64)
-                                    .map(|c| c as u32),
+                                code: parsed.get("code").and_then(Value::as_u64).map(|c| c as u32),
                                 detail: parsed
                                     .get("detail")
                                     .and_then(Value::as_str)

@@ -179,6 +179,34 @@ pub fn image_id(elf: &[u8]) -> Result<(String, usize), String> {
     Ok((id.to_string(), user_elf.div_ceil(MAX_SEGMENT_DATA_LEN)))
 }
 
+/// Resolve the destination of a LEZ claim against the wallet's private accounts (RFP Privacy 3).
+///
+/// - Public claim (`to_private == false`): ignores any queued target and routes to `beneficiary`.
+/// - Private claim (`to_private == true`): picks `queued_target.unwrap_or(beneficiary)` and asks
+///   `resolve_private` whether that account is a private account of the wallet; rejects with
+///   `"the claim target is not a private account of this wallet"` if not.
+#[allow(dead_code)]
+pub(crate) fn resolve_claim_destination<Id: Copy, Priv>(
+    to_private: bool,
+    beneficiary: Id,
+    queued_target: Option<Id>,
+    resolve_private: impl FnOnce(Id) -> Option<Priv>,
+) -> Result<(Id, Option<Priv>), crate::BackendError> {
+    let target = match (to_private, queued_target) {
+        (true, Some(target)) => target,
+        _ => beneficiary,
+    };
+    if !to_private {
+        return Ok((target, None));
+    }
+    match resolve_private(target) {
+        Some(identity) => Ok((target, Some(identity))),
+        None => Err(crate::BackendError::Io(
+            "the claim target is not a private account of this wallet".into(),
+        )),
+    }
+}
+
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
 /// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
 /// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
@@ -1240,21 +1268,12 @@ mod backend_impl {
                 Event::Claimed { to_private, at, .. } => {
                     // The queued target is used up by this claim either way, and only a private
                     // claim goes anywhere but the beneficiary's own account.
-                    let queued = self.claim_target.take();
-                    let target = match (*to_private, queued) {
-                        (true, Some(target)) => target,
-                        _ => AccountId::new(state.beneficiary),
-                    };
-                    let private = if *to_private {
-                        wallet.resolve_private_account(target)
-                    } else {
-                        None
-                    };
-                    if *to_private && private.is_none() {
-                        return Err(BackendError::Io(
-                            "the claim target is not a private account of this wallet".into(),
-                        ));
-                    }
+                    let (target, private) = super::resolve_claim_destination(
+                        *to_private,
+                        AccountId::new(state.beneficiary),
+                        self.claim_target.take(),
+                        |t| wallet.resolve_private_account(t),
+                    )?;
                     let destination = match private {
                         Some(identity) => {
                             let opening = random32()?;
@@ -1770,5 +1789,54 @@ mod backend_impl {
             };
             self.fee_estimate(&report).map(Some)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_claim_destination;
+    use crate::BackendError;
+
+    #[test]
+    fn pr3_lez_rejects_private_claim_target_not_in_wallet_private_accounts() {
+        let beneficiary = [1u8; 32];
+        let public_account = [2u8; 32];
+        let private_account = [3u8; 32];
+
+        let resolve = |id: [u8; 32]| (id == private_account).then_some("priv-identity");
+
+        // Target is a public (or unknown) account: rejected before building any tx.
+        let err = resolve_claim_destination(true, beneficiary, Some(public_account), resolve)
+            .unwrap_err();
+        match err {
+            BackendError::Io(msg) => {
+                assert_eq!(
+                    msg,
+                    "the claim target is not a private account of this wallet"
+                );
+            }
+            other => panic!("expected BackendError::Io, got {other:?}"),
+        }
+
+        // No queued target falls back to the (public) beneficiary: also rejected.
+        let fallback_err = resolve_claim_destination(true, beneficiary, None, resolve).unwrap_err();
+        assert!(fallback_err
+            .to_string()
+            .contains("not a private account of this wallet"));
+
+        // A real private account of the wallet is accepted.
+        let ok =
+            resolve_claim_destination(true, beneficiary, Some(private_account), resolve).unwrap();
+        assert_eq!(ok, (private_account, Some("priv-identity")));
+
+        // A public claim ignores any stale queued target and never requires a private account.
+        let pub_ok = resolve_claim_destination(
+            false,
+            beneficiary,
+            Some(private_account),
+            |_| -> Option<&str> { panic!("public claim must not resolve private accounts") },
+        )
+        .unwrap();
+        assert_eq!(pub_ok, (beneficiary, None));
     }
 }

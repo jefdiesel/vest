@@ -3498,12 +3498,7 @@ fn sponsor_is_cleared_after_create_and_create_batch() {
             assert_eq!(b.sponsor(), None);
             assert_eq!(
                 b.submitted_sponsors(),
-                &[
-                    Some((500, 100)),
-                    None,
-                    Some((600, 150)),
-                    None,
-                ]
+                &[Some((500, 100)), None, Some((600, 150)), None,]
             );
         }
         AppBackend::Names(_) => panic!("expected wallet backend"),
@@ -3639,7 +3634,10 @@ fn wallet_send_start_and_status_match_direct_calls_for_all_kinds() {
     assert_eq!(done_claim["state"], "done", "{done_claim}");
     assert_eq!(done_claim["result"], expected_claim, "{done_claim}");
     let after_claim = parse(bg.list());
-    assert_eq!(after_claim["schedules"][0]["claimed"], "500", "{after_claim}");
+    assert_eq!(
+        after_claim["schedules"][0]["claimed"], "500",
+        "{after_claim}"
+    );
 
     // 3. transfer
     let transfer_args = json!({ "id": "0", "new_beneficiary": hex_id(3) }).to_string();
@@ -3648,7 +3646,10 @@ fn wallet_send_start_and_status_match_direct_calls_for_all_kinds() {
     assert_eq!(started_transfer["ok"], true, "{started_transfer}");
     let done_transfer = wait_wallet_send(&mut bg, started_transfer["job"].as_str().unwrap());
     assert_eq!(done_transfer["state"], "done", "{done_transfer}");
-    assert_eq!(done_transfer["result"], expected_transfer, "{done_transfer}");
+    assert_eq!(
+        done_transfer["result"], expected_transfer,
+        "{done_transfer}"
+    );
 
     // 4. make_irrevocable
     let expected_irrev = parse(direct.make_irrevocable(0));
@@ -3667,7 +3668,10 @@ fn wallet_send_start_and_status_match_direct_calls_for_all_kinds() {
     .to_string();
     assert_eq!(parse(direct.create(&ms_row))["ok"], true);
     let ms_start = parse(bg.wallet_send_start("create", &ms_row));
-    assert_eq!(wait_wallet_send(&mut bg, ms_start["job"].as_str().unwrap())["state"], "done");
+    assert_eq!(
+        wait_wallet_send(&mut bg, ms_start["job"].as_str().unwrap())["state"],
+        "done"
+    );
 
     let expected_sig = parse(direct.signal_milestone(1, 0));
     let sig_start = parse(bg.wallet_send_start("signal_milestone", r#"{"id":"1","index":"0"}"#));
@@ -3728,7 +3732,10 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
         ),
     );
     assert_eq!(opened["ok"], true, "{opened}");
-    assert_eq!(parse(module.create(&create_row("1000", linear(0, 1000))))["ok"], true);
+    assert_eq!(
+        parse(module.create(&create_row("1000", linear(0, 1000))))["ok"],
+        true
+    );
     // Warm cached accounts before the running job begins.
     assert_eq!(parse(module.accounts())["ok"], true);
 
@@ -3795,7 +3802,11 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
     assert_eq!(delivered["ok"], true, "{delivered}");
     assert_eq!(delivered["state"], "done", "{delivered}");
     assert_eq!(delivered["job"], "ws-live", "{delivered}");
-    assert_eq!(delivered["result"], json!({ "ok": true, "id": 1 }), "{delivered}");
+    assert_eq!(
+        delivered["result"],
+        json!({ "ok": true, "id": 1 }),
+        "{delivered}"
+    );
 
     let idle = parse(module.wallet_send_status(""));
     assert_eq!(idle["ok"], true, "{idle}");
@@ -3817,13 +3828,28 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
     assert_eq!(blocked_by_priv["ok"], false, "{blocked_by_priv}");
     assert_eq!(blocked_by_priv["busy"], true, "{blocked_by_priv}");
     assert_eq!(blocked_by_priv["proving"], true, "{blocked_by_priv}");
-    assert_eq!(blocked_by_priv["error"], PROVING_IN_PROGRESS, "{blocked_by_priv}");
+    assert_eq!(
+        blocked_by_priv["error"], PROVING_IN_PROGRESS,
+        "{blocked_by_priv}"
+    );
 
     let second_priv_while_proving = parse(module.claim_private_start(0, &hex_id(5)));
-    assert_eq!(second_priv_while_proving["ok"], false, "{second_priv_while_proving}");
-    assert_eq!(second_priv_while_proving["busy"], true, "{second_priv_while_proving}");
-    assert_eq!(second_priv_while_proving["proving"], true, "{second_priv_while_proving}");
-    assert_eq!(second_priv_while_proving["error"], PROVING_IN_PROGRESS, "{second_priv_while_proving}");
+    assert_eq!(
+        second_priv_while_proving["ok"], false,
+        "{second_priv_while_proving}"
+    );
+    assert_eq!(
+        second_priv_while_proving["busy"], true,
+        "{second_priv_while_proving}"
+    );
+    assert_eq!(
+        second_priv_while_proving["proving"], true,
+        "{second_priv_while_proving}"
+    );
+    assert_eq!(
+        second_priv_while_proving["error"], PROVING_IN_PROGRESS,
+        "{second_priv_while_proving}"
+    );
 
     *priv_state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true, "amount": "500" }));
     let closed_after = parse(module.close_wallet());
@@ -3870,4 +3896,136 @@ fn wallet_send_status_empty_delivers_finished_job_once_and_syncs_parent() {
     let idle = parse(module.wallet_send_status(""));
     assert_eq!(idle["ok"], true, "{idle}");
     assert_eq!(idle["state"], "idle", "{idle}");
+}
+
+#[test]
+fn names_backend_quotes_public_claim_fee_covered_short_and_error() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s = [0x45u8; 32];
+    let payer = format!("Public/{}", names::base58(&[2; 32]));
+
+    // Import schedule 0.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let imported = parse(module.import_schedule(&hex::encode(s)));
+    assert_eq!(imported["ok"], true, "{imported}");
+
+    parse(
+        module.set_accounts(
+            &json!([{
+                "account": payer,
+                "account_kind": "public",
+                "balance": "10000000"
+            }])
+            .to_string(),
+        ),
+    );
+
+    // 1. Covered public claim quote via NamesBackend::estimate_fee (with explicit Public/ payer).
+    // Calls: schedule (pre_claim_summary_here), schedule (summary), clock (try_now),
+    // schedule (load), schedule (state_of), getFeeState, native_balance_of (falls back to accounts).
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "base_fee_exec": 8, "base_fee_stor": 8 }),
+    );
+    rpc.push(
+        "getAccountView",
+        Err(names::RpcError::Server {
+            code: -32000,
+            message: "balance unavailable".into(),
+        }),
+    );
+
+    let covered = parse(module.pre_claim_summary(0, &payer));
+    assert_eq!(covered["ok"], true, "{covered}");
+    assert_eq!(covered["summary"]["claimable"], "400");
+    assert_eq!(covered["summary"]["fee_simulated"], true);
+    assert_eq!(covered["summary"]["estimated_fee"], "473368");
+    assert_eq!(covered["summary"]["fee_needed"], "590296");
+    assert_eq!(covered["summary"]["fee_available"], "10000000");
+    assert_eq!(covered["summary"]["short_by"], "0");
+    assert_eq!(covered["summary"]["fee_covered"], true);
+
+    // 2. Shortfall: native balance reads as empty (0 LEZ) -> fee_covered = false with exact shortfall.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "exec_base_fee": "8", "stor_base_fee": "8" } }),
+    );
+    rpc.push_ok("getAccountView", Value::Null);
+
+    let short = parse(module.pre_claim_summary(0, &payer));
+    assert_eq!(short["ok"], true, "{short}");
+    assert_eq!(short["summary"]["fee_simulated"], true);
+    assert_eq!(short["summary"]["fee_covered"], false);
+    assert_eq!(short["summary"]["fee_available"], "0");
+    assert_eq!(short["summary"]["short_by"], "590296");
+
+    // 3. RPC failure on getFeeState surfaces an error so the UI falls back without blocking.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok("getAccountView", clock_answer(400));
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    rpc.push(
+        "getFeeState",
+        Err(names::RpcError::Server {
+            code: -32601,
+            message: "method not found".into(),
+        }),
+    );
+
+    let failed = parse(module.pre_claim_summary(0, &payer));
+    assert_eq!(failed["ok"], false, "{failed}");
 }

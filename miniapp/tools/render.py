@@ -212,6 +212,8 @@ SCENARIOS = {
                   {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, ""),
     "claim-confirm": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                       {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
+    "claim-confirm-fee-estimate": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL, "pre_claim_summary": WALLET_PUBLIC_SUMMARY},
+                                   {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
     "claim-approval-pending": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                                {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": [],
                                 "propose_call": {"request": "cd" * 16, "kind": "call", "state": "pending"},

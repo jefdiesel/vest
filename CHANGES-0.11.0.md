@@ -1,11 +1,11 @@
-# Vest 0.11.0 (app) / 0.10.0 (module): read-only without a wallet, and a signer picker
+# Vest 0.11.0 (app) / 0.10.0 (module) *(unreleased; last published release is 0.10.6)*: read-only without a wallet, and a signer picker
 
 Vest now opens directly on a working read-only view even when no wallet is installed, and lets you choose between **Names Wallet** (default when installed) and a local **LEZ wallet folder**.
 
 ## What you notice
 
 - **Opens without a wallet (read-only view).** If no wallet is installed, Vest no longer stops on a full-screen "Vest needs Names Wallet" card. Schedules load and open directly from the chain, and scans start as soon as the chain is readable. A compact banner at the top offers **Connect Names Wallet** and **Use a LEZ wallet folder**. Every action that needs a signer says plainly that a signer is needed, with the same two choices.
-- **Names Wallet stays the default and works unchanged.** When Names Wallet is installed and connected, every Names flow behaves identically to Vest 0.10.6.
+- **Names Wallet stays the default and now shows a numeric fee estimate on public claims (RFP U4).** When Names Wallet is installed and connected, every Names flow behaves as in Vest 0.10.6, and the public-claim confirmation sheet now also quotes the estimated network fee as a number (via `pre_claim_summary` using head `getFeeState` and the paying account's balance), followed by the Names Wallet approval sentence and the fee check line (enough LEZ or exact shortfall). If the quote fails or times out, it shows `"Couldn't estimate the fee just now. Names Wallet shows it before you approve."` without blocking the claim.
 - **Use a LEZ wallet folder (banner and Settings).** Enter a folder path (hint `~/.lee/wallet`) and an optional password, then press **Open**. The password is kept in memory inside the `vesting` module only: never in settings, never in logs, never in errors, and never in QML storage. Missing folder, wrong password, locked folder, and wrong network each give one plain sentence. A one-line warning reminds you not to use the same wallet folder in another app at the same time. **Stop using this folder** (and switching back to Names Wallet) drops the opened wallet and wipes the password from memory.
 - **Restarting with a saved wallet folder.** Vest no longer resets a saved wallet folder on startup. After a restart with no password in memory, an encrypted wallet folder shows as "Wallet folder locked: enter the password to use it." (not an error), while schedules stay readable from the chain.
 - **Confirmation sheets before every wallet-folder write.** Nothing is signed on one click:
@@ -30,7 +30,8 @@ Vest now opens directly on a working read-only view even when no wallet is insta
 
 ## Tests
 
-- `miniapp/logic.test.mjs`: 423 pass (including read-only visibility, signer banner, wallet-folder errors, public/private fee checks, proving progress, background wallet-folder send polling/status/locks, busy payee checks, confirmation sheets, QML/module/render invariants).
-- `sdk/qml/VestSDK.test.mjs`: 22 pass.
+- `miniapp/logic.test.mjs`: 432 pass (including read-only visibility, signer banner, wallet-folder errors, public/private fee checks, Names-mode public fee estimate & non-blocking fallback, proving progress, background wallet-folder send polling/status/locks, busy payee checks, confirmation sheets, QML/module/render invariants).
+- `sdk/qml/VestSDK.test.mjs`: 22 pass (now run in CI via `.github/workflows/e2e.yml`).
 - `web/viewer/test/logic.test.mjs`: 16 pass.
-- `miniapp/module/core` (Rust unit tests): 12 new unit tests added across 0.11.0 (to be compiled and run by the builder with `cargo test -p vesting-module-core` and `cargo build -p vesting-module-core --features lez`).
+- `miniapp/tools/render.py`: 60 offscreen QML scenarios (local; requires Qt 6 `qml` + `Logos.Theme`).
+- Rust unit & program tests: 13 new tests in `miniapp/module/core` (including `NamesBackend` public-claim fee quoting), plus new PR3 (`sdk/src/lez.rs`), R2, and R3 (`program/tests/events.rs`) tests; live wallet-folder round on current program `Ag79c…` recorded in [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md).

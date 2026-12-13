@@ -1451,6 +1451,26 @@ export function publicFeeLine(account) {
     return "Names Wallet shows it before you approve. It is paid from " + (account || "this account") + "."
 }
 
+/// Fallback when a public claim's fee quote fails or times out in Names Wallet mode.
+export const NAMES_PUBLIC_FEE_FALLBACK = "Couldn't estimate the fee just now. Names Wallet shows it before you approve."
+
+/// Format `pre_claim_summary` for a Names Wallet public claim confirmation sheet (RFP U4):
+/// shows the estimated fee as a number followed by the Names Wallet approval sentence, plus
+/// the fee check line (enough LEZ or the exact shortfall) when known. Always returns `ok: true`
+/// so the sheet never blocks on the estimate (Names Wallet runs its own check before approving).
+export function namesPublicFee(summary, account, decimals) {
+    if (!summary || !summary.fee_simulated) {
+        return { fee: NAMES_PUBLIC_FEE_FALLBACK, status: "", ok: true, alarm: false }
+    }
+    var parsed = walletPublicFee(summary, decimals)
+    return {
+        fee: parsed.fee + ". " + publicFeeLine(account),
+        status: parsed.status,
+        ok: true,
+        alarm: !parsed.ok
+    }
+}
+
 /// R5-8: what the private fee step says while it runs, with the time so far.
 export function privateFeeWaitLine(startedAt, now) {
     var since = Number(startedAt) > 0 && Number(now) >= Number(startedAt) ? Math.floor((Number(now) - Number(startedAt)) / 1000) : 0

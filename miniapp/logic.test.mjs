@@ -3369,3 +3369,75 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, true, true, true, true, true,
   ]);
 }
+
+// ── U4: Names-mode public claim fee estimate & non-blocking fallback ───────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+
+  const cov = L.namesPublicFee({
+    claimable: "415",
+    estimated_fee: "473368",
+    estimated_fee_display: "473,368 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available_display: "29,263,768 LEZ",
+  }, "alice", 0);
+  check("U4: namesPublicFee shows numeric fee + Names Wallet sentence + ok fee check", [
+    cov.fee,
+    cov.status,
+    cov.ok,
+    cov.alarm,
+  ], [
+    "473,368 LEZ. Names Wallet shows it before you approve. It is paid from alice.",
+    "Fee check: ok (holds 29,263,768 LEZ)",
+    true,
+    false,
+  ]);
+
+  const short = L.namesPublicFee({
+    claimable: "41",
+    estimated_fee: "473368",
+    estimated_fee_display: "473,368 LEZ",
+    fee_simulated: true,
+    fee_covered: false,
+    fee_available_display: "0 LEZ",
+    fee_needed_display: "583,400 LEZ",
+    short_by: "583400",
+    short_by_display: "583,400 LEZ",
+  }, "alice", 0);
+  check("U4: namesPublicFee shows exact shortfall in alarm style without blocking Names approval", [
+    short.fee.startsWith("473,368 LEZ. "),
+    short.fee.includes("Names Wallet shows it before you approve."),
+    short.status.includes("583,400 LEZ"),
+    short.status.includes("holds 0 LEZ"),
+    short.ok,
+    short.alarm,
+  ], [true, true, true, true, true, true]);
+
+  const failed = L.namesPublicFee(null, "alice", 0);
+  const unsim = L.namesPublicFee({ claimable: "415", estimated_fee: "0", fee_simulated: false }, "alice", 0);
+  check("U4: namesPublicFee falls back gracefully on failure/timeout and never blocks", [
+    failed.fee,
+    failed.status,
+    failed.ok,
+    failed.alarm,
+    unsim.fee,
+    unsim.ok,
+  ], [
+    "Couldn't estimate the fee just now. Names Wallet shows it before you approve.",
+    "",
+    true,
+    false,
+    "Couldn't estimate the fee just now. Names Wallet shows it before you approve.",
+    true,
+  ]);
+
+  check("U4: Main.qml quotes public claim fee in Names mode without blocking and render.py covers it", [
+    qml.includes('call("pre_claim_summary", [Logic.scheduleArg(s), payerArg]'),
+    qml.includes("Logic.namesPublicFee("),
+    qml.includes("root.confirm.feeText"),
+    qml.includes('objectName: "vest.feeCheckLine"'),
+    renderPy.includes('"claim-confirm-fee-estimate"'),
+  ], [true, true, true, true, true]);
+}
