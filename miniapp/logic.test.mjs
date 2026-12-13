@@ -652,7 +652,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.receiptTo(null, "ab".repeat(32), "ab".repeat(32), [{ name: "bob", base58: "Other" }]) === L.base58Of("ab".repeat(32))
   ], ["AcctNames", "AcctVest", "AcctVest", ID, true]);
   check("Main.qml: the create receipt uses what was sent, not the form after approval", [
-    /var creatorId = cCreator/.test(qml), /var sentPayee = root\.payee/.test(qml),
+    /var creatorId = payer \? payer\.id : cCreator/.test(qml), /var sentPayee = root\.payee/.test(qml),
     /Logic\.receiptTo\(sentPayee, p\.beneficiary, typed, built\.resolved\)/.test(qml),
     /var payerAcct = findById\(publicAccounts, cCreator\)/.test(qml)
   ], [true, true, true, false]);
@@ -695,10 +695,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('text: "Network settings"; onPressed: root.tab = "settings"')
   ], [true, true, true]);
 
-  // Finding #6: schedule code copy uses base58 consistently across detail and managed schedules.
-  check("Main.qml copies base58 schedule codes consistently", [
-    qml.includes('root.copy(Logic.base58Of(root.selected.address), "code:" + root.selected.id)'),
-    qml.includes('root.copy(Logic.base58Of(managed.modelData.address), "managedCode:" + managed.modelData.id)')
+  // Finding #6 + Job D: schedule code copy uses scheduleShareCode (base58 + token id for token schedules) consistently.
+  check("Main.qml copies schedule share codes consistently", [
+    qml.includes('root.copy(Logic.scheduleShareCode(root.selected.address, root.selected.token), "code:" + root.selected.id)'),
+    qml.includes('root.copy(Logic.scheduleShareCode(managed.modelData.address, managed.modelData.token), "managedCode:" + managed.modelData.id)')
   ], [true, true]);
 
   // Finding #14: labelled strips Public/ and resolves hex names; createSummary includes beneficiary_base58.
@@ -1389,7 +1389,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     return [sum, rc.rows[1], rc.rows[2]];
   })(), [
     "Create a Vest schedule: 1,000 Acme from this account, to alice (" + L.short(ID) + "), plus 12,000,000 LEZ fee float",
-    { key: "Token", value: "Acme · " + L.short(DEF1_B58), addr: DEF1_B58 },
+    { key: "Token", value: "Acme · " + DEF1_B58, addr: DEF1_B58, fullShown: true },
     { key: "Claim fee float", value: "12,000,000 LEZ (6,000,000 LEZ per private claim)" }
   ]);
 
@@ -2010,29 +2010,21 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Create is off: Vest only accepts tokens made with the network's token program. Choose another token, or pay in LEZ.",
     "", "", true]);
 
-  // Item 3: another of my accounts
+  // Item 3 (updated for RULE FROM THE OWNER): no other-public-account picker for token schedules;
+  // native LEZ schedules keep "Another of my accounts", while token schedules return [].
   const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
-  check("claim to another of my accounts: each shared public account (not the beneficiary, not private) with its token status", dests.map(d => [d.id, d.status, d.detail, d.usable]), [
-    ["Public/" + b(OTHER1), "holds", "Holds VESTTEST", true],
-    ["Public/" + b(OTHER2), "other", "Holds GOLD", false],
-    ["Public/" + b(OTHER3), "free", "Free: set up its VESTTEST holding first", true],
-  ]);
-  check("claim to another of my accounts: labels and the one sentence why a greyed account can't", [
-    dests[0].label, dests[1].label, dests[1].why, dests[0].why,
-  ], [
-    L.short(b(OTHER1)), "bob · " + L.short(b(OTHER2)),
-    "This account already holds GOLD, and an account holds one token at a time, so it can't receive VESTTEST.", "",
-  ]);
-  check("claim to another of my accounts: LEZ schedules work to any account; holdings not read yet; old Names Wallet", [
-    L.claimDestinations(lez, accounts, holdings, true, false, {}).map(d => [d.status, d.detail, d.usable]),
-    L.claimDestinations(sched, accounts, [], false, false, {}).map(d => d.status),
-    L.claimDestinations(sched, accounts, holdings, true, true, {}).map(d => [d.status, d.usable]),
+  check("one account per token: claimDestinations returns [] for token schedules and lists other public accounts for LEZ only", [
+    dests,
+    L.claimDestinations(lez, accounts, holdings, true, false, {}).map(d => [d.id, d.status, d.detail, d.usable]),
     L.claimDestinations(null, accounts, holdings, true, false, {}),
-    L.claimDestinations(sched, [accounts[0]], holdings, true, false, {}),
+    L.claimDestinations(lez, [accounts[0]], holdings, true, false, {}),
   ], [
-    [["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true]],
-    ["unknown", "unknown", "unknown"],
-    [["blocked", false], ["blocked", false], ["blocked", false]],
+    [],
+    [
+      ["Public/" + b(OTHER1), "lez", "Receives LEZ", true],
+      ["Public/" + b(OTHER2), "lez", "Receives LEZ", true],
+      ["Public/" + b(OTHER3), "lez", "Receives LEZ", true],
+    ],
     [],
     [],
   ]);
@@ -2083,29 +2075,31 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
   ], [true, "0.10.0", ">=0.10.0"]);
 
-  // Item 4: the beneficiary's slot is taken
-  check("slot taken: said before any press when the beneficiary's account holds another token", [
-    L.slotTakenLine(sched, holdings),
+  // Item 4 (updated for RULE FROM THE OWNER): if any account holds the schedule's token, slot is
+  // NOT taken (claim routes there automatically); otherwise warns without telling user to pick another public account.
+  check("slot taken: said before any press when beneficiary holds another token and no account holds this token", [
+    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")]),
+    L.slotTakenLine(sched, holdings), // OTHER1 holds VESTTEST -> not blocked!
     L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")]),
     L.slotTakenLine(sched, []),
     L.slotTakenLine(lez, holdings),
     L.slotTakenLine(null, holdings),
     L.slotTakenLine(sched, [holding(BEN, OTOK, null)]),
   ], [
-    "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
-    "", "", "", "",
-    "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
+    "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't hold VESTTEST too. Claim privately instead.",
+    "", "", "", "", "",
+    "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't hold VESTTEST too. Claim privately instead.",
   ]);
-  check("slot taken: a working destination is preselected (holds, then free, then private), none when nothing works", [
-    L.workingDestination(dests, ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status !== "holds"), ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status === "other"), ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status === "other"), []),
+  const lezDests = L.claimDestinations(lez, accounts, holdings, true, false, {});
+  check("slot taken: workingDestination picks usable destination or falls back to private", [
+    L.workingDestination(lezDests, ["Private/Zz9"]),
+    L.workingDestination([], ["Private/Zz9"]),
+    L.workingDestination([], []),
     L.workingDestination([], null),
-  ], ["Public/" + b(OTHER1), "Public/" + b(OTHER3), "Private/Zz9", "", ""]);
-  check("slot taken: Main.qml shows the warning, greys My public account and preselects only over the default", [
+  ], ["Public/" + b(OTHER1), "Private/Zz9", "", ""]);
+  check("slot taken: Main.qml shows the warning, guards public choice and preselects only over the default", [
     qml.includes('objectName: "vest.slotTakenLine"'),
-    qml.includes('enabled: root.slotTakenText === ""'),
+    qml.includes('enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""'),
     qml.includes('if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return'),
     qml.includes('if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) pickQuietly(function() { claimDest = "public" })'),
     qml.includes("enabledNow: root.claimDestUsable"),
@@ -2260,13 +2254,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.holdingsForSchedule(older, [holding(OTHER, DEF, "VESTTEST")], [], true, NEW_TOKEN),
   ], [[holding(OTHER, DEF, "VESTTEST")], [holding(BEN, DEF, "VESTTEST")], null, null, null, [holding(OTHER, DEF, "VESTTEST")],
     [holding(OTHER, DEF, "VESTTEST")], null]);
-  const dests = (h) => L.claimDestinations(older, accounts, h || [], h !== null, false, {});
-  check("vt1 item 1: \"Another of my accounts\" says an account holding VESTTEST on the earlier token program holds it (not \"Free\")", [
-    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].status,
-    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].detail,
-    dests(L.holdingsForSchedule(older, [], [{ program: OLD, error: "busy" }], true))[0].status,
+  check("vt1 item 1: receiverTokenStatus finds the account holding VESTTEST on the earlier token program automatically (no picker)", [
+    L.receiverTokenStatus(older, L.holdingsForSchedule(older, [], earlierHoldings, true), true, [], "names", false, {}).ready,
+    L.receiverTokenStatus(older, L.holdingsForSchedule(older, [], earlierHoldings, true), true, [], "names", false, {}).destAccount,
+    L.receiverTokenStatus(older, [], false, [], "names", false, {}).loading,
     L.slotTakenLine(older, L.holdingsForSchedule(older, [holding(BEN, "63".repeat(32), "GOLD")], [{ program: OLD, token_program: OLD_TOKEN, holdings: [] }], true)),
-  ], ["holds", "Holds VESTTEST", "unknown", ""]);
+  ], [true, L.base58Of(OTHER), true, ""]);
   check("vt1 item 1: Main.qml keeps the earlier holdings and picks them per schedule", [
     between("function readTokenHoldings()", "function scheduleBalanceRetry(").includes("tokenHoldingsEarlier = r.earlier || []"),
     qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)"),
@@ -2498,7 +2491,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 7, 7, true, true, true]);
+  ], [false, false, true, 10, 10, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -2645,20 +2638,22 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const OTHER = "33".repeat(32), OTOK = "63".repeat(32);
   const h = (acct, def, extra) => ({ account: acct, account_base58: L.base58Of(acct), definition: L.base58Of(def), definition_hex: def, balance: "5", ...extra });
   const own = L.short(L.base58Of(BEN));
-  check("0.10.3: the beneficiary's own claim row says when it needs a holding of the token first, like the other rows", [
+  check("0.10.3: ownDestinationDetail names the token's holding account or setup state without offering another account", [
     L.ownDestinationDetail(row, [], true, false, {}),
     L.ownDestinationDetail(row, [h(BEN, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
+    L.ownDestinationDetail(row, [h(OTHER, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
     L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}),
     L.ownDestinationDetail(row, [], false, false, {}),
     L.ownDestinationDetail(row, [], true, true, {}),
     L.ownDestinationDetail(L.fromModule({ id: 1, beneficiary: BEN, token: "LEZ" }), [], true, false, {}),
-    L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {})[0].detail,
+    L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {}),
   ], [
     own + " · needs a TKNA holding first",
     own + " · holds TKNA",
-    own + " · holds another token",
+    L.short(L.base58Of(OTHER)) + " · holds TKNA",
+    own + " · holds Other",
     own, "Needs Names Wallet 0.21.0", own,
-    "Free: set up its TKNA holding first",
+    [],
   ]);
   check("0.10.3: after a holding set-up lands, and when a claim takes the rest", [
     L.setupDoneLine("4J7bxx…abcd", "TKNA"),
@@ -2679,10 +2674,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ]);
   check("0.10.3: Main.qml reads the token's decimals for Create and wires the small items", [
     qml.includes("return Logic.toBase(text, root.isTokenCreate ? root.activeTokenDecimals : root.nativeDecimals)"),
-    qml.includes("Logic.createTokenInfo(selectedHolding, customTokenCheck, customTokenField.text)"),
+    qml.includes("Logic.createTokenInfo(selectedPayToken || selectedHolding, customTokenCheck, customTokenField.text)"),
     qml.includes("if (root.activeToken === null) { say(Logic.TOKEN_NOT_CHECKED, true); return }"),
     qml.includes('Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit, root.activeTokenDecimals)'),
-    qml.includes("Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit, root.activeTokenDecimals)"),
+    qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
     qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)"),
@@ -3440,4 +3435,198 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('objectName: "vest.feeCheckLine"'),
     renderPy.includes('"claim-confirm-fee-estimate"'),
   ], [true, true, true, true, true]);
+}
+
+// ── Job D: Add token, one account per token, payout shares token id ────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const rustLib = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+
+  const ACCT_LEZ = "11".repeat(32);
+  const ACCT_TOK = "22".repeat(32);
+  const ACCT_OTHER = "33".repeat(32);
+  const TOK_ACME = "64".repeat(32);
+  const TOK_GOLD = "65".repeat(32);
+  const ACME_B58 = L.base58Of(TOK_ACME);
+  const GOLD_B58 = L.base58Of(TOK_GOLD);
+  const SCHED_B58 = L.base58Of("44".repeat(32));
+
+  // 1. Payout shares the token id: full "Token: <name> · <id>", share hint, and scheduleShareCode / parseScheduleCode.
+  const tokReceipt = L.receiptOf({
+    id: 7, amountDisplay: "5,000 base units of ACME", kind: "linear",
+    start: NOW, end: NOW + DAY, cancelable: true, transferable: false,
+    tokenAddr: ACME_B58, tokenName: "ACME",
+    fromAddr: L.base58Of(ACCT_TOK), toAddr: L.base58Of(ACCT_LEZ),
+    tx: "aa".repeat(32), code: SCHED_B58,
+  });
+  const lezReceipt = L.receiptOf({
+    id: 8, amountDisplay: "100 LEZ", kind: "linear",
+    start: NOW, end: NOW + DAY, cancelable: true, transferable: false,
+    fromAddr: L.base58Of(ACCT_LEZ), toAddr: L.base58Of(ACCT_OTHER),
+    tx: "bb".repeat(32), code: SCHED_B58,
+  });
+  check("Job D: token receipt shows full '<name> · <id>', payer share hint, and embeds token id in shareCode", [
+    tokReceipt.rows[1],
+    tokReceipt.share.includes(L.TOKEN_SHARE_HINT),
+    tokReceipt.shareCode,
+    lezReceipt.share.includes(L.TOKEN_SHARE_HINT),
+    lezReceipt.shareCode,
+    L.tokenDetailFullText({ token: TOK_ACME, token_base58: ACME_B58, token_name: "ACME" }),
+    L.tokenDetailFullText({ token: TOK_ACME, token_base58: ACME_B58, token_name: "LEZ" }),
+  ], [
+    { key: "Token", value: "ACME · " + ACME_B58, addr: ACME_B58, fullShown: true },
+    true,
+    SCHED_B58 + " token:" + ACME_B58,
+    false,
+    SCHED_B58,
+    "ACME · " + ACME_B58,
+    ACME_B58,
+  ]);
+
+  check("Job D: parseScheduleCode reads both new '<schedule> token:<id>' codes and old bare codes", [
+    L.parseScheduleCode(SCHED_B58),
+    L.parseScheduleCode(SCHED_B58 + " token:" + ACME_B58),
+    L.parseScheduleCode(SCHED_B58 + "\nTOKEN=" + ACME_B58),
+    L.parseScheduleCode("alice"),
+    L.parseScheduleCode("   ").ok,
+  ], [
+    { ok: true, account: SCHED_B58, token: "", error: "" },
+    { ok: true, account: SCHED_B58, token: ACME_B58, error: "" },
+    { ok: true, account: SCHED_B58, token: ACME_B58, error: "" },
+    { ok: true, account: "alice", token: "", error: "" },
+    false,
+  ]);
+
+  // 2. Paying out a token: What to pay lists tokens across all accounts + added tokens; paying account IS that token's account + LEZ create fee check.
+  const heldAcme = {
+    account: ACCT_TOK, account_base58: L.base58Of(ACCT_TOK),
+    definition: ACME_B58, definition_hex: TOK_ACME,
+    name: "ACME", symbol: null, decimals: 0, balance: "5000", balance_display: "5,000 base units of ACME",
+  };
+  const addedGold = {
+    definition: GOLD_B58, definition_hex: TOK_GOLD,
+    name: "GOLD", symbol: null, decimals: 0, total_supply: "1000000",
+    account: "",
+  };
+  const choices = L.payTokenChoices([heldAcme], [
+    { definition: ACME_B58, name: "ACME", total_supply: "50000000" }, // deduped with heldAcme
+    addedGold,
+  ]);
+  const accts = [
+    { id: ACCT_LEZ, base58: L.base58Of(ACCT_LEZ), private: false, balance: "10000000" },
+    { id: ACCT_TOK, base58: L.base58Of(ACCT_TOK), private: false, balance: "500000" }, // short for create fee!
+  ];
+  const tokPayer = L.tokenCreateAccount(choices[0], accts);
+  const feeShort = L.tokenCreateFeeCheck(tokPayer, "0", 0);
+  const feeOk = L.tokenCreateFeeCheck({ id: ACCT_TOK, base58: L.base58Of(ACCT_TOK), balance: "3000000" }, "0", 0);
+  const namesMissing = L.tokenPayerStatus(choices[1], "names", "100", [], null, "0", 0);
+  const walletMissing = L.tokenPayerStatus(choices[1], "wallet", "100", [], null, "0", 0);
+  const walletFeeShort = L.tokenPayerStatus(choices[0], "wallet", "100", [], tokPayer, "0", 0);
+  check("Job D: payTokenChoices lists tokens (deduped), resolves token's own account, checks LEZ create fee, and gives Names receive-address line", [
+    choices.length,
+    choices[0].hasHolding,
+    choices[1].hasHolding,
+    tokPayer.id,
+    feeShort.ok,
+    feeShort.shortBy,
+    feeShort.line.includes("Move at least 1,154,000 LEZ to it first."),
+    feeOk.ok,
+    namesMissing.ok,
+    namesMissing.receiveAddressHint,
+    namesMissing.line,
+    walletMissing.ok,
+    walletMissing.needsAddToken,
+    walletFeeShort.ok,
+    walletFeeShort.shortFee,
+  ], [
+    2, true, false, ACCT_TOK,
+    false, "1154000", true, true,
+    false, true, "Your GOLD is at your Names Wallet receive address. Move the amount to this account in Names Wallet first, then create.",
+    false, true,
+    false, true,
+  ]);
+
+  // 3. Receiver: one account per token (wallet-folder Add token, resuming, Names Wallet receive-address note, no account picker).
+  const tokSched = L.fromModule({
+    id: 9, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_OTHER, beneficiary: ACCT_LEZ, token: TOK_ACME, token_base58: ACME_B58, token_name: "ACME",
+    total: "5000", claimed: "0", claimable: "500", locked: "4500",
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const rxWalletHas = L.receiverTokenStatus(tokSched, [heldAcme], true, [], "wallet", false, {});
+  const rxWalletNone = L.receiverTokenStatus(tokSched, [], true, [], "wallet", false, {});
+  const rxWalletResume = L.receiverTokenStatus(tokSched, [], true, [{ definition: ACME_B58, account: L.base58Of(ACCT_TOK) }], "wallet", false, {});
+  const rxNamesNone = L.receiverTokenStatus(tokSched, [], true, [], "names", false, {});
+  const rxNamesOther = L.receiverTokenStatus(tokSched, [{ account: ACCT_LEZ, account_base58: L.base58Of(ACCT_LEZ), definition: GOLD_B58, definition_hex: TOK_GOLD, name: "GOLD", balance: "1" }], true, [], "names", false, {});
+  check("Job D: receiverTokenStatus resolves existing token account, offers Add token / resume in wallet mode, and never offers another public account", [
+    rxWalletHas.ready, rxWalletHas.destAccount,
+    rxWalletNone.ready, rxWalletNone.needsAddToken, rxWalletNone.buttonLabel,
+    rxWalletResume.ready, rxWalletResume.needsAddToken, rxWalletResume.resuming, rxWalletResume.buttonLabel,
+    rxNamesNone.ready, rxNamesNone.line === L.NAMES_RECEIVE_ADDRESS_NOTE,
+    rxNamesOther.ready, rxNamesOther.blockedByOther, rxNamesOther.line.includes("GOLD") && !rxNamesOther.line.includes("another of your accounts"),
+  ], [
+    true, L.base58Of(ACCT_TOK),
+    false, true, "Add ACME",
+    false, true, true, "Continue adding ACME",
+    true, true,
+    false, true, true,
+  ]);
+
+  // 4. Add token plan sheet view & per-step background progress line.
+  const planTwoStep = L.addTokenPlanView({
+    signer: "wallet", definition: ACME_B58, name: "ACME", total_supply_display: "50,000,000 base units of ACME",
+    ready: false, resuming: false, needs_step1: true, needs_step2: true,
+    funder: L.base58Of(ACCT_LEZ), funder_balance_display: "5,000,000 LEZ",
+    step1_amount_display: "460,900 LEZ", transfer_fee_display: "123,200 LEZ",
+    setup_fee_display: "336,000 LEZ", setup_reserve_display: "419,000 LEZ",
+    total_needed_display: "614,100 LEZ", covered: true, short_by_display: "0 LEZ",
+  }, 0);
+  const planResume = L.addTokenPlanView({
+    signer: "wallet", definition: ACME_B58, name: "ACME",
+    ready: false, resuming: true, needs_step1: false, needs_step2: true,
+    account: L.base58Of(ACCT_TOK), account_balance_display: "460,900 LEZ",
+    setup_fee_display: "336,000 LEZ", setup_reserve_display: "419,000 LEZ",
+    covered: true,
+  }, 0);
+  const planNames = L.addTokenPlanView({
+    signer: "names", definition: ACME_B58, name: "ACME", already_added: false,
+  }, 0);
+  check("Job D: addTokenPlanView and walletSendingLine format fees, resume state, Names note, and per-step progress", [
+    planTwoStep.title, planTwoStep.canProceed, planTwoStep.stepsLine.includes("2 transactions"), planTwoStep.stepsLine.includes("336,000 LEZ"),
+    planResume.title, planResume.stepsLine.includes("1 transaction remaining"),
+    planNames.stepsLine === L.NAMES_RECEIVE_ADDRESS_NOTE,
+    L.walletSendHeading("add_token"),
+    L.walletSendingLine(1000, 16000, "", "Step 1 of 2: Moving 460,900 LEZ set-up fee…"),
+    L.walletSendPollAction({ ok: true, state: "running", step: 2, steps: 2, step_label: "Step 2 of 2: Setting up the ACME holding…" }, 0).stepLabel,
+  ], [
+    "Add ACME", true, true, true,
+    "Continue adding ACME", true,
+    true,
+    "Adding token",
+    "Step 1 of 2: Moving 460,900 LEZ set-up fee… Elapsed: 15 s.",
+    "Step 2 of 2: Setting up the ACME holding…",
+  ]);
+
+  // 5. QML wiring, Rust exports, no account-picker wording for tokens, and render.py scenarios.
+  check("Job D: Main.qml, rust-lib, and render.py wire Add token, token id sharing, and all 4 new scenes", [
+    qml.includes('objectName: "vest.settingsTokensCard"'),
+    qml.includes('objectName: "vest.settingsAddTokenButton"'),
+    qml.includes('objectName: "vest.payAddTokenButton"'),
+    qml.includes('objectName: "vest.receiverAddTokenButton"'),
+    qml.includes('objectName: "vest.detailCopyTokenLink"'),
+    qml.includes('objectName: "vest.managedTokenShareHint-"'),
+    qml.includes('objectName: "vest.payTokenStatusLine"'),
+    qml.includes('objectName: "vest.walletCreateFeeLine"'),
+    !qml.includes("Choose the same paying account there"),
+    qml.includes("Label { visible: !root.isTokenCreate; text: \"Paid from\" }"),
+    rustLib.includes("fn add_token(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn remove_token(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn token_setup_plan(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn claim_public_to(&mut self, id: String, to: String) -> String;"),
+    renderPy.includes('"add-token-sheet"'),
+    renderPy.includes('"token-created-receipt"'),
+    renderPy.includes('"receiver-needs-holding"'),
+    renderPy.includes('"payer-token-receive-address"'),
+  ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
 }

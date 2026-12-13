@@ -311,6 +311,68 @@ SCENARIOS = {
                                        {"__missing": True},
                                        "root.tab = 'pay'; root.cKind = 'linear'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; amountField.text = '100'",
                                        "root.busy = true; root.workingOn = 'create'; root.walletSendJob = { job: 'ws-1', kind: 'create', workingOn: 'create', resultAt: 'create', resultFor: '', scheduleId: '', startedAt: Date.now() - 80000, pollNote: '' }; root.pollWalletSend(); scroll.start()"),
+    # Job D: Add token sheet (wallet-folder mode), token id on created schedule, receiver needs holding, payer's token at Names receive address.
+    "add-token-sheet": ({"settings": WALLET_OPEN,
+                         "token_setup_plan": {
+                             "ok": True, "signer": "wallet",
+                             "definition": "7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                             "name": "ACME", "symbol": None, "decimals": 0,
+                             "total_supply": "50000000", "total_supply_display": "50,000,000 base units of ACME",
+                             "token_program": PROFILE_PROGRAMS.get("token"),
+                             "already_added": False, "ready": False, "resuming": False,
+                             "needs_step1": True, "needs_step2": True, "account": None,
+                             "account_balance": "0", "account_balance_display": "0 LEZ",
+                             "step1_amount": "460900", "step1_amount_display": lez("460900"),
+                             "funder": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+                             "funder_balance": "28431410", "funder_balance_display": lez("28431410"),
+                             "setup_fee": "336000", "setup_fee_display": lez("336000"),
+                             "setup_reserve": "419000", "setup_reserve_display": lez("419000"),
+                             "fund_target": "460900", "fund_target_display": lez("460900"),
+                             "transfer_fee": "123200", "transfer_fee_display": lez("123200"),
+                             "transfer_reserve": "153200", "transfer_reserve_display": lez("153200"),
+                             "total_needed": "614100", "total_needed_display": lez("614100"),
+                             "covered": True, "short_by": "0", "short_by_display": "0 LEZ"
+                         }},
+                        {"__missing": True},
+                        "root.tab = 'settings'",
+                        "root.openAddToken('settings', '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh'); scroll.start()"),
+    "token-created-receipt": ({"settings": WALLET_OPEN},
+                              {"__missing": True},
+                              "root.tab = 'pay'",
+                              "root.receipt = { id: 7, amountDisplay: '5,000 base units of ACME', kind: 'linear', start: 1795200000000, cliff: 0, end: 1826736000000, cancelable: true, transferable: false, tokenAddr: '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh', tokenName: 'ACME', fromAddr: '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD', fromName: 'alice', toAddr: '4J7bxxExampleReceiver111111111111111111111111', toName: '', tx: 'ab12cd34ef567890', code: '5T7AzScheduleCode111111111111111111111111111' }; scroll.start()"),
+    "receiver-needs-holding": ({"settings": WALLET_OPEN,
+                                "list": {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
+                                    schedule(9, {"type": "linear", "start": NOW - 30 * DAY, "end": NOW + 330 * DAY}, "5000", "0", "450",
+                                             {"beneficiary": True, "creator": False, "cancel_authority": False, "milestone_authority": False},
+                                             token="64" * 32, is_token=True, token_base58="7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                                             token_name="ACME", symbol=None, decimals=0,
+                                             total_display="5,000 base units of ACME", claimed_display="0 base units of ACME",
+                                             claimable_display="450 base units of ACME", locked_display="4,550 base units of ACME")
+                                ]},
+                                "token_holdings": {"ok": True, "token_program": PROFILE_PROGRAMS.get("token"), "holdings": [], "added_tokens": []}},
+                               {"__missing": True},
+                               "root.tab = 'claimable'",
+                               "scroll.start()"),
+    "payer-token-receive-address": ({"settings": NAMES_SETTINGS,
+                                     "token_holdings": {
+                                         "ok": True,
+                                         "token_program": PROFILE_PROGRAMS.get("token"),
+                                         "holdings": [],
+                                         "added_tokens": [{
+                                             "definition": "7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                                             "definition_hex": "64" * 32,
+                                             "name": "ACME", "symbol": None, "decimals": 0,
+                                             "total_supply": "50000000",
+                                             "total_supply_display": "50,000,000 base units of ACME",
+                                             "token_program": PROFILE_PROGRAMS.get("token"),
+                                             "account": None
+                                         }]
+                                     }},
+                                    {"get_config": {"features": ["call_reads_clock", "call_reaches_tokens", "call_prefer"], "zone": PROFILE.get("zone_id", ""), "channel": PROFILE.get("channel_id", ""), "sequencer": PROFILE.get("rpc", "")},
+                                     "granted_accounts": {"connected": True, "accounts": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public"}]},
+                                     "account_balances": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public", "balance": "28431410"}]},
+                                    "root.tab = 'pay'",
+                                    "root.cAssetMode = 'holding'; root.cTokenDef = '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh'"),
 }
 
 BRIDGE = r"""

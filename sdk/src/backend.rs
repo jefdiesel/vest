@@ -113,10 +113,15 @@ pub trait Backend {
     /// Record an event from a successful state transition.
     fn submit(&mut self, event: &Event) -> Result<(), BackendError>;
 
-    /// Destination account for the next claim. The LEZ backend needs it to build a one-time
+    /// Destination account for the next private claim. The LEZ backend needs it to build a one-time
     /// blinded alias; other backends ignore it. Account *kind* is never taken from the caller —
     /// LEZ asks the wallet. Defaults to a no-op so existing backends need no change.
     fn set_claim_target(&mut self, _target: [u8; 32]) {}
+
+    /// Explicit public destination account for the next public claim (e.g., a token's dedicated
+    /// account in the receiver's wallet when it differs from the schedule's beneficiary). Ignored
+    /// for private claims and by backends that do not distinguish destination from beneficiary.
+    fn set_public_claim_target(&mut self, _target: [u8; 32]) {}
 
     /// The chain's current clock timestamp for the next `ClaimAsOf` (distinct from `event.at`,
     /// which applies `max(now, state.last_time)`). When the canonical clock steps backwards below

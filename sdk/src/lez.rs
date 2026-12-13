@@ -287,6 +287,7 @@ mod backend_impl {
         map: IdMap,
         pending: Option<(ScheduleId, Schedule)>,
         claim_target: Option<AccountId>,
+        public_claim_target: Option<AccountId>,
         claim_as_of: Option<Timestamp>,
         caller: Option<[u8; 32]>,
         dry_run: bool,
@@ -386,6 +387,7 @@ mod backend_impl {
                 map,
                 pending: None,
                 claim_target: None,
+                public_claim_target: None,
                 claim_as_of: None,
                 caller: None,
                 dry_run: false,
@@ -1339,8 +1341,11 @@ mod backend_impl {
             let fee_payer = None;
             let instruction = match event {
                 Event::Claimed { to_private, at, .. } => {
-                    // The queued target is used up by this claim either way, and only a private
-                    // claim goes anywhere but the beneficiary's own account.
+                    // The queued targets are used up by this claim either way. Private claims
+                    // resolve via `resolve_claim_destination` (PR3); public claims go to
+                    // `public_claim_target` when explicitly set (e.g., a token's dedicated
+                    // account), else the beneficiary's own account.
+                    let public_target = self.public_claim_target.take();
                     let (target, private) = super::resolve_claim_destination(
                         *to_private,
                         AccountId::new(state.beneficiary),
@@ -1388,10 +1393,22 @@ mod backend_impl {
                             alias
                         }
                         None => {
-                            accounts.push(
-                                Self::identity(&wallet, target).select_program_actor_state(escrow),
-                            );
-                            target
+                            let dest = match public_target {
+                                Some(dest) => {
+                                    Self::ensure_public_role(&wallet, dest, "destination")?;
+                                    dest
+                                }
+                                None => target,
+                            };
+                            if dest == caller {
+                                accounts.push(
+                                    Self::identity(&wallet, dest)
+                                        .select_program_actor_state(escrow),
+                                );
+                            } else {
+                                accounts.push(Self::nosign(dest, escrow));
+                            }
+                            dest
                         }
                     };
                     let as_of = self.claim_as_of.take().map_or(*at, |now| now.min(*at));
@@ -1542,6 +1559,44 @@ mod backend_impl {
             .expect("borsh");
             self.runtime_send(accounts, message, vec![token_program], None)?;
             Ok(definition.into_value())
+        }
+
+        /// Create one new public account in the wallet folder and persist it to `storage.json`.
+        /// Returns the new account's 32-byte id.
+        ///
+        /// Note on labels: `WalletCore` (`wallet` crate in LEZ v0.4.1) stores only cryptographic
+        /// keys in `KeyChain` (`storage.json`) and has no account-label field; Vest keeps labels
+        /// in its own `NameBook` (`vesting-names.json`) and `settings.json` (`added_tokens`).
+        pub fn create_public_account(&self) -> Result<[u8; 32], BackendError> {
+            let mut wallet = self.wallet()?;
+            let id = wallet.create_new_account_public(None).0;
+            wallet
+                .store_persistent_data()
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            Ok(id.into_value())
+        }
+
+        /// Send `amount` native LEZ (base units) from public account `from` (signing and paying
+        /// the fee) to public account `to`.
+        pub fn native_transfer(
+            &mut self,
+            from: [u8; 32],
+            to: [u8; 32],
+            amount: u128,
+        ) -> Result<(), BackendError> {
+            let from = AccountId::new(from);
+            let to = AccountId::new(to);
+            let wallet = self.wallet()?;
+            Self::ensure_public_role(&wallet, from, "from")?;
+            Self::ensure_public_role(&wallet, to, "to")?;
+            let accounts = vec![
+                Self::identity(&wallet, from).select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(to, NATIVE_TOKEN_PROGRAM_ID),
+            ];
+            drop(wallet);
+            let message = borsh::to_vec(&lee_core::native_token::Message::Transfer { to, amount })
+                .expect("borsh");
+            self.runtime_send(accounts, message, Vec::new(), None)
         }
 
         /// Token program helper: an empty holding of `definition` on `account` (a public signer, or
@@ -1807,6 +1862,10 @@ mod backend_impl {
 
         fn set_claim_target(&mut self, target: [u8; 32]) {
             self.claim_target = Some(AccountId::new(target));
+        }
+
+        fn set_public_claim_target(&mut self, target: [u8; 32]) {
+            self.public_claim_target = Some(AccountId::new(target));
         }
 
         fn set_claim_as_of(&mut self, as_of: Timestamp) {

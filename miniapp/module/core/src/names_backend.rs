@@ -495,6 +495,64 @@ pub(crate) fn estimate_public_claim_fee(
     (fee, reserve)
 }
 
+/// Measured LEZ v0.4.1 testnet base fees (fallback when `getFeeState` is unavailable).
+pub(crate) const MEASURED_BASE_FEE_EXEC: u128 = 8;
+pub(crate) const MEASURED_BASE_FEE_STOR: u128 = 8;
+
+/// Read `(base_fee_exec, base_fee_stor)` from head `getFeeState`, falling back to measured defaults.
+pub(crate) fn head_base_fees_rpc(rpc: &RpcClient) -> (u128, u128) {
+    rpc.get_fee_state()
+        .ok()
+        .and_then(|v| parse_fee_state(&v).ok())
+        .unwrap_or((MEASURED_BASE_FEE_EXEC, MEASURED_BASE_FEE_STOR))
+}
+
+fn fee_and_reserve(
+    cycles: u128,
+    wire_bytes: u128,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let declared_gas = cycles.saturating_add(cycles.div_ceil(4));
+    let stor_cost = wire_bytes.saturating_mul(base_fee_stor);
+    let fee = cycles
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    let reserve = declared_gas
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    (fee, reserve)
+}
+
+/// Estimated `(fee, reserve)` for `token_core::Message::InitializeHolding`.
+/// Measured 2026-12-13 on LEZ v0.4.1 testnet at base fee 8: ~336,000 LEZ fee, ~418,000 reserve.
+pub(crate) fn estimate_holding_setup_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
+    fee_and_reserve(41_500, 500, base_fee_exec, base_fee_stor)
+}
+
+/// Estimated `(fee, reserve)` for a public native LEZ transfer (`native_token::Message::Transfer`).
+pub(crate) fn estimate_native_transfer_fee(
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    fee_and_reserve(15_000, 400, base_fee_exec, base_fee_stor)
+}
+
+/// Estimated `(fee, reserve)` for creating one token schedule (`docs/COSTS.md`).
+#[allow(dead_code)]
+pub(crate) fn estimate_token_create_fee(
+    sponsored: bool,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let (cycles, wire_bytes) = if sponsored {
+        (171_382, 1_165)
+    } else {
+        (164_572, 1_003)
+    };
+    fee_and_reserve(cycles, wire_bytes, base_fee_exec, base_fee_stor)
+}
+
 fn io(error: impl ToString) -> BackendError {
     BackendError::Io(error.to_string())
 }

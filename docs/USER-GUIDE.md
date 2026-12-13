@@ -97,18 +97,35 @@ time.
    was cancelled and what went back; what had unlocked before the cancel is still yours to claim.
 
    **From** shows who made the schedule. **Show** reveals the full address, **Copy** copies it, and
-   **Open in Names** opens that name or address in Names Wallet when it is connected. The
-   **Schedule code** row has **Copy schedule code**.
-4. **Claim to your public or private account**. Choose where the claim goes, then press **Check
-   claim**. Vest shows the amount, estimated network fee, fee check, and where it goes before
-   anything is sent.
-   - **My public account**: pays your own public account in the open. Anyone can see the amount and
-     where it went; it lands in a few seconds to a couple of minutes. In both wallet-folder mode and
-     Names Wallet mode, Vest estimates the network fee and checks whether the paying account covers
-     it (if the estimate is unavailable in Names Wallet mode, Vest says so without blocking and
-     Names Wallet shows the fee on its approval screen).
-   - **A private account** (for both LEZ and token schedules): pays a one-time address that only
-     your wallet can link to your private account. Your public beneficiary account still signs the
+   **Open in Names** opens that name or address in Names Wallet when it is connected. For a token
+   schedule, the **Token** row shows `<name> · <id>` with **Copy token id**. The **Schedule code**
+   row has **Copy schedule code** (which carries the token id for token schedules, while old bare
+   schedule codes remain readable).
+4. **Claim to your public or private account**.
+   - **Receiving a token publicly (one account per token):** On LEZ each account holds at most one
+     token under the network's token program, so Vest never asks you to choose a public account for
+     a token.
+     - **With a LEZ wallet folder:** If an account in your wallet already holds that token, public
+       claims go there automatically (signed by the schedule's beneficiary account). If no account
+       holds that token yet, the claim view says so plainly and offers **Add `<name>`** (also
+       available in **Settings → Tokens**). Pressing **Add `<name>`** shows the fees (about 336,000
+       LEZ set-up fee, ~418,000 reserve, plus transfer fee) and in one action creates a dedicated
+       public account for that token, moves the set-up fee to it from your LEZ-holding account
+       (Step 1), and sets up the holding (Step 2) in the background with per-step progress. If Step 1
+       lands and Step 2 does not, pressing **Continue adding `<name>`** resumes on the same account
+       without creating a second one.
+     - **With Names Wallet:** Names Wallet keeps each token at its own derived receive address,
+       which Vest cannot create or read yet. Pressing **Check claim** sets up a holding on the
+       account first if needed, then claims (or claim privately if the shared account already holds
+       a different token).
+   - **My public account** (LEZ schedules): pays your own public account in the open. Anyone can see
+     the amount and where it went; it lands in a few seconds to a couple of minutes. In both
+     wallet-folder mode and Names Wallet mode, Vest estimates the network fee and checks whether the
+     paying account covers it (if the estimate is unavailable in Names Wallet mode, Vest says so
+     without blocking and Names Wallet shows the fee on its approval screen).
+   - **A private account** (for both LEZ and token schedules): keeps its private-account choice and
+     pays a one-time address that only your wallet can link to your private account (no pre-existing
+     holding is needed for a private token claim). Your public beneficiary account still signs the
      claim and pays the network fee. Before you confirm, Vest simulates the claim (through Names
      Wallet `0.20+` in Names mode, or directly inside the `vesting` module in wallet-folder mode)
      and shows the estimated network fee (`About … (at most …)`), whether your public account holds
@@ -162,13 +179,22 @@ schedules after showing Vest's confirmation sheet.
    *Cliff, then evenly*, pick today in the calendar for **Starts**, one year on for **Cliff** and
    four years on for **Fully unlocked**.
 
-   - **What to pay**: choose **LEZ**, one of the tokens the paying account holds from the network's
-     canonical token program (shown with its name and balance), or **Another token by its definition
-     address** to paste a token definition address directly (the box notes *"Must be a token made
-     with the network's token program."*). Only tokens made with the network's canonical token
-     program are accepted; pasting a token from another program is refused with *"Vest only accepts
-     tokens made with the network's token program."* (In Settings, **Token program** is locked on
-     pinned networks.)
+   - **What to pay**: lists **LEZ** and your tokens (every canonical token held across your wallet's
+     accounts plus any token remembered with **Add token**, even at zero balance) — never an account
+     picker for tokens. Press **Add token** (here or in **Settings → Tokens**) to paste a token
+     definition address; Vest reads its name and total supply from the chain, refuses anything not
+     made with the network's token program (*"Vest only accepts tokens made with the network's token
+     program."*), and remembers it in settings. (In Settings, **Token program** is locked on pinned
+     networks.)
+     - **Paying out a token:** The paying account is automatically that token's own account (the
+       account holding that token). Create fees are paid by that token's account, so Vest checks its
+       LEZ balance (plus any sponsor float deposit) and tells you the exact LEZ amount to move there
+       if it is short.
+     - **Names Wallet receive address:** Names Wallet holds tokens at a derived receive address per
+       token. If an added token's holding on the shared account is missing or short in Names Wallet
+       mode, Vest shows the token with the line: *"Your `<name>` is at your Names Wallet receive
+       address. Move the amount to this account in Names Wallet first, then create."*
+   - **Paid from** (LEZ schedules only): choose which public account pays LEZ.
    - **How much**: enter the amount in whole LEZ, in whole units for a listed token (such as `TKNA`),
      or in base units for an unlisted token.
    - **Pay the beneficiary's claim fees from a float you deposit** (token schedules only): tick
@@ -202,11 +228,14 @@ schedules after showing Vest's confirmation sheet.
    or unlock a milestone. Every action asks you to confirm first; cancelling and making permanent
    cannot be undone.
 
-**The receipt.** After a create, a card shows what was made: **Amount** (plus **Token** and
-**Claim fee float** for token schedules), **From** (who pays), **Receives** (who gets it),
-**Plan**, **Rules**, **Transaction** and **Schedule code**. Each row with a full address has
-**Show** and **Copy**. The card ends with the same sharing line, a **Done** button and **Copy
-schedule code**.
+**The receipt and sharing the token id.** After a create, a card shows what was made: **Amount**
+(plus **Token: `<name> · <id>`** with **Copy** and **Claim fee float** for token schedules),
+**From** (who pays), **Receives** (who gets it), **Plan**, **Rules**, **Transaction** and
+**Schedule code**. For token schedules, both the receipt and every row in *Schedules you manage*
+show `Token: <name> · <id>` with a **Copy** button and the line *"The receiver adds this token in
+Vest (Add token) to claim it."* **Copy schedule code** includes the token id
+(`<schedule> token:<token_id>`) so the receiver gets both in one paste (old bare schedule codes
+remain readable). The card ends with a **Done** button and **Copy schedule code**.
 
 ## What each signer supports
 

@@ -145,6 +145,10 @@ mod json {
             self.sponsor = None;
         }
 
+        pub fn set_accounts(&mut self, accounts: Vec<WalletAccount>) {
+            self.accounts = accounts;
+        }
+
         #[allow(dead_code)]
         pub fn sponsor(&self) -> Option<(u128, u128)> {
             self.sponsor

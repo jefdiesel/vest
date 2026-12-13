@@ -62,9 +62,15 @@ Measured 2026-12-13 by dry run (`scripts/live-round.sh`, step `dry_batch_bisect_
   cycles, fee 79,825,504) while `N = 130` reverts ("Execution exceeded its cycle budget", and a
   reverted public transaction still pays its fee). Hence `MAX_BATCH = 120` leaves a safety margin
   under 129 for heavier kinds (cliff, milestone).
-- **Token batch limit:** Token schedules cost about twice as much per schedule as native schedules;
-  the exact token batch ceiling on `Ag79c…` is measured in the live round. Because a token batch
-  reaches the 10,000,000-cycle cap well below `MAX_BATCH = 120`, the LEZ backend simulates every
-  batch before sending and refuses with a clear error (sending nothing) if simulation reverts.
+- **Token batch limit: 63 schedules** (measured 2026-12-13 by dry run on `Ag79c…` with the Names token
+  on `FWX7CE…`, `--gas-limit 10000000`): 63 token schedules apply (9,965,887 cycles, 23,574 bytes, fee
+  79,915,688); 64 revert ("Execution exceeded its cycle budget"). One token create is 189,164 cycles
+  (linear), 189,509 (cliff) or 191,554 (3 milestones), about twice a native one, because each schedule
+  also calls the token program to move its tokens into escrow. The code's ceiling of 120 does not
+  protect a token batch: the wallet's simulation refuses a token batch over the cap before anything
+  is sent or paid.
+- **What sets these limits:** LEZ runs a public transaction for at most 10,000,000 cycles. Each schedule
+  in a batch costs about 77,000 cycles (native) or about 158,000 (token), so the cycle cap is reached
+  long before the transaction's size matters (39 KB at 129 native schedules).
 - **Gas limit:** The wallet declares at most 2,000,000 gas by default; larger batches need
   `--gas-limit 10000000`. A batch near the 10M-cycle cap costs ~80,000,000 LEZ in fees at head.

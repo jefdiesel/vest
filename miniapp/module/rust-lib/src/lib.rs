@@ -27,6 +27,12 @@ pub trait VestingModule: Send + 'static {
     /// Whether a token definition (base58 or hex) is the network's canonical token program's: one
     /// light read, for the create form while the address is typed.
     fn check_token(&mut self, definition: String) -> String;
+    /// Remember a canonical token in settings so it appears in Paying out and Receiving even at zero balance.
+    fn add_token(&mut self, definition: String) -> String;
+    /// Remove a remembered token from settings (never deletes any wallet keys or holdings).
+    fn remove_token(&mut self, definition: String) -> String;
+    /// Plan and fee quote for "Add token" (one action for the user, fees shown before sending).
+    fn token_setup_plan(&mut self, definition: String) -> String;
     /// Every known schedule, with the roles the wallet holds in each.
     fn list(&mut self) -> String;
     /// The chain's time (ms), which all display maths use.
@@ -39,6 +45,8 @@ pub trait VestingModule: Send + 'static {
     fn create_batch(&mut self, params: String) -> String;
     /// Claim everything vested to the beneficiary's public account.
     fn claim_public(&mut self, id: String) -> String;
+    /// Claim everything vested to a specific public account (e.g. a token's dedicated account).
+    fn claim_public_to(&mut self, id: String, to: String) -> String;
     /// Claim everything vested to a private account the wallet holds.
     fn claim_private(&mut self, id: String, target: String) -> String;
     /// Start a wallet-folder private claim in the background; returns `{job, status, started_ms}` at once.
@@ -144,6 +152,15 @@ impl VestingModule for Vesting {
     fn check_token(&mut self, definition: String) -> String {
         self.m().check_token(&definition)
     }
+    fn add_token(&mut self, definition: String) -> String {
+        self.m().add_token(&definition)
+    }
+    fn remove_token(&mut self, definition: String) -> String {
+        self.m().remove_token(&definition)
+    }
+    fn token_setup_plan(&mut self, definition: String) -> String {
+        self.m().token_setup_plan(&definition)
+    }
     fn list(&mut self) -> String {
         self.m().list()
     }
@@ -165,6 +182,12 @@ impl VestingModule for Vesting {
     fn claim_public(&mut self, id: String) -> String {
         match parse_index("id", &id) {
             Ok(id) => self.m().claim_public(id),
+            Err(error) => bad_input(error),
+        }
+    }
+    fn claim_public_to(&mut self, id: String, to: String) -> String {
+        match parse_index("id", &id) {
+            Ok(id) => self.m().claim_public_to(id, &to),
             Err(error) => bad_input(error),
         }
     }

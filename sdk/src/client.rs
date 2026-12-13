@@ -87,6 +87,8 @@ pub fn pre_claim_summary<B: Backend>(
         // backend's next claim.
         if to_private {
             backend.set_claim_target(destination.id);
+        } else if destination.id != caller {
+            backend.set_public_claim_target(destination.id);
         }
         backend.set_caller(caller);
         backend.set_claim_as_of(now);
@@ -241,13 +243,35 @@ impl<B: Backend> Client<B> {
         Ok((after, amount, event))
     }
 
-    /// Claim to a public account.
+    /// Claim to a public account (the beneficiary's own account).
     pub fn claim_public(
         &mut self,
         id: ScheduleId,
         caller: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
         self.claim(id, caller, false)
+    }
+
+    /// Claim publicly to an explicit public destination account (e.g. a token's dedicated account
+    /// in the receiver's wallet), signed by `caller` (the schedule's beneficiary).
+    pub fn claim_public_to(
+        &mut self,
+        id: ScheduleId,
+        caller: AccountId,
+        destination: AccountId,
+    ) -> Result<(Schedule, Amount, Event), SdkError> {
+        let state = self.schedule(id)?;
+        let now = self.try_now()?;
+        let (next, _local, event) = claim(&state, caller, now, false)?;
+        self.backend.set_caller(caller);
+        self.backend.set_claim_as_of(now);
+        if destination != caller {
+            self.backend.set_public_claim_target(destination);
+        }
+        self.record(id, &next, event.clone())?;
+        let after = self.schedule(id)?;
+        let amount = after.claimed.saturating_sub(state.claimed);
+        Ok((after, amount, event))
     }
 
     /// Claim to a private account, refusing a target that is not private

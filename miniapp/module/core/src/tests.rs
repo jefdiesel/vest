@@ -3140,6 +3140,10 @@ fn wallet_mode_check_token_and_token_holdings_read_via_rpc() {
                 "zone_id": "",
                 "program": hex::encode(own),
                 "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex_id(1), "private": false, "balance": "5000000" },
+                    { "id": hex_id(2), "private": false, "balance": "10000" },
+                ],
             })
             .to_string(),
         ),
@@ -3739,7 +3743,11 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
     // Warm cached accounts before the running job begins.
     assert_eq!(parse(module.accounts())["ok"], true);
 
-    let state = Arc::new(std::sync::Mutex::new(WalletSendState::Running));
+    let state = Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+        step: None,
+        steps: None,
+        step_label: None,
+    }));
     module.wallet_send_jobs.insert(
         "ws-live".to_string(),
         WalletSendJob {
@@ -3872,7 +3880,7 @@ fn wallet_send_status_empty_delivers_finished_job_once_and_syncs_parent() {
             .wallet_send_jobs
             .get(&job_id)
             .and_then(|j| j.state.lock().ok())
-            .map(|s| !matches!(*s, WalletSendState::Running))
+            .map(|s| !matches!(*s, WalletSendState::Running { .. }))
             .unwrap_or(false);
         if done {
             break;
@@ -4028,4 +4036,245 @@ fn names_backend_quotes_public_claim_fee_covered_short_and_error() {
 
     let failed = parse(module.pre_claim_summary(0, &payer));
     assert_eq!(failed["ok"], false, "{failed}");
+}
+
+#[test]
+fn add_token_validates_bad_address_wrong_program_duplicate_and_persists() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x62u8; 32];
+    let wrong_def = [0x63u8; 32];
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex_id(1), "private": false, "balance": "5000000" },
+                    { "id": hex_id(2), "private": false, "balance": "10000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // 1. Bad address, empty, LEZ zero address, and Public/ prefix are all refused before any RPC.
+    for bad in [
+        "",
+        "not-an-address",
+        &"00".repeat(32),
+        &format!("Public/{}", names::base58(&tok_def)),
+    ] {
+        let r = parse(module.add_token(bad));
+        assert_eq!(r["ok"], false, "expected refusal for '{bad}': {r}");
+    }
+
+    // 2. Wrong token program (no Definition under canonical token program) -> exact existing refusal.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", Value::Null);
+    let wrong = parse(module.add_token(&names::base58(&wrong_def)));
+    assert_eq!(wrong["ok"], false, "{wrong}");
+    assert_eq!(
+        wrong["error"],
+        names_backend::NON_CANONICAL_TOKEN_MSG,
+        "{wrong}"
+    );
+
+    // 3. Valid canonical token: reads name + supply, persists in settings.json, shows in token_holdings.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
+    // find_holding_account_for checks the 2 public accounts (neither holds GOLD yet).
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    let added = parse(module.add_token(&names::base58(&tok_def)));
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["token"]["name"], "GOLD");
+    assert_eq!(added["token"]["definition"], names::base58(&tok_def));
+    assert_eq!(added["token"]["total_supply"], "50000000");
+    assert_eq!(added["token"]["holding_ready"], false);
+    assert_eq!(added["added_tokens"].as_array().unwrap().len(), 1);
+
+    // 4. Duplicate add_token is refused cleanly with duplicate: true.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
+    let dup = parse(module.add_token(&names::base58(&tok_def)));
+    assert_eq!(dup["ok"], false, "{dup}");
+    assert_eq!(dup["duplicate"], true, "{dup}");
+    assert!(
+        dup["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already added"),
+        "{dup}"
+    );
+
+    // 5. Persisted across reload: token_holdings() returns added_tokens even at zero balance.
+    let saved: Settings =
+        serde_json::from_slice(&std::fs::read(module.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.added_tokens.len(), 1);
+    assert_eq!(saved.added_tokens[0].definition, names::base58(&tok_def));
+    assert_eq!(saved.added_tokens[0].total_supply, "50000000");
+
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    let th = parse(module.token_holdings());
+    assert_eq!(th["ok"], true, "{th}");
+    assert_eq!(th["holdings"].as_array().unwrap().len(), 0);
+    assert_eq!(th["added_tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(th["added_tokens"][0]["name"], "GOLD");
+
+    // 6. remove_token removes it cleanly.
+    let removed = parse(module.remove_token(&names::base58(&tok_def)));
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removed["added_tokens"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn wallet_add_token_plan_and_resumable_background_setup() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x64u8; 32];
+    let def_b58 = names::base58(&tok_def);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+                "accounts": [
+                    { "id": hex_id(1), "private": false, "balance": "5000000" },
+                    { "id": hex_id(2), "private": false, "balance": "10000" },
+                ],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // token_setup_plan quotes setup + transfer fees and finds the LEZ-holding funder account.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    // find_holding_account_for (2 public accounts, neither holds ACME)
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    let plan = parse(module.token_setup_plan(&def_b58));
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["signer"], "wallet");
+    assert_eq!(plan["ready"], false);
+    assert_eq!(plan["resuming"], false);
+    assert_eq!(plan["needs_step1"], true);
+    assert_eq!(plan["needs_step2"], true);
+    assert_eq!(plan["setup_fee"], "336000");
+    assert_eq!(plan["setup_reserve"], "419000");
+    assert_eq!(plan["covered"], true);
+
+    // Run background add_token job (creates a new account, funds it in step 1, initializes holding in step 2).
+    // Parent validation in wallet_send_start:
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    // Worker fetch_canonical_token + find_holding_account_for (2 accts) + getFeeState:
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+
+    let started =
+        parse(module.wallet_send_start("add_token", &json!({ "definition": def_b58 }).to_string()));
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["kind"], "add_token");
+    let job_id = started["job"].as_str().unwrap().to_string();
+
+    let mut done = Value::Null;
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(&job_id));
+        if st["state"] == "done" || st["state"] == "failed" {
+            done = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(done["state"], "done", "{done}");
+    let created_acct = done["result"]["account"].as_str().unwrap().to_string();
+    assert!(!created_acct.is_empty(), "{done}");
+    assert_eq!(done["result"]["resumed"], false);
+    assert_eq!(done["result"]["did_step1"], true);
+    assert_eq!(module.settings.added_tokens.len(), 1);
+    assert_eq!(module.settings.added_tokens[0].account, created_acct);
+
+    // Simulate Step 1 landed (account exists in wallet with enough LEZ) and Step 2 did not:
+    // running add_token again MUST resume the same account (no second account) and skip Step 1!
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "ACME"));
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    // find_holding_account_for (3 public accounts now, none holding ACME yet)
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    // account_holds_other_token on saved_acct
+    rpc.push_ok("getAccountView", Value::Null);
+    let resume_plan = parse(module.token_setup_plan(&def_b58));
+    assert_eq!(resume_plan["ok"], true, "{resume_plan}");
+    assert_eq!(resume_plan["resuming"], true, "{resume_plan}");
+    assert_eq!(resume_plan["account"], created_acct, "{resume_plan}");
+    assert_eq!(resume_plan["needs_step1"], false, "{resume_plan}");
+    assert_eq!(resume_plan["needs_step2"], true, "{resume_plan}");
+}
+
+#[test]
+fn import_schedule_accepts_token_share_code_and_old_bare_code() {
+    let (sched_old, tok_old) = Module::parse_schedule_code_input("4J7bxxExampleSchedule");
+    assert_eq!(sched_old, "4J7bxxExampleSchedule");
+    assert_eq!(tok_old, None);
+
+    let (sched_new, tok_new) =
+        Module::parse_schedule_code_input("4J7bxxExampleSchedule token:87b129ExampleToken");
+    assert_eq!(sched_new, "4J7bxxExampleSchedule");
+    assert_eq!(tok_new, Some("87b129ExampleToken"));
+}
+
+#[test]
+fn claim_public_to_and_wallet_send_claim_with_explicit_public_destination() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    assert_eq!(
+        parse(module.create(&create_row("1000", linear(0, 1000))))["ok"],
+        true
+    );
+    let token_acct = format!("Public/{}", names::base58(&[9u8; 32]));
+    let summary = parse(module.pre_claim_summary(0, &token_acct));
+    assert_eq!(summary["ok"], true, "{summary}");
+    assert_eq!(summary["summary"]["destination"], token_acct);
+    assert_eq!(summary["summary"]["destination_kind"], "public");
+
+    let claimed = parse(module.claim_public_to(0, &token_acct));
+    assert_eq!(claimed["ok"], true, "{claimed}");
+    assert_eq!(claimed["amount"], "500");
 }
