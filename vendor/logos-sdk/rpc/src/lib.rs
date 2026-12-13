@@ -386,9 +386,13 @@ impl Client {
         self.call("getAccount", json!([account]))
     }
 
-    pub fn get_account_view(&self, account: &str) -> Result<Vec<u8>, RpcError> {
-        let value = self.call("getAccountView", json!([account]))?;
-        decode_bytes(&value, "getAccountView")
+    /// Read an actor's account view from LEZ v0.4.1 (`getAccountView` takes an `Actor` struct
+    /// `{ "account_id", "program_account_id" }`, never a bare account string).
+    pub fn get_account_view(&self, account: &str, program: &str) -> Result<Value, RpcError> {
+        self.call(
+            "getAccountView",
+            json!([{ "account_id": account, "program_account_id": program }]),
+        )
     }
 
     pub fn get_balance(&self, account: &str) -> Result<u128, RpcError> {
@@ -408,10 +412,7 @@ impl Client {
     /// Read one program's actor state from an account. This is the shape LNS
     /// uses: `getAccountView` with both the account and the program id.
     pub fn get_actor_state(&self, account: &str, program: &str) -> Result<Vec<u8>, RpcError> {
-        let value = self.call(
-            "getAccountView",
-            json!([{ "account_id": account, "program_account_id": program }]),
-        )?;
+        let value = self.get_account_view(account, program)?;
         // An account nothing ever wrote to (e.g. an LNS name nobody registered) comes back as
         // `null`: it has no state for any program.
         if value.is_null() {
@@ -641,5 +642,46 @@ mod tests {
         client.call("ping", json!([])).unwrap();
         assert!(sleep.waits() >= 1, "the second call should be paced");
         assert!(clock.now_ms() >= 1_000, "the clock should be advanced");
+    }
+
+    #[test]
+    fn get_account_view_and_actor_state_send_actor_struct_not_bare_string() {
+        let rpc = Arc::new(MockRpc::new());
+        let account = "3AZ2rjYYexampleAccount";
+        let program = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+        rpc.push_ok("getAccountView", json!(null));
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: [1, 2, 3] } } }),
+        );
+        let client = Client::new(rpc.clone());
+
+        assert_eq!(
+            client.get_account_view(account, program).unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            client.get_actor_state(account, program).unwrap(),
+            vec![1, 2, 3]
+        );
+
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.method, "getAccountView");
+            let arr = call.params.as_array().expect("params must be an array");
+            assert_eq!(arr.len(), 1);
+            assert!(
+                !arr[0].is_string(),
+                "getAccountView must not send a bare string account param"
+            );
+            assert_eq!(
+                arr[0],
+                json!({
+                    "account_id": account,
+                    "program_account_id": program,
+                })
+            );
+        }
     }
 }

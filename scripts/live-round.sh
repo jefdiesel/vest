@@ -38,7 +38,7 @@ umask 077
 ZERO_TOKEN="0000000000000000000000000000000000000000000000000000000000000000"
 CURRENT_VEST_PROGRAM="Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"
 OFFICIAL_TOKEN_PROGRAM="FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y"
-MAX_BATCH_CORE=140
+MAX_BATCH_CORE=120
 EXEC_CAP_GAS=10000000
 
 PLAN_ONLY=0
@@ -974,7 +974,7 @@ run_batch_bisect() {
   printf "N=%d -> %s\n" "$hi" "$p_hi" >> "$log_f"
 
   if [ "$r_hi" -eq 0 ]; then
-    # Even MAX_BATCH_CORE (140) simulated; probe 141 to show core::BatchTooLarge (code 7)
+    # Even MAX_BATCH_CORE (120) simulated; probe 121 to show core::BatchTooLarge (code 7)
     lo=$MAX_BATCH_CORE
     lo_info="$p_hi"
     hi=$((MAX_BATCH_CORE + 1))

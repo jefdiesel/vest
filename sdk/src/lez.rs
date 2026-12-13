@@ -88,55 +88,27 @@ pub fn config_account(program: [u8; 32]) -> [u8; 32] {
     vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value()
 }
 
-/// Read-only RPC query for the vesting program's write-once config PDA `(C, V)` without opening a
-/// wallet. Returns `Ok(None)` when `(C, V)` is uninitialized.
+/// Read the vesting program's write-once config PDA `(C, V)` through a `logos_rpc::Client`,
+/// using the same `getAccountView` `Actor` request (`{ account_id, program_account_id }`) and
+/// decoding path as the Basecamp module (`miniapp/module/core/src/names_backend.rs`).
+///
+/// Returns `Ok(None)` when `(C, V)` is uninitialized; fails closed on RPC, decode, or tag/version
+/// errors.
 #[cfg(all(feature = "lez", feature = "guard"))]
-pub fn fetch_on_chain_config(
-    rpc: &str,
+pub fn fetch_on_chain_config_with_client(
+    client: &logos_rpc::Client,
     program: [u8; 32],
 ) -> Result<Option<vesting_program::ConfigState>, String> {
     let program_id = lee_core::account::AccountId::new(program);
     let cfg_id = vesting_program::config_address(&program_id);
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getAccountView",
-        "params": [cfg_id.to_string()]
-    });
-    let text = ureq::post(rpc)
-        .set("Content-Type", "application/json")
-        .send_string(&request.to_string())
-        .map_err(|e| format!("getAccountView: {e}"))?
-        .into_string()
-        .map_err(|e| format!("getAccountView: {e}"))?;
-    let answer: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("getAccountView: {e}"))?;
-    if let Some(error) = answer.get("error") {
-        return Err(format!("getAccountView: {error}"));
-    }
-    let Some(result) = answer.get("result") else {
-        return Ok(None);
+    let bytes = match client.get_actor_state(&cfg_id.to_string(), &program_id.to_string()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.to_string().contains("no state for the program") => Vec::new(),
+        Err(error) => return Err(format!("getAccountView: {error}")),
     };
-    if result.is_null() {
+    if bytes.is_empty() {
         return Ok(None);
     }
-    let Some(raw) = result
-        .pointer(&format!("/data/actor_states/{program_id}"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let bytes: Vec<u8> = raw
-        .iter()
-        .map(|item| {
-            item.as_u64()
-                .and_then(|b| u8::try_from(b).ok())
-                .ok_or_else(|| "getAccountView: bad byte in config state".to_string())
-        })
-        .collect::<Result<Vec<u8>, String>>()?;
     let cfg: vesting_program::ConfigState = borsh::from_slice(&bytes)
         .map_err(|e| format!("could not decode on-chain config state: {e}"))?;
     if cfg.tag != vesting_program::CONFIG_STATE_TAG
@@ -148,6 +120,17 @@ pub fn fetch_on_chain_config(
         ));
     }
     Ok(Some(cfg))
+}
+
+/// Read-only RPC query for the vesting program's write-once config PDA `(C, V)` without opening a
+/// wallet. Returns `Ok(None)` when `(C, V)` is uninitialized.
+#[cfg(all(feature = "lez", feature = "guard"))]
+pub fn fetch_on_chain_config(
+    rpc: &str,
+    program: [u8; 32],
+) -> Result<Option<vesting_program::ConfigState>, String> {
+    let client = logos_rpc::Client::new(std::sync::Arc::new(logos_rpc::HttpTransport::new(rpc)));
+    fetch_on_chain_config_with_client(&client, program)
 }
 
 /// For the RPC relay (`rpc_guard`): the hash of a `sendTransaction`'s transaction, as
@@ -177,6 +160,30 @@ pub fn image_id(elf: &[u8]) -> Result<(String, usize), String> {
         .user_elf
         .len();
     Ok((id.to_string(), user_elf.div_ceil(MAX_SEGMENT_DATA_LEN)))
+}
+
+/// Decide whether a simulated batch create may proceed to on-chain submission.
+///
+/// Refuses with a clear message when the dry-run/simulation reverted (for example, when a batch
+/// exceeds the 10,000,000-cycle execution budget on LEZ v0.4.1, where a reverted transaction
+/// would still burn its fee). Nothing is sent when this returns `Err`.
+#[allow(dead_code)]
+pub(crate) fn check_batch_simulation_revert(
+    batch_len: usize,
+    revert_reason: Option<&str>,
+) -> Result<(), crate::BackendError> {
+    if let Some(reason) = revert_reason {
+        let reason = reason.trim();
+        let detail = if reason.is_empty() {
+            "simulation reverted"
+        } else {
+            reason
+        };
+        return Err(crate::BackendError::Io(format!(
+            "batch of {batch_len} schedule(s) reverted in simulation ({detail}); refusing to send (nothing was submitted). Split the batch or pass a higher --gas-limit."
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve the destination of a LEZ claim against the wallet's private accounts (RFP Privacy 3).
@@ -755,6 +762,7 @@ mod backend_impl {
             )
             .map_err(|error| BackendError::Io(error.to_string()))?;
             wallet.set_dry_run(self.dry_run);
+            wallet.set_allow_revert(false);
             Ok(wallet)
         }
 
@@ -1046,8 +1054,46 @@ mod backend_impl {
             })
         }
 
-        /// One Create transaction for every item (all from the same creator).
-        fn send_create(&mut self, items: &[(ScheduleId, Schedule)]) -> Result<(), BackendError> {
+        /// Simulate a transaction through the wallet (`dry_run = true`, `allow_revert = false`)
+        /// without ever submitting it, returning the wallet's [`DryRunReport`].
+        async fn simulate_tx(
+            &self,
+            accounts: Vec<AccountMention>,
+            message: Vec<u8>,
+            programs: Vec<AccountId>,
+            fee_payer: Option<AccountId>,
+        ) -> Result<Box<DryRunReport>, BackendError> {
+            self.verify_zone()?;
+            let mut wallet = self.wallet()?;
+            wallet.set_dry_run(true);
+            wallet.set_allow_revert(false);
+            let catalog = self.catalog(&wallet, &programs).await?;
+            match wallet
+                .send_tx_with_pre_check(
+                    accounts,
+                    0,
+                    message,
+                    &catalog,
+                    None,
+                    AsyncDelivery::default(),
+                    fee_payer,
+                    |_| Ok(()),
+                )
+                .await
+            {
+                Err(ExecutionFailureKind::DryRun(report)) => Ok(report),
+                Err(error) => Err(BackendError::Io(error.to_string())),
+                Ok(_) => Err(BackendError::Io(
+                    "simulation unexpectedly did not return a dry-run report".into(),
+                )),
+            }
+        }
+
+        /// Build the accounts, serialized instruction, and program list for a Create transaction.
+        fn build_create_tx(
+            &self,
+            items: &[(ScheduleId, Schedule)],
+        ) -> Result<(Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError> {
             let creator = AccountId::new(
                 items
                     .first()
@@ -1151,7 +1197,34 @@ mod backend_impl {
             // definitions of one token program its holding): the wallet refuses a repeated actor.
             dedup_mentions(&mut accounts);
             let message = borsh::to_vec(&Instruction::Create { schedules }).expect("borsh");
-            drop(wallet);
+            Ok((accounts, message, programs))
+        }
+
+        /// One Create transaction for every item (all from the same creator).
+        ///
+        /// When `preflight_batch` is true and not in `--dry-run` mode, simulates the batch first
+        /// and refuses to send if the simulation reverts (preventing a ~80M fee burn on a reverted
+        /// public batch).
+        fn send_create(
+            &mut self,
+            items: &[(ScheduleId, Schedule)],
+            preflight_batch: bool,
+        ) -> Result<(), BackendError> {
+            if preflight_batch && !self.dry_run {
+                let (sim_accounts, sim_message, sim_programs) = self.build_create_tx(items)?;
+                let report = self.runtime.block_on(self.simulate_tx(
+                    sim_accounts,
+                    sim_message,
+                    sim_programs,
+                    None,
+                ))?;
+                let revert_reason = match report.as_ref() {
+                    DryRunReport::Public { revert_reason, .. } => revert_reason.as_deref(),
+                    DryRunReport::Private { .. } => None,
+                };
+                super::check_batch_simulation_revert(items.len(), revert_reason)?;
+            }
+            let (accounts, message, programs) = self.build_create_tx(items)?;
             self.runtime_send(accounts, message, programs, None)?;
             if !self.dry_run {
                 for (id, state) in items {
@@ -1750,7 +1823,7 @@ mod backend_impl {
                 .take()
                 .ok_or_else(|| BackendError::Io("store() must precede submit()".into()))?;
             match event {
-                Event::Created { .. } => self.send_create(&[(id, state)]),
+                Event::Created { .. } => self.send_create(&[(id, state)], false),
                 _ => self.send_op(id, &state, event),
             }
         }
@@ -1761,7 +1834,7 @@ mod backend_impl {
         ) -> Result<(), BackendError> {
             let creates: Vec<(ScheduleId, Schedule)> =
                 items.iter().map(|(id, s, _)| (*id, s.clone())).collect();
-            self.send_create(&creates)
+            self.send_create(&creates, true)
         }
 
         /// The wallet's dry run of the transaction `submit` would send (the same accounts, the
@@ -1776,7 +1849,7 @@ mod backend_impl {
             self.dry_run = true;
             self.dry_report = None;
             let sent = match event {
-                Event::Created { .. } => self.send_create(&[(id, state.clone())]),
+                Event::Created { .. } => self.send_create(&[(id, state.clone())], false),
                 _ => self.send_op(id, state, event),
             };
             self.dry_run = was;
@@ -1794,8 +1867,141 @@ mod backend_impl {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_claim_destination;
+    use super::{check_batch_simulation_revert, resolve_claim_destination};
     use crate::BackendError;
+
+    #[test]
+    fn batch_simulation_revert_refuses_submission_with_clear_message() {
+        // Non-reverting simulation is allowed to proceed.
+        assert!(check_batch_simulation_revert(120, None).is_ok());
+
+        // Reverting simulation refuses with batch size, reason, and clear non-submission notice.
+        let err = check_batch_simulation_revert(130, Some("Execution exceeded its cycle budget"))
+            .unwrap_err();
+        match err {
+            BackendError::Io(msg) => {
+                assert!(msg.contains("130"), "expected batch size in: {msg}");
+                assert!(
+                    msg.contains("Execution exceeded its cycle budget"),
+                    "expected revert reason in: {msg}"
+                );
+                assert!(
+                    msg.contains("refusing to send") && msg.contains("nothing was submitted"),
+                    "expected clear refusal in: {msg}"
+                );
+            }
+            other => panic!("expected BackendError::Io, got {other:?}"),
+        }
+
+        // Empty revert string still refuses rather than sending.
+        let empty_err = check_batch_simulation_revert(50, Some("   ")).unwrap_err();
+        assert!(empty_err.to_string().contains("refusing to send"));
+    }
+
+    #[cfg(feature = "names")]
+    #[test]
+    fn get_actor_state_request_builds_actor_struct_not_bare_string() {
+        use logos_rpc::{json, Client, MockRpc};
+        use std::sync::Arc;
+
+        let rpc = Arc::new(MockRpc::new());
+        let cfg_acct = "3AZ2rjYYexampleConfigAccount";
+        let program = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+        rpc.push_ok("getAccountView", json!(null));
+        let client = Client::new(rpc.clone());
+        assert_eq!(
+            client.get_actor_state(cfg_acct, program).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "getAccountView");
+        assert_eq!(
+            calls[0].params,
+            json!([{ "account_id": cfg_acct, "program_account_id": program }])
+        );
+        assert!(
+            !calls[0].params[0].is_string(),
+            "getAccountView must never send a bare string account param"
+        );
+    }
+
+    #[cfg(all(feature = "lez", feature = "guard"))]
+    #[test]
+    fn fetch_on_chain_config_uses_actor_struct_and_fails_closed() {
+        use logos_rpc::{json, Client, MockRpc, RpcError};
+        use std::sync::Arc;
+
+        let program = [0x11u8; 32];
+        let token_program = [0x22u8; 32];
+        let program_id = lee_core::account::AccountId::new(program);
+        let cfg_id = vesting_program::config_address(&program_id);
+        let cfg_state = vesting_program::ConfigState {
+            tag: vesting_program::CONFIG_STATE_TAG,
+            version: vesting_program::CONFIG_VERSION,
+            token_program: lee_core::account::AccountId::new(token_program),
+        };
+        let encoded = borsh::to_vec(&cfg_state).unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        // 1. Valid initialized config.
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program_id.to_string(): encoded } } }),
+        );
+        // 2. Uninitialized account (null).
+        rpc.push_ok("getAccountView", json!(null));
+        // 3. Uninitialized actor state (program absent in actor_states).
+        rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+        // 4. Corrupt borsh bytes -> fail closed.
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program_id.to_string(): [1, 2, 3] } } }),
+        );
+        // 5. RPC error -> fail closed.
+        rpc.push(
+            "getAccountView",
+            Err(RpcError::Server {
+                code: -32602,
+                message: "invalid params".into(),
+            }),
+        );
+
+        let client = Client::new(rpc.clone());
+        let got = super::fetch_on_chain_config_with_client(&client, program).unwrap();
+        assert_eq!(got, Some(cfg_state));
+        assert_eq!(
+            super::fetch_on_chain_config_with_client(&client, program).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::fetch_on_chain_config_with_client(&client, program).unwrap(),
+            None
+        );
+        assert!(super::fetch_on_chain_config_with_client(&client, program).is_err());
+        assert!(super::fetch_on_chain_config_with_client(&client, program).is_err());
+
+        // Every request must send the Actor struct `{ account_id, program_account_id }`, never a bare string.
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 5);
+        for call in calls {
+            assert_eq!(call.method, "getAccountView");
+            let arr = call.params.as_array().expect("params must be an array");
+            assert_eq!(arr.len(), 1);
+            assert!(
+                !arr[0].is_string(),
+                "getAccountView must never send a bare string account param"
+            );
+            assert_eq!(
+                arr[0],
+                json!({
+                    "account_id": cfg_id.to_string(),
+                    "program_account_id": program_id.to_string(),
+                })
+            );
+        }
+    }
 
     #[test]
     fn pr3_lez_rejects_private_claim_target_not_in_wallet_private_accounts() {

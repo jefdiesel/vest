@@ -108,7 +108,7 @@ pub fn create(params: CreateParams, t: Timestamp) -> Result<(Schedule, Event), V
 /// Create a batch of schedules (RFP Functionality 5).
 ///
 /// Returns all states and events, or the first error together with its index
-/// in the input batch. `MAX_BATCH` is the measured LEZ rc3 limit (see its note).
+/// in the input batch. `MAX_BATCH` is the measured LEZ v0.4.1 limit (see its note).
 pub fn create_batch(
     params: Vec<CreateParams>,
     t: Timestamp,

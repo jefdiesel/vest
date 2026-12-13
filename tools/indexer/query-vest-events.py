@@ -1,15 +1,71 @@
 #!/usr/bin/env python3
 """Read Vest program events back from a LEZ v0.4.1 indexer_service with getEvents.
 
-Usage: query-vest-events.py [indexer_url] [tx_list.tsv]
+Usage: query-vest-events.py [indexer_url] [tx_list.tsv] [--program PROGRAM_ID] [--profile NAME_OR_PATH]
 Writes the requests, raw results and decoded events to stdout (the run script tees it into
 getevents-vest.log). Read-only: only getStatus / getLastFinalizedBlockId / getEvents calls.
 """
-import base64, hashlib, json, struct, sys, urllib.request, datetime
+import argparse, base64, datetime, hashlib, json, os, struct, sys, urllib.request
 
-URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8779"
-TXS = sys.argv[2] if len(sys.argv) > 2 else __import__("os").path.join(__import__("os").path.dirname(__file__), "vest-txs.tsv")
-VEST = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+NETWORKS_DIR = os.path.join(REPO_ROOT, "networks")
+
+
+def default_program_id(profile=None):
+    """Load the current Vest program id from networks/ (default network in networks/index.json)."""
+    if profile and os.path.isfile(profile):
+        path = profile
+    else:
+        name = profile
+        if not name:
+            index_path = os.path.join(NETWORKS_DIR, "index.json")
+            with open(index_path, "r", encoding="utf-8") as f:
+                name = json.load(f)["default"]
+        path = os.path.join(NETWORKS_DIR, f"{name}.json")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    vesting = data["programs"]["vesting"]
+    return vesting["id"] if isinstance(vesting, dict) else vesting
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Read Vest program events back from a LEZ v0.4.1 indexer_service with getEvents."
+    )
+    parser.add_argument(
+        "indexer_url",
+        nargs="?",
+        default="http://127.0.0.1:8779",
+        help="Indexer JSON-RPC URL (default: http://127.0.0.1:8779)",
+    )
+    parser.add_argument(
+        "tx_list",
+        nargs="?",
+        default=os.path.join(SCRIPT_DIR, "vest-txs.tsv"),
+        help="TSV list of transactions to point-query (default: vest-txs.tsv next to this script)",
+    )
+    parser.add_argument(
+        "--program",
+        dest="program",
+        default=None,
+        help="Vest program id (base58). Defaults to programs.vesting.id from networks/.",
+    )
+    parser.add_argument(
+        "--profile",
+        dest="profile",
+        default=None,
+        help="Network profile name in networks/ or path to JSON profile (default: networks/index.json default).",
+    )
+    args = parser.parse_args(argv)
+    if not args.program:
+        args.program = default_program_id(args.profile)
+    return args
+
+
+URL = "http://127.0.0.1:8779"
+TXS = os.path.join(SCRIPT_DIR, "vest-txs.tsv")
+VEST = default_program_id()
 VARIANTS = ["Created", "Claimed", "Cancelled", "MilestoneSignalled",
             "BeneficiaryTransferred", "MadeIrrevocable"]
 SELECTORS = {hashlib.sha256(f"vesting::{v}".encode()).hexdigest()[:16]: v for v in VARIANTS}
@@ -78,7 +134,12 @@ def show(ev):
         d["selector_mismatch"] = SELECTORS.get(sel)
     return d
 
-def main():
+def main(argv=None):
+    global URL, TXS, VEST
+    args = parse_args(argv)
+    URL = args.indexer_url
+    TXS = args.tx_list
+    VEST = args.program
     print(f"# getEvents read-back of Vest ({VEST}) from {URL}, run {datetime.datetime.now(datetime.timezone.utc).isoformat()}")
     print("# selectors: " + ", ".join(f"{v}={k}" for k, v in SELECTORS.items()))
     status = rpc("getStatus")
@@ -147,4 +208,6 @@ def main():
     n = {s: sum(1 for r in rows if r[4] == s) for s in ("FOUND", "MISMATCH", "NO EVENT", "NOT INDEXED", "PENDING")}
     print(f"\n# totals: {n}; Vest events in range scan: {sum(len(v) for v in by_tx.values())}")
 
-main()
+
+if __name__ == "__main__":
+    main()

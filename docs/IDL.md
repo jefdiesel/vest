@@ -76,7 +76,7 @@ Notes:
 - **Create** sends, per schedule, the seeded `Create` to `(S, V)` (which admits the new account `S`
   and stores the schedule) and then the escrow transfer from the creator: a native `Transfer`, or
   `InitializeHolding` on `(S, T)` (seeded) + token `Transfer`, and the sponsor deposit. At most
-  `MAX_BATCH` = 140 schedules (measured limit, see `docs/COSTS.md`).
+  `MAX_BATCH` = 120 schedules (measured limit on LEZ v0.4.1, see `docs/COSTS.md`).
 - **Claims to a private account** (`to_private = true`) must use `ClaimAsOf` and go to a one-time
   alias. For a token, the program first sends `InitializeHolding` to `(to, T)` (a no-op when the
   holding exists; the transaction authorizes the private account), then draws `min(per_claim, float)`
