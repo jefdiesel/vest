@@ -142,7 +142,7 @@ const PROVING_IN_PROGRESS: &str =
 const SEND_IN_PROGRESS: &str =
     "A transaction is still being sent. Wait for it to finish, then try again.";
 
-/// Plain refusal when a second wallet-folder send or private claim is started while one runs.
+/// Plain refusal when a second wallet-folder send or private claim is started while a send runs.
 const SEND_ALREADY_RUNNING: &str =
     "Vest is still sending the last transaction. Wait for it to finish.";
 
@@ -1098,12 +1098,19 @@ impl Module {
     }
 
     fn fail_wallet_busy(&self) -> String {
+        let proving = self.private_claim_running();
+        let sending = self.wallet_send_running();
+        let error = if proving {
+            PROVING_IN_PROGRESS
+        } else {
+            SEND_ALREADY_RUNNING
+        };
         json!({
             "ok": false,
             "busy": true,
-            "sending": self.wallet_send_running(),
-            "proving": self.private_claim_running(),
-            "error": SEND_ALREADY_RUNNING,
+            "sending": sending,
+            "proving": proving,
+            "error": error,
         })
         .to_string()
     }
@@ -2883,7 +2890,7 @@ impl Module {
     /// Status of a background wallet-folder send started with [`Self::wallet_send_start`]:
     /// `state` is `"running"`, `"done"` (with `result`, exact direct-method reply), `"failed"`
     /// (with `result`, exact direct-method error reply), or `"idle"` when `job_id` is empty and
-    /// no send is running.
+    /// there is neither a running send nor an undelivered finished send.
     pub fn wallet_send_status(&mut self, job_id: &str) -> String {
         let trimmed = job_id.trim();
         let key = if trimmed.is_empty() {
@@ -2897,7 +2904,32 @@ impl Module {
                         .unwrap_or(false)
                 })
                 .map(|(k, _)| k.clone());
-            match running_key {
+            let picked = running_key.or_else(|| {
+                self.wallet_send_jobs
+                    .iter()
+                    .filter(|(_, job)| {
+                        !job.refreshed_parent
+                            && job
+                                .state
+                                .lock()
+                                .map(|s| !matches!(*s, WalletSendState::Running))
+                                .unwrap_or(true)
+                    })
+                    .max_by(|(ka, ja), (kb, jb)| {
+                        let seq = |k: &str| {
+                            k.strip_prefix("ws-")
+                                .and_then(|n| n.parse::<u64>().ok())
+                                .unwrap_or(0)
+                        };
+                        (ja.started_ms, seq(ka.as_str()), ka.as_str()).cmp(&(
+                            jb.started_ms,
+                            seq(kb.as_str()),
+                            kb.as_str(),
+                        ))
+                    })
+                    .map(|(k, _)| k.clone())
+            });
+            match picked {
                 Some(k) => k,
                 None => return ok(json!({ "state": "idle" })),
             }
@@ -2913,27 +2945,16 @@ impl Module {
                 })
                 .to_string();
             };
-            let guard = match job.state.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    return ok(json!({
-                        "job": key,
-                        "kind": job.kind,
-                        "schedule_id": job.schedule_id,
-                        "state": "failed",
-                        "started_ms": job.started_ms,
-                        "elapsed_ms": now_epoch_ms().saturating_sub(job.started_ms),
-                        "result": {
-                            "ok": false,
-                            "error": "Sending the transaction stopped unexpectedly.",
-                        },
-                    }));
-                }
-            };
-            let snapshot = match &*guard {
-                WalletSendState::Running => None,
-                WalletSendState::Done(val) => Some(Ok(val.clone())),
-                WalletSendState::Failed(val) => Some(Err(val.clone())),
+            let snapshot = match job.state.lock() {
+                Ok(guard) => match &*guard {
+                    WalletSendState::Running => None,
+                    WalletSendState::Done(val) => Some(Ok(val.clone())),
+                    WalletSendState::Failed(val) => Some(Err(val.clone())),
+                },
+                Err(_) => Some(Err(json!({
+                    "ok": false,
+                    "error": "Sending the transaction stopped unexpectedly.",
+                }))),
             };
             let needs_refresh = snapshot.is_some() && !job.refreshed_parent;
             if needs_refresh {

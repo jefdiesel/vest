@@ -3711,7 +3711,7 @@ fn wallet_send_failed_returns_same_error_as_direct_call() {
 }
 
 #[test]
-fn wallet_send_running_refuses_second_start_and_signer_changes_while_reads_work() {
+fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached_accounts() {
     let _serial = lock();
     let mut module = fresh(500, 0);
     let opened = parse(
@@ -3782,18 +3782,27 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_while_reads_work(
         assert_eq!(refused["error"], SEND_IN_PROGRESS, "{refused}");
     }
 
-    // Reads keep working while a send runs.
+    // Cached accounts and test-backend reads still answer while a send runs.
     assert_eq!(parse(module.accounts())["ok"], true);
     assert_eq!(parse(module.list())["ok"], true);
     assert_eq!(parse(module.now())["ok"], true);
     assert_eq!(parse(module.settings())["ok"], true);
 
-    // Once the send finishes, status("") is idle, and a running private claim also blocks wallet_send_start.
+    // Once the send finishes without being polled by id, status("") delivers its final result once,
+    // then answers idle.
     *state.lock().unwrap() = WalletSendState::Done(json!({ "ok": true, "id": 1 }));
+    let delivered = parse(module.wallet_send_status(""));
+    assert_eq!(delivered["ok"], true, "{delivered}");
+    assert_eq!(delivered["state"], "done", "{delivered}");
+    assert_eq!(delivered["job"], "ws-live", "{delivered}");
+    assert_eq!(delivered["result"], json!({ "ok": true, "id": 1 }), "{delivered}");
+
     let idle = parse(module.wallet_send_status(""));
     assert_eq!(idle["ok"], true, "{idle}");
     assert_eq!(idle["state"], "idle", "{idle}");
 
+    // While a private-claim proof runs, both wallet_send_start and claim_private_start refuse with
+    // PROVING_IN_PROGRESS (not SEND_ALREADY_RUNNING).
     let priv_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
     module.private_claim_jobs.insert(
         "pc-live".to_string(),
@@ -3808,9 +3817,57 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_while_reads_work(
     assert_eq!(blocked_by_priv["ok"], false, "{blocked_by_priv}");
     assert_eq!(blocked_by_priv["busy"], true, "{blocked_by_priv}");
     assert_eq!(blocked_by_priv["proving"], true, "{blocked_by_priv}");
-    assert_eq!(blocked_by_priv["error"], SEND_ALREADY_RUNNING, "{blocked_by_priv}");
+    assert_eq!(blocked_by_priv["error"], PROVING_IN_PROGRESS, "{blocked_by_priv}");
+
+    let second_priv_while_proving = parse(module.claim_private_start(0, &hex_id(5)));
+    assert_eq!(second_priv_while_proving["ok"], false, "{second_priv_while_proving}");
+    assert_eq!(second_priv_while_proving["busy"], true, "{second_priv_while_proving}");
+    assert_eq!(second_priv_while_proving["proving"], true, "{second_priv_while_proving}");
+    assert_eq!(second_priv_while_proving["error"], PROVING_IN_PROGRESS, "{second_priv_while_proving}");
 
     *priv_state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true, "amount": "500" }));
     let closed_after = parse(module.close_wallet());
     assert_eq!(closed_after["ok"], true, "{closed_after}");
+}
+
+#[test]
+fn wallet_send_status_empty_delivers_finished_job_once_and_syncs_parent() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+
+    // Start a real create and let the worker finish without polling by job id.
+    let row = create_row("1000", linear(0, 1000));
+    let started = parse(module.wallet_send_start("create", &row));
+    assert_eq!(started["ok"], true, "{started}");
+    let job_id = started["job"].as_str().unwrap().to_string();
+
+    for _ in 0..200 {
+        let done = module
+            .wallet_send_jobs
+            .get(&job_id)
+            .and_then(|j| j.state.lock().ok())
+            .map(|s| !matches!(*s, WalletSendState::Running))
+            .unwrap_or(false);
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // First status("") delivers the finished job and runs sync_after_worker so list() sees it.
+    let delivered = parse(module.wallet_send_status(""));
+    assert_eq!(delivered["ok"], true, "{delivered}");
+    assert_eq!(delivered["state"], "done", "{delivered}");
+    assert_eq!(delivered["job"], job_id, "{delivered}");
+    assert_eq!(delivered["kind"], "create", "{delivered}");
+    assert_eq!(delivered["result"]["ok"], true, "{delivered}");
+    assert_eq!(delivered["result"]["id"], 0, "{delivered}");
+
+    let listed = parse(module.list());
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1, "{listed}");
+
+    // Second status("") sees nothing left to deliver and returns idle.
+    let idle = parse(module.wallet_send_status(""));
+    assert_eq!(idle["ok"], true, "{idle}");
+    assert_eq!(idle["state"], "idle", "{idle}");
 }

@@ -1177,13 +1177,16 @@ export function hostOf(url) {
 /// What the payout box resolved to, as the line under it: `resolve_name`'s answer `{ok, name,
 /// base58}` or its error. `{ok, text}`; ok false means Vest can't pay what was typed.
 /// The transfer box, checked: the payout box's lookup, in the words of a move.
-export function transferToLine(typed, r) {
-    var p = payeeLine(typed, r)
+export function transferToLine(typed, r, signer) {
+    var p = payeeLine(typed, r, signer)
     if (p.ok) p.text = p.name ? "Goes to " + clean(p.name) + " · " + short(p.base58) : "Goes to the address " + short(p.base58) + "."
+    else if (signer === "wallet" && p.text === "Couldn't check this just now. Vest will check again when you create.") {
+        p.text = "Couldn't check this just now. Vest will check again when you transfer."
+    }
     return p
 }
 
-export function payeeLine(typed, r) {
+export function payeeLine(typed, r, signer) {
     var t = String(typed == null ? "" : typed).trim()
     if (r && r.ok && r.base58) {
         var addr = short(r.base58)
@@ -1192,7 +1195,7 @@ export function payeeLine(typed, r) {
     var why = String((r && r.error) || "")
     if (/unknown LNS name|not registered|no such name/i.test(why)) return { ok: false, text: "No one holds the LNS name " + clean(t) + ". Check the spelling, or paste their address." }
     if (/no account in its record|publishes no account|has no owner/i.test(why)) return { ok: false, text: "Can't pay " + clean(t) + " by name yet: its record is missing its account (a Names Wallet bug being fixed). Paste their address for now." }
-    if ((r && r.unclear === true) || /timed?\s*out|timeout|no answer/i.test(why)) {
+    if (signer === "wallet" && ((r && r.unclear === true) || /timed?\s*out|timeout|no answer/i.test(why))) {
         var kind = accountKind(t)
         if (kind === "base58" || kind === "hex") {
             return { ok: false, retry: true, proceed: true, text: "Couldn't check this just now. Vest will check again when you create." }
@@ -1202,16 +1205,18 @@ export function payeeLine(typed, r) {
         }
         return { ok: false, retry: true, proceed: false, text: "Couldn't check this just now. Vest will check again when you create." }
     }
-    if (/rate|429|busy|network|connect/i.test(why)) return { ok: false, retry: true, text: "Couldn't check " + clean(t) + " just now: " + clean(why) }
+    if (/rate|429|busy|timed out|network|connect/i.test(why)) return { ok: false, retry: true, text: "Couldn't check " + clean(t) + " just now: " + clean(why) }
     return { ok: false, text: "That isn't an address or an LNS name Vest can find" + (why ? ": " + clean(why) : ".") }
 }
 
-/// Whether the payee lookup state stops Create from proceeding. A syntactically valid address
-/// whose check timed out (`proceed: true`) lets Create proceed (Create validates again in the
-/// module); an LNS name that couldn't be looked up still blocks.
-export function payeeBlocksCreate(payee) {
+/// Whether the payee lookup state stops Create from proceeding. In wallet-folder mode, a
+/// syntactically valid address whose check timed out (`proceed: true`) lets Create proceed
+/// (Create validates again in the module); an LNS name that couldn't be looked up still blocks.
+/// In Names Wallet mode, behaviour matches 9488047 (`payee && !payee.ok && !payee.checking`).
+export function payeeBlocksCreate(payee, signer) {
     if (!payee) return false
-    if (payee.ok || payee.checking || payee.proceed) return false
+    if (payee.ok || payee.checking) return false
+    if (signer === "wallet" && payee.proceed) return false
     return true
 }
 
@@ -2594,6 +2599,8 @@ export const WALLET_SENDING_BASE = "Sending… waiting for the network to includ
 export const WALLET_SEND_LOCK_LINE = "A transaction is still being sent. Wait for it to finish before changing signers or network settings."
 export const WALLET_SEND_POLL_RETRY_LINE = "Still sending; checking again…"
 export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before sending again."
+export const WALLET_POLL_MAX_FAILURES = 60
+export const WALLET_START_IDLE_MIN_MS = 60000
 
 /// Schedules shown in `category` ("claimable" | "unvested" | "closed").
 /// With a signer: only schedules paying your accounts (identical to 0.10.6).
@@ -2811,7 +2818,7 @@ export function walletSendHeading(kind) {
 /// Controls disabled while a wallet-folder private claim is proving or a send is in progress.
 export function walletProvingLock(job, sendJob) {
     var proving = !!(job && job.job)
-    var sending = !!(sendJob && sendJob.job)
+    var sending = !!(sendJob && (sendJob.job || sendJob.pendingStart))
     var locked = proving || sending
     return {
         proving: locked,
@@ -2854,26 +2861,36 @@ export function walletOpenOutcome(r) {
 }
 
 /// Classify one `claim_private_status` poll answer: transient poll errors or timeouts keep
-/// polling; only `done`, `failed`, or an explicit `unknown: true` from the module ends the job.
-export function walletClaimPollAction(r) {
+/// polling up to `WALLET_POLL_MAX_FAILURES` (60) consecutive failures; a missing module or
+/// hitting the failure cap stops and asks the user to check the list.
+export function walletClaimPollAction(r, failures) {
     var x = r || {}
+    var fails = num(failures)
     if (x.ok === true) {
         if (x.status === "done") return { action: "done" }
         if (x.status === "failed") return { action: "failed", error: clean(x.error || "The private claim failed.") }
         if (x.status === "running") return { action: "running" }
+        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
         return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+    }
+    if (x.missing === true) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
     }
     if (x.unknown === true) {
         return { action: "unknown", error: clean(x.error || "Unknown private claim job.") }
+    }
+    if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
     }
     return { action: "retry", note: WALLET_POLL_RETRY_LINE }
 }
 
 /// Classify one `wallet_send_status` poll answer: transient poll errors or timeouts keep polling
-/// ("Still sending; checking again…"); only `done`, `failed`, or an explicit `unknown: true` from
-/// the module ends the job.
-export function walletSendPollAction(r) {
+/// ("Still sending; checking again…") up to `WALLET_POLL_MAX_FAILURES` (60) consecutive failures;
+/// a missing module, hitting the failure cap, `done`, `failed`, or `unknown: true` ends the job.
+export function walletSendPollAction(r, failures) {
     var x = r || {}
+    var fails = num(failures)
     if (x.ok === true) {
         var st = x.state || x.status || ""
         if (st === "done") return { action: "done", result: x.result || x }
@@ -2884,24 +2901,87 @@ export function walletSendPollAction(r) {
             return { action: "failed", result: res, error: clean(res.error || x.error || "The transaction failed.") }
         }
         if (st === "running") return { action: "running" }
+        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
         return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
+    }
+    if (x.missing === true) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
     }
     if (x.unknown === true) {
         return { action: "unknown", error: WALLET_WRITE_UNCLEAR_LINE }
     }
+    if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
     return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
 }
 
-/// Whether a direct wallet-folder write reply timed out or was unclear (may have been sent):
-/// do not offer the action again as if nothing was sent; tell the user to check the list.
+/// Classify one `wallet_send_status("")` recovery poll after a timed-out/unclear
+/// `wallet_send_start`. Keeps polling until it gets a running job (switches to by-id polling),
+/// a final `done`/`failed` result, a missing module / `WALLET_POLL_MAX_FAILURES` consecutive
+/// failed polls, or two consecutive clean `idle` answers at least 60 s after the start was sent.
+export function walletSendStartPollAction(r, state, nowMs) {
+    var x = r || {}
+    var s = state || {}
+    var startSentAt = num(s.startSentAt)
+    var idleHits = num(s.idleHits)
+    var fails = num(s.failures)
+    var now = num(nowMs)
+    if (x.ok === true) {
+        var st = x.state || x.status || ""
+        if (st === "running" && x.job) {
+            return {
+                action: "running",
+                job: String(x.job),
+                kind: String(x.kind || ""),
+                elapsedMs: num(x.elapsed_ms),
+                idleHits: 0,
+                failures: 0
+            }
+        }
+        if (st === "done") return { action: "done", result: x.result || x, idleHits: 0, failures: 0 }
+        if (st === "failed") {
+            var res = x.result && typeof x.result === "object"
+                ? x.result
+                : { ok: false, error: x.error || "The transaction failed." }
+            return { action: "failed", result: res, error: clean(res.error || x.error || "The transaction failed."), idleHits: 0, failures: 0 }
+        }
+        if (st === "idle") {
+            var pastWindow = startSentAt > 0 && (now - startSentAt) >= WALLET_START_IDLE_MIN_MS
+            var nextIdle = pastWindow ? idleHits + 1 : 0
+            if (nextIdle >= 2) {
+                return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: nextIdle, failures: 0 }
+            }
+            return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: nextIdle, failures: 0 }
+        }
+        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+            return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
+        }
+        return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
+    }
+    if (x.missing === true || fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
+    }
+    return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
+}
+
+/// Whether a direct wallet-folder write reply or failed job result timed out or was unclear
+/// (may still have been sent): tell the user to check the list rather than a plain red failure.
 export function walletWriteUnclear(r) {
     if (!r || typeof r !== "object") return true
     if (r.ok === true) return false
     if (r.unclear === true) return true
     var err = String(r.error || "")
     if (err.trim() === "") return true
-    if (/timed?\s*out|timeout|no answer from the vesting module|unreadable reply/i.test(err)) return true
+    if (/timed?\s*out|timeout|no answer from the vesting module|unreadable reply|not included|stopped unexpectedly/i.test(err)) return true
     return false
+}
+
+/// True when two milestone tranche lists hold the exact same strings.
+export function sameTranches(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (var i = 0; i < a.length; i++) if (String(a[i]) !== String(b[i])) return false
+    return true
 }
 
 /// Confirmation sheet copy for wallet-folder direct writes (create, cancel, irrevocable, signal, transfer).

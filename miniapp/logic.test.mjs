@@ -3119,7 +3119,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('objectName: "vest.walletProvingCard"'),
     qml.includes("maybeResumeWalletPrivateClaim()"),
     qml.includes("Logic.walletOpenOutcome(r)"),
-    qml.includes("Logic.walletClaimPollAction(r)"),
+    qml.includes("Logic.walletClaimPollAction(r,"),
     qml.includes("Logic.WALLET_WRITE_UNCLEAR_LINE"),
     !renderPy.includes('"31,333 LEZ"') && renderPy.includes('lez("31333")'),
   ], [true, true, true, true, true, true, true, true]);
@@ -3178,25 +3178,25 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   const addr = "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD";
   const hexAddr = "11".repeat(32);
-  const addrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
-  const hexNoAnswer = L.payeeLine(hexAddr, timeoutReply);
-  const nameTimeout = L.payeeLine("alice", { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
-  const nameNoAnswer = L.payeeLine("alice.lez", timeoutReply);
-  check("0.11.0 send: payeeLine and payeeBlocksCreate handle module timeout/no-answer for addresses vs LNS names", [
+  const addrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "wallet");
+  const hexNoAnswer = L.payeeLine(hexAddr, timeoutReply, "wallet");
+  const nameTimeout = L.payeeLine("alice", { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "wallet");
+  const nameNoAnswer = L.payeeLine("alice.lez", timeoutReply, "wallet");
+  check("0.11.0 send: wallet-mode payeeLine and payeeBlocksCreate handle module timeout/no-answer for addresses vs LNS names", [
     addrTimeout.ok,
     addrTimeout.proceed,
     addrTimeout.text,
-    L.payeeBlocksCreate(addrTimeout),
+    L.payeeBlocksCreate(addrTimeout, "wallet"),
     hexNoAnswer.proceed,
     hexNoAnswer.text,
-    L.payeeBlocksCreate(hexNoAnswer),
+    L.payeeBlocksCreate(hexNoAnswer, "wallet"),
     nameTimeout.ok,
     nameTimeout.proceed,
     nameTimeout.text,
-    L.payeeBlocksCreate(nameTimeout),
+    L.payeeBlocksCreate(nameTimeout, "wallet"),
     nameNoAnswer.proceed,
     nameNoAnswer.text,
-    L.payeeBlocksCreate(nameNoAnswer),
+    L.payeeBlocksCreate(nameNoAnswer, "wallet"),
   ], [
     false,
     true,
@@ -3214,14 +3214,145 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
   ]);
 
+  // Item 5: Names Wallet mode keeps commit 9488047 payee/transfer words & blocking; wallet-mode transfer says "when you transfer".
+  const namesAddrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "names");
+  const namesAddrTimedOut = L.payeeLine(addr, { ok: false, error: "request timed out" }, "names");
+  const defaultAddrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
+  const walletTransferAddr = L.transferToLine(addr, timeoutReply, "wallet");
+  const walletTransferName = L.transferToLine("alice", timeoutReply, "wallet");
+  const namesTransferAddr = L.transferToLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "names");
+  check("0.11.0 send fix 5: Names mode matches 9488047 and wallet-mode transfer says 'when you transfer'", [
+    namesAddrTimeout.proceed,
+    namesAddrTimeout.text,
+    L.payeeBlocksCreate(namesAddrTimeout, "names"),
+    L.payeeBlocksCreate(addrTimeout, "names"),
+    namesAddrTimedOut.retry,
+    namesAddrTimedOut.text,
+    defaultAddrTimeout.text,
+    walletTransferAddr.proceed,
+    walletTransferAddr.text,
+    walletTransferName.proceed,
+    walletTransferName.text,
+    namesTransferAddr.proceed,
+    namesTransferAddr.text,
+  ], [
+    undefined,
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+    true,
+    true,
+    true,
+    "Couldn't check " + addr + " just now: request timed out",
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+    true,
+    "Couldn't check this just now. Vest will check again when you transfer.",
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    undefined,
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+  ]);
+
+  // Item 4: walletWriteUnclear covers real error strings from sdk/src/lez.rs and lib.rs.
+  check("0.11.0 send fix 4: walletWriteUnclear matches real lez.rs and lib.rs unclear failures vs explicit errors", [
+    L.walletWriteUnclear({ ok: false, error: "backend I/O error: deadbeef not included: timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "0123456789abcdef not included: sequencer busy" }),
+    L.walletWriteUnclear({ ok: false, error: "The transaction returned an unreadable reply." }),
+    L.walletWriteUnclear({ ok: false, error: "Sending the transaction stopped unexpectedly." }),
+    L.walletWriteUnclear({ ok: false, error: "The private claim returned an unreadable reply." }),
+    L.walletWriteUnclear({ ok: false, error: "Private claim proving stopped unexpectedly." }),
+    L.walletWriteUnclear({ ok: false, error: "RPC call failed: operation timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "Not enough balance." }),
+    L.walletWriteUnclear({ ok: false, error: "schedule is not transferable" }),
+    L.walletWriteUnclear({ ok: false, error: "transaction reverted" }),
+  ], [true, true, true, true, true, true, true, false, false, false]);
+
+  // Item 2: walletSendStartPollAction recovers timed-out starts without dropping running jobs.
+  const t0 = 1_000_000;
+  const idleEarly = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: 1, failures: 0 }, t0 + 59_000);
+  const idleFirst = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: 0, failures: 3 }, t0 + 60_000);
+  const idleSecond = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: idleFirst.idleHits, failures: 0 }, t0 + 65_000);
+  const idleBrokenByFail = L.walletSendStartPollAction(sendTimeout, { startSentAt: t0, idleHits: 1, failures: 0 }, t0 + 65_000);
+  const recoveredRun = L.walletSendStartPollAction({ ok: true, state: "running", job: "ws-7", kind: "create", elapsed_ms: 12000 }, { startSentAt: t0, idleHits: 1, failures: 4 }, t0 + 70_000);
+  const recoveredDone = L.walletSendStartPollAction(sendDone, { startSentAt: t0, idleHits: 0, failures: 2 }, t0 + 75_000);
+  const recoveredFail = L.walletSendStartPollAction(sendFailed, { startSentAt: t0, idleHits: 0, failures: 2 }, t0 + 75_000);
+  const startMissing = L.walletSendStartPollAction({ ok: false, missing: true, error: "missing" }, { startSentAt: t0, idleHits: 0, failures: 0 }, t0 + 5_000);
+  const pendingLock = L.walletProvingLock(null, { job: "", pendingStart: true, kind: "create", startedAt: t0 });
+  check("0.11.0 send fix 2: walletSendStartPollAction recovers job/result or waits for 2 clean idles after 60 s", [
+    idleEarly.action,
+    idleEarly.idleHits,
+    idleFirst.action,
+    idleFirst.idleHits,
+    idleFirst.failures,
+    idleSecond.action,
+    idleSecond.error,
+    idleBrokenByFail.action,
+    idleBrokenByFail.idleHits,
+    idleBrokenByFail.failures,
+    recoveredRun.action,
+    recoveredRun.job,
+    recoveredDone.action,
+    recoveredDone.result.id,
+    recoveredFail.action,
+    recoveredFail.result.error,
+    startMissing.action,
+    pendingLock.sending,
+    pendingLock.canChangeSigner,
+  ], [
+    "retry", 0,
+    "retry", 1, 0,
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry", 0, 1,
+    "running", "ws-7",
+    "done", 4,
+    "failed", "Not enough balance.",
+    "giveup",
+    true, false,
+  ]);
+
+  // Item 7: pollers cap at 60 consecutive failures and stop immediately on missing: true.
+  const missingReply = { ok: false, missing: true, error: "The Vesting module isn't installed." };
+  check("0.11.0 send fix 7: walletSendPollAction and walletClaimPollAction stop on missing:true or 60 failed polls", [
+    L.walletSendPollAction(missingReply, 0).action,
+    L.walletSendPollAction(missingReply, 0).error,
+    L.walletSendPollAction(sendTimeout, 58).action,
+    L.walletSendPollAction(sendTimeout, 59).action,
+    L.walletSendPollAction(sendTimeout, 59).error,
+    L.walletClaimPollAction(missingReply, 0).action,
+    L.walletClaimPollAction(missingReply, 0).error,
+    L.walletClaimPollAction(timeoutReply, 58).action,
+    L.walletClaimPollAction(timeoutReply, 59).action,
+    L.walletClaimPollAction(timeoutReply, 59).error,
+  ], [
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry",
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry",
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+  ]);
+
+  // Item 6: sameTranches compares sent milestone fields before clearing.
+  check("0.11.0 send fix 6: sameTranches matches identical tranche lists only", [
+    L.sameTranches(["400", "600"], ["400", "600"]),
+    L.sameTranches(["400", "600"], ["400", "700"]),
+    L.sameTranches(["400"], ["400", "600"]),
+    L.sameTranches(null, ["400"]),
+  ], [true, false, false, false]);
+
   check("0.11.0 send: QML uses wallet_send_start/status (5 s poll), exports in rust-lib, and render scenes", [
     qml.includes('call("wallet_send_start"'),
     qml.includes('call("wallet_send_status"'),
     qml.includes("Timer { id: walletSendPollTimer; interval: 5000"),
+    qml.includes("Timer { id: walletSendResumeTimer; interval: 5000"),
+    qml.includes("Timer { id: walletProvingResumeTimer; interval: 5000"),
     qml.includes("maybeResumeWalletSend()"),
     qml.includes("refreshAfterWalletWrite()"),
-    qml.includes("Logic.payeeBlocksCreate(root.payee)"),
-    qml.includes("Logic.walletSendPollAction(r)"),
+    qml.includes("Logic.payeeBlocksCreate(root.payee, root.activeSigner)"),
+    qml.includes("Logic.walletSendPollAction(r,"),
+    qml.includes("Logic.walletSendStartPollAction(r,"),
+    qml.includes("}, 120000)"),
+    qml.includes("Logic.sameTranches(cTranches, sv.tranches)"),
+    qml.includes("(root.isWalletSigner() && root.payee.proceed)"),
+    qml.includes("(root.isWalletSigner() && root.transferTo.proceed)"),
     !qml.includes('call("claim_public"'),
     !qml.includes('call("create",'),
     !qml.includes('call("cancel",'),
@@ -3232,5 +3363,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rustLib.includes("fn wallet_send_status(&mut self, job: String) -> String;"),
     renderPy.includes('"wallet-folder-sending"'),
     renderPy.includes('"wallet-folder-send-poll-failed"'),
-  ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
+  ], [
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+  ]);
 }

@@ -59,10 +59,15 @@ Item {
     property string walletDirInput: ""         // saved folder path only (password never kept here)
     property var walletCreateSheet: null       // wallet-folder Create confirmation sheet
     property var walletTransferSheet: null     // wallet-folder Transfer confirmation sheet
-    property var walletPrivateJob: null        // {job, scheduleId, amountDisplay, isToken, startedAt, pollNote}
+    property var walletPrivateJob: null        // {job, scheduleId, amountDisplay, isToken, startedAt, pollNote, pollFailures}
     property bool walletProvingResumeChecked: false
-    property var walletSendJob: null           // {job, kind, workingOn, resultAt, resultFor, scheduleId, startedAt, pollNote, onDone, onFailed, fallbackError}
+    property bool walletProvingResumeInFlight: false
+    property int walletProvingResumeTries: 0
+    property var walletSendJob: null           // {token, job, pendingStart, kind, workingOn, resultAt, resultFor, scheduleId, startedAt, startSentAt, pollNote, pollFailures, idleHits, sentValues, onDone, onFailed, fallbackError}
+    property int walletSendTokenSeq: 0
     property bool walletSendResumeChecked: false
+    property bool walletSendResumeInFlight: false
+    property int walletSendResumeTries: 0
     readonly property var provingLock: Logic.walletProvingLock(walletPrivateJob, walletSendJob)
     readonly property bool walletSendInlineShown: walletSendJob !== null && (
         (walletSendJob.kind === "create" && tab === "pay")
@@ -716,9 +721,17 @@ Item {
                 return
             }
             walletPrivatePollTimer.stop()
+            walletProvingResumeTimer.stop()
             walletPrivateJob = null
+            walletProvingResumeChecked = false
+            walletProvingResumeInFlight = false
+            walletProvingResumeTries = 0
             walletSendPollTimer.stop()
+            walletSendResumeTimer.stop()
             walletSendJob = null
+            walletSendResumeChecked = false
+            walletSendResumeInFlight = false
+            walletSendResumeTries = 0
             walletCreateSheet = null
             walletTransferSheet = null
             confirm = null
@@ -764,9 +777,17 @@ Item {
                     return
                 }
                 walletPrivatePollTimer.stop()
+                walletProvingResumeTimer.stop()
                 walletPrivateJob = null
+                walletProvingResumeChecked = false
+                walletProvingResumeInFlight = false
+                walletProvingResumeTries = 0
                 walletSendPollTimer.stop()
+                walletSendResumeTimer.stop()
                 walletSendJob = null
+                walletSendResumeChecked = false
+                walletSendResumeInFlight = false
+                walletSendResumeTries = 0
                 walletCreateSheet = null
                 walletTransferSheet = null
                 confirm = null
@@ -1533,6 +1554,7 @@ Item {
     /// `signal_milestone`, `transfer`) in the background and poll every 5 s with a short wait.
     function startWalletSend(kind, argsObj, meta) {
         var m = meta || {}
+        var startSentAt = Date.now()
         resultAt = m.resultAt || ""
         resultFor = m.resultFor || ""
         lastDetail = ""
@@ -1541,33 +1563,27 @@ Item {
         call("wallet_send_start", [kind, JSON.stringify(argsObj)], function(r) {
             if (!r.ok || !r.job) {
                 if (Logic.walletWriteUnclear(r)) {
-                    call("wallet_send_status", [""], function(st) {
-                        if (st.ok && st.state === "running" && st.job) {
-                            var elapsed = Number(st.elapsed_ms) || 0
-                            walletSendJob = {
-                                job: String(st.job),
-                                kind: String(st.kind || kind),
-                                workingOn: m.workingOn || kind,
-                                resultAt: m.resultAt || "",
-                                resultFor: m.resultFor || "",
-                                scheduleId: m.scheduleId || "",
-                                startedAt: elapsed > 0 ? Math.max(1, Date.now() - elapsed) : Date.now(),
-                                pollNote: "",
-                                onDone: m.onDone || null,
-                                onFailed: m.onFailed || null,
-                                fallbackError: m.fallbackError || "Couldn't send this transaction."
-                            }
-                            walletSendPollTimer.restart()
-                            return
-                        }
-                        busy = false
-                        workingOn = ""
-                        if (kind === "claim") confirm = null
-                        resultAt = m.resultAt || ""
-                        resultFor = m.resultFor || ""
-                        say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
-                        refreshAfterWalletWrite()
-                    }, 15000)
+                    walletSendTokenSeq += 1
+                    walletSendJob = {
+                        token: walletSendTokenSeq,
+                        job: "",
+                        pendingStart: true,
+                        kind: kind,
+                        workingOn: m.workingOn || kind,
+                        resultAt: m.resultAt || "",
+                        resultFor: m.resultFor || "",
+                        scheduleId: m.scheduleId || "",
+                        startedAt: startSentAt,
+                        startSentAt: startSentAt,
+                        pollNote: Logic.WALLET_SEND_POLL_RETRY_LINE,
+                        pollFailures: 0,
+                        idleHits: 0,
+                        sentValues: m.sentValues || null,
+                        onDone: m.onDone || null,
+                        onFailed: m.onFailed || null,
+                        fallbackError: m.fallbackError || "Couldn't send this transaction."
+                    }
+                    walletSendPollTimer.restart()
                     return
                 }
                 busy = false
@@ -1578,102 +1594,185 @@ Item {
                 say(r.error || m.fallbackError || "Couldn't send this transaction.", true, "", false, "", true)
                 return
             }
+            walletSendTokenSeq += 1
             walletSendJob = {
+                token: walletSendTokenSeq,
                 job: String(r.job),
+                pendingStart: false,
                 kind: kind,
                 workingOn: m.workingOn || kind,
                 resultAt: m.resultAt || "",
                 resultFor: m.resultFor || "",
                 scheduleId: m.scheduleId || "",
-                startedAt: Date.now(),
+                startedAt: startSentAt,
+                startSentAt: startSentAt,
                 pollNote: "",
+                pollFailures: 0,
+                idleHits: 0,
+                sentValues: m.sentValues || null,
                 onDone: m.onDone || null,
                 onFailed: m.onFailed || null,
                 fallbackError: m.fallbackError || "Couldn't send this transaction."
             }
             walletSendPollTimer.restart()
-        }, 30000)
+        }, 120000)
+    }
+
+    function finishWalletSend(j, next, r) {
+        walletSendPollTimer.stop()
+        walletSendJob = null
+        busy = false
+        workingOn = ""
+        if (j.kind === "claim") confirm = null
+        resultAt = j.resultAt || ""
+        resultFor = j.resultFor || ""
+        if (next.action === "unknown" || next.action === "giveup") {
+            say(next.error || Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+            refreshAfterWalletWrite()
+            return
+        }
+        var res = next.result || r
+        if (next.action === "done" && res && res.ok) {
+            if (j.onDone) {
+                j.onDone(res, j.sentValues || null)
+            } else {
+                var tx = res.tx && res.tx.hash ? String(res.tx.hash) : ""
+                say("Transaction confirmed" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+            }
+            refreshAfterWalletWrite()
+        } else {
+            if (res && res.detail) lastDetail = String(res.detail)
+            if (Logic.walletWriteUnclear(res)) {
+                say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+            } else if (j.onFailed) {
+                j.onFailed(res)
+            } else {
+                say((res && res.error) || next.error || j.fallbackError || "The transaction failed.", true, "", false, "", true)
+            }
+            refreshAfterWalletWrite()
+        }
     }
 
     function maybeResumeWalletSend() {
-        if (walletSendResumeChecked || walletSendJob !== null) return
-        walletSendResumeChecked = true
+        if (walletSendResumeChecked || walletSendResumeInFlight || walletSendJob !== null) return
+        walletSendResumeInFlight = true
+        walletSendResumeTimer.stop()
         call("wallet_send_status", [""], function(r) {
-            if (walletSendJob !== null) return
-            if (!r.ok || r.state !== "running" || !r.job) return
-            var kind = String(r.kind || "")
-            var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
-            var elapsed = Number(r.elapsed_ms) || 0
-            var startedAt = elapsed > 0 ? Math.max(1, Date.now() - elapsed) : (Number(r.started_ms) || Date.now())
-            var rAt = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : "manage"))
-            var wOn = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : (kind === "cancel" ? ("cancel:" + sid) : (kind === "make_irrevocable" ? ("irrevocable:" + sid) : kind))))
-            walletSendJob = {
-                job: String(r.job),
-                kind: kind,
-                workingOn: wOn,
-                resultAt: rAt,
-                resultFor: kind === "create" ? "" : sid,
-                scheduleId: sid,
-                startedAt: startedAt,
-                pollNote: "",
-                onDone: null,
-                onFailed: null,
-                fallbackError: "The transaction failed."
+            walletSendResumeInFlight = false
+            if (walletSendJob !== null) { walletSendResumeChecked = true; return }
+            var st = r && r.ok ? String(r.state || "") : ""
+            if (r && r.ok && (st === "running" || st === "done" || st === "failed" || st === "idle")) {
+                walletSendResumeChecked = true
+                walletSendResumeTries = 0
+                if (st === "idle") return
+                var kind = String(r.kind || "")
+                var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
+                if (st === "done" || st === "failed") {
+                    var next = Logic.walletSendPollAction(r, 0)
+                    finishWalletSend({
+                        kind: kind,
+                        resultAt: "",
+                        resultFor: "",
+                        scheduleId: sid,
+                        sentValues: null,
+                        onDone: null,
+                        onFailed: null,
+                        fallbackError: "The transaction failed."
+                    }, next, r)
+                    return
+                }
+                if (!r.job) return
+                var elapsed = Number(r.elapsed_ms) || 0
+                var startedAt = elapsed > 0 ? Math.max(1, Date.now() - elapsed) : (Number(r.started_ms) || Date.now())
+                var rAt = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : "manage"))
+                var wOn = kind === "create" ? "create" : (kind === "claim" ? "claim" : (kind === "transfer" ? "transfer" : (kind === "cancel" ? ("cancel:" + sid) : (kind === "make_irrevocable" ? ("irrevocable:" + sid) : kind))))
+                walletSendTokenSeq += 1
+                walletSendJob = {
+                    token: walletSendTokenSeq,
+                    job: String(r.job),
+                    pendingStart: false,
+                    kind: kind,
+                    workingOn: wOn,
+                    resultAt: rAt,
+                    resultFor: kind === "create" ? "" : sid,
+                    scheduleId: sid,
+                    startedAt: startedAt,
+                    startSentAt: startedAt,
+                    pollNote: "",
+                    pollFailures: 0,
+                    idleHits: 0,
+                    sentValues: null,
+                    onDone: null,
+                    onFailed: null,
+                    fallbackError: "The transaction failed."
+                }
+                busy = true
+                workingOn = wOn
+                walletSendPollTimer.restart()
+                return
             }
-            busy = true
-            workingOn = wOn
-            walletSendPollTimer.restart()
-        }, 15000)
+            if (r && r.missing === true) { walletSendResumeChecked = true; return }
+            walletSendResumeTries += 1
+            if (walletSendResumeTries <= 12 && walletFolderMode) walletSendResumeTimer.restart()
+        }, 60000)
     }
+    Timer { id: walletSendResumeTimer; interval: 5000; repeat: false; onTriggered: root.maybeResumeWalletSend() }
 
     function pollWalletSend() {
         if (!walletSendJob) { walletSendPollTimer.stop(); return }
         var j = walletSendJob
-        call("wallet_send_status", [j.job], function(r) {
-            if (!walletSendJob || walletSendJob.job !== j.job) return
-            var next = Logic.walletSendPollAction(r)
+        var arg = j.pendingStart ? "" : j.job
+        call("wallet_send_status", [arg], function(r) {
+            if (!walletSendJob || (j.token ? walletSendJob.token !== j.token : walletSendJob.job !== j.job)) return
+            if (j.pendingStart) {
+                var recovery = Logic.walletSendStartPollAction(r, {
+                    startSentAt: j.startSentAt,
+                    idleHits: j.idleHits || 0,
+                    failures: j.pollFailures || 0
+                }, Date.now())
+                if (recovery.action === "running") {
+                    var startedAt = recovery.elapsedMs > 0 ? Math.max(1, Date.now() - recovery.elapsedMs) : j.startedAt
+                    walletSendJob = Object.assign({}, j, {
+                        job: recovery.job,
+                        kind: recovery.kind || j.kind,
+                        pendingStart: false,
+                        startedAt: startedAt,
+                        pollNote: "",
+                        pollFailures: 0,
+                        idleHits: 0
+                    })
+                    walletSendPollTimer.restart()
+                    return
+                }
+                if (recovery.action === "retry") {
+                    walletSendJob = Object.assign({}, j, {
+                        pollNote: recovery.note || Logic.WALLET_SEND_POLL_RETRY_LINE,
+                        pollFailures: recovery.failures,
+                        idleHits: recovery.idleHits
+                    })
+                    walletSendPollTimer.restart()
+                    return
+                }
+                finishWalletSend(j, recovery, r)
+                return
+            }
+            var next = Logic.walletSendPollAction(r, j.pollFailures || 0)
             if (next.action === "running") {
-                if (j.pollNote) {
-                    walletSendJob = Object.assign({}, j, { pollNote: "" })
+                if (j.pollNote || j.pollFailures) {
+                    walletSendJob = Object.assign({}, j, { pollNote: "", pollFailures: 0 })
                 }
                 walletSendPollTimer.restart()
                 return
             }
             if (next.action === "retry") {
-                walletSendJob = Object.assign({}, j, { pollNote: next.note || Logic.WALLET_SEND_POLL_RETRY_LINE })
+                walletSendJob = Object.assign({}, j, {
+                    pollNote: next.note || Logic.WALLET_SEND_POLL_RETRY_LINE,
+                    pollFailures: (j.pollFailures || 0) + 1
+                })
                 walletSendPollTimer.restart()
                 return
             }
-            walletSendPollTimer.stop()
-            walletSendJob = null
-            busy = false
-            workingOn = ""
-            if (j.kind === "claim") confirm = null
-            resultAt = j.resultAt
-            resultFor = j.resultFor
-            if (next.action === "unknown") {
-                say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
-                refreshAfterWalletWrite()
-                return
-            }
-            var res = next.result || r
-            if (next.action === "done" && res && res.ok) {
-                if (j.onDone) {
-                    j.onDone(res)
-                } else {
-                    var tx = res.tx && res.tx.hash ? String(res.tx.hash) : ""
-                    say("Transaction confirmed" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
-                }
-                refreshAfterWalletWrite()
-            } else {
-                if (res && res.detail) lastDetail = String(res.detail)
-                if (j.onFailed) {
-                    j.onFailed(res)
-                } else {
-                    say((res && res.error) || next.error || j.fallbackError, true, "", false, "", true)
-                }
-                refreshAfterWalletWrite()
-            }
+            finishWalletSend(j, next, r)
         }, 15000)
     }
     Timer { id: walletSendPollTimer; interval: 5000; repeat: false; onTriggered: root.pollWalletSend() }
@@ -1717,7 +1816,8 @@ Item {
                                 isToken: !!c.isToken,
                                 allClaimed: !!c.allClaimed,
                                 startedAt: elapsed > 0 ? Math.max(1, Date.now() - elapsed) : Date.now(),
-                                pollNote: ""
+                                pollNote: "",
+                                pollFailures: 0
                             }
                             walletPrivatePollTimer.restart()
                             return
@@ -1741,52 +1841,88 @@ Item {
                 isToken: !!c.isToken,
                 allClaimed: !!c.allClaimed,
                 startedAt: Date.now(),
-                pollNote: ""
+                pollNote: "",
+                pollFailures: 0
             }
             walletPrivatePollTimer.restart()
         }, 60000)
     }
 
     function maybeResumeWalletPrivateClaim() {
-        if (walletProvingResumeChecked || walletPrivateJob !== null) return
-        walletProvingResumeChecked = true
+        if (walletProvingResumeChecked || walletProvingResumeInFlight || walletPrivateJob !== null) return
+        walletProvingResumeInFlight = true
+        walletProvingResumeTimer.stop()
         call("claim_private_status", [""], function(r) {
-            if (walletPrivateJob !== null) return
-            if (!r.ok || r.status !== "running" || !r.job) return
-            var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
-            var elapsed = Number(r.elapsed_ms) || 0
-            var startedAt = elapsed > 0 ? Math.max(1, Date.now() - elapsed) : (Number(r.started_ms) || Date.now())
-            walletPrivateJob = {
-                job: String(r.job),
-                scheduleId: sid,
-                amountDisplay: "",
-                isToken: false,
-                allClaimed: false,
-                startedAt: startedAt,
-                pollNote: ""
+            walletProvingResumeInFlight = false
+            if (walletPrivateJob !== null) { walletProvingResumeChecked = true; return }
+            var st = r && r.ok ? String(r.status || "") : ""
+            if (r && r.ok && (st === "running" || st === "done" || st === "failed" || st === "idle")) {
+                walletProvingResumeChecked = true
+                walletProvingResumeTries = 0
+                if (st === "idle") return
+                var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
+                if (st === "done") {
+                    resultAt = ""
+                    resultFor = ""
+                    var tx = r.tx_hash ? String(r.tx_hash) : (r.tx && r.tx.hash ? String(r.tx.hash) : "")
+                    say("Claimed " + (r.amount_display || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
+                        Logic.nextLine("claim", { isPrivate: true, native: true, allClaimed: false }), false, tx, true)
+                    refreshAfterWalletWrite()
+                    return
+                }
+                if (st === "failed") {
+                    resultAt = ""
+                    resultFor = ""
+                    if (r.detail) lastDetail = String(r.detail)
+                    if (Logic.walletWriteUnclear(r)) say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+                    else say(r.error || "The private claim failed.", true, "", false, "", true)
+                    refreshAfterWalletWrite()
+                    return
+                }
+                if (!r.job) return
+                var elapsed = Number(r.elapsed_ms) || 0
+                var startedAt = elapsed > 0 ? Math.max(1, Date.now() - elapsed) : (Number(r.started_ms) || Date.now())
+                walletPrivateJob = {
+                    job: String(r.job),
+                    scheduleId: sid,
+                    amountDisplay: "",
+                    isToken: false,
+                    allClaimed: false,
+                    startedAt: startedAt,
+                    pollNote: "",
+                    pollFailures: 0
+                }
+                busy = true
+                workingOn = "claim"
+                if (sid !== "") root.recipientId = sid
+                walletPrivatePollTimer.restart()
+                return
             }
-            busy = true
-            workingOn = "claim"
-            if (sid !== "") root.recipientId = sid
-            walletPrivatePollTimer.restart()
-        }, 30000)
+            if (r && r.missing === true) { walletProvingResumeChecked = true; return }
+            walletProvingResumeTries += 1
+            if (walletProvingResumeTries <= 12 && walletFolderMode) walletProvingResumeTimer.restart()
+        }, 60000)
     }
+    Timer { id: walletProvingResumeTimer; interval: 5000; repeat: false; onTriggered: root.maybeResumeWalletPrivateClaim() }
 
     function pollWalletPrivateClaim() {
         if (!walletPrivateJob) { walletPrivatePollTimer.stop(); return }
         var j = walletPrivateJob
         call("claim_private_status", [j.job], function(r) {
             if (!walletPrivateJob || walletPrivateJob.job !== j.job) return
-            var next = Logic.walletClaimPollAction(r)
+            var next = Logic.walletClaimPollAction(r, j.pollFailures || 0)
             if (next.action === "running") {
-                if (j.pollNote) {
-                    walletPrivateJob = Object.assign({}, j, { pollNote: "" })
+                if (j.pollNote || j.pollFailures) {
+                    walletPrivateJob = Object.assign({}, j, { pollNote: "", pollFailures: 0 })
                 }
                 walletPrivatePollTimer.restart()
                 return
             }
             if (next.action === "retry") {
-                walletPrivateJob = Object.assign({}, j, { pollNote: next.note || Logic.WALLET_POLL_RETRY_LINE })
+                walletPrivateJob = Object.assign({}, j, {
+                    pollNote: next.note || Logic.WALLET_POLL_RETRY_LINE,
+                    pollFailures: (j.pollFailures || 0) + 1
+                })
                 walletPrivatePollTimer.restart()
                 return
             }
@@ -1797,6 +1933,11 @@ Item {
             confirm = null
             resultAt = "claim"
             resultFor = j.scheduleId
+            if (next.action === "giveup") {
+                say(next.error || Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+                refreshAfterWalletWrite()
+                return
+            }
             if (next.action === "done") {
                 var tx = r.tx_hash ? String(r.tx_hash) : (r.tx && r.tx.hash ? String(r.tx.hash) : "")
                 say("Claimed " + (r.amount_display || j.amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
@@ -1804,7 +1945,11 @@ Item {
                 refreshAfterWalletWrite()
             } else {
                 if (r.detail) lastDetail = String(r.detail)
-                say(next.error || r.error || "The private claim failed.", true, "", false, "", true)
+                if (Logic.walletWriteUnclear(r)) {
+                    say(Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
+                } else {
+                    say(next.error || r.error || "The private claim failed.", true, "", false, "", true)
+                }
                 refreshAfterWalletWrite()
             }
         }, 30000)
@@ -2056,6 +2201,7 @@ Item {
             id: String(id),
             schedule: s,
             target: typed.account,
+            typedText: transferField.text,
             sheet: Logic.walletActionSheet("transfer", { schedule: s, target: typed.account, targetLabel: targetLabel }, root.names)
         }
     }
@@ -2064,16 +2210,19 @@ Item {
         if (!walletTransferSheet) return
         var w = walletTransferSheet
         walletTransferSheet = null
+        var sentTransferText = w.typedText !== undefined ? w.typedText : w.target
         startWalletSend("transfer", { id: w.id, new_beneficiary: w.target }, {
             workingOn: "transfer",
             resultAt: "transfer",
             resultFor: w.id,
             scheduleId: w.id,
+            sentValues: { transferText: sentTransferText },
             fallbackError: "Couldn't transfer schedule.",
-            onDone: function(r) {
+            onDone: function(r, sent) {
                 var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
                 var transferCode = Logic.scheduleCodeShort(w.schedule ? w.schedule.address_base58 || w.schedule.address : "")
-                transferField.text = ""
+                var sentText = sent && sent.transferText !== undefined ? sent.transferText : sentTransferText
+                if (transferField.text.trim() === String(sentText || "").trim()) transferField.text = ""
                 say("Schedule " + (w.schedule ? Logic.scheduleNumber(w.schedule) : w.id) + (transferCode ? " · " + transferCode : "") + " now goes to " + w.target + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
             }
         })
@@ -2239,7 +2388,7 @@ Item {
         }
         if (askNames)
             wallet.resolve(t, function(r) { settle(Logic.payeeFromNames(t, r)) })
-        call("resolve_name", [t], function(r) { settle(Logic.payeeLine(t, r)) }, 30000)
+        call("resolve_name", [t], function(r) { settle(Logic.payeeLine(t, r, root.activeSigner)) }, 30000)
     }
 
     Timer { id: payeeTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkPayee("typing") }
@@ -2252,7 +2401,7 @@ Item {
         if (!Logic.payeeLookupNow(t, when)) return
         if (transferTo !== null && transferTo.typed === t && (transferTo.checking || transferTo.ok)) return
         transferTo = { ok: false, checking: true, typed: t, text: "Checking " + t + "…" }
-        call("resolve_name", [t], function(r) { if (transferField.text.trim() === t) transferTo = Object.assign({ typed: t }, Logic.transferToLine(t, r)) }, 30000)
+        call("resolve_name", [t], function(r) { if (transferField.text.trim() === t) transferTo = Object.assign({ typed: t }, Logic.transferToLine(t, r, root.activeSigner)) }, 30000)
     }
 
     Timer { id: transferTimer; interval: Logic.PAYEE_PAUSE_MS; onTriggered: root.checkTransferTo("typing") }
@@ -2263,7 +2412,7 @@ Item {
         resultFor = ""
         lastDetail = ""
         if (cCreator === "") { say("Choose which of your accounts pays.", true); return }
-        if (Logic.payeeBlocksCreate(root.payee)) { say(root.payee.text, true); return }
+        if (Logic.payeeBlocksCreate(root.payee, root.activeSigner)) { say(root.payee.text, true); return }
         var p = sharedParams()
         var isTok = root.isTokenCreate
         var tokUnit = root.activeTokenUnit
@@ -2346,6 +2495,14 @@ Item {
                 sentPayee: sentPayee,
                 looked: looked,
                 amountDisplay: amtDisp,
+                sentValues: {
+                    beneficiary: beneficiaryField.text,
+                    amount: amountField.text,
+                    startMs: startField.ms,
+                    cliffMs: cliffField.ms,
+                    endMs: endField.ms,
+                    tranches: cTranches.slice()
+                },
                 sheet: Logic.walletActionSheet("create", {
                     kind: p.kind,
                     amountDisplay: amtDisp,
@@ -2413,22 +2570,25 @@ Item {
             resultAt: "create",
             resultFor: "",
             scheduleId: "",
+            sentValues: wc.sentValues || null,
             fallbackError: "Couldn't create schedule.",
-            onDone: function(r) {
+            onDone: function(r, sent) {
                 justCreated = true
-                beneficiaryField.text = ""
-                payee = null
-                amountField.text = ""
-                startField.ms = -1
-                cliffField.ms = -1
-                endField.ms = -1
-                startField.close()
-                cliffField.close()
-                endField.close()
-                cTranches = [""]
-                trancheCount = 0
-                trancheCount = 1
-                trancheEdits += 1
+                var sv = sent || wc.sentValues || {}
+                if (beneficiaryField.text.trim() === String(sv.beneficiary || "").trim()) {
+                    beneficiaryField.text = ""
+                    payee = null
+                }
+                if (amountField.text === String(sv.amount || "")) amountField.text = ""
+                if (startField.ms === sv.startMs) { startField.ms = -1; startField.close() }
+                if (cliffField.ms === sv.cliffMs) { cliffField.ms = -1; cliffField.close() }
+                if (endField.ms === sv.endMs) { endField.ms = -1; endField.close() }
+                if (Logic.sameTranches(cTranches, sv.tranches)) {
+                    cTranches = [""]
+                    trancheCount = 0
+                    trancheCount = 1
+                    trancheEdits += 1
+                }
                 var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
                 var id = r.id !== undefined && r.id !== null ? r.id : ""
                 var code = r.schedule_address || ""
@@ -3416,7 +3576,7 @@ Item {
                         visible: root.transferTo !== null
                         Layout.fillWidth: true
                         text: root.transferTo ? root.transferTo.text : ""
-                        color: !root.transferTo || root.transferTo.checking ? look.dim : root.transferTo.ok ? look.ink : look.alarm
+                        color: !root.transferTo || root.transferTo.checking || (root.isWalletSigner() && root.transferTo.proceed) ? look.dim : root.transferTo.ok ? look.ink : look.alarm
                         font.family: look.sans
                         font.pixelSize: look.px(14)
                         font.weight: root.transferTo && root.transferTo.ok ? Font.DemiBold : Font.Normal
@@ -3705,7 +3865,7 @@ Item {
                         visible: root.payee !== null
                         Layout.fillWidth: true
                         text: root.payee ? root.payee.text + (root.payee.ok && (root.payee.base58 || root.payee.account) && (findById(root.publicAccounts, root.cCreator) || {}).base58 === (root.payee.base58 || root.payee.account) ? " That is the paying account itself: you would pay yourself." : "") : ""
-                        color: !root.payee || root.payee.checking || root.payee.proceed ? look.dim : root.payee.ok ? look.ink : look.alarm
+                        color: !root.payee || root.payee.checking || (root.isWalletSigner() && root.payee.proceed) ? look.dim : root.payee.ok ? look.ink : look.alarm
                         font.family: look.sans
                         font.pixelSize: look.px(14)
                         font.weight: root.payee && root.payee.ok ? Font.DemiBold : Font.Normal
