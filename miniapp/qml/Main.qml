@@ -376,15 +376,32 @@ Item {
     /// then the vesting module is told the accounts and the chain is read.
     function readNames() {
         stopBalanceRetry()
+        namesCheckPending = true
+        namesSlowTimer.restart()
         wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
+            namesCheckPending = false
+            namesSlowTimer.stop()
             if (w.state !== "connected" || root.zoneMismatch) {
                 // Read-only chain view still lists and opens schedules without a wallet.
+                // Already opened by namesSlowTimer while Names Wallet was slow to answer: once is enough.
+                if (earlyChainRead && chainOpen) { earlyChainRead = false; return }
+                earlyChainRead = false
                 readChain()
                 return
             }
+            earlyChainRead = false
             namesAccountsRead(w.accounts)
             maybeResumePrivateClaim()
         })
+    }
+
+    // Vest 0.11.0: with Names Wallet not installed its check takes minutes to give up. The
+    // read-only chain view doesn't wait for it: after 3 s without an answer the chain is read.
+    property bool namesCheckPending: false
+    property bool earlyChainRead: false
+    Timer {
+        id: namesSlowTimer; interval: 3000; repeat: false
+        onTriggered: if (root.namesCheckPending && !root.chainOpen) { root.earlyChainRead = true; root.readChain() }
     }
 
     function stopBalanceRetry() {
@@ -974,8 +991,13 @@ Item {
     /// last one answers, until the scan reaches the chain's tip; then again every minute. A
     /// schedule it adds or changes is read with the rest (`list`), and new ones paying you are
     /// said in one line.
+    // Vest 0.11.0: the module answers one call at a time, so while it signs and sends for the
+    // wallet folder the scan waits; otherwise a write queues behind scan calls for minutes.
+    readonly property bool walletWriting: busy && activeSigner === "wallet"
+    onWalletWritingChanged: if (!walletWriting && scanStarted && !scanBusy) Qt.callLater(discoverOnce)
+
     function discoverOnce() {
-        if (scanBusy || !chainOpen) return
+        if (scanBusy || !chainOpen || walletWriting) return
         scanBusy = true
         var gen = scanGen
         call("discover", ["2000"], function(r) {
@@ -1515,7 +1537,7 @@ Item {
             say("Claimed " + (r.amount_display || c.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                 Logic.nextLine("claim", { native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
             refresh()
-        }, 180000)
+        }, 300000)
     }
 
     function confirmWalletPrivateClaim() {
@@ -1912,7 +1934,7 @@ Item {
             transferField.text = ""
             say("Schedule " + (w.schedule ? Logic.scheduleNumber(w.schedule) : w.id) + (transferCode ? " · " + transferCode : "") + " now goes to " + w.target + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
             refresh()
-        }, 180000)
+        }, 300000)
     }
 
     function doTransfer(id, target) {
@@ -2301,7 +2323,7 @@ Item {
             say(Logic.resolvedLines(wc.looked.concat(r.resolved || [])).concat(["Created " + createdLabel + " · " + amtDisp + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
                 false, Logic.nextLine("create", { id: id, code: code }), false, tx, true)
             refresh()
-        }, 180000)
+        }, 300000)
     }
 
     function askGrave(kind, s, extra) {
@@ -2345,9 +2367,9 @@ Item {
                 }
                 refresh()
             }
-            if (k === "cancel") call("cancel", [Logic.scheduleArg(s)], doneDirect, 180000)
-            else if (k === "irrevocable") call("make_irrevocable", [Logic.scheduleArg(s)], doneDirect, 180000)
-            else call("signal_milestone", [Logic.scheduleArg(s), String(idx)], doneDirect, 180000)
+            if (k === "cancel") call("cancel", [Logic.scheduleArg(s)], doneDirect, 300000)
+            else if (k === "irrevocable") call("make_irrevocable", [Logic.scheduleArg(s)], doneDirect, 300000)
+            else call("signal_milestone", [Logic.scheduleArg(s), String(idx)], doneDirect, 300000)
             return
         }
         if (k === "cancel")
