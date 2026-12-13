@@ -306,14 +306,16 @@ check("what happens next", [L.nextLine("create", { id: 3 }), /address/.test(L.ne
     /secret: true/.test(qml),
     /Qt\.labs\.settings|Settings\s*\{/.test(qml),
   ], [true, true, true, true, false]);
-  check("0.11.0: wallet-folder writes use pre_claim_summary, claim_private_start/status and confirmation sheets (never blocking claim_private)", [
+  check("0.11.0: wallet-folder writes use pre_claim_summary, wallet_send_start/status, claim_private_start/status and confirmation sheets (never blocking sends)", [
     qml.includes('call("pre_claim_summary"'),
-    qml.includes('call("claim_public"'),
+    qml.includes('call("wallet_send_start"'),
+    qml.includes('call("wallet_send_status"'),
     qml.includes('call("claim_private_start"'),
     qml.includes('call("claim_private_status"'),
+    qml.includes('call("claim_public"'),
     qml.includes('call("claim_private"'),
     qml.includes('call("close_wallet"'),
-  ], [true, true, true, true, false, true]);
+  ], [true, true, true, true, true, false, false, true]);
   check("several wallets: Vest offers the choice", [/root\.namesState === "choose"/.test(qml), /wallet\.wallets/.test(qml)], [true, true]);
 }
 
@@ -3121,4 +3123,114 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.WALLET_WRITE_UNCLEAR_LINE"),
     !renderPy.includes('"31,333 LEZ"') && renderPy.includes('lez("31333")'),
   ], [true, true, true, true, true, true, true, true]);
+
+  // ── 0.11.0 background wallet-folder sends + busy payee check ───────────────────
+  check("0.11.0 send: walletSendingLine formats elapsed time and optional poll retry note", [
+    L.walletSendingLine(1000, 1000),
+    L.walletSendingLine(1000, 81000),
+    L.walletSendingLine(1000, 81000, L.WALLET_SEND_POLL_RETRY_LINE),
+  ], [
+    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 0 s.",
+    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 1 min 20 s.",
+    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 1 min 20 s. Still sending; checking again…",
+  ]);
+
+  const sendDone = { ok: true, state: "done", elapsed_ms: 82000, result: { ok: true, id: 4, tx: { hash: "ab".repeat(32) } } };
+  const sendFailed = { ok: true, state: "failed", elapsed_ms: 12000, result: { ok: false, error: "Not enough balance.", code: 1002 } };
+  const sendTimeout = { ok: false, error: "Basecamp refused the call (wallet_send_status): timeout." };
+  check("0.11.0 send: walletSendPollAction classifies running, done, failed, unknown, and poll failures", [
+    L.walletSendPollAction({ ok: true, state: "running", elapsed_ms: 5000 }).action,
+    L.walletSendPollAction(sendDone).action,
+    L.walletSendPollAction(sendDone).result.id,
+    L.walletSendPollAction(sendFailed).action,
+    L.walletSendPollAction(sendFailed).result.error,
+    L.walletSendPollAction({ ok: false, unknown: true, error: "Unknown send job." }).action,
+    L.walletSendPollAction({ ok: false, unknown: true, error: "Unknown send job." }).error,
+    L.walletSendPollAction(sendTimeout).action,
+    L.walletSendPollAction(sendTimeout).note,
+    L.walletSendPollAction(timeoutReply).action,
+    L.walletSendPollAction(timeoutReply).note,
+  ], [
+    "running",
+    "done",
+    4,
+    "failed",
+    "Not enough balance.",
+    "unknown",
+    "No answer yet. Check the list before sending again.",
+    "retry",
+    "Still sending; checking again…",
+    "retry",
+    "Still sending; checking again…",
+  ]);
+
+  const sendLock = L.walletProvingLock(null, { job: "ws-1", kind: "create", startedAt: 1000 });
+  check("0.11.0 send: walletProvingLock and walletOpenOutcome lock signer/folder/network while sending", [
+    sendLock.proving,
+    sendLock.sending,
+    sendLock.canChangeSigner,
+    sendLock.canCloseFolder,
+    sendLock.canOpenFolder,
+    sendLock.canSaveNetwork,
+    sendLock.reason.includes("still being sent"),
+    L.walletOpenOutcome({ ok: false, sending: true, error: "A transaction is still being sent." }).sending,
+  ], [true, true, false, false, false, false, true, true]);
+
+  const addr = "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD";
+  const hexAddr = "11".repeat(32);
+  const addrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
+  const hexNoAnswer = L.payeeLine(hexAddr, timeoutReply);
+  const nameTimeout = L.payeeLine("alice", { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
+  const nameNoAnswer = L.payeeLine("alice.lez", timeoutReply);
+  check("0.11.0 send: payeeLine and payeeBlocksCreate handle module timeout/no-answer for addresses vs LNS names", [
+    addrTimeout.ok,
+    addrTimeout.proceed,
+    addrTimeout.text,
+    L.payeeBlocksCreate(addrTimeout),
+    hexNoAnswer.proceed,
+    hexNoAnswer.text,
+    L.payeeBlocksCreate(hexNoAnswer),
+    nameTimeout.ok,
+    nameTimeout.proceed,
+    nameTimeout.text,
+    L.payeeBlocksCreate(nameTimeout),
+    nameNoAnswer.proceed,
+    nameNoAnswer.text,
+    L.payeeBlocksCreate(nameNoAnswer),
+  ], [
+    false,
+    true,
+    "Couldn't check this just now. Vest will check again when you create.",
+    false,
+    true,
+    "Couldn't check this just now. Vest will check again when you create.",
+    false,
+    false,
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    true,
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    true,
+  ]);
+
+  check("0.11.0 send: QML uses wallet_send_start/status (5 s poll), exports in rust-lib, and render scenes", [
+    qml.includes('call("wallet_send_start"'),
+    qml.includes('call("wallet_send_status"'),
+    qml.includes("Timer { id: walletSendPollTimer; interval: 5000"),
+    qml.includes("maybeResumeWalletSend()"),
+    qml.includes("refreshAfterWalletWrite()"),
+    qml.includes("Logic.payeeBlocksCreate(root.payee)"),
+    qml.includes("Logic.walletSendPollAction(r)"),
+    !qml.includes('call("claim_public"'),
+    !qml.includes('call("create",'),
+    !qml.includes('call("cancel",'),
+    !qml.includes('call("make_irrevocable",'),
+    !qml.includes('call("signal_milestone",'),
+    !qml.includes('call("transfer_beneficiary",'),
+    rustLib.includes("fn wallet_send_start(&mut self, kind: String, args_json: String) -> String;"),
+    rustLib.includes("fn wallet_send_status(&mut self, job: String) -> String;"),
+    renderPy.includes('"wallet-folder-sending"'),
+    renderPy.includes('"wallet-folder-send-poll-failed"'),
+  ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
 }

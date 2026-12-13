@@ -297,6 +297,18 @@ SCENARIOS = {
                               {"__missing": True},
                               "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR')",
                               "root.confirmWalletPrivateClaim(); scroll.start()"),
+    "wallet-folder-sending": ({"settings": WALLET_OPEN,
+                               "wallet_send_start": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW},
+                               "wallet_send_status": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW, "elapsed_ms": 80000}},
+                              {"__missing": True},
+                              "root.tab = 'pay'; root.cKind = 'linear'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; amountField.text = '100'",
+                              "root.busy = true; root.workingOn = 'create'; root.walletSendJob = { job: 'ws-1', kind: 'create', workingOn: 'create', resultAt: 'create', resultFor: '', scheduleId: '', startedAt: Date.now() - 80000, pollNote: '' }; scroll.start()"),
+    "wallet-folder-send-poll-failed": ({"settings": WALLET_OPEN,
+                                        "wallet_send_start": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW},
+                                        "wallet_send_status": {"ok": False, "error": "Basecamp refused the call (wallet_send_status): timeout."}},
+                                       {"__missing": True},
+                                       "root.tab = 'pay'; root.cKind = 'linear'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; amountField.text = '100'",
+                                       "root.busy = true; root.workingOn = 'create'; root.walletSendJob = { job: 'ws-1', kind: 'create', workingOn: 'create', resultAt: 'create', resultFor: '', scheduleId: '', startedAt: Date.now() - 80000, pollNote: '' }; root.pollWalletSend(); scroll.start()"),
 }
 
 BRIDGE = r"""
@@ -325,6 +337,8 @@ BRIDGE = r"""
             }
             if (method === "claim_private_status" && args && String(args[0] || "") === "" && answers.__resume_proving !== true)
                 return JSON.stringify(JSON.stringify({ ok: true, status: "idle" }))
+            if (method === "wallet_send_status" && args && String(args[0] || "") === "" && answers.__resume_send !== true)
+                return JSON.stringify(JSON.stringify({ ok: true, state: "idle" }))
             var a = answers[method]
             // Basecamp may hand the module's JSON text encoded once more.
             return a === undefined ? JSON.stringify(JSON.stringify({ ok: false, error: "no answer in this scenario" })) : JSON.stringify(JSON.stringify(a))
@@ -352,7 +366,8 @@ def main():
         answers = {"settings": SETTINGS, "accounts": ACCOUNTS, "token_holdings": {"ok": True, "token_program": PROFILE_PROGRAMS.get("token"), "holdings": []},
                    "list": LIST, "now": {"ok": True, "time": NOW}, "set_accounts": {"ok": True},
                    "configure": {"ok": True}, "discover": SCAN_DONE,
-                   "claim_private_status": {"ok": True, "status": "idle"}}
+                   "claim_private_status": {"ok": True, "status": "idle"},
+                   "wallet_send_status": {"ok": True, "state": "idle"}}
         answers.update(extra)
         out = os.path.join(out_dir, name + ".png")
         bridge = BRIDGE % {"answers": json.dumps(answers), "names": json.dumps(names), "scenario": script or "0", "late": late or "0", "out": out, "height": int(os.environ.get("RENDER_HEIGHT", "700"))}

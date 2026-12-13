@@ -327,6 +327,84 @@ pub fn token_holdings_rpc(
     Ok(out)
 }
 
+/// Read the chain's clock (last block timestamp) directly via `rpc`, without opening a wallet.
+#[allow(dead_code)]
+pub fn clock_rpc(rpc: &RpcClient) -> Result<Timestamp, String> {
+    let clock_account = clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value();
+    let clock_program = clock::clock_account_id().into_value();
+    let bytes = rpc
+        .get_actor_state(&base58(&clock_account), &base58(&clock_program))
+        .map_err(|e| format!("could not read the chain's clock: {e}"))?;
+    let (_, timestamp): (u64, u64) = borsh::from_slice(&bytes)
+        .map_err(|e| format!("could not read the chain's clock: {e}"))?;
+    if timestamp == 0 {
+        return Err("could not read the chain's clock".into());
+    }
+    Ok(timestamp)
+}
+
+/// List known schedules from `map_path` directly via `rpc`, without opening a wallet.
+/// Used while a background wallet job owns `storage.json` so `list()` keeps working.
+#[allow(dead_code)]
+pub fn list_checked_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    token_program: Option<[u8; 32]>,
+    map_path: &Path,
+) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+    let map: IdMap = match std::fs::read(map_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => return (Vec::new(), Vec::new()),
+    };
+    let mut valid = Vec::new();
+    let mut hidden = Vec::new();
+    let mut cached_canonical: Option<Result<[u8; 32], String>> = None;
+    for (&id, hex_addr) in &map.ids {
+        let Some(address): Option<AccountId> = hex::decode(hex_addr)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+        else {
+            continue;
+        };
+        let Ok(bytes) = actor_state_rpc(rpc, &address, program) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Ok(state) = borsh::from_slice::<ScheduleState>(&bytes) else {
+            continue;
+        };
+        let Some(schedule) = state.schedule else {
+            continue;
+        };
+        if let Asset::Token {
+            program: tok_prog, ..
+        } = state.asset
+        {
+            let canonical_res = cached_canonical
+                .get_or_insert_with(|| canonical_token_program_rpc(rpc, program, token_program));
+            let reason = match canonical_res {
+                Ok(canonical) if *tok_prog.value() == *canonical => None,
+                Ok(_) => Some(NON_CANONICAL_TOKEN_MSG.to_string()),
+                Err(err) => Some(err.clone()),
+            };
+            if let Some(reason) = reason {
+                hidden.push(json!({
+                    "id": id,
+                    "address": hex::encode(address),
+                    "address_base58": base58(&address),
+                    "token_program": base58(tok_prog.value()),
+                    "reason": reason,
+                }));
+                continue;
+            }
+        }
+        valid.push((id, schedule, Some(address)));
+    }
+    (valid, hidden)
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct IdMap {
     next: ScheduleId,

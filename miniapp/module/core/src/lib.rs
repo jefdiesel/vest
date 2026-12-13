@@ -138,6 +138,14 @@ const PRIVATE_ROLE: &str = "a private account can't receive or manage a schedule
 const PROVING_IN_PROGRESS: &str =
     "A private claim is still proving. Wait for it to finish, then try again.";
 
+/// Plain refusal when a signer/folder/network change is requested while a wallet-folder send runs.
+const SEND_IN_PROGRESS: &str =
+    "A transaction is still being sent. Wait for it to finish, then try again.";
+
+/// Plain refusal when a second wallet-folder send or private claim is started while one runs.
+const SEND_ALREADY_RUNNING: &str =
+    "Vest is still sending the last transaction. Wait for it to finish.";
+
 /// The signer when the settings name none: Names Wallet in the app; the JSON ledger in tests.
 #[cfg(feature = "lez")]
 const DEFAULT_SIGNER: &str = "names";
@@ -205,6 +213,29 @@ struct PrivateClaimJob {
     refreshed_parent: bool,
 }
 
+enum WalletSendState {
+    Running,
+    Done(Value),
+    Failed(Value),
+}
+
+struct WalletSendJob {
+    kind: String,
+    schedule_id: Option<u64>,
+    started_ms: u64,
+    state: std::sync::Arc<std::sync::Mutex<WalletSendState>>,
+    refreshed_parent: bool,
+}
+
+enum WalletSendPlan {
+    Create { payload: String },
+    Claim { id: u64 },
+    Cancel { id: u64 },
+    MakeIrrevocable { id: u64 },
+    SignalMilestone { id: u64, index: u64 },
+    Transfer { id: u64, new_beneficiary: String },
+}
+
 enum OpenError {
     /// Network, RPC, chain/zone, or Names backend error (never rewritten as a wallet error).
     Network(String),
@@ -240,6 +271,11 @@ pub struct Module {
     /// Running or finished background private-claim jobs (`claim_private_start` / `_status`).
     private_claim_seq: u64,
     private_claim_jobs: std::collections::BTreeMap<String, PrivateClaimJob>,
+    /// Running or finished background wallet-folder send jobs (`wallet_send_start` / `_status`).
+    wallet_send_seq: u64,
+    wallet_send_jobs: std::collections::BTreeMap<String, WalletSendJob>,
+    /// Last known wallet accounts (used to answer reads without opening the wallet during a job).
+    last_accounts: Vec<WalletAccount>,
     book: NameBook,
     /// LNS lookups; tests put a mock here.
     lns_client: Option<RpcClient>,
@@ -314,6 +350,17 @@ pub fn parse_index(field: &str, text: &str) -> Result<u64, String> {
     text.trim()
         .parse::<u64>()
         .map_err(|_| format!("{field} must be a whole number, got '{text}'"))
+}
+
+fn parse_json_index(obj: &Value, field: &str) -> Result<u64, String> {
+    match obj.get(field) {
+        Some(Value::String(s)) => parse_index(field, s),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| format!("{field} must be a whole number, got '{n}'")),
+        Some(other) => Err(format!("{field} must be a whole number, got '{other}'")),
+        None => Err(format!("missing {field}")),
+    }
 }
 
 /// The failure answer for input the module refused before any call.
@@ -437,6 +484,9 @@ impl Module {
             wallet_rpc: None,
             private_claim_seq: 0,
             private_claim_jobs: std::collections::BTreeMap::new(),
+            wallet_send_seq: 0,
+            wallet_send_jobs: std::collections::BTreeMap::new(),
+            last_accounts: Vec::new(),
             book,
             lns_client: None,
             guard: None,
@@ -900,6 +950,7 @@ impl Module {
                 // Verify decryption immediately so a wrong password fails on Open, never later.
                 match ModuleBackend::accounts(&backend) {
                     Ok(accts) => {
+                        self.last_accounts = accts.clone();
                         if self.caching {
                             self.accounts_cache = Some((std::time::Instant::now(), accts));
                         }
@@ -1015,6 +1066,19 @@ impl Module {
         })
     }
 
+    fn wallet_send_running(&self) -> bool {
+        self.wallet_send_jobs.values().any(|job| {
+            job.state
+                .lock()
+                .map(|s| matches!(*s, WalletSendState::Running))
+                .unwrap_or(false)
+        })
+    }
+
+    fn wallet_job_running(&self) -> bool {
+        self.private_claim_running() || self.wallet_send_running()
+    }
+
     fn fail_proving() -> String {
         json!({
             "ok": false,
@@ -1022,6 +1086,63 @@ impl Module {
             "error": PROVING_IN_PROGRESS,
         })
         .to_string()
+    }
+
+    fn fail_sending() -> String {
+        json!({
+            "ok": false,
+            "sending": true,
+            "error": SEND_IN_PROGRESS,
+        })
+        .to_string()
+    }
+
+    fn fail_wallet_busy(&self) -> String {
+        json!({
+            "ok": false,
+            "busy": true,
+            "sending": self.wallet_send_running(),
+            "proving": self.private_claim_running(),
+            "error": SEND_ALREADY_RUNNING,
+        })
+        .to_string()
+    }
+
+    fn sync_after_worker(&mut self) {
+        self.forget_reads();
+        if let Ok(book) = NameBook::open(&self.dir.join("vesting-names.json")) {
+            self.book = book;
+        }
+        if let Some(AppBackend::Wallet(backend)) = self.client.as_mut().map(|c| c.backend_mut()) {
+            backend.reload_after_external_write();
+        }
+        for client in self.earlier.values_mut() {
+            if let AppBackend::Wallet(backend) = client.backend_mut() {
+                backend.reload_after_external_write();
+            }
+        }
+    }
+
+    fn validate_schedule_exists(&mut self, id: u64) -> Result<(), String> {
+        if id < EARLIER_ID_BASE {
+            self.schedule(id).map(|_| ())
+        } else {
+            let (net, local) = self.earlier_of(id)?;
+            self.on_earlier(net, |m| m.schedule(local).map(|_| ()))?
+        }
+    }
+
+    fn chain_now(&mut self) -> Result<u64, String> {
+        if cfg!(feature = "lez") && !self.names_mode() && self.wallet_job_running() {
+            let net = match &self.network {
+                Some(net) => net.clone(),
+                None => self.effective_network()?,
+            };
+            if let Some(rpc) = self.rpc_for_net(&net)? {
+                return names_backend::clock_rpc(&rpc);
+            }
+        }
+        self.client()?.try_now().map_err(|e| e.message())
     }
 
     fn require_wallet_open(&self) -> Result<(), String> {
@@ -1235,11 +1356,15 @@ impl Module {
 
     fn wallet_accounts(&mut self) -> Result<Vec<WalletAccount>, String> {
         if let Some((at, accounts)) = &self.accounts_cache {
-            if at.elapsed() < std::time::Duration::from_secs(10) {
+            if self.wallet_job_running() || at.elapsed() < std::time::Duration::from_secs(10) {
                 return Ok(accounts.clone());
             }
         }
+        if self.wallet_job_running() && !self.last_accounts.is_empty() {
+            return Ok(self.last_accounts.clone());
+        }
         let accounts = self.client()?.backend().accounts()?;
+        self.last_accounts = accounts.clone();
         if self.caching {
             self.accounts_cache = Some((std::time::Instant::now(), accounts.clone()));
         }
@@ -1381,8 +1506,13 @@ impl Module {
             || patch.get("token_program").is_some()
             || patch.get("lns_registry").is_some()
             || patch.get("clock_elf").is_some();
-        if blocks_while_proving && self.private_claim_running() {
-            return Self::fail_proving();
+        if blocks_while_proving {
+            if self.private_claim_running() {
+                return Self::fail_proving();
+            }
+            if self.wallet_send_running() {
+                return Self::fail_sending();
+            }
         }
         let prev_wallet_dir = self.settings.wallet_dir.clone();
         let wallet_action = patch.get("signer").and_then(Value::as_str) == Some("wallet")
@@ -1425,6 +1555,7 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.accounts_cache = None;
+        self.last_accounts.clear();
         self.wallet_open = false;
         self.wallet_locked = false;
         match self.open_inner(!wallet_action) {
@@ -1464,10 +1595,13 @@ impl Module {
     }
 
     /// Drop any opened LEZ wallet folder and its in-memory password, and return to read-only /
-    /// Names Wallet mode. Refused while a private-claim proof is running.
+    /// Names Wallet mode. Refused while a private-claim proof or wallet-folder send is running.
     pub fn close_wallet(&mut self) -> String {
         if self.private_claim_running() {
             return Self::fail_proving();
+        }
+        if self.wallet_send_running() {
+            return Self::fail_sending();
         }
         self.password = None;
         self.client = None;
@@ -1475,9 +1609,11 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.accounts_cache = None;
+        self.last_accounts.clear();
         self.wallet_open = false;
         self.wallet_locked = false;
         self.private_claim_jobs.clear();
+        self.wallet_send_jobs.clear();
         self.settings.signer = "names".to_string();
         self.settings.wallet_dir.clear();
         if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
@@ -1768,13 +1904,52 @@ impl Module {
         answer(|| {
             let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
             let on_chain = self.names_mode() || cfg!(feature = "lez");
-            let client = self.client()?;
-            let now = client.try_now().map_err(|e| e.message())?;
+            let now = self.chain_now()?;
             // A failed clock read is 0: say so, never show every schedule as of 1970.
             if now == 0 && on_chain {
                 return Err("could not read the chain's clock".into());
             }
             let mut labels = serde_json::Map::new();
+            #[cfg(feature = "lez")]
+            if !self.names_mode() && self.wallet_job_running() {
+                let own = match &self.network {
+                    Some(net) => net.clone(),
+                    None => self.effective_network()?,
+                };
+                let (mut rows, mut hidden) = self.list_here_rpc(&own, &mine, now, &mut labels)?;
+                for row in rows.iter_mut() {
+                    mark_deployment(row, &own, None);
+                }
+                for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
+                    let (more, more_hidden) =
+                        self.list_here_rpc(&earlier, &mine, now, &mut labels)?;
+                    for mut row in more {
+                        let local = row["id"].as_u64().unwrap_or(0);
+                        row["id"] = json!(earlier_id(slot, local));
+                        mark_deployment(&mut row, &earlier, Some(local));
+                        rows.push(row);
+                    }
+                    for mut row in more_hidden {
+                        if let Some(local) = row["id"].as_u64() {
+                            row["id"] = json!(earlier_id(slot, local));
+                            row["number"] = json!(local);
+                        }
+                        row["earlier"] = json!(true);
+                        row["program"] = json!(earlier.program.map(|p| b58(&p)));
+                        hidden.push(row);
+                    }
+                }
+                if mine.is_empty() {
+                    self.append_readonly_scanned(&own, now, &mut labels, &mut rows);
+                }
+                return Ok(ok(json!({
+                    "time": now,
+                    "schedules": rows,
+                    "hidden": hidden,
+                    "names": labels,
+                })));
+            }
+            let _ = self.client()?;
             let (mut rows, mut hidden) = self.list_here(&mine, now, &mut labels)?;
             let own = self.network.clone().ok_or("not connected")?;
             for row in rows.iter_mut() {
@@ -1958,10 +2133,56 @@ impl Module {
         Ok((rows, hidden))
     }
 
+    /// Read schedules from the chain directly via RPC without opening the wallet folder.
+    /// Used under `lez` while a background wallet job owns `storage.json`.
+    #[cfg(feature = "lez")]
+    fn list_here_rpc(
+        &mut self,
+        net: &Network,
+        mine: &[AccountId],
+        now: u64,
+        labels: &mut serde_json::Map<String, Value>,
+    ) -> Result<(Vec<Value>, Vec<Value>), String> {
+        let Some(program) = net.program else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let Some(rpc) = self.rpc_for_net(net)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let map_path = self.id_map_path("lez", net, &program);
+        let (schedules, hidden) =
+            names_backend::list_checked_rpc(&rpc, &program, net.token_program, &map_path);
+        let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
+        for (id, state, address) in &schedules {
+            for account in [
+                state.creator,
+                state.beneficiary,
+                state.cancel_authority,
+                state.milestone_authority,
+            ] {
+                if let Some(name) = self.book.label(&account) {
+                    labels.insert(hex::encode(account), json!(name));
+                }
+            }
+            let token_name = self.token_name(&state.token, net.token_program);
+            let mut row = wire::schedule_json_named(*id, state, now, token_name.as_deref());
+            row["address"] = json!(address.map(hex::encode));
+            row["address_base58"] = json!(address.as_ref().map(b58));
+            row["mine"] = json!({
+                "beneficiary": mine.contains(&state.beneficiary),
+                "creator": mine.contains(&state.creator),
+                "cancel_authority": mine.contains(&state.cancel_authority),
+                "milestone_authority": mine.contains(&state.milestone_authority),
+            });
+            rows.push(row);
+        }
+        Ok((rows, hidden))
+    }
+
     /// `Client::now()`: the time all display maths use (the chain's clock on LEZ).
     pub fn now(&mut self) -> String {
         answer(|| {
-            let now = self.client()?.try_now().map_err(|e| e.message())?;
+            let now = self.chain_now()?;
             if now == 0 {
                 return Err("could not read the chain's clock".into());
             }
@@ -2271,6 +2492,9 @@ impl Module {
         if let Err(e) = self.require_wallet_open() {
             return fail(e);
         }
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
         answer(|| {
             let _ = self.client()?;
             if !self.wallet_open {
@@ -2279,15 +2503,13 @@ impl Module {
                     .err()
                     .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
             }
-            if self.private_claim_running() {
-                return Err("A private claim is already proving. Wait for it to finish.".into());
-            }
             let trimmed = target.trim();
             if trimmed.is_empty() {
                 return Err("Choose a private account to receive this claim.".into());
             }
             let (target_id, _) = self.resolve(trimmed)?;
             let target_hex = hex::encode(target_id);
+            let _ = self.wallet_accounts();
             self.private_claim_seq += 1;
             let job_id = format!("pc-{}", self.private_claim_seq);
             let started_ms = now_epoch_ms();
@@ -2304,6 +2526,8 @@ impl Module {
             let dir = self.dir.clone();
             let settings = self.settings.clone();
             let password = self.password.clone();
+            #[cfg(not(feature = "lez"))]
+            let expected_wallet_password = self.expected_wallet_password.clone();
             let guard = self.guard.clone();
             let guard_local = self.guard_local;
             let caching = self.caching;
@@ -2313,6 +2537,10 @@ impl Module {
                     let mut worker = Module::new(&dir);
                     worker.settings = settings;
                     worker.password = password;
+                    #[cfg(not(feature = "lez"))]
+                    {
+                        worker.expected_wallet_password = expected_wallet_password;
+                    }
                     worker.guard = guard;
                     worker.guard_local = guard_local;
                     worker.caching = caching;
@@ -2418,19 +2646,14 @@ impl Module {
                     detail,
                 } => Some(Err((error.clone(), *code, detail.clone()))),
             };
-            let needs_refresh = matches!(snapshot, Some(Ok(_))) && !job.refreshed_parent;
+            let needs_refresh = snapshot.is_some() && !job.refreshed_parent;
             if needs_refresh {
                 job.refreshed_parent = true;
             }
             (job.schedule_id, job.started_ms, needs_refresh, snapshot)
         };
         if needs_refresh {
-            self.forget_reads();
-            #[cfg(not(feature = "lez"))]
-            {
-                // Reload the JSON ledger file written by the worker thread on next read.
-                self.client = None;
-            }
+            self.sync_after_worker();
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
@@ -2475,6 +2698,286 @@ impl Module {
                 }
                 ok(reply)
             }
+        }
+    }
+
+    /// Start a wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
+    /// `signal_milestone`, `transfer`) in the background and return `{job}` at once so waiting for
+    /// the network to include the transaction never blocks the module's read queue.
+    /// Validates identically to the direct method before spawning the worker.
+    pub fn wallet_send_start(&mut self, kind: &str, args_json: &str) -> String {
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
+        }
+        if self.wallet_job_running() {
+            return self.fail_wallet_busy();
+        }
+        answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            let canonical_kind = match kind.trim() {
+                "create" => "create",
+                "claim" | "claim_public" => "claim",
+                "cancel" => "cancel",
+                "make_irrevocable" | "irrevocable" => "make_irrevocable",
+                "signal_milestone" | "signal" => "signal_milestone",
+                "transfer" | "transfer_beneficiary" => "transfer",
+                other => return Err(format!("unknown wallet send kind '{other}'")),
+            };
+            let (plan, schedule_id) = match canonical_kind {
+                "create" => {
+                    self.refuse_create_on_earlier()?;
+                    let mut row: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let mut resolved = Vec::new();
+                    self.resolve_fields(&mut row, &mut resolved)?;
+                    let _ = wire::create_params(&row)?;
+                    let _ = wire::sponsor(&row)?;
+                    (
+                        WalletSendPlan::Create {
+                            payload: args_json.to_string(),
+                        },
+                        None,
+                    )
+                }
+                "claim" => {
+                    let args: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let id = parse_json_index(&args, "id")?;
+                    self.validate_schedule_exists(id)?;
+                    (WalletSendPlan::Claim { id }, Some(id))
+                }
+                "cancel" => {
+                    let args: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let id = parse_json_index(&args, "id")?;
+                    self.validate_schedule_exists(id)?;
+                    (WalletSendPlan::Cancel { id }, Some(id))
+                }
+                "make_irrevocable" => {
+                    let args: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let id = parse_json_index(&args, "id")?;
+                    self.validate_schedule_exists(id)?;
+                    (WalletSendPlan::MakeIrrevocable { id }, Some(id))
+                }
+                "signal_milestone" => {
+                    let args: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let id = parse_json_index(&args, "id")?;
+                    let index = parse_json_index(&args, "index")?;
+                    self.validate_schedule_exists(id)?;
+                    (WalletSendPlan::SignalMilestone { id, index }, Some(id))
+                }
+                "transfer" => {
+                    let args: Value = serde_json::from_str(args_json)
+                        .map_err(|e| format!("invalid JSON: {e}"))?;
+                    let id = parse_json_index(&args, "id")?;
+                    let new_beneficiary = args
+                        .get("new_beneficiary")
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("new_beneficiary is required")?
+                        .to_string();
+                    self.validate_schedule_exists(id)?;
+                    let _ = self.resolve(&new_beneficiary)?;
+                    (
+                        WalletSendPlan::Transfer {
+                            id,
+                            new_beneficiary,
+                        },
+                        Some(id),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            // Warm cached accounts before the worker becomes the sole wallet writer.
+            let _ = self.wallet_accounts();
+            self.wallet_send_seq += 1;
+            let job_id = format!("ws-{}", self.wallet_send_seq);
+            let started_ms = now_epoch_ms();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(WalletSendState::Running));
+            self.wallet_send_jobs.insert(
+                job_id.clone(),
+                WalletSendJob {
+                    kind: canonical_kind.to_string(),
+                    schedule_id,
+                    started_ms,
+                    state: std::sync::Arc::clone(&state),
+                    refreshed_parent: false,
+                },
+            );
+            let dir = self.dir.clone();
+            let settings = self.settings.clone();
+            let password = self.password.clone();
+            #[cfg(not(feature = "lez"))]
+            let expected_wallet_password = self.expected_wallet_password.clone();
+            let guard = self.guard.clone();
+            let guard_local = self.guard_local;
+            let caching = self.caching;
+            let token_names = self.token_names.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut worker = Module::new(&dir);
+                    worker.settings = settings;
+                    worker.password = password;
+                    #[cfg(not(feature = "lez"))]
+                    {
+                        worker.expected_wallet_password = expected_wallet_password;
+                    }
+                    worker.guard = guard;
+                    worker.guard_local = guard_local;
+                    worker.caching = caching;
+                    worker.token_names = token_names;
+                    match plan {
+                        WalletSendPlan::Create { payload } => worker.create(&payload),
+                        WalletSendPlan::Claim { id } => worker.claim_public(id),
+                        WalletSendPlan::Cancel { id } => worker.cancel(id),
+                        WalletSendPlan::MakeIrrevocable { id } => worker.make_irrevocable(id),
+                        WalletSendPlan::SignalMilestone { id, index } => {
+                            worker.signal_milestone(id, index)
+                        }
+                        WalletSendPlan::Transfer {
+                            id,
+                            new_beneficiary,
+                        } => worker.transfer_beneficiary(id, &new_beneficiary),
+                    }
+                }));
+                let next = match outcome {
+                    Ok(raw) => {
+                        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
+                            json!({ "ok": false, "error": "The transaction returned an unreadable reply." })
+                        });
+                        if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                            WalletSendState::Done(parsed)
+                        } else {
+                            WalletSendState::Failed(parsed)
+                        }
+                    }
+                    Err(_) => WalletSendState::Failed(json!({
+                        "ok": false,
+                        "error": "Sending the transaction stopped unexpectedly.",
+                    })),
+                };
+                if let Ok(mut slot) = state.lock() {
+                    *slot = next;
+                }
+            });
+            Ok(ok(json!({
+                "job": job_id,
+                "kind": canonical_kind,
+                "schedule_id": schedule_id,
+                "state": "running",
+                "started_ms": started_ms,
+            })))
+        })
+    }
+
+    /// Status of a background wallet-folder send started with [`Self::wallet_send_start`]:
+    /// `state` is `"running"`, `"done"` (with `result`, exact direct-method reply), `"failed"`
+    /// (with `result`, exact direct-method error reply), or `"idle"` when `job_id` is empty and
+    /// no send is running.
+    pub fn wallet_send_status(&mut self, job_id: &str) -> String {
+        let trimmed = job_id.trim();
+        let key = if trimmed.is_empty() {
+            let running_key = self
+                .wallet_send_jobs
+                .iter()
+                .find(|(_, job)| {
+                    job.state
+                        .lock()
+                        .map(|s| matches!(*s, WalletSendState::Running))
+                        .unwrap_or(false)
+                })
+                .map(|(k, _)| k.clone());
+            match running_key {
+                Some(k) => k,
+                None => return ok(json!({ "state": "idle" })),
+            }
+        } else {
+            trimmed.to_string()
+        };
+        let (kind, schedule_id, started_ms, needs_refresh, snapshot) = {
+            let Some(job) = self.wallet_send_jobs.get_mut(&key) else {
+                return json!({
+                    "ok": false,
+                    "unknown": true,
+                    "error": "Unknown send job.",
+                })
+                .to_string();
+            };
+            let guard = match job.state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return ok(json!({
+                        "job": key,
+                        "kind": job.kind,
+                        "schedule_id": job.schedule_id,
+                        "state": "failed",
+                        "started_ms": job.started_ms,
+                        "elapsed_ms": now_epoch_ms().saturating_sub(job.started_ms),
+                        "result": {
+                            "ok": false,
+                            "error": "Sending the transaction stopped unexpectedly.",
+                        },
+                    }));
+                }
+            };
+            let snapshot = match &*guard {
+                WalletSendState::Running => None,
+                WalletSendState::Done(val) => Some(Ok(val.clone())),
+                WalletSendState::Failed(val) => Some(Err(val.clone())),
+            };
+            let needs_refresh = snapshot.is_some() && !job.refreshed_parent;
+            if needs_refresh {
+                job.refreshed_parent = true;
+            }
+            (
+                job.kind.clone(),
+                job.schedule_id,
+                job.started_ms,
+                needs_refresh,
+                snapshot,
+            )
+        };
+        if needs_refresh {
+            self.sync_after_worker();
+        }
+        let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
+        match snapshot {
+            None => ok(json!({
+                "job": key,
+                "kind": kind,
+                "schedule_id": schedule_id,
+                "state": "running",
+                "started_ms": started_ms,
+                "elapsed_ms": elapsed_ms,
+            })),
+            Some(Ok(result)) => ok(json!({
+                "job": key,
+                "kind": kind,
+                "schedule_id": schedule_id,
+                "state": "done",
+                "started_ms": started_ms,
+                "elapsed_ms": elapsed_ms,
+                "result": result,
+            })),
+            Some(Err(result)) => ok(json!({
+                "job": key,
+                "kind": kind,
+                "schedule_id": schedule_id,
+                "state": "failed",
+                "started_ms": started_ms,
+                "elapsed_ms": elapsed_ms,
+                "result": result,
+            })),
         }
     }
 
@@ -3728,6 +4231,35 @@ impl Module {
                     continue;
                 };
                 if !roles {
+                    continue;
+                }
+                if !self.names_mode() && self.wallet_job_running() {
+                    if let Some(local_id) = self
+                        .client
+                        .as_ref()
+                        .and_then(|c| c.backend().schedule_id(&account))
+                    {
+                        let previously_imported = state.imported.contains(&address);
+                        if state.imported.insert(address.clone()) {
+                            dirty = true;
+                        }
+                        if pays_me && !state.announced.contains(&address) {
+                            state.announced.insert(address.clone());
+                            dirty = true;
+                            if previously_imported {
+                                changed = true;
+                                found.push(json!(address));
+                                new_rows.push(json!({
+                                    "id": local_id,
+                                    "address": hex::encode(account),
+                                    "address_base58": address,
+                                    "creator": hex::encode(schedule.creator),
+                                }));
+                            }
+                        }
+                    } else {
+                        imports_left = true;
+                    }
                     continue;
                 }
                 let backend = self.client()?.backend_mut();

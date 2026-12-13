@@ -1192,8 +1192,27 @@ export function payeeLine(typed, r) {
     var why = String((r && r.error) || "")
     if (/unknown LNS name|not registered|no such name/i.test(why)) return { ok: false, text: "No one holds the LNS name " + clean(t) + ". Check the spelling, or paste their address." }
     if (/no account in its record|publishes no account|has no owner/i.test(why)) return { ok: false, text: "Can't pay " + clean(t) + " by name yet: its record is missing its account (a Names Wallet bug being fixed). Paste their address for now." }
-    if (/rate|429|busy|timed out|network|connect/i.test(why)) return { ok: false, retry: true, text: "Couldn't check " + clean(t) + " just now: " + clean(why) }
+    if ((r && r.unclear === true) || /timed?\s*out|timeout|no answer/i.test(why)) {
+        var kind = accountKind(t)
+        if (kind === "base58" || kind === "hex") {
+            return { ok: false, retry: true, proceed: true, text: "Couldn't check this just now. Vest will check again when you create." }
+        }
+        if (kind === "name") {
+            return { ok: false, retry: true, proceed: false, text: "Couldn't look up this name just now. Try again in a moment." }
+        }
+        return { ok: false, retry: true, proceed: false, text: "Couldn't check this just now. Vest will check again when you create." }
+    }
+    if (/rate|429|busy|network|connect/i.test(why)) return { ok: false, retry: true, text: "Couldn't check " + clean(t) + " just now: " + clean(why) }
     return { ok: false, text: "That isn't an address or an LNS name Vest can find" + (why ? ": " + clean(why) : ".") }
+}
+
+/// Whether the payee lookup state stops Create from proceeding. A syntactically valid address
+/// whose check timed out (`proceed: true`) lets Create proceed (Create validates again in the
+/// module); an LNS name that couldn't be looked up still blocks.
+export function payeeBlocksCreate(payee) {
+    if (!payee) return false
+    if (payee.ok || payee.checking || payee.proceed) return false
+    return true
 }
 
 // ── Names Wallet ────────────────────────────────────────────────────────────────────
@@ -2571,6 +2590,9 @@ export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to u
 export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
 export const WALLET_PROVING_LOCK_LINE = "A private claim is still proving. Wait for it to finish before changing signers or network settings."
 export const WALLET_POLL_RETRY_LINE = "Still proving; checking again…"
+export const WALLET_SENDING_BASE = "Sending… waiting for the network to include it. This can take a few minutes."
+export const WALLET_SEND_LOCK_LINE = "A transaction is still being sent. Wait for it to finish before changing signers or network settings."
+export const WALLET_SEND_POLL_RETRY_LINE = "Still sending; checking again…"
 export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before sending again."
 
 /// Schedules shown in `category` ("claimable" | "unvested" | "closed").
@@ -2749,30 +2771,56 @@ export function walletPrivateCheck(summary, decimals, names) {
     }
 }
 
-/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time,
-/// with an optional status note (e.g. "Still proving; checking again…" after a timed-out poll).
-export function walletProvingLine(startedAt, nowMs, note) {
+/// Format elapsed duration between `startedAt` and `nowMs`: "42 s" or "1 min 20 s".
+export function formatElapsed(startedAt, nowMs) {
     var start = num(startedAt)
     var now = num(nowMs)
     var secs = start > 0 && now > start ? Math.floor((now - start) / 1000) : 0
     var mins = Math.floor(secs / 60)
     var rem = secs % 60
-    var elapsed = mins > 0 ? mins + " min " + rem + " s" : secs + " s"
-    var base = WALLET_PROVING_BASE + " Elapsed: " + elapsed + "."
+    return mins > 0 ? mins + " min " + rem + " s" : secs + " s"
+}
+
+/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time,
+/// with an optional status note (e.g. "Still proving; checking again…" after a timed-out poll).
+export function walletProvingLine(startedAt, nowMs, note) {
+    var base = WALLET_PROVING_BASE + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
     var extra = note ? clean(String(note)).trim() : ""
     return extra !== "" ? base + " " + extra : base
 }
 
-/// Controls disabled while a wallet-folder private claim is proving.
-export function walletProvingLock(job) {
+/// Live sending progress line for background wallet-folder sends: fixed notice plus elapsed time,
+/// with an optional status note (e.g. "Still sending; checking again…" after a timed-out poll).
+export function walletSendingLine(startedAt, nowMs, note) {
+    var base = WALLET_SENDING_BASE + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+    var extra = note ? clean(String(note)).trim() : ""
+    return extra !== "" ? base + " " + extra : base
+}
+
+/// Heading for the background wallet-folder send card (shown when away from the action or resumed).
+export function walletSendHeading(kind) {
+    if (kind === "create") return "Creating schedule"
+    if (kind === "claim") return "Claiming schedule"
+    if (kind === "cancel") return "Cancelling schedule"
+    if (kind === "make_irrevocable") return "Making schedule permanent"
+    if (kind === "signal_milestone") return "Unlocking milestone"
+    if (kind === "transfer") return "Transferring schedule"
+    return "Sending transaction"
+}
+
+/// Controls disabled while a wallet-folder private claim is proving or a send is in progress.
+export function walletProvingLock(job, sendJob) {
     var proving = !!(job && job.job)
+    var sending = !!(sendJob && sendJob.job)
+    var locked = proving || sending
     return {
-        proving: proving,
-        canChangeSigner: !proving,
-        canCloseFolder: !proving,
-        canOpenFolder: !proving,
-        canSaveNetwork: !proving,
-        reason: proving ? WALLET_PROVING_LOCK_LINE : ""
+        proving: locked,
+        sending: sending,
+        canChangeSigner: !locked,
+        canCloseFolder: !locked,
+        canOpenFolder: !locked,
+        canSaveNetwork: !locked,
+        reason: proving ? WALLET_PROVING_LOCK_LINE : (sending ? WALLET_SEND_LOCK_LINE : "")
     }
 }
 
@@ -2780,17 +2828,25 @@ export function walletProvingLock(job) {
 /// keeps the read-only view and locked password field when the module fell back cleanly.
 export function walletOpenOutcome(r) {
     var x = r || {}
-    if (x.proving === true) {
-        return { ok: false, proving: true, keepReadOnly: false, locked: false, error: clean(x.error || WALLET_PROVING_LOCK_LINE) }
+    if (x.proving === true || x.sending === true) {
+        return {
+            ok: false,
+            proving: x.proving === true,
+            sending: x.sending === true,
+            keepReadOnly: false,
+            locked: false,
+            error: clean(x.error || (x.sending === true ? WALLET_SEND_LOCK_LINE : WALLET_PROVING_LOCK_LINE))
+        }
     }
     if (x.ok === true) {
-        return { ok: true, proving: false, keepReadOnly: false, locked: false, error: "" }
+        return { ok: true, proving: false, sending: false, keepReadOnly: false, locked: false, error: "" }
     }
     var keepReadOnly = x.connected === true
     var locked = x.signer === "wallet" && x.wallet_open !== true && x.wallet_locked === true
     return {
         ok: false,
         proving: false,
+        sending: false,
         keepReadOnly: keepReadOnly,
         locked: locked,
         error: walletFolderError(x.error)
@@ -2811,6 +2867,29 @@ export function walletClaimPollAction(r) {
         return { action: "unknown", error: clean(x.error || "Unknown private claim job.") }
     }
     return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+}
+
+/// Classify one `wallet_send_status` poll answer: transient poll errors or timeouts keep polling
+/// ("Still sending; checking again…"); only `done`, `failed`, or an explicit `unknown: true` from
+/// the module ends the job.
+export function walletSendPollAction(r) {
+    var x = r || {}
+    if (x.ok === true) {
+        var st = x.state || x.status || ""
+        if (st === "done") return { action: "done", result: x.result || x }
+        if (st === "failed") {
+            var res = x.result && typeof x.result === "object"
+                ? x.result
+                : { ok: false, error: x.error || "The transaction failed." }
+            return { action: "failed", result: res, error: clean(res.error || x.error || "The transaction failed.") }
+        }
+        if (st === "running") return { action: "running" }
+        return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
+    }
+    if (x.unknown === true) {
+        return { action: "unknown", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
 }
 
 /// Whether a direct wallet-folder write reply timed out or was unclear (may have been sent):

@@ -426,6 +426,18 @@ mod backend_impl {
             self.sponsor = None;
         }
 
+        /// After a background worker writes to the wallet or id map: reload the id map from disk,
+        /// clear cached schedule reads, and clear any per-create sponsor override.
+        pub fn reload_after_external_write(&mut self) {
+            if let Ok(bytes) = std::fs::read(&self.map_path) {
+                if let Ok(map) = serde_json::from_slice::<IdMap>(&bytes) {
+                    self.map = map;
+                }
+            }
+            self.reads.lock().map(|mut r| r.clear()).ok();
+            self.sponsor = None;
+        }
+
         /// Simulate writes only; each reports the wallet's dry-run (cycles, bytes, fee) as an error.
         pub fn set_dry_run(&mut self, on: bool) {
             self.dry_run = on;

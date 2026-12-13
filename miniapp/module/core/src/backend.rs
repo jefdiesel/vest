@@ -136,6 +136,15 @@ mod json {
             self.sponsor = None;
         }
 
+        pub fn reload_after_external_write(&mut self) {
+            if let Ok(bytes) = fs::read(&self.path) {
+                if let Ok(state) = serde_json::from_slice::<StateFile>(&bytes) {
+                    self.state = state;
+                }
+            }
+            self.sponsor = None;
+        }
+
         #[allow(dead_code)]
         pub fn sponsor(&self) -> Option<(u128, u128)> {
             self.sponsor

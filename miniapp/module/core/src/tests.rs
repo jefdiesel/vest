@@ -3583,3 +3583,234 @@ fn claim_private_start_and_status_run_to_done_and_failed() {
     assert_eq!(bad_reply["status"], "failed", "{bad_reply}");
     assert_eq!(bad_reply["code"], 1001);
 }
+
+fn wait_wallet_send(module: &mut Module, job: &str) -> Value {
+    for _ in 0..200 {
+        let st = parse(module.wallet_send_status(job));
+        assert_eq!(st["ok"], true, "{st}");
+        if st["state"] != "running" {
+            return st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("wallet_send job {job} did not finish in time");
+}
+
+#[test]
+fn wallet_send_start_and_status_match_direct_calls_for_all_kinds() {
+    let _serial = lock();
+    let mut bg = fresh(500, 0);
+    let mut direct = fresh(500, 0);
+
+    // Unknown job & idle checks.
+    let unknown = parse(bg.wallet_send_status("ws-999"));
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    assert_eq!(unknown["unknown"], true, "{unknown}");
+    let idle = parse(bg.wallet_send_status(""));
+    assert_eq!(idle["ok"], true, "{idle}");
+    assert_eq!(idle["state"], "idle", "{idle}");
+
+    // Pre-flight validation refuses immediately before starting a worker.
+    let bad_kind = parse(bg.wallet_send_start("bogus", "{}"));
+    assert_eq!(bad_kind["ok"], false, "{bad_kind}");
+    let bad_json = parse(bg.wallet_send_start("create", "{not-json"));
+    assert_eq!(bad_json["ok"], false, "{bad_json}");
+    let missing_sched = parse(bg.wallet_send_start("claim", r#"{"id":"99"}"#));
+    assert_eq!(missing_sched["ok"], false, "{missing_sched}");
+
+    // 1. create: exact same result as direct create, and parent list() sees it right away.
+    let row = create_row("1000", linear(0, 1000));
+    let expected_create = parse(direct.create(&row));
+    let started = parse(bg.wallet_send_start("create", &row));
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["state"], "running", "{started}");
+    assert_eq!(started["kind"], "create", "{started}");
+    let done_create = wait_wallet_send(&mut bg, started["job"].as_str().unwrap());
+    assert_eq!(done_create["state"], "done", "{done_create}");
+    assert_eq!(done_create["result"], expected_create, "{done_create}");
+    let listed = parse(bg.list());
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1, "{listed}");
+
+    // 2. claim (public)
+    let expected_claim = parse(direct.claim_public(0));
+    let started_claim = parse(bg.wallet_send_start("claim", r#"{"id":"0"}"#));
+    assert_eq!(started_claim["ok"], true, "{started_claim}");
+    let done_claim = wait_wallet_send(&mut bg, started_claim["job"].as_str().unwrap());
+    assert_eq!(done_claim["state"], "done", "{done_claim}");
+    assert_eq!(done_claim["result"], expected_claim, "{done_claim}");
+    let after_claim = parse(bg.list());
+    assert_eq!(after_claim["schedules"][0]["claimed"], "500", "{after_claim}");
+
+    // 3. transfer
+    let transfer_args = json!({ "id": "0", "new_beneficiary": hex_id(3) }).to_string();
+    let expected_transfer = parse(direct.transfer_beneficiary(0, &hex_id(3)));
+    let started_transfer = parse(bg.wallet_send_start("transfer", &transfer_args));
+    assert_eq!(started_transfer["ok"], true, "{started_transfer}");
+    let done_transfer = wait_wallet_send(&mut bg, started_transfer["job"].as_str().unwrap());
+    assert_eq!(done_transfer["state"], "done", "{done_transfer}");
+    assert_eq!(done_transfer["result"], expected_transfer, "{done_transfer}");
+
+    // 4. make_irrevocable
+    let expected_irrev = parse(direct.make_irrevocable(0));
+    let started_irrev = parse(bg.wallet_send_start("make_irrevocable", r#"{"id":"0"}"#));
+    assert_eq!(started_irrev["ok"], true, "{started_irrev}");
+    let done_irrev = wait_wallet_send(&mut bg, started_irrev["job"].as_str().unwrap());
+    assert_eq!(done_irrev["state"], "done", "{done_irrev}");
+    assert_eq!(done_irrev["result"], expected_irrev, "{done_irrev}");
+
+    // 5. milestone + signal_milestone + cancel
+    let ms_row = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": "LEZ",
+        "total": "1000", "kind": { "type": "milestone", "tranches": ["400", "600"] },
+        "cancelable": true, "transferable": true
+    })
+    .to_string();
+    assert_eq!(parse(direct.create(&ms_row))["ok"], true);
+    let ms_start = parse(bg.wallet_send_start("create", &ms_row));
+    assert_eq!(wait_wallet_send(&mut bg, ms_start["job"].as_str().unwrap())["state"], "done");
+
+    let expected_sig = parse(direct.signal_milestone(1, 0));
+    let sig_start = parse(bg.wallet_send_start("signal_milestone", r#"{"id":"1","index":"0"}"#));
+    assert_eq!(sig_start["ok"], true, "{sig_start}");
+    let done_sig = wait_wallet_send(&mut bg, sig_start["job"].as_str().unwrap());
+    assert_eq!(done_sig["state"], "done", "{done_sig}");
+    assert_eq!(done_sig["result"], expected_sig, "{done_sig}");
+
+    let expected_cancel = parse(direct.cancel(1));
+    let cancel_start = parse(bg.wallet_send_start("cancel", r#"{"id":"1"}"#));
+    assert_eq!(cancel_start["ok"], true, "{cancel_start}");
+    let done_cancel = wait_wallet_send(&mut bg, cancel_start["job"].as_str().unwrap());
+    assert_eq!(done_cancel["state"], "done", "{done_cancel}");
+    assert_eq!(done_cancel["result"], expected_cancel, "{done_cancel}");
+}
+
+#[test]
+fn wallet_send_failed_returns_same_error_as_direct_call() {
+    let _serial = lock();
+    let mut bg = fresh(500, 0);
+    let mut direct = fresh(500, 0);
+
+    let non_transferable = json!({
+        "creator": hex_id(1), "beneficiary": hex_id(2), "token": "LEZ",
+        "total": "1000", "kind": linear(0, 1000),
+        "cancelable": false, "transferable": false
+    })
+    .to_string();
+    assert_eq!(parse(direct.create(&non_transferable))["ok"], true);
+    assert_eq!(parse(bg.create(&non_transferable))["ok"], true);
+
+    let expected_err = parse(direct.transfer_beneficiary(0, &hex_id(3)));
+    assert_eq!(expected_err["ok"], false, "{expected_err}");
+
+    let args = json!({ "id": "0", "new_beneficiary": hex_id(3) }).to_string();
+    let started = parse(bg.wallet_send_start("transfer", &args));
+    assert_eq!(started["ok"], true, "{started}");
+    let failed = wait_wallet_send(&mut bg, started["job"].as_str().unwrap());
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["result"], expected_err, "{failed}");
+}
+
+#[test]
+fn wallet_send_running_refuses_second_start_and_signer_changes_while_reads_work() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    let opened = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "pw",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(parse(module.create(&create_row("1000", linear(0, 1000))))["ok"], true);
+    // Warm cached accounts before the running job begins.
+    assert_eq!(parse(module.accounts())["ok"], true);
+
+    let state = Arc::new(std::sync::Mutex::new(WalletSendState::Running));
+    module.wallet_send_jobs.insert(
+        "ws-live".to_string(),
+        WalletSendJob {
+            kind: "create".to_string(),
+            schedule_id: None,
+            started_ms: now_epoch_ms(),
+            state: Arc::clone(&state),
+            refreshed_parent: false,
+        },
+    );
+
+    // status("") returns the running job so a reopened app can resume it.
+    let resumed = parse(module.wallet_send_status(""));
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["state"], "running", "{resumed}");
+    assert_eq!(resumed["job"], "ws-live", "{resumed}");
+    assert_eq!(resumed["kind"], "create", "{resumed}");
+
+    // A second send start AND a private claim start are both refused while a send runs.
+    let second_send = parse(module.wallet_send_start("claim", r#"{"id":"0"}"#));
+    assert_eq!(second_send["ok"], false, "{second_send}");
+    assert_eq!(second_send["busy"], true, "{second_send}");
+    assert_eq!(second_send["sending"], true, "{second_send}");
+    assert_eq!(second_send["error"], SEND_ALREADY_RUNNING, "{second_send}");
+
+    let second_priv = parse(module.claim_private_start(0, &hex_id(5)));
+    assert_eq!(second_priv["ok"], false, "{second_priv}");
+    assert_eq!(second_priv["busy"], true, "{second_priv}");
+    assert_eq!(second_priv["sending"], true, "{second_priv}");
+    assert_eq!(second_priv["error"], SEND_ALREADY_RUNNING, "{second_priv}");
+
+    // Signer, folder, and network changes are refused while a send runs.
+    let closed = parse(module.close_wallet());
+    assert_eq!(closed["ok"], false, "{closed}");
+    assert_eq!(closed["sending"], true, "{closed}");
+    assert_eq!(closed["error"], SEND_IN_PROGRESS, "{closed}");
+    assert!(module.wallet_send_jobs.contains_key("ws-live"));
+
+    for patch in [
+        json!({ "signer": "names" }),
+        json!({ "wallet_dir": "/tmp/other-wallet" }),
+        json!({ "rpc": "http://127.0.0.1:99" }),
+    ] {
+        let refused = parse(module.configure(&patch.to_string()));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["sending"], true, "{refused}");
+        assert_eq!(refused["error"], SEND_IN_PROGRESS, "{refused}");
+    }
+
+    // Reads keep working while a send runs.
+    assert_eq!(parse(module.accounts())["ok"], true);
+    assert_eq!(parse(module.list())["ok"], true);
+    assert_eq!(parse(module.now())["ok"], true);
+    assert_eq!(parse(module.settings())["ok"], true);
+
+    // Once the send finishes, status("") is idle, and a running private claim also blocks wallet_send_start.
+    *state.lock().unwrap() = WalletSendState::Done(json!({ "ok": true, "id": 1 }));
+    let idle = parse(module.wallet_send_status(""));
+    assert_eq!(idle["ok"], true, "{idle}");
+    assert_eq!(idle["state"], "idle", "{idle}");
+
+    let priv_state = Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+    module.private_claim_jobs.insert(
+        "pc-live".to_string(),
+        PrivateClaimJob {
+            schedule_id: 0,
+            started_ms: now_epoch_ms(),
+            state: Arc::clone(&priv_state),
+            refreshed_parent: false,
+        },
+    );
+    let blocked_by_priv = parse(module.wallet_send_start("claim", r#"{"id":"0"}"#));
+    assert_eq!(blocked_by_priv["ok"], false, "{blocked_by_priv}");
+    assert_eq!(blocked_by_priv["busy"], true, "{blocked_by_priv}");
+    assert_eq!(blocked_by_priv["proving"], true, "{blocked_by_priv}");
+    assert_eq!(blocked_by_priv["error"], SEND_ALREADY_RUNNING, "{blocked_by_priv}");
+
+    *priv_state.lock().unwrap() = PrivateClaimState::Done(json!({ "ok": true, "amount": "500" }));
+    let closed_after = parse(module.close_wallet());
+    assert_eq!(closed_after["ok"], true, "{closed_after}");
+}

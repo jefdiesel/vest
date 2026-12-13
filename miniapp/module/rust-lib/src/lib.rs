@@ -45,6 +45,12 @@ pub trait VestingModule: Send + 'static {
     fn claim_private_start(&mut self, id: String, target: String) -> String;
     /// Poll a background private claim started with `claim_private_start`: `running`, `done` or `failed`.
     fn claim_private_status(&mut self, job_id: String) -> String;
+    /// Start a wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
+    /// `signal_milestone`, `transfer`) in the background; returns `{job, kind, state, started_ms}` at once.
+    fn wallet_send_start(&mut self, kind: String, args_json: String) -> String;
+    /// Poll a background wallet-folder send started with `wallet_send_start`: `running`, `done` or `failed`
+    /// (or `idle` / running job when `job` is empty).
+    fn wallet_send_status(&mut self, job: String) -> String;
     /// Cancel (the cancel authority signs); unvested goes back to the creator.
     fn cancel(&mut self, id: String) -> String;
     /// Make a cancelable schedule irrevocable (one way).
@@ -176,6 +182,12 @@ impl VestingModule for Vesting {
     }
     fn claim_private_status(&mut self, job_id: String) -> String {
         self.m().claim_private_status(&job_id)
+    }
+    fn wallet_send_start(&mut self, kind: String, args_json: String) -> String {
+        self.m().wallet_send_start(&kind, &args_json)
+    }
+    fn wallet_send_status(&mut self, job: String) -> String {
+        self.m().wallet_send_status(&job)
     }
     fn cancel(&mut self, id: String) -> String {
         match parse_index("id", &id) {
