@@ -10107,7 +10107,7 @@ dependencies = [
 
 [[package]]
 name = "vesting-module-core"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "borsh",
  "bs58",

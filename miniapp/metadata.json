@@ -2,16 +2,16 @@
   "name": "vesting_ui",
   "display_name": "Vest",
   "author": "lns:names",
-  "version": "0.10.6",
+  "version": "0.11.0",
   "type": "ui_qml",
   "category": "finance",
-  "description": "Pay tokens out over time, or claim what has vested to you; signs through your Names Wallet",
+  "description": "Pay tokens out over time, or claim what has vested to you; opens read-only without a wallet, and signs through Names Wallet or a LEZ wallet folder",
   "view": "qml/Main.qml",
   "icon": "src/icons/icon.png",
   "dependencies": [
     {
       "name": "vesting",
-      "version": ">=0.9.3"
+      "version": ">=0.10.0"
     }
   ],
   "provides": [],

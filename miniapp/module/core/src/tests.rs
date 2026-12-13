@@ -3121,3 +3121,209 @@ fn check_token_names_the_earlier_token_program_for_an_earlier_token() {
     );
     assert!(plain.get("earlier_token_program").is_none(), "{plain}");
 }
+
+#[test]
+fn wallet_mode_check_token_and_token_holdings_read_via_rpc() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let own = [0x99u8; 32];
+    let tok_prog = [0x55u8; 32];
+    let tok_def = [0x62u8; 32];
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "program": hex::encode(own),
+                "token_program": hex::encode(tok_prog),
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    assert_eq!(configured["signer"], "wallet");
+
+    // check_token succeeds for a canonical token in wallet-folder mode.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
+    let good = parse(module.check_token(&names::base58(&tok_def)));
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!(good["name"], "GOLD");
+    assert_eq!(good["definition"], names::base58(&tok_def));
+
+    // token_holdings reads both public accounts (1 and 2) in wallet-folder mode.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 750),
+    );
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    let holdings = parse(module.token_holdings());
+    assert_eq!(holdings["ok"], true, "{holdings}");
+    assert_eq!(holdings["token_program"], names::base58(&tok_prog));
+    assert_eq!(holdings["holdings"].as_array().unwrap().len(), 1);
+    assert_eq!(holdings["holdings"][0]["name"], "GOLD");
+    assert_eq!(holdings["holdings"][0]["balance"], "750");
+}
+
+#[test]
+fn close_wallet_and_switch_to_names_drop_password_and_wallet() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    let opened = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "rpc": "http://127.0.0.1:9",
+                "chain_id": "",
+                "zone_id": "",
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "pw",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["has_password"], true);
+    assert_eq!(opened["wallet_open"], true);
+    let saved = std::fs::read_to_string(module.dir.join("settings.json")).unwrap();
+    assert!(!saved.contains("\"pw\""));
+
+    // close_wallet drops the password, wallet_dir, and opened wallet.
+    let closed = parse(module.close_wallet());
+    assert_eq!(closed["ok"], true, "{closed}");
+    assert_eq!(closed["has_password"], false);
+    assert_eq!(closed["wallet_open"], false);
+    assert_eq!(closed["wallet_locked"], false);
+    assert_eq!(closed["signer"], "names");
+    assert_eq!(closed["settings"]["wallet_dir"], "");
+
+    // Switching back to Names via configure also drops the password.
+    let again = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "wallet_dir": "/tmp/vest-test-wallet",
+                "password": "pw",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(again["has_password"], true);
+    let switched = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(switched["has_password"], false, "{switched}");
+    assert_eq!(switched["wallet_open"], false);
+    assert_eq!(switched["signer"], "names");
+}
+
+#[test]
+fn wallet_error_classification_and_home_expansion() {
+    let _serial = lock();
+    assert_eq!(expand_home("/abs/path"), PathBuf::from("/abs/path"));
+    if let Ok(home) = std::env::var("HOME") {
+        assert_eq!(expand_home("~/.lee/wallet"), PathBuf::from(&home).join(".lee/wallet"));
+        assert_eq!(expand_home("~"), PathBuf::from(&home));
+    }
+
+    let missing = classify_wallet_error("no wallet at /tmp/nope", None);
+    assert_eq!(missing, "No LEZ wallet folder found at that path.");
+
+    let locked = classify_wallet_error("the wallet is encrypted: give its password", None);
+    assert_eq!(
+        locked,
+        "This wallet folder is locked. Enter its password to open it."
+    );
+
+    let wrong = classify_wallet_error("AEAD decrypt failed for pw", Some("pw"));
+    assert_eq!(wrong, "Wrong password for this wallet folder.");
+    assert!(!wrong.contains("pw"));
+
+    let net = classify_wallet_error(
+        "https://rpc serves zone aa, not bb: check the RPC and the network",
+        None,
+    );
+    assert_eq!(
+        net,
+        "This network does not match the expected chain or zone. Check Network settings."
+    );
+}
+
+#[test]
+fn pre_claim_summary_includes_privacy_disclosure_for_private_target() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    module.create(&create_row("1000", linear(0, 1000)));
+
+    let pub_sum = parse(module.pre_claim_summary(0, ""));
+    assert_eq!(pub_sum["ok"], true, "{pub_sum}");
+    assert_eq!(pub_sum["summary"]["destination_kind"], "public");
+    assert_eq!(pub_sum["summary"]["claimable"], "500");
+    assert_eq!(pub_sum["summary"]["disclosure"], Value::Null);
+
+    let priv_sum = parse(module.pre_claim_summary(0, &hex_id(5)));
+    assert_eq!(priv_sum["ok"], true, "{priv_sum}");
+    assert_eq!(priv_sum["summary"]["destination_kind"], "private");
+    let disclosure = priv_sum["summary"]["disclosure"].as_str().unwrap();
+    assert!(disclosure.contains("Privacy disclosure"), "{disclosure}");
+    assert!(disclosure.contains("Not traceable:"), "{disclosure}");
+}
+
+#[test]
+fn claim_private_start_and_status_run_to_done_and_failed() {
+    let _serial = lock();
+    let mut module = fresh(500, 0);
+    module.create(&create_row("1000", linear(0, 1000)));
+
+    assert_eq!(parse(module.claim_private_status("pc-999"))["ok"], false);
+
+    // Valid private account of the wallet -> starts immediately, then completes.
+    let started = parse(module.claim_private_start(0, &hex_id(5)));
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["status"], "running");
+    let job = started["job"].as_str().unwrap().to_string();
+    let mut final_reply = Value::Null;
+    for _ in 0..100 {
+        let st = parse(module.claim_private_status(&job));
+        assert_eq!(st["ok"], true, "{st}");
+        if st["status"] != "running" {
+            final_reply = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(final_reply["status"], "done", "{final_reply}");
+    assert_eq!(final_reply["amount"], "500");
+
+    // Parent module sees the updated ledger after the background claim completes.
+    let listed = parse(module.list());
+    assert_eq!(listed["schedules"][0]["claimed"], "500");
+
+    // Non-private target -> starts and finishes with status "failed" and code 1001.
+    let bad_start = parse(module.claim_private_start(0, &hex_id(4)));
+    assert_eq!(bad_start["ok"], true, "{bad_start}");
+    let bad_job = bad_start["job"].as_str().unwrap().to_string();
+    let mut bad_reply = Value::Null;
+    for _ in 0..100 {
+        let st = parse(module.claim_private_status(&bad_job));
+        assert_eq!(st["ok"], true, "{st}");
+        if st["status"] != "running" {
+            bad_reply = st;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(bad_reply["status"], "failed", "{bad_reply}");
+    assert_eq!(bad_reply["code"], 1001);
+}

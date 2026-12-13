@@ -2562,3 +2562,259 @@ export function grantedRows(granted) {
             : { id: acct.replace(/^Public\//, ""), base58: acct.replace(/^Public\//, ""), "private": false }
     })
 }
+
+// ── 0.11.0: read-only mode + signer picker (Names Wallet or LEZ wallet folder) ──────────────
+
+export const WALLET_FOLDER_HINT = "~/.lee/wallet"
+export const WALLET_FOLDER_WARNING = "Do not use the same wallet folder in another app at the same time."
+export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to use it."
+export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
+
+/// Schedules shown in `category` ("claimable" | "unvested" | "closed").
+/// With a signer: only schedules paying your accounts (identical to 0.10.6).
+/// Without a signer (read-only mode): all schedules read from the chain in that category.
+export function visibleSchedules(schedules, category, hasSigner) {
+    if (hasSigner) return paying(schedules, category)
+    return (schedules || []).filter(function(s) { return receiveCategory(s) === category })
+}
+
+/// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
+export function visibleMenuItems(schedules, hasSigner) {
+    if (hasSigner) return menuItems(schedules)
+    var counts = {
+        claimable: visibleSchedules(schedules, "claimable", false).length,
+        unvested: visibleSchedules(schedules, "unvested", false).length
+    }
+    return MENU.map(function(m) {
+        return { key: m.key, label: m.label, count: counts[m.key] === undefined ? -1 : counts[m.key] }
+    })
+}
+
+/// Turn a wallet-folder open/configure error into one plain sentence (never echoing a password).
+export function walletFolderError(error) {
+    var raw = clean(String(error || "")).trim()
+    if (raw === "") return "Couldn't open the wallet folder."
+    var low = raw.toLowerCase()
+    if (low.indexOf("no wallet at") >= 0 || low.indexOf("no lez wallet folder") >= 0 || low.indexOf("missing storage.json") >= 0 || low.indexOf("no such file") >= 0)
+        return "No LEZ wallet folder found at that path."
+    if (low.indexOf("encrypted") >= 0 || low.indexOf("wallet folder is locked") >= 0 || low.indexOf("give its password") >= 0)
+        return "This wallet folder is locked. Enter its password to open it."
+    if (low.indexOf("wrong password") >= 0 || low.indexOf("decrypt") >= 0 || low.indexOf("aead") >= 0 || low.indexOf("cipher") >= 0 || low.indexOf("failed to load storage") >= 0)
+        return "Wrong password for this wallet folder."
+    if (low.indexOf("serves zone") >= 0 || low.indexOf("serves chain") >= 0 || low.indexOf("wrong zone") >= 0 || low.indexOf("expected chain or zone") >= 0)
+        return "This network does not match the expected chain or zone. Check Network settings."
+    return raw
+}
+
+/// Top signer banner state when no signer is active (returns null when a signer is active or
+/// when the multi-wallet picker is on screen).
+export function signerBanner(opts) {
+    var o = opts || {}
+    if (o.hasSigner) return null
+    if (o.namesState === "choose") return null
+    var namesMissing = ["missing", "none", "unsupported"].indexOf(o.namesState) >= 0
+    if (o.walletFolderLocked) {
+        var dir = clean(o.walletDir || "").trim()
+        return {
+            mode: "locked",
+            title: "Wallet folder locked",
+            body: WALLET_LOCKED_TEXT + (dir !== "" ? " Folder: " + dir + "." : ""),
+            namesMissing: namesMissing
+        }
+    }
+    if (o.namesState === "otherZone") {
+        var net = clean(o.networkName || "").trim()
+        return {
+            mode: "otherZone",
+            title: net !== "" ? "Names Wallet is on another network" : "Names Wallet is on another network",
+            body: "Switch Names Wallet to " + (net !== "" ? net : "Vest's network") + ", or use a LEZ wallet folder. Schedules below are read-only.",
+            namesMissing: false
+        }
+    }
+    if (namesMissing) {
+        return {
+            mode: "readonly",
+            title: "Read-only view",
+            body: "Schedules are read from the chain. Connect Names Wallet or use a LEZ wallet folder to sign.",
+            namesMissing: true
+        }
+    }
+    return {
+        mode: "disconnected",
+        title: "Read-only view",
+        body: "Connect Names Wallet or use a LEZ wallet folder to claim or create schedules.",
+        namesMissing: false
+    }
+}
+
+/// Plain sentence shown on an action that requires a signer when in read-only mode.
+export function needsSignerLine(action) {
+    if (action === "claim") return "A signer is needed to claim this schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "transfer") return "A signer is needed to move this schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "create") return "A signer is needed to create a schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "manage") return "A signer is needed to cancel, make permanent, or unlock a milestone. Connect Names Wallet or use a LEZ wallet folder."
+    return "A signer is needed for this action. Connect Names Wallet or use a LEZ wallet folder."
+}
+
+/// Format `pre_claim_summary` for a wallet-folder public claim confirmation sheet.
+export function walletPublicFee(summary, decimals) {
+    if (!summary) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
+    var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
+    var feeText = summary.fee_simulated ? est : (above(summary.claimable || "0", "0") ? est : "None (nothing claimable)")
+    if (summary.revert_reason) {
+        var rev = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+        return { fee: feeText, status: rev, ok: false, action: rev }
+    }
+    if (!above(summary.claimable || "0", "0")) {
+        return { fee: feeText, status: "Nothing is claimable right now.", ok: false, action: "" }
+    }
+    if (summary.fee_simulated && summary.fee_covered === false) {
+        var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
+        var haveDisp = summary.fee_available_display || (summary.fee_available ? lezText(summary.fee_available, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || est
+        var msg = shortDisp !== ""
+            ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
+            : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
+        return { fee: feeText, status: msg, ok: false, action: msg }
+    }
+    var okLine = summary.fee_simulated ? "Fee check: ok" + (summary.fee_available_display ? " (holds " + summary.fee_available_display + ")" : "") : ""
+    return { fee: feeText, status: okLine, ok: true, action: "" }
+}
+
+/// Convert `pre_claim_summary` for a wallet-folder private claim into `{ check, parsed, disclosure }`,
+/// reusing `privateFeeText` so the gas check and exact shortfall match Names Wallet's wording.
+export function walletPrivateCheck(summary, decimals, names) {
+    if (!summary) {
+        return {
+            check: null,
+            parsed: { fee: "Working out the fee…", status: "", ok: false, action: "" },
+            disclosure: ""
+        }
+    }
+    var feeAbout = String(summary.estimated_fee || "0")
+    var reserve = String(summary.fee_reserve || feeAbout)
+    var needed = String(summary.fee_needed || reserve)
+    var avail = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available) : null
+    var shortBy = summary.short_by !== null && summary.short_by !== undefined ? String(summary.short_by) : "0"
+    var reverts = !!summary.revert_reason
+    var hasClaimable = above(summary.claimable || "0", "0")
+    var feeOk = !summary.fee_simulated || summary.fee_covered === true
+    var covered = !reverts && hasClaimable && feeOk
+    var payerLabel = summary.beneficiary ? labelled(summary.beneficiary, names) : (summary.beneficiary_base58 ? short(summary.beneficiary_base58) : "the paying account")
+    var action = ""
+    if (reverts) {
+        action = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+    } else if (!hasClaimable) {
+        action = "Nothing is claimable right now."
+    } else if (!feeOk) {
+        var shortDisp = summary.short_by_display || (above(shortBy, "0") ? lezText(shortBy, decimals) : "")
+        var haveDisp = summary.fee_available_display || (avail !== null ? lezText(avail, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || lezText(needed, decimals)
+        if (shortDisp !== "" && haveDisp !== "")
+            action = "Add at least " + shortDisp + " to " + payerLabel + " (it holds " + haveDisp + "; the fee reserves " + needDisp + "), then Check claim again."
+        else if (shortDisp !== "")
+            action = "Add at least " + shortDisp + " to " + payerLabel + ", then Check claim again."
+        else
+            action = "Add LEZ to " + payerLabel + ", then Check claim again."
+    }
+    var check = {
+        fee_about: feeAbout,
+        fee_about_display: summary.estimated_fee_display || lezText(feeAbout, decimals),
+        fee_at_most: reserve,
+        fee_at_most_display: summary.fee_reserve_display || lezText(reserve, decimals),
+        reserve: reserve,
+        reserve_display: summary.fee_reserve_display || lezText(reserve, decimals),
+        needed: needed,
+        needed_display: summary.fee_needed_display || lezText(needed, decimals),
+        available: avail,
+        available_display: summary.fee_available_display || (avail !== null ? lezText(avail, decimals) : null),
+        short_by: shortBy,
+        short_by_display: summary.short_by_display || (above(shortBy, "0") ? lezText(shortBy, decimals) : ""),
+        covered: covered,
+        reverts: reverts,
+        revert_reason: summary.revert_reason || "",
+        refused: false,
+        refusal: !feeOk ? "fee_short" : null,
+        payer: summary.beneficiary_base58 ? "Public/" + summary.beneficiary_base58 : "",
+        action: action,
+        disclosure: summary.disclosure || ""
+    }
+    return {
+        check: check,
+        parsed: privateFeeText(check, decimals),
+        disclosure: String(summary.disclosure || "")
+    }
+}
+
+/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time.
+export function walletProvingLine(startedAt, nowMs) {
+    var start = num(startedAt)
+    var now = num(nowMs)
+    var secs = start > 0 && now > start ? Math.floor((now - start) / 1000) : 0
+    var mins = Math.floor(secs / 60)
+    var rem = secs % 60
+    var elapsed = mins > 0 ? mins + " min " + rem + " s" : secs + " s"
+    return WALLET_PROVING_BASE + " Elapsed: " + elapsed + "."
+}
+
+/// Confirmation sheet copy for wallet-folder direct writes (create, cancel, irrevocable, signal, transfer).
+export function walletActionSheet(kind, opts, names) {
+    var o = opts || {}
+    var s = o.schedule || {}
+    if (kind === "create") {
+        var kindLabel = o.kind === "cliff-linear" ? "cliff-linear" : (o.kind === "milestone" ? "milestone" : "linear")
+        var what = "Create a " + kindLabel + " schedule of " + (o.amountDisplay || "") + " to " + (o.toLabel || "") + "."
+        if (o.sponsorLine) what += " " + o.sponsorLine
+        return {
+            title: "Create this schedule?",
+            what: what,
+            from: labelled(o.creator || "", names),
+            button: "Confirm and create",
+            busyLabel: "Creating…",
+            grave: false
+        }
+    }
+    if (kind === "cancel") {
+        return {
+            title: "Cancel schedule " + scheduleNumber(s) + "?",
+            what: confirmText("cancel", s, names),
+            from: labelled(s.cancel_authority || "", names),
+            button: "Confirm cancel",
+            busyLabel: "Cancelling…",
+            grave: true
+        }
+    }
+    if (kind === "irrevocable") {
+        return {
+            title: "Make schedule " + scheduleNumber(s) + " permanent?",
+            what: confirmText("irrevocable", s, names),
+            from: labelled(o.caller || s.cancel_authority || s.creator || "", names),
+            button: "Confirm permanent",
+            busyLabel: "Updating…",
+            grave: true
+        }
+    }
+    if (kind === "signal") {
+        var idx = Number(o.index || 0)
+        var amt = o.amountDisplay || ""
+        return {
+            title: "Unlock milestone " + (idx + 1) + " of schedule " + scheduleNumber(s) + "?",
+            what: "Milestone " + (idx + 1) + (amt !== "" ? " (" + amt + ")" : "") + " becomes claimable by " + labelled(s.beneficiary || "", names) + ".",
+            from: labelled(s.milestone_authority || "", names),
+            button: "Confirm unlock",
+            busyLabel: "Unlocking…",
+            grave: false
+        }
+    }
+    if (kind === "transfer") {
+        return {
+            title: "Move schedule " + scheduleNumber(s) + " to another payee?",
+            what: "Move schedule " + scheduleNumber(s) + " to " + (o.targetLabel || o.target || "") + ". This cannot be undone.",
+            from: labelled(s.beneficiary || "", names),
+            button: "Confirm transfer",
+            busyLabel: "Transferring…",
+            grave: true
+        }
+    }
+    return { title: "Confirm action?", what: "", from: "", button: "Confirm", busyLabel: "Sending…", grave: false }
+}

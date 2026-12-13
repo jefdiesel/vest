@@ -74,9 +74,65 @@ CLAIMED = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
     schedule(0, {"type": "linear", "start": NOW - 9 * DAY, "end": NOW - DAY}, "1000000", "1000000", "0",
              {"beneficiary": True, "creator": True, "cancel_authority": True, "milestone_authority": True})]}
 FIRST = dict(SETTINGS, connected=False, status="not opened yet", signer="names")
-NAMES_SETTINGS = dict(SETTINGS, signer="names")
-# A wallet-folder signer saved by an older Vest: switched off at once (configure signer names).
-OLD_WALLET = dict(SETTINGS, signer="wallet")
+READONLY_SETTINGS = dict(SETTINGS, connected=True, status="ready", signer="names", wallet_open=False, wallet_locked=False)
+NAMES_SETTINGS = dict(SETTINGS, signer="names", wallet_open=False, wallet_locked=False)
+# Saved wallet folder after restart (no password in memory): locked, not an error, chain still readable.
+WALLET_LOCKED = dict(SETTINGS, connected=True, status="wallet locked", signer="wallet", wallet_open=False, wallet_locked=True,
+                     settings=dict(SETTINGS["settings"], wallet_dir="~/.lee/wallet"))
+# Opened wallet folder ready to sign directly with Vest's own confirmation sheets.
+WALLET_OPEN = dict(SETTINGS, connected=True, status="ready", signer="wallet", wallet_open=True, wallet_locked=False,
+                   settings=dict(SETTINGS["settings"], wallet_dir="~/.lee/wallet"))
+OLD_WALLET = WALLET_LOCKED
+WALLET_DISCLOSURE = (
+    "Privacy disclosure — claim to a private account\n"
+    "Claiming 31,333 LEZ from schedule 0.\n"
+    "Visible on-chain: the claim amount (31,333 LEZ), the beneficiary address (alice), and the vesting schedule address.\n"
+    "The fee is paid in public from alice.\n"
+    "Not traceable: the destination private account (Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR) and any subsequent movements of the claimed tokens.\n"
+    "A one-time address receives it; only your wallet can link it to your account."
+)
+WALLET_PUBLIC_SUMMARY = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": "31,333 LEZ",
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "estimated_fee": "466192", "estimated_fee_display": "466,192 LEZ",
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "512000", "fee_reserve_display": "512,000 LEZ",
+    "fee_needed": "512000", "fee_needed_display": "512,000 LEZ",
+    "fee_available": "28431410", "fee_available_display": "28,431,410 LEZ",
+    "short_by": "0", "short_by_display": "0 LEZ",
+    "fee_covered": True, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "public", "disclosure": None
+}}
+WALLET_PRIVATE_COVERED = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": "31,333 LEZ",
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR",
+    "estimated_fee": "5559408", "estimated_fee_display": "5,559,408 LEZ",
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "5657976", "fee_reserve_display": "5,657,976 LEZ",
+    "fee_needed": "5657976", "fee_needed_display": "5,657,976 LEZ",
+    "fee_available": "28431410", "fee_available_display": "28,431,410 LEZ",
+    "short_by": "0", "short_by_display": "0 LEZ",
+    "fee_covered": True, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "private", "disclosure": WALLET_DISCLOSURE
+}}
+WALLET_PRIVATE_SHORT = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": "31,333 LEZ",
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR",
+    "estimated_fee": "5559408", "estimated_fee_display": "5,559,408 LEZ",
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "5657976", "fee_reserve_display": "5,657,976 LEZ",
+    "fee_needed": "5657976", "fee_needed_display": "5,657,976 LEZ",
+    "fee_available": "2000000", "fee_available_display": "2,000,000 LEZ",
+    "short_by": "3657976", "short_by_display": "3,657,976 LEZ",
+    "fee_covered": False, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "private", "disclosure": WALLET_DISCLOSURE
+}}
 CHAIN = SETTINGS["network"]["chain_id"]
 CONFIG = {"zone": {"id": "home", "channel": CHAIN, "home": True}, "features": ["request_access_with"]}
 GRANTED = {"connected": True, "accounts": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public"}]}
@@ -228,6 +284,19 @@ SCENARIOS = {
     "narrow-unvested": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "root.width = 560", "root.tab = 'unvested'; root.recipientId = 3"),
     "chose-other-wallet": ({"settings": DONE_GUIDE}, dict(WALLET_ON, __packages=[NAMES_ROW, {"name": "xwallet", "type": "core", "category": "wallet", "displayName": "X Wallet"}]),
                            "wallet.chooseWallet('xwallet'); root.tab = 'settings'"),
+    # Vest 0.11.0: read-only mode without a wallet + LEZ wallet folder signer flows.
+    "readonly-no-wallet": ({"settings": READONLY_SETTINGS, "list": INCOMING}, {"__missing": True}, ""),
+    "wallet-folder-setup": ({"settings": READONLY_SETTINGS, "list": INCOMING}, {"__missing": True}, "root.openWalletSetup()"),
+    "wallet-folder-locked": ({"settings": WALLET_LOCKED, "list": INCOMING}, {"__missing": True}, ""),
+    "wallet-folder-public-claim": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PUBLIC_SUMMARY}, {"__missing": True}, "", "root.beginClaim(); scroll.start()"),
+    "wallet-folder-private-claim-covered": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_COVERED}, {"__missing": True}, "", "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'); scroll.start()"),
+    "wallet-folder-private-claim-short": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_SHORT}, {"__missing": True}, "", "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'); scroll.start()"),
+    "wallet-folder-proving": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_COVERED,
+                               "claim_private_start": {"ok": True, "job": "pc-1", "status": "running", "started_ms": NOW},
+                               "claim_private_status": {"ok": True, "job": "pc-1", "status": "running", "started_ms": NOW, "elapsed_ms": 42000}},
+                              {"__missing": True},
+                              "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR')",
+                              "root.confirmWalletPrivateClaim(); scroll.start()"),
 }
 
 BRIDGE = r"""

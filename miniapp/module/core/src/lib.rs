@@ -184,6 +184,22 @@ pub struct TestAccount {
     pub balance: String,
 }
 
+enum PrivateClaimState {
+    Running,
+    Done(Value),
+    Failed {
+        error: String,
+        code: Option<u32>,
+        detail: Option<String>,
+    },
+}
+
+struct PrivateClaimJob {
+    started_ms: u64,
+    state: std::sync::Arc<std::sync::Mutex<PrivateClaimState>>,
+    refreshed_parent: bool,
+}
+
 pub struct Module {
     dir: PathBuf,
     settings: Settings,
@@ -192,6 +208,15 @@ pub struct Module {
     client: Option<Client<AppBackend>>,
     /// Why the backend is not open, when it isn't.
     status: String,
+    /// True when `signer == "wallet"` and the wallet backend is unlocked and open.
+    wallet_open: bool,
+    /// True when `signer == "wallet"` has a saved encrypted folder waiting for its password.
+    wallet_locked: bool,
+    /// Tests: RPC client for wallet-folder token reads (`check_token`, `token_holdings`).
+    wallet_rpc: Option<std::sync::Arc<RpcClient>>,
+    /// Running or finished background private-claim jobs (`claim_private_start` / `_status`).
+    private_claim_seq: u64,
+    private_claim_jobs: std::collections::BTreeMap<String, PrivateClaimJob>,
     book: NameBook,
     /// LNS lookups; tests put a mock here.
     lns_client: Option<RpcClient>,
@@ -278,6 +303,75 @@ fn answer(body: impl FnOnce() -> Result<String, String>) -> String {
     body().unwrap_or_else(fail)
 }
 
+/// Expand a leading `~` or `~/` using `HOME` (for wallet folder paths like `~/.lee/wallet`).
+#[allow(dead_code)]
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Whether `raw` says the wallet folder is encrypted and needs a password.
+pub(crate) fn is_encrypted_wallet_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("encrypted") || lower.contains("give its password")
+}
+
+/// Turn a wallet-folder open/network error into one plain sentence, never echoing `password`.
+pub(crate) fn classify_wallet_error(raw: &str, password: Option<&str>) -> String {
+    let scrubbed = match password {
+        Some(pw) if !pw.is_empty() => raw.replace(pw, "[redacted]"),
+        _ => raw.to_string(),
+    };
+    let lower = scrubbed.to_lowercase();
+    if lower.contains("no wallet at")
+        || lower.contains("missing storage.json")
+        || lower.contains("no such file")
+        || lower.contains("cannot find the path")
+    {
+        return "No LEZ wallet folder found at that path.".into();
+    }
+    if is_encrypted_wallet_error(&scrubbed) {
+        return "This wallet folder is locked. Enter its password to open it.".into();
+    }
+    if lower.contains("decrypt")
+        || lower.contains("password")
+        || lower.contains("aead")
+        || lower.contains("cipher")
+        || lower.contains("mac")
+        || lower.contains("authentication")
+        || lower.contains("invalid tag")
+        || lower.contains("wrong key")
+        || lower.contains("failed to load storage")
+    {
+        return "Wrong password for this wallet folder.".into();
+    }
+    if lower.contains("serves zone")
+        || lower.contains("serves chain")
+        || lower.contains("wrong zone")
+        || lower.contains("check the rpc and the network")
+    {
+        return "This network does not match the expected chain or zone. Check Network settings."
+            .into();
+    }
+    scrubbed
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 impl Module {
     /// A module keeping its settings, id map and name book in `dir` (Basecamp's persistence
     /// folder for this module). Nothing is opened until the first call that needs the chain.
@@ -294,6 +388,11 @@ impl Module {
             network: None,
             client: None,
             status: "not opened yet".into(),
+            wallet_open: false,
+            wallet_locked: false,
+            wallet_rpc: None,
+            private_claim_seq: 0,
+            private_claim_jobs: std::collections::BTreeMap::new(),
             book,
             lns_client: None,
             guard: None,
@@ -309,6 +408,11 @@ impl Module {
             earlier: std::collections::BTreeMap::new(),
             earlier_chain_client: None,
         }
+    }
+
+    /// Tests: RPC client for wallet-folder token reads (`check_token`, `token_holdings`).
+    pub fn set_wallet_rpc(&mut self, client: RpcClient) {
+        self.wallet_rpc = Some(std::sync::Arc::new(client));
     }
 
     /// Tests: `discover` reads the chain through this client.
@@ -551,52 +655,107 @@ impl Module {
 
     /// Open the backend from the settings (the chain check first).
     fn open(&mut self) -> Result<(), String> {
+        self.open_inner(true)
+    }
+
+    /// Open the backend. When `allow_locked_readonly` is true and a saved LEZ wallet folder is
+    /// locked (no password in memory after a restart) or missing, fall back to a read-only
+    /// chain client so schedules can still be read while the wallet stays locked.
+    fn open_inner(&mut self, allow_locked_readonly: bool) -> Result<(), String> {
         let net = self.effective_network()?;
         display::set_decimals(self.settings.decimals.unwrap_or(net.native_decimals));
         display::set_tokens(&net.tokens);
         if self.names_mode() || cfg!(feature = "lez") {
             self.check_chain(&net)?;
         }
-        let client = self.open_client(&net, false)?;
+        let client = self.open_client_inner(&net, false, allow_locked_readonly)?;
         self.network = Some(net);
         self.client = Some(client);
-        self.status = "ready".into();
+        if self.names_mode() || self.wallet_open {
+            self.status = "ready".into();
+        }
         Ok(())
+    }
+
+    fn open_names_client(
+        &mut self,
+        net: &Network,
+        earlier: bool,
+        accounts: Vec<WalletAccount>,
+    ) -> Result<Client<AppBackend>, String> {
+        let program = net
+            .program
+            .ok_or("this network names no vesting program: set one in Settings")?;
+        let hook = if earlier {
+            self.earlier_chain_client.take()
+        } else {
+            self.chain_client.take()
+        };
+        let reads = match hook {
+            Some(client) => client,
+            None => names::http_client(&self.rpc_url(&net.rpc)?),
+        };
+        let map_path = self.id_map_path("names", net, &program);
+        let backend = names_backend::NamesBackend::open(
+            reads,
+            program,
+            net.token_program,
+            &map_path,
+            accounts,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Client::new(AppBackend::Names(backend)))
     }
 
     /// A client of `net`'s Vest program (`earlier`: one of the network's earlier deployments,
     /// whose chain the network's own open already checked). Its id map is the program's own.
     fn open_client(&mut self, net: &Network, earlier: bool) -> Result<Client<AppBackend>, String> {
+        self.open_client_inner(net, earlier, true)
+    }
+
+    fn open_client_inner(
+        &mut self,
+        net: &Network,
+        earlier: bool,
+        allow_locked_readonly: bool,
+    ) -> Result<Client<AppBackend>, String> {
         if self.names_mode() {
-            let program = net
-                .program
-                .ok_or("this network names no vesting program: set one in Settings")?;
-            let hook = if earlier {
-                self.earlier_chain_client.take()
-            } else {
-                self.chain_client.take()
-            };
-            let reads = match hook {
-                Some(client) => client,
-                None => names::http_client(&self.rpc_url(&net.rpc)?),
-            };
-            let map_path = self.id_map_path("names", net, &program);
-            let backend = names_backend::NamesBackend::open(
-                reads,
-                program,
-                net.token_program,
-                &map_path,
-                self.names_accounts.clone(),
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(Client::new(AppBackend::Names(backend)));
+            if !earlier {
+                self.wallet_open = false;
+                self.wallet_locked = false;
+            }
+            let accounts = self.names_accounts.clone();
+            return self.open_names_client(net, earlier, accounts);
         }
         #[cfg(feature = "lez")]
         let client = {
-            use std::path::PathBuf;
             let wallet_dir = self.settings.wallet_dir.trim().to_string();
             if wallet_dir.is_empty() {
-                return Err("set the wallet folder in Settings, Advanced".into());
+                if !earlier {
+                    self.wallet_open = false;
+                    self.wallet_locked = false;
+                }
+                if allow_locked_readonly {
+                    if !earlier {
+                        self.status = "no signer".into();
+                    }
+                    return self.open_names_client(net, earlier, Vec::new());
+                }
+                return Err("Enter a LEZ wallet folder path (for example, ~/.lee/wallet).".into());
+            }
+            let wallet_path = expand_home(&wallet_dir);
+            if !wallet_path.join("storage.json").exists() {
+                if !earlier {
+                    self.wallet_open = false;
+                    self.wallet_locked = false;
+                }
+                if allow_locked_readonly {
+                    if !earlier {
+                        self.status = "wallet folder missing".into();
+                    }
+                    return self.open_names_client(net, earlier, Vec::new());
+                }
+                return Err("No LEZ wallet folder found at that path.".into());
             }
             let program = net
                 .program
@@ -606,15 +765,41 @@ impl Module {
                 .map(PathBuf::from);
             let via = self.rpc_url(&net.rpc)?;
             let map_path = self.id_map_path("lez", net, &program);
-            let mut backend = vesting_sdk::LezBackend::open_with_password(
+            let mut backend = match vesting_sdk::LezBackend::open_with_password(
                 &via,
-                Path::new(&wallet_dir),
+                &wallet_path,
                 program,
                 clock_elf,
                 &map_path,
                 self.password.clone(),
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    let raw = error.to_string();
+                    if is_encrypted_wallet_error(&raw) {
+                        if !earlier {
+                            self.wallet_open = false;
+                            self.wallet_locked = true;
+                        }
+                        if allow_locked_readonly {
+                            if !earlier {
+                                self.status = "wallet locked".into();
+                            }
+                            return self.open_names_client(net, earlier, Vec::new());
+                        }
+                        return Err(
+                            "This wallet folder is locked. Enter its password to open it.".into(),
+                        );
+                    }
+                    let msg = classify_wallet_error(&raw, self.password.as_deref());
+                    if !earlier {
+                        self.wallet_open = false;
+                        self.wallet_locked = false;
+                        self.password = None;
+                    }
+                    return Err(msg);
+                }
+            };
             if !net.zone_id.is_empty() {
                 let zone = vesting_sdk::network::parse_hex32(&net.zone_id, "zone_id")?;
                 backend.set_zone_id(zone);
@@ -629,12 +814,31 @@ impl Module {
             ) {
                 backend.set_sponsor(deposit, per_claim);
             }
+            if !earlier {
+                // Verify decryption immediately so a wrong password fails on Open, never later.
+                match ModuleBackend::accounts(&backend) {
+                    Ok(accts) => {
+                        if self.caching {
+                            self.accounts_cache = Some((std::time::Instant::now(), accts));
+                        }
+                        self.wallet_open = true;
+                        self.wallet_locked = false;
+                    }
+                    Err(error) => {
+                        let msg = classify_wallet_error(&error, self.password.as_deref());
+                        self.wallet_open = false;
+                        self.wallet_locked = is_encrypted_wallet_error(&error);
+                        self.password = None;
+                        return Err(msg);
+                    }
+                }
+            }
             Client::new(AppBackend::Wallet(backend))
         };
         #[cfg(not(feature = "lez"))]
         let client = {
             // The JSON test ledger has one deployment only (see `earlier_networks`).
-            let _ = earlier;
+            let _ = (earlier, allow_locked_readonly);
             let path = if self.settings.state_path.trim().is_empty() {
                 self.dir.join("vesting-state.json")
             } else {
@@ -649,12 +853,43 @@ impl Module {
                     balance: account.balance.trim().parse::<u128>().ok(),
                 });
             }
+            if !earlier {
+                self.wallet_open = true;
+                self.wallet_locked = false;
+            }
             Client::new(AppBackend::Wallet(
                 backend::JsonFileBackend::open(&path, self.settings.now, accounts)
                     .map_err(|e| e.to_string())?,
             ))
         };
         Ok(client)
+    }
+
+    fn require_wallet_open(&self) -> Result<(), String> {
+        if self.names_mode() {
+            return Err(NAMES_NOT_YET.into());
+        }
+        if self.wallet_locked {
+            return Err("This wallet folder is locked. Enter its password to use it.".into());
+        }
+        if self.client.is_some() && !self.wallet_open {
+            return Err("Open a LEZ wallet folder first.".into());
+        }
+        Ok(())
+    }
+
+    fn rpc_for_net(&mut self, net: &Network) -> Result<Option<std::sync::Arc<RpcClient>>, String> {
+        if let Some(ref client) = self.wallet_rpc {
+            return Ok(Some(client.clone()));
+        }
+        if cfg!(feature = "lez") {
+            if net.rpc.trim().is_empty() {
+                return Ok(None);
+            }
+            let via = self.rpc_url(&net.rpc)?;
+            return Ok(Some(std::sync::Arc::new(names::http_client(&via))));
+        }
+        Ok(None)
     }
 
     /// The network's earlier deployments (`programs.vesting_legacy`), each as it sees the
@@ -955,6 +1190,8 @@ impl Module {
             "settings": settings,
             "network": net,
             "connected": self.client.is_some(),
+            "wallet_open": self.wallet_open,
+            "wallet_locked": self.wallet_locked,
             "status": self.status,
             "has_password": self.password.is_some(),
             "signer": self.signer(),
@@ -974,6 +1211,11 @@ impl Module {
             Ok(value) => value,
             Err(e) => return fail(format!("invalid JSON: {e}")),
         };
+        let prev_wallet_dir = self.settings.wallet_dir.clone();
+        let wallet_action = patch.get("signer").and_then(Value::as_str) == Some("wallet")
+            || patch.get("wallet_dir").is_some()
+            || patch.get("password").is_some();
+        let password_given = patch.get("password").is_some();
         let mut merged = serde_json::to_value(&self.settings).unwrap_or_default();
         if let (Some(target), Some(source)) = (merged.as_object_mut(), patch.as_object()) {
             for (key, value) in source {
@@ -988,6 +1230,15 @@ impl Module {
             Ok(settings) => self.settings = settings,
             Err(e) => return fail(format!("settings: {e}")),
         }
+        // Switching back to Names Wallet (or changing wallet folder without a new password)
+        // always drops the in-memory password and opened wallet.
+        if self.names_mode() {
+            self.password = None;
+            self.wallet_open = false;
+            self.wallet_locked = false;
+        } else if self.settings.wallet_dir != prev_wallet_dir && !password_given {
+            self.password = None;
+        }
         if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
             std::fs::write(
                 self.dir.join("settings.json"),
@@ -1000,14 +1251,56 @@ impl Module {
         self.network = None;
         self.earlier.clear();
         self.token_names.clear();
-        match self.open() {
+        self.accounts_cache = None;
+        self.wallet_open = false;
+        self.wallet_locked = false;
+        match self.open_inner(!wallet_action) {
             Ok(()) => self.settings(),
             Err(error) => {
-                self.status = error.clone();
+                let clean = classify_wallet_error(&error, self.password.as_deref());
+                if wallet_action && !self.names_mode() {
+                    self.password = None;
+                }
+                self.status = clean.clone();
                 let mut answer: Value = serde_json::from_str(&self.settings()).unwrap_or_default();
                 answer["ok"] = json!(false);
-                answer["error"] = json!(format!("Saved, but not connected: {error}"));
+                answer["error"] = if wallet_action && !self.names_mode() {
+                    json!(clean)
+                } else {
+                    json!(format!("Saved, but not connected: {clean}"))
+                };
                 answer.to_string()
+            }
+        }
+    }
+
+    /// Drop any opened LEZ wallet folder and its in-memory password, and return to read-only /
+    /// Names Wallet mode.
+    pub fn close_wallet(&mut self) -> String {
+        self.password = None;
+        self.client = None;
+        self.network = None;
+        self.earlier.clear();
+        self.token_names.clear();
+        self.accounts_cache = None;
+        self.wallet_open = false;
+        self.wallet_locked = false;
+        self.private_claim_jobs.clear();
+        self.settings.signer = "names".to_string();
+        self.settings.wallet_dir.clear();
+        if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
+            std::fs::write(
+                self.dir.join("settings.json"),
+                serde_json::to_vec_pretty(&self.settings).unwrap_or_default(),
+            )
+        }) {
+            return fail(format!("could not save the settings: {e}"));
+        }
+        match self.open_inner(true) {
+            Ok(()) => self.settings(),
+            Err(error) => {
+                self.status = error;
+                self.settings()
             }
         }
     }
@@ -1039,20 +1332,30 @@ impl Module {
     /// `{definition, name}`, or the plain refusal "Vest only accepts tokens made with the network's
     /// token program." (also when the vesting config isn't initialized); a token of an earlier
     /// deployment's token program gets a refusal that names it ([`Self::earlier_token_refusal`]).
+    /// Works in both Names Wallet mode and wallet-folder mode.
     pub fn check_token(&mut self, definition: &str) -> String {
         answer(|| {
             let id = names::parse_address(definition.trim())
                 .ok_or("Enter the token's definition address (base58, or 64 hex characters).")?;
-            if !self.names_mode() {
-                return Err(
-                    "check_token is for Names Wallet; this module signs with a wallet folder"
-                        .into(),
-                );
-            }
-            let def = {
+            let def = if self.names_mode() {
                 let backend = self.names_backend()?;
                 backend.canonical_token_program()?;
                 backend.token_definition_of(&id)?
+            } else {
+                let _ = self.client();
+                let net = match &self.network {
+                    Some(net) => net.clone(),
+                    None => self.effective_network()?,
+                };
+                let program = net
+                    .program
+                    .ok_or("this network names no vesting program: set one in Settings")?;
+                let Some(rpc) = self.rpc_for_net(&net)? else {
+                    return Err("checking a token requires a chain RPC connection".into());
+                };
+                let canonical =
+                    names_backend::canonical_token_program_rpc(&rpc, &program, net.token_program)?;
+                names_backend::token_definition_rpc(&rpc, &canonical, &id)?
             };
             let Some(def) = def else {
                 return Ok(self.earlier_token_refusal(&id));
@@ -1079,8 +1382,12 @@ impl Module {
     /// Otherwise the plain canonical-token refusal. One more read per earlier deployment.
     fn earlier_token_refusal(&mut self, id: &AccountId) -> String {
         let plain = fail(names_backend::NON_CANONICAL_TOKEN_MSG);
-        let Some(own) = self.network.clone() else {
-            return plain;
+        let own = match &self.network {
+            Some(net) => net.clone(),
+            None => match self.effective_network() {
+                Ok(net) => net,
+                Err(_) => return plain,
+            },
         };
         for net in self.earlier_networks(&own) {
             let Some(earlier_token) = net.token_program else {
@@ -1089,11 +1396,19 @@ impl Module {
             if own.token_program == Some(earlier_token) {
                 continue;
             }
-            let found = self.on_earlier(net, |m| {
-                m.names_backend()
-                    .and_then(|backend| backend.token_definition_of(id))
-            });
-            let Ok(Ok(Some(def))) = found else {
+            let found = if self.names_mode() {
+                self.on_earlier(net, |m| {
+                    m.names_backend()
+                        .and_then(|backend| backend.token_definition_of(id))
+                })
+                .and_then(|r| r)
+            } else {
+                match self.rpc_for_net(&net) {
+                    Ok(Some(rpc)) => names_backend::token_definition_rpc(&rpc, &earlier_token, id),
+                    _ => Ok(None),
+                }
+            };
+            let Ok(Some(def)) = found else {
                 continue;
             };
             let name = display::clean_token_name(&def.name);
@@ -1123,15 +1438,45 @@ impl Module {
     /// symbol, balance, balance_display, total_supply}], earlier: [{program, token_program,
     /// holdings, error}]}`, `earlier` (only when the network lists earlier deployments) giving
     /// each earlier deployment's holdings under its own token program. Also remembers each
-    /// token's name for schedule display in `list()`.
+    /// token's name for schedule display in `list()`. Works in both Names Wallet mode and
+    /// wallet-folder mode.
     pub fn token_holdings(&mut self) -> String {
         answer(|| {
             if !self.names_mode() {
-                let net = self.effective_network()?;
-                return Ok(ok(json!({
-                    "token_program": net.token_program.map(|p| b58(&p)),
-                    "holdings": [],
-                })));
+                let _ = self.client();
+                let own = match &self.network {
+                    Some(net) => net.clone(),
+                    None => self.effective_network()?,
+                };
+                let accounts = if self.wallet_open {
+                    self.wallet_accounts()?
+                } else {
+                    Vec::new()
+                };
+                let (token_program, rows) = self.holdings_wallet_for(&own, &accounts)?;
+                let mut reply = json!({
+                    "token_program": token_program.map(|p| b58(&p)),
+                    "holdings": rows,
+                });
+                let mut earlier = Vec::new();
+                for net in self.earlier_networks(&own) {
+                    let mut entry = json!({
+                        "program": net.program.map(|p| b58(&p)),
+                        "token_program": net.token_program.map(|p| b58(&p)),
+                    });
+                    match self.holdings_wallet_for(&net, &accounts) {
+                        Ok((_, rows)) => entry["holdings"] = json!(rows),
+                        Err(error) => {
+                            entry["holdings"] = Value::Null;
+                            entry["error"] = json!(error);
+                        }
+                    }
+                    earlier.push(entry);
+                }
+                if !earlier.is_empty() {
+                    reply["earlier"] = json!(earlier);
+                }
+                return Ok(ok(reply));
             }
             let (token_program, rows) = self.holdings_here()?;
             let mut reply = json!({
@@ -1168,18 +1513,13 @@ impl Module {
         })
     }
 
-    /// The holdings rows of the shared public accounts under the token program of the
-    /// deployment open now (`self.client`), and that token program.
-    fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
-        let backend = self.names_backend()?;
-        let token_program = backend.token_program();
-        let holdings = backend.token_holdings()?;
-        for h in &holdings {
+    fn format_holdings(&mut self, holdings: &[names_backend::AccountTokenHolding]) -> Vec<Value> {
+        for h in holdings {
             if let Some(name) = &h.name {
                 self.token_names.insert(h.definition, name.clone());
             }
         }
-        let rows: Vec<Value> = holdings
+        holdings
             .iter()
             .map(|h| {
                 let shown = display::amount_of_named(h.balance, &h.definition, h.name.as_deref());
@@ -1199,8 +1539,33 @@ impl Module {
                     "total_supply": h.total_supply.map(|s| s.to_string()),
                 })
             })
-            .collect();
-        Ok((token_program, rows))
+            .collect()
+    }
+
+    fn holdings_wallet_for(
+        &mut self,
+        net: &Network,
+        accounts: &[WalletAccount],
+    ) -> Result<(Option<AccountId>, Vec<Value>), String> {
+        let token_program = net.token_program;
+        let Some(rpc) = self.rpc_for_net(net)? else {
+            return Ok((token_program, Vec::new()));
+        };
+        let Some(program) = net.program else {
+            return Ok((token_program, Vec::new()));
+        };
+        let holdings =
+            names_backend::token_holdings_rpc(&rpc, &program, token_program, accounts)?;
+        Ok((token_program, self.format_holdings(&holdings)))
+    }
+
+    /// The holdings rows of the shared public accounts under the token program of the
+    /// deployment open now (`self.client`), and that token program.
+    fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
+        let backend = self.names_backend()?;
+        let token_program = backend.token_program();
+        let holdings = backend.token_holdings()?;
+        Ok((token_program, self.format_holdings(&holdings)))
     }
 
     /// `Client::list()`: every schedule this module knows, with which roles the wallet holds,
@@ -1243,6 +1608,9 @@ impl Module {
                     hidden.push(row);
                 }
             }
+            if mine.is_empty() {
+                self.append_readonly_scanned(&own, now, &mut labels, &mut rows);
+            }
             Ok(ok(json!({
                 "time": now,
                 "schedules": rows,
@@ -1250,6 +1618,78 @@ impl Module {
                 "names": labels,
             })))
         })
+    }
+
+    /// In read-only mode (no wallet accounts connected or unlocked), include canonical schedules
+    /// already found on the chain by `discover` so a person without a wallet can browse and open
+    /// them without mutating any local id map.
+    fn append_readonly_scanned(
+        &mut self,
+        own: &Network,
+        now: u64,
+        labels: &mut serde_json::Map<String, Value>,
+        rows: &mut Vec<Value>,
+    ) {
+        let mut seen: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter_map(|r| r["address_base58"].as_str().map(str::to_string))
+            .collect();
+        let mut deployments: Vec<(Network, String, bool)> =
+            vec![(own.clone(), discover::STATE_FILE.to_string(), false)];
+        for earlier in self.earlier_networks(own) {
+            if let Some(program) = earlier.program {
+                deployments.push((earlier, discover::earlier_state_file(&program), true));
+            }
+        }
+        for (dep, file, is_earlier) in deployments {
+            let state = discover::ScanState::load_from(&self.dir, &file).filter(|s| {
+                dep.program.map(|p| b58(&p)) == Some(s.program.clone())
+                    && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                    && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+            });
+            let Some(state) = state else {
+                continue;
+            };
+            let canonical_b58 = dep.token_program.map(|p| b58(&p));
+            for (address, known) in &state.schedules {
+                if seen.contains(address) || !known.is_canonical(canonical_b58.as_deref()) {
+                    continue;
+                }
+                let (Some(account), Some(schedule)) =
+                    (discover::parse_b58(address), known.decoded())
+                else {
+                    continue;
+                };
+                for who in [
+                    schedule.creator,
+                    schedule.beneficiary,
+                    schedule.cancel_authority,
+                    schedule.milestone_authority,
+                ] {
+                    if let Some(name) = self.book.label(&who) {
+                        labels.insert(hex::encode(who), json!(name));
+                    }
+                }
+                let token_name = self.token_name(&schedule.token, dep.token_program);
+                let mut row = wire::schedule_json_named(0, &schedule, now, token_name.as_deref());
+                row["id"] = json!(address);
+                row["address"] = json!(hex::encode(account));
+                row["address_base58"] = json!(address);
+                row["read_only"] = json!(true);
+                row["mine"] = json!({
+                    "beneficiary": false,
+                    "creator": false,
+                    "cancel_authority": false,
+                    "milestone_authority": false,
+                });
+                mark_deployment(&mut row, &dep, None);
+                if is_earlier {
+                    row["earlier"] = json!(true);
+                }
+                seen.insert(address.clone());
+                rows.push(row);
+            }
+        }
     }
 
     /// The rows of the deployment open now (`self.client`), at `now`: `(schedules, hidden)`.
@@ -1346,14 +1786,47 @@ impl Module {
 
     fn pre_claim_summary_here(&mut self, id: u64, private_target: &str) -> String {
         answer(|| {
+            let state = self.schedule(id)?;
+            let dest_id = if private_target.trim().is_empty() {
+                None
+            } else {
+                Some(self.resolve(private_target.trim())?.0)
+            };
             let summary = self.summary(id, private_target)?;
+            let token_name = self.token_name(&state.token, None);
+            let claimable_display =
+                display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
             let fee = summary.fee.as_ref();
             let amount = |value: Option<u128>| value.map(|v| v.to_string());
             let shown = |value: Option<u128>| value.map(display::amount);
+            let short_by = fee.and_then(|f| {
+                f.available
+                    .map(|have| f.needed().saturating_sub(have))
+            });
+            let is_private = summary.destination_kind == AccountKind::Private;
+            let dest_label = match (is_private, dest_id) {
+                (true, Some(target)) => format!("Private/{}", b58(&target)),
+                (true, None) => "your private account".to_string(),
+                (false, _) => format!("Public/{}", b58(&state.beneficiary)),
+            };
+            let disclosure = is_private.then(|| {
+                let beneficiary_label = self.book.display(&state.beneficiary);
+                vesting_sdk::words::privacy_disclosure(
+                    &claimable_display,
+                    &beneficiary_label,
+                    id,
+                    &dest_label,
+                )
+            });
             Ok(ok(json!({ "summary": {
                 "schedule": summary.schedule,
                 "claimable": summary.claimable.to_string(),
-                "claimable_display": display::amount(summary.claimable),
+                "claimable_display": claimable_display,
+                "is_token": state.token != [0u8; 32],
+                "token_name": token_name,
+                "beneficiary": hex::encode(state.beneficiary),
+                "beneficiary_base58": b58(&state.beneficiary),
+                "destination": dest_label,
                 "estimated_fee": summary.estimated_fee.to_string(),
                 "estimated_fee_display": display::amount(summary.estimated_fee),
                 "fee_simulated": fee.is_some(),
@@ -1363,12 +1836,18 @@ impl Module {
                 }),
                 "fee_reserve": amount(fee.map(|f| f.reserve)),
                 "fee_reserve_display": shown(fee.map(|f| f.reserve)),
+                "fee_needed": amount(fee.map(|f| f.needed())),
+                "fee_needed_display": shown(fee.map(|f| f.needed())),
                 "fee_available": amount(fee.and_then(|f| f.available)),
                 "fee_available_display": shown(fee.and_then(|f| f.available)),
+                "short_by": amount(short_by),
+                "short_by_display": shown(short_by),
                 "fee_covered": summary.fee_covered,
+                "fee_lines": vesting_sdk::words::fee_lines(&summary),
                 "revert_reason": fee.and_then(|f| f.revert_reason.clone()),
                 "next_unlock": summary.next_unlock,
-                "destination_kind": if summary.destination_kind == AccountKind::Private { "private" } else { "public" },
+                "destination_kind": if is_private { "private" } else { "public" },
+                "disclosure": disclosure,
             }})))
         })
     }
@@ -1390,8 +1869,8 @@ impl Module {
     /// token definition), `total`, `kind`, flags, authorities); accounts may be names.
     pub fn create(&mut self, input: &str) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
             self.refuse_create_on_earlier()?;
@@ -1400,13 +1879,38 @@ impl Module {
             let mut resolved = Vec::new();
             self.resolve_fields(&mut row, &mut resolved)?;
             let params = wire::create_params(&row)?;
-            let client = self.client()?;
-            match client.create(params) {
+            let sponsor = wire::sponsor(&row)?;
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            #[cfg(feature = "lez")]
+            if let Some(sp) = sponsor {
+                if let Some(AppBackend::Wallet(backend)) =
+                    self.client.as_mut().map(|c| c.backend_mut())
+                {
+                    backend.set_sponsor(sp.deposit, sp.per_claim);
+                }
+            }
+            #[cfg(not(feature = "lez"))]
+            let _ = sponsor;
+            let created = self.client()?.create(params);
+            match created {
                 Ok((id, state, _)) => {
-                    let now = client.now();
+                    let now = self.client()?.now();
+                    let address = self.client()?.backend().schedule_address(id);
+                    let token_name = self.token_name(&state.token, None);
                     Ok(ok(json!({
-                        "id": id, "schedule": wire::schedule_json(id, &state, now),
-                        "resolved": resolved, "tx": self.tx(),
+                        "id": id,
+                        "schedule": wire::schedule_json_named(id, &state, now, token_name.as_deref()),
+                        "schedule_address": address.as_ref().map(b58),
+                        "schedule_address_hex": address.map(hex::encode),
+                        "token_name": token_name,
+                        "resolved": resolved,
+                        "tx": self.tx(),
                     })))
                 }
                 Err(error) => Ok(sdk_fail(error)),
@@ -1417,8 +1921,8 @@ impl Module {
     /// `Client::create_batch`: a JSON array of schedules (one creator), one transaction.
     pub fn create_batch(&mut self, input: &str) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
             self.refuse_create_on_earlier()?;
@@ -1437,6 +1941,13 @@ impl Module {
                 params.push(
                     wire::create_params(&row).map_err(|e| format!("row {}: {e}", index + 1))?,
                 );
+            }
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
             }
             match self.client()?.create_batch(params) {
                 Ok(created) => {
@@ -1468,10 +1979,17 @@ impl Module {
 
     fn claim_public_here(&mut self, id: u64) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
             let caller = self.schedule(id)?.beneficiary;
             match self.client()?.claim_public(id, caller) {
                 Ok((next, amount, _)) => Ok(self.claimed(&next, amount)),
@@ -1489,10 +2007,17 @@ impl Module {
 
     fn claim_private_here(&mut self, id: u64, target: &str) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
             let caller = self.schedule(id)?.beneficiary;
             let (target, _) = self.resolve(target.trim())?;
             let held_private = self
@@ -1526,6 +2051,196 @@ impl Module {
         })
     }
 
+    /// Start a private claim in the background (wallet-folder mode) and return a job id at once
+    /// so proving (5-10 minutes) never blocks the module's call queue. Poll with
+    /// [`Self::claim_private_status`]. Reuses [`Self::claim_private`]'s body verbatim.
+    pub fn claim_private_start(&mut self, id: u64, target: &str) -> String {
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
+        }
+        answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            let already_running = self.private_claim_jobs.values().any(|job| {
+                job.state
+                    .lock()
+                    .map(|s| matches!(*s, PrivateClaimState::Running))
+                    .unwrap_or(false)
+            });
+            if already_running {
+                return Err("A private claim is already proving. Wait for it to finish.".into());
+            }
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return Err("Choose a private account to receive this claim.".into());
+            }
+            let (target_id, _) = self.resolve(trimmed)?;
+            let target_hex = hex::encode(target_id);
+            self.private_claim_seq += 1;
+            let job_id = format!("pc-{}", self.private_claim_seq);
+            let started_ms = now_epoch_ms();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(PrivateClaimState::Running));
+            self.private_claim_jobs.insert(
+                job_id.clone(),
+                PrivateClaimJob {
+                    started_ms,
+                    state: std::sync::Arc::clone(&state),
+                    refreshed_parent: false,
+                },
+            );
+            let dir = self.dir.clone();
+            let settings = self.settings.clone();
+            let password = self.password.clone();
+            let guard = self.guard.clone();
+            let guard_local = self.guard_local;
+            let caching = self.caching;
+            let token_names = self.token_names.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut worker = Module::new(&dir);
+                    worker.settings = settings;
+                    worker.password = password;
+                    worker.guard = guard;
+                    worker.guard_local = guard_local;
+                    worker.caching = caching;
+                    worker.token_names = token_names;
+                    worker.claim_private(id, &target_hex)
+                }));
+                let next = match outcome {
+                    Ok(raw) => {
+                        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
+                            json!({ "ok": false, "error": "The private claim returned an unreadable reply." })
+                        });
+                        if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                            PrivateClaimState::Done(parsed)
+                        } else {
+                            PrivateClaimState::Failed {
+                                error: parsed
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("The private claim failed.")
+                                    .to_string(),
+                                code: parsed
+                                    .get("code")
+                                    .and_then(Value::as_u64)
+                                    .map(|c| c as u32),
+                                detail: parsed
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                            }
+                        }
+                    }
+                    Err(_) => PrivateClaimState::Failed {
+                        error: "Private claim proving stopped unexpectedly.".to_string(),
+                        code: None,
+                        detail: None,
+                    },
+                };
+                if let Ok(mut slot) = state.lock() {
+                    *slot = next;
+                }
+            });
+            Ok(ok(json!({
+                "job": job_id,
+                "status": "running",
+                "started_ms": started_ms,
+            })))
+        })
+    }
+
+    /// Status of a background private claim started with [`Self::claim_private_start`]:
+    /// `status` is `"running"`, `"done"` (with `amount`, `amount_display`, `tx`, `tx_hash`), or
+    /// `"failed"` (with `error`, optional `code` and `detail`).
+    pub fn claim_private_status(&mut self, job_id: &str) -> String {
+        let key = job_id.trim().to_string();
+        let (started_ms, needs_refresh, snapshot) = {
+            let Some(job) = self.private_claim_jobs.get_mut(&key) else {
+                return fail("Unknown private claim job.");
+            };
+            let guard = match job.state.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return ok(json!({
+                        "job": key,
+                        "status": "failed",
+                        "started_ms": job.started_ms,
+                        "elapsed_ms": now_epoch_ms().saturating_sub(job.started_ms),
+                        "error": "Private claim proving stopped unexpectedly.",
+                    }));
+                }
+            };
+            let snapshot = match &*guard {
+                PrivateClaimState::Running => None,
+                PrivateClaimState::Done(val) => Some(Ok(val.clone())),
+                PrivateClaimState::Failed {
+                    error,
+                    code,
+                    detail,
+                } => Some(Err((error.clone(), *code, detail.clone()))),
+            };
+            let needs_refresh = matches!(snapshot, Some(Ok(_))) && !job.refreshed_parent;
+            if needs_refresh {
+                job.refreshed_parent = true;
+            }
+            (job.started_ms, needs_refresh, snapshot)
+        };
+        if needs_refresh {
+            self.forget_reads();
+            #[cfg(not(feature = "lez"))]
+            {
+                // Reload the JSON ledger file written by the worker thread on next read.
+                self.client = None;
+            }
+        }
+        let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
+        match snapshot {
+            None => ok(json!({
+                "job": key,
+                "status": "running",
+                "started_ms": started_ms,
+                "elapsed_ms": elapsed_ms,
+            })),
+            Some(Ok(val)) => {
+                let tx = val.get("tx").cloned().unwrap_or(Value::Null);
+                let tx_hash = tx.get("hash").and_then(Value::as_str).map(str::to_string);
+                ok(json!({
+                    "job": key,
+                    "status": "done",
+                    "started_ms": started_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "amount": val.get("amount").cloned().unwrap_or(Value::Null),
+                    "amount_display": val.get("amount_display").cloned().unwrap_or(Value::Null),
+                    "claimed_total": val.get("claimed_total").cloned().unwrap_or(Value::Null),
+                    "claimed_total_display": val.get("claimed_total_display").cloned().unwrap_or(Value::Null),
+                    "tx": tx,
+                    "tx_hash": tx_hash,
+                }))
+            }
+            Some(Err((error, code, detail))) => {
+                let mut reply = json!({
+                    "job": key,
+                    "status": "failed",
+                    "started_ms": started_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "error": error,
+                });
+                if let Some(code) = code {
+                    reply["code"] = json!(code);
+                }
+                if let Some(detail) = detail {
+                    reply["detail"] = json!(detail);
+                }
+                ok(reply)
+            }
+        }
+    }
+
     /// `Client::cancel`, by the schedule's cancel authority.
     pub fn cancel(&mut self, id: u64) -> String {
         self.routed(id, |m, id| m.cancel_here(id))
@@ -1533,14 +2248,25 @@ impl Module {
 
     fn cancel_here(&mut self, id: u64) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
-            let caller = self.schedule(id)?.cancel_authority;
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            let schedule = self.schedule(id)?;
+            let caller = schedule.cancel_authority;
+            let token = schedule.token;
+            let token_name = self.token_name(&token, None);
             match self.client()?.cancel(id, caller) {
                 Ok((_, refund, _)) => Ok(ok(json!({
-                    "refund": refund.to_string(), "refund_display": display::amount(refund),
+                    "refund": refund.to_string(),
+                    "refund_display": display::amount_of_named(refund, &token, token_name.as_deref()),
                     "tx": self.tx(),
                 }))),
                 Err(error) => Ok(sdk_fail(error)),
@@ -1555,10 +2281,17 @@ impl Module {
 
     fn make_irrevocable_here(&mut self, id: u64) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
             // The cancel authority, or the creator when the wallet holds only that (both may).
             let schedule = self.schedule(id)?;
             let mine = self.wallet_accounts()?;
@@ -1582,14 +2315,25 @@ impl Module {
 
     fn signal_milestone_here(&mut self, id: u64, index: u64) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
-            let caller = self.schedule(id)?.milestone_authority;
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
+            let schedule = self.schedule(id)?;
+            let caller = schedule.milestone_authority;
+            let token = schedule.token;
+            let token_name = self.token_name(&token, None);
             match self.client()?.signal_milestone(id, caller, index as usize) {
                 Ok((_, amount, _)) => Ok(ok(json!({
-                    "amount": amount.to_string(), "amount_display": display::amount(amount),
+                    "amount": amount.to_string(),
+                    "amount_display": display::amount_of_named(amount, &token, token_name.as_deref()),
                     "tx": self.tx(),
                 }))),
                 Err(error) => Ok(sdk_fail(error)),
@@ -1604,10 +2348,17 @@ impl Module {
 
     fn transfer_beneficiary_here(&mut self, id: u64, new_beneficiary: &str) -> String {
         self.forget_reads();
-        if self.names_mode() {
-            return fail(NAMES_NOT_YET);
+        if let Err(e) = self.require_wallet_open() {
+            return fail(e);
         }
         answer(|| {
+            let _ = self.client()?;
+            if !self.wallet_open {
+                return Err(self
+                    .require_wallet_open()
+                    .err()
+                    .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
+            }
             let caller = self.schedule(id)?.beneficiary;
             let (to, name) = self.resolve(new_beneficiary.trim())?;
             match self.client()?.transfer_beneficiary(id, caller, to) {
@@ -2583,7 +3334,7 @@ impl Module {
                                 let same = prev.as_ref().is_some_and(|p| {
                                     p.schedule == known.schedule && p.native == known.native
                                 });
-                                if (was_involved || now_involved) && !same {
+                                if (was_involved || now_involved || mine.is_empty()) && !same {
                                     changed = true;
                                 }
                                 state.schedules.insert(account.clone(), known);
@@ -2591,7 +3342,7 @@ impl Module {
                             // Being created (no schedule yet): read again when touched again.
                             None if found.is_some() => {}
                             None => {
-                                if was_involved {
+                                if was_involved || (mine.is_empty() && prev.is_some()) {
                                     changed = true;
                                 }
                                 state.schedules.remove(&account);

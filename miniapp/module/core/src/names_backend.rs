@@ -203,6 +203,130 @@ pub struct AccountTokenHolding {
     pub total_supply: Option<u128>,
 }
 
+/// Raw actor state bytes for `(account, program)` via `rpc`, returning empty bytes when none.
+pub fn actor_state_rpc(
+    rpc: &RpcClient,
+    account: &AccountId,
+    program: &AccountId,
+) -> Result<Vec<u8>, BackendError> {
+    match rpc.get_actor_state(&base58(account), &base58(program)) {
+        Ok(bytes) => Ok(bytes),
+        // An account with nothing for this program.
+        Err(error) if error.to_string().contains("no state for the program") => Ok(Vec::new()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// Read the vesting program's write-once config PDA `(C, V)` directly via `rpc`.
+pub fn read_on_chain_config_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+) -> Result<Option<ConfigState>, String> {
+    let cfg_addr = config_address(&lee(*program)).into_value();
+    let bytes = actor_state_rpc(rpc, &cfg_addr, program).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let cfg: ConfigState = borsh::from_slice(&bytes)
+        .map_err(|e| format!("could not decode vesting config: {e}"))?;
+    if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
+        return Err(format!(
+            "unexpected vesting config (tag={}, version={})",
+            cfg.tag, cfg.version
+        ));
+    }
+    Ok(Some(cfg))
+}
+
+/// Return the canonical token program pinned in `(C, V)` via `rpc`, cross-checked against
+/// `configured` when set. Fails closed when `(C, V)` is uninitialized or disagrees.
+pub fn canonical_token_program_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    configured: Option<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let cfg = read_on_chain_config_rpc(rpc, program)?
+        .ok_or_else(|| CONFIG_NOT_INITIALIZED_MSG.to_string())?;
+    let on_chain = cfg.token_program.into_value();
+    if let Some(configured) = configured {
+        if configured != on_chain {
+            return Err(format!(
+                "{NON_CANONICAL_TOKEN_MSG} (on-chain config is {}, network profile is {})",
+                base58(&on_chain),
+                base58(&configured)
+            ));
+        }
+    }
+    Ok(on_chain)
+}
+
+/// The token program's state on `account` (a definition or a holding) via `rpc`, or `None`.
+pub fn token_state_rpc(
+    rpc: &RpcClient,
+    account: &AccountId,
+    token_program: &AccountId,
+) -> Result<Option<TokenState>, BackendError> {
+    let bytes = actor_state_rpc(rpc, account, token_program)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    borsh::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| BackendError::Decode(format!("not a token state: {e}")))
+}
+
+/// The token definition at `definition` under `token_program` via `rpc`, if any.
+pub fn token_definition_rpc(
+    rpc: &RpcClient,
+    token_program: &AccountId,
+    definition: &AccountId,
+) -> Result<Option<TokenDefinition>, String> {
+    match token_state_rpc(rpc, definition, token_program).map_err(|e| e.to_string())? {
+        Some(TokenState::Definition(def)) => Ok(Some(def)),
+        _ => Ok(None),
+    }
+}
+
+/// Token holdings of every public account in `accounts` under the canonical token program via `rpc`.
+pub fn token_holdings_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    token_program: Option<[u8; 32]>,
+    accounts: &[WalletAccount],
+) -> Result<Vec<AccountTokenHolding>, String> {
+    let Some(tp) = token_program else {
+        return Ok(Vec::new());
+    };
+    let _canonical = canonical_token_program_rpc(rpc, program, token_program)?;
+    let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for account in accounts.iter().filter(|a| !a.private) {
+        let holding = match token_state_rpc(rpc, &account.id, &tp).map_err(|e| e.to_string())? {
+            Some(TokenState::Holding(holding)) => holding,
+            _ => continue,
+        };
+        let definition = *holding.definition_id.value();
+        let def = if let Some(cached) = defs.get(&definition) {
+            cached.clone()
+        } else {
+            let fetched = token_definition_rpc(rpc, &tp, &definition).ok().flatten();
+            defs.insert(definition, fetched.clone());
+            fetched
+        };
+        let name = def
+            .as_ref()
+            .and_then(|d| crate::display::clean_token_name(&d.name));
+        out.push(AccountTokenHolding {
+            account: account.id,
+            definition,
+            name,
+            balance: holding.balance,
+            total_supply: def.as_ref().map(|d| d.total_supply),
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct IdMap {
     next: ScheduleId,

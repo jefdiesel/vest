@@ -1,12 +1,12 @@
 // Vest: pay tokens out over time, or claim what has vested to you (Logos RFP-017).
 //
-// Two modules do the work. The `vesting` core module (../module) reads the network: schedules,
-// the clock, what is claimable, and builds the claim call. The person's Names Wallet (the `names`
-// module, its Wallet Provider SDK) shows Vest the accounts the person chooses and signs every
-// change once the person approves it in the Names app: Vest never sees a key, and has no signer
-// of its own. Vest talks to the wallet only through the Names Wallet SDK (NamesWallet.qml +
-// NamesWalletSDK.mjs, copied unchanged from the Names repository's sdk/qml/), which finds the
-// wallet installed (Names, or another that implements the SDK) and never makes Vest name one.
+// Two ways to sign, plus a read-only view when no wallet is connected.
+// The `vesting` core module (../module) reads the network: schedules, the clock, what is claimable,
+// and builds calls. By default Vest signs through the person's Names Wallet (via NamesWallet.qml +
+// NamesWalletSDK.mjs, copied unchanged from the Names repository's sdk/qml/), which keeps keys in
+// its own app and shows its own approval screen. As an alternative, the person can open a local
+// LEZ wallet folder directly in Vest (password kept in memory only, confirmation sheet before every
+// write, non-blocking private proving). Without any signer, Vest opens on a working read-only view.
 //
 // Guides are built in: a "How it works" path for paying out and for receiving, shown on first run
 // and one click from the header; the choices explained where they are made; what happens next
@@ -35,8 +35,9 @@ Item {
     property real effectiveTimeAt: 0           // this computer's time when effectiveTime was read (countdowns)
     readonly property bool bridgeReady: typeof logos !== "undefined" && !!logos.callModule
     readonly property bool chainOpen: info !== null && info.connected === true
+    onChainOpenChanged: if (chainOpen) startScan()
 
-    // ── Names Wallet (the Names Wallet SDK) ────────────────────────────────────────
+    // ── Signer seam: Names Wallet (default) or a local LEZ wallet folder ───────────
     NamesWallet { id: wallet; app: "vesting_ui"; bridge: typeof logos !== "undefined" ? logos : null }
     readonly property bool zoneMismatch: wallet.config !== null && info !== null && info.network !== null
         && Logic.zoneProblem(wallet.config, info.network.chain_id, root.networkName, info.network.zone_id, info.network.rpc) !== ""
@@ -44,6 +45,21 @@ Item {
     readonly property string namesState: root.zoneMismatch && (wallet.status === "connected" || wallet.status === "disconnected" || wallet.status === "asking") ? "otherZone" : wallet.status
     onNamesStateChanged: if (namesState === "connected") connectError = ""
     readonly property string namesProblem: namesState === "otherZone" ? Logic.otherZoneMessage(root.networkName) : wallet.problem
+    readonly property bool walletFolderMode: info !== null && info.signer === "wallet"
+    readonly property bool walletFolderOpen: walletFolderMode && info.wallet_open === true
+    readonly property bool walletFolderLocked: walletFolderMode && !walletFolderOpen && info.wallet_locked === true
+    // "" (read-only) | "names" | "wallet"
+    readonly property string activeSigner: walletFolderOpen ? "wallet" : (namesState === "connected" && !walletFolderMode ? "names" : "")
+    readonly property bool hasSigner: activeSigner !== ""
+    function isWalletSigner() { return activeSigner === "wallet" }
+    property bool walletSetupOpen: false       // inline folder setup inside the top banner
+    property bool settingsWalletExpanded: false // LEZ wallet folder panel open in Settings
+    property bool walletOpening: false
+    property string walletError: ""
+    property string walletDirInput: ""         // saved folder path only (password never kept here)
+    property var walletCreateSheet: null       // wallet-folder Create confirmation sheet
+    property var walletTransferSheet: null     // wallet-folder Transfer confirmation sheet
+    property var walletPrivateJob: null        // {job, scheduleId, amountDisplay, isToken, startedAt}
     property bool connecting: false
     property string connectError: ""
     property var accessRequest: null           // the connect request while it waits
@@ -56,24 +72,24 @@ Item {
     // schedules created, claimed publicly, cancelled and changed through propose_call)
     readonly property bool namesReachesTokens: Logic.namesReachesTokens(wallet.features)
     // A token schedule can't be claimed to the public account until Names reaches token accounts:
-    // "My public account" is not offered for it (round 5, R5-1).
-    readonly property bool publicTokenClaimBlocked: !!selected && Logic.tokenWriteProblem(wallet.features, !Logic.isNative(selected.token), "claim") !== ""
+    // "My public account" is not offered for it (round 5, R5-1). Wallet-folder mode signs directly.
+    readonly property bool publicTokenClaimBlocked: !isWalletSigner() && !!selected && Logic.tokenWriteProblem(wallet.features, !Logic.isNative(selected.token), "claim") !== ""
     property var customTokenCheck: null        // R5-5: {text, checking, ok, error, name} for the typed token
     property int scanFailures: 0               // discover calls failed in a row (retried with backoff)
-    readonly property bool connected: namesState === "connected" && chainOpen
+    readonly property bool connected: hasSigner && chainOpen
     onConnectedChanged: {
         if (connected) {
             startScan()
         } else {
-            resetScan()
-            if (namesState !== "connected" && accountsSent) {
+            if (!chainOpen) resetScan()
+            if (namesState !== "connected" && !walletFolderMode && accountsSent) {
                 accountsSent = false
                 call("set_accounts", ["[]"], function() {})
             }
         }
     }
-    // Creates, cancels, milestones and transfers need Names Wallet 0.18+ (calls that read the clock).
-    readonly property bool canWrite: namesCanCall
+    // Creates, cancels, milestones and transfers need either an open wallet folder or Names Wallet 0.18+.
+    readonly property bool canWrite: isWalletSigner() ? true : (activeSigner === "names" && namesCanCall)
 
     // ── View state ──────────────────────────────────────────────────────────────────
     property string tab: "claimable"           // claimable | unvested | pay | settings (the left menu)
@@ -205,28 +221,30 @@ Item {
     property var transferTo: null              // the transfer box, checked: {ok, text} or null
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
-    readonly property var recipientSchedules: schedules.filter(function(s) { return s.mine.beneficiary })
-    readonly property var claimableSchedules: Logic.paying(schedules, "claimable")
-    readonly property var unvestedSchedules: Logic.paying(schedules, "unvested")
-    readonly property var closedSchedules: Logic.paying(schedules, "closed")
+    readonly property bool canReadChain: chainOpen || hasSigner
+    readonly property var recipientSchedules: hasSigner ? schedules.filter(function(s) { return s.mine.beneficiary }) : schedules
+    readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner)
+    readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner)
+    readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner)
     readonly property bool receiving: tab === "claimable" || tab === "unvested"
     // The schedules of the menu entry on screen; the detail shows the chosen one (or the first).
     readonly property var shownSchedules: tab === "claimable" ? claimableSchedules
         : tab === "unvested" ? unvestedSchedules.concat(closedSchedules) : []
-    readonly property var menu: Logic.menuItems(schedules)
+    readonly property var menu: Logic.visibleMenuItems(schedules, hasSigner)
     // A wide window has the menu on the left; a narrow one has it as a row at the top.
     readonly property bool wide: width >= 860
-    readonly property bool menuShown: connected
+    readonly property bool menuShown: chainOpen || hasSigner
     readonly property string scanText: scanBusy && scan === null ? "Looking for schedules on the chain…" : Logic.scanLine(scan)
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
-    readonly property bool receiveScanWaiting: receiving && connected && !scanDone
+    readonly property bool receiveScanWaiting: receiving && chainOpen && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
-    readonly property string actingForText: Logic.actingForLine(grantedAccounts.length ? grantedAccounts : accounts, names)
+    readonly property string actingForText: hasSigner ? Logic.actingForLine(activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts, names) : ""
     readonly property string newText: Logic.newLine(newFound, names)
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
-    readonly property var mySchedules: schedules.filter(function(s) {
-        return s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority })
+    readonly property var mySchedules: hasSigner
+        ? schedules.filter(function(s) { return s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority })
+        : schedules
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
@@ -243,8 +261,8 @@ Item {
     readonly property var activeToken: isTokenCreate ? Logic.createTokenInfo(selectedHolding, customTokenCheck, customTokenField.text) : null
     readonly property string activeTokenUnit: isTokenCreate ? Logic.tokenUnit(activeToken) : "LEZ"
     readonly property int activeTokenDecimals: activeToken ? activeToken.decimals : 0
-    readonly property bool privateSupported: Logic.privateClaimSupported(wallet.features)
-    readonly property bool privateReady: Logic.privateClaimReady(wallet.features, accounts)
+    readonly property bool privateSupported: isWalletSigner() ? true : Logic.privateClaimSupported(wallet.features)
+    readonly property bool privateReady: isWalletSigner() ? privateAccountList.length > 0 : Logic.privateClaimReady(wallet.features, accounts)
     readonly property string networkName: info && info.network && info.network.name ? info.network.name : ""
     readonly property int nativeDecimals: info && info.settings && info.settings.decimals !== null && info.settings.decimals !== undefined
         ? Number(info.settings.decimals)
@@ -253,24 +271,39 @@ Item {
     readonly property string firstAccount: accounts.length ? accounts[0].base58 : ""
     readonly property bool guideDone: info !== null && firstAccount !== ""
         && ((info.settings || {}).guide_done || []).indexOf(firstAccount) >= 0
-    // C1: the steps card holds Connect, so it shows whenever Vest is disconnected.
+    // C1: the steps card holds Connect when Names Wallet is available; in read-only/wallet-folder
+    // modes the compact signer banner handles signer choice instead.
     readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)
+        && !walletFolderMode
+        && ["missing", "none", "choose", "unsupported", "otherZone"].indexOf(namesState) < 0
+    readonly property var banner: Logic.signerBanner({
+        hasSigner: hasSigner,
+        walletFolderLocked: walletFolderLocked,
+        walletDir: info && info.settings ? info.settings.wallet_dir : "",
+        namesState: namesState,
+        networkName: networkName,
+        chainOpen: chainOpen
+    })
     // 0.9.3: where a claim can go besides the beneficiary's own account, and whether that account
     // already holds another token (then it can't receive this schedule's token).
     // Vt1 item 1: an earlier schedule's holdings are its own token program's (null: not known yet).
     readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
-    readonly property var otherDestinations: Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
+    readonly property var otherDestinations: isWalletSigner() ? [] : Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
     readonly property string slotTakenText: Logic.slotTakenLine(selected, selectedHoldings || [])
-    readonly property bool destChoicesShown: privateReady || otherDestinations.length > 0
+    readonly property bool destChoicesShown: hasSigner && (privateReady || otherDestinations.length > 0)
     readonly property var chosenOther: claimDest.indexOf("Public/") === 0
         ? (otherDestinations.filter(function(d) { return d.id === claimDest })[0] || null) : null
-    readonly property bool claimDestUsable: claimDest === "public" ? !(publicTokenClaimBlocked || slotTakenText !== "")
-        : claimDest.indexOf("Public/") === 0 ? !!(chosenOther && chosenOther.usable) : true
+    readonly property bool claimDestUsable: hasSigner && (claimDest === "public" ? !(publicTokenClaimBlocked || slotTakenText !== "")
+        : claimDest.indexOf("Public/") === 0 ? !!(chosenOther && chosenOther.usable) : true)
     // C11: Create's grey look and whether it takes a press are the same test.
-    readonly property bool createAllowed: Logic.createAllowed(namesCanCall, Logic.tokenWriteProblem(wallet.features, isTokenCreate, "create"),
-        cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
+    readonly property bool createAllowed: isWalletSigner()
+        ? Logic.createAllowed(true, "", cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
+        : (activeSigner === "names"
+            ? Logic.createAllowed(namesCanCall, Logic.tokenWriteProblem(wallet.features, isTokenCreate, "create"),
+                cAssetMode, Logic.tokenCheckProblem(customTokenCheck, customTokenField.text))
+            : false)
     readonly property int receiveAt: Logic.receiveStep({ connected: connected, schedules: recipientSchedules.length > 0,
-        claimable: !!(selected && Logic.above(selected.claimable || "0", "0")), approving: claimRequest !== null })
+        claimable: !!(selected && Logic.above(selected.claimable || "0", "0")), approving: claimRequest !== null || walletPrivateJob !== null })
     readonly property int payAt: Logic.payStep({ connected: connected, justCreated: justCreated, manages: mySchedules.length > 0 })
 
     function viewTime() { return root.effectiveTime > 0 ? root.effectiveTime : root.tick }
@@ -289,7 +322,7 @@ Item {
     readonly property var timedSchedules: tab === "pay" ? mySchedules : shownSchedules
     readonly property bool appShown: root.visible && Qt.application.state !== Qt.ApplicationHidden
         && Qt.application.state !== Qt.ApplicationSuspended
-    readonly property bool clockWanted: connected && appShown && Logic.anyUnlocking(timedSchedules, viewTime())
+    readonly property bool clockWanted: chainOpen && appShown && Logic.anyUnlocking(timedSchedules, viewTime())
     property real clockReadAt: 0               // this computer's time of the last `now` asked
     onClockWantedChanged: if (clockWanted && Date.now() - clockReadAt > 30000) readClock(true)
     Timer { id: clockTimer; interval: 60000; repeat: true; running: root.clockWanted; onTriggered: root.readClock(true) }
@@ -301,7 +334,7 @@ Item {
         var before = effectiveTime
         clockReadAt = Date.now()
         call("now", [], function(n) {
-            if (!n.ok || !Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
+            if (!n.ok || !Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading)) return
             setChainTime(n.time)
             if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()
         })
@@ -342,7 +375,11 @@ Item {
     function readNames() {
         stopBalanceRetry()
         wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
-            if (w.state !== "connected" || root.zoneMismatch) { loading = false; return }
+            if (w.state !== "connected" || root.zoneMismatch) {
+                // Read-only chain view still lists and opens schedules without a wallet.
+                readChain()
+                return
+            }
             namesAccountsRead(w.accounts)
             maybeResumePrivateClaim()
         })
@@ -369,13 +406,14 @@ Item {
     }
 
     function readAccounts() {
+        if (!hasSigner) { accounts = []; return }
         var gen = connGen
         call("accounts", [], function(a) {
             // C1: an answer from before a disconnect must not bring the old accounts back.
-            if (!Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
+            if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner)) return
             if (!a.ok) return
             accounts = a.accounts || []
-            // "Paid from" must be an account Names Wallet gives now (not one of an earlier connection).
+            // "Paid from" must be an account the active signer holds now.
             if (!findById(publicAccounts, cCreator))
                 cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
             if (accounts.length) creatorWanted = ""
@@ -398,11 +436,19 @@ Item {
     }
 
     function readTokenHoldings() {
+        if (!hasSigner) {
+            tokenHoldings = []
+            tokenHoldingsEarlier = []
+            tokenHoldingsLoading = false
+            tokenHoldingsError = ""
+            tokenHoldingsLoaded = false
+            return
+        }
         tokenHoldingsLoading = true
         tokenHoldingsError = ""
         var gen = connGen
         call("token_holdings", [], function(r) {
-            if (!Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")) return
+            if (!Logic.answerCurrent(gen, root.connGen, root.hasSigner)) return
             tokenHoldingsLoading = false
             if (!r.ok) {
                 tokenHoldingsError = r.error || "Couldn't read token holdings."
@@ -480,6 +526,11 @@ Item {
     /// R5-9: read the shared accounts' balances again (money can arrive from elsewhere), then what
     /// "Paid from" and the token choices show. On each scan tick and when Vest is shown again.
     function refreshBalances() {
+        if (isWalletSigner()) {
+            readAccounts()
+            readTokenHoldings()
+            return
+        }
         if (namesState !== "connected" || !balanceAccounts.length || balanceRetryTimer.running) return
         var gen = balanceGen
         wallet.balances(function(b) {
@@ -556,10 +607,134 @@ Item {
         })
     }
 
+    // ── Wallet folder signer helpers (password kept in memory in the module only) ──
+
+    function openWalletSetup() {
+        walletError = ""
+        walletSetupOpen = true
+        if (walletDirInput === "" && info && info.settings && info.settings.wallet_dir)
+            walletDirInput = info.settings.wallet_dir
+    }
+
+    function openWalletFolder(dirText, pwText) {
+        var dir = String(dirText || "").trim()
+        var pw = String(pwText || "")
+        if (typeof bannerWalletPassword !== "undefined") bannerWalletPassword.text = ""
+        if (typeof bannerLockedPassword !== "undefined") bannerLockedPassword.text = ""
+        if (typeof settingsWalletPassword !== "undefined") settingsWalletPassword.text = ""
+        if (dir === "") {
+            walletError = "Enter a LEZ wallet folder path (for example, ~/.lee/wallet)."
+            return
+        }
+        walletDirInput = dir
+        walletOpening = true
+        walletError = ""
+        busy = true
+        workingOn = "walletOpen"
+        resultAt = ""
+        resultFor = ""
+        lastDetail = ""
+        var patch = { signer: "wallet", wallet_dir: dir, password: pw }
+        call("configure", [JSON.stringify(patch)], function(r) {
+            walletOpening = false
+            busy = false
+            workingOn = ""
+            if (r.network) info = r
+            if (!r.ok) {
+                walletError = Logic.walletFolderError(r.error)
+                return
+            }
+            walletError = ""
+            walletSetupOpen = false
+            connGen += 1
+            resetScan()
+            accountsSent = false
+            readChain()
+            startScan()
+            say("Opened LEZ wallet folder.")
+        }, 60000)
+    }
+
+    function closeWalletFolder() {
+        walletError = ""
+        if (typeof bannerWalletPassword !== "undefined") bannerWalletPassword.text = ""
+        if (typeof bannerLockedPassword !== "undefined") bannerLockedPassword.text = ""
+        if (typeof settingsWalletPassword !== "undefined") settingsWalletPassword.text = ""
+        walletPrivatePollTimer.stop()
+        walletPrivateJob = null
+        walletCreateSheet = null
+        walletTransferSheet = null
+        confirm = null
+        sheet = null
+        busy = true
+        workingOn = "walletClose"
+        resultAt = ""
+        resultFor = ""
+        lastDetail = ""
+        call("close_wallet", [], function(r) {
+            busy = false
+            workingOn = ""
+            connGen += 1
+            accounts = []
+            cCreator = ""
+            tokenHoldings = []
+            tokenHoldingsEarlier = []
+            tokenHoldingsProgram = ""
+            tokenHoldingsLoading = false
+            tokenHoldingsError = ""
+            tokenHoldingsLoaded = false
+            walletDirInput = ""
+            walletSetupOpen = false
+            if (r.network) info = r
+            resetScan()
+            say("Stopped using the wallet folder.")
+            readNames()
+        }, 60000)
+    }
+
+    function chooseConnectNames() {
+        walletSetupOpen = false
+        walletError = ""
+        if (walletFolderMode) {
+            if (typeof bannerWalletPassword !== "undefined") bannerWalletPassword.text = ""
+            if (typeof settingsWalletPassword !== "undefined") settingsWalletPassword.text = ""
+            walletPrivatePollTimer.stop()
+            walletPrivateJob = null
+            walletCreateSheet = null
+            walletTransferSheet = null
+            confirm = null
+            sheet = null
+            call("close_wallet", [], function(r) {
+                if (r.network) info = r
+                connGen += 1
+                accounts = []
+                resetScan()
+                if (["missing", "none", "unsupported"].indexOf(namesState) >= 0) {
+                    refresh()
+                    say("Names Wallet wasn't found in Basecamp. Install and open Names Wallet, or use a LEZ wallet folder.")
+                } else if (namesState === "otherZone") {
+                    openNamesWallet()
+                } else {
+                    connectNames()
+                }
+            }, 60000)
+            return
+        }
+        if (["missing", "none", "unsupported"].indexOf(namesState) >= 0) {
+            refresh()
+            say("Names Wallet wasn't found in Basecamp. Install and open Names Wallet, or use a LEZ wallet folder.")
+            return
+        }
+        if (namesState === "otherZone") {
+            openNamesWallet()
+            return
+        }
+        connectNames()
+    }
+
     // ── Reading ─────────────────────────────────────────────────────────────────────
 
-    /// The vesting module's settings, then the wallet. Vest signs only through the wallet: a
-    /// wallet-folder signer saved by an older Vest is switched off once.
+    /// The vesting module's settings, then the active signer (Names Wallet or saved wallet folder).
     function refresh() {
         loading = true
         call("settings", [], function(r) {
@@ -567,12 +742,16 @@ Item {
             info = r
             fillSettings(r)
             if (r.signer === "wallet") {
-                call("configure", [JSON.stringify({ signer: "names" })], function(again) { if (again.network) info = again; readNames() }, 60000)
+                readChain()
+                if (r.connected && !scanBusy) {
+                    scanProblem = ""
+                    startScan()
+                }
                 return
             }
             readNames()
         })
-        if (connected && !scanBusy) {
+        if (chainOpen && !scanBusy) {
             scanProblem = ""
             discoverOnce()
         }
@@ -582,13 +761,23 @@ Item {
         readAccounts()
         readTokenHoldings()
         var gen = connGen
-        var current = function() { return Logic.answerCurrent(gen, root.connGen, root.namesState === "connected") }
+        var current = function() { return Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading) }
         readClock(false)
         call("list", [], function(l) {
             loading = false
             listPending = false
             // The settings read is what opens chainOpen after the first list, so it always runs.
-            call("settings", [], function(again) { if (again.ok) info = again })
+            call("settings", [], function(again) {
+                if (again.ok) {
+                    var wasOpen = root.walletFolderOpen
+                    info = again
+                    if (again.wallet_open && !wasOpen) {
+                        readAccounts()
+                        readTokenHoldings()
+                    }
+                    if (again.connected) startScan()
+                }
+            })
             // C1: a list asked before a disconnect must not bring the old schedules back.
             if (!current()) return
             if (!l.ok) { say(l.error || "Couldn't read your schedules.", true); return }
@@ -599,7 +788,7 @@ Item {
             if (l.time) setChainTime(l.time)
             if (sheet !== null) {
                 var freshSheet = findById(schedules, sheet.schedule.id)
-                if (freshSheet && !Logic.isClosed(freshSheet) && !((sheet.kind === "cancel" || sheet.kind === "irrevocable") && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = { kind: sheet.kind, schedule: freshSheet }
+                if (freshSheet && !Logic.isClosed(freshSheet) && !((sheet.kind === "cancel" || sheet.kind === "irrevocable") && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = Object.assign({}, sheet, { schedule: freshSheet })
                 else sheet = null
             }
             if (pendingAction !== null && pendingAction.snapshot) {
@@ -669,7 +858,7 @@ Item {
     }
 
     function startScan() {
-        if (!connected || !accountsSent || scanStarted) return
+        if (!chainOpen || (activeSigner === "names" && !accountsSent) || scanStarted) return
         scanStarted = true
         discoverOnce()
     }
@@ -746,14 +935,14 @@ Item {
     /// schedule it adds or changes is read with the rest (`list`), and new ones paying you are
     /// said in one line.
     function discoverOnce() {
-        if (scanBusy || !connected) return
+        if (scanBusy || !chainOpen) return
         scanBusy = true
         var gen = scanGen
         call("discover", ["2000"], function(r) {
             root.lastDetail = ""
             scanBusy = false
-            if (!connected || gen !== scanGen) {
-                if (connected && accountsSent) {
+            if (!chainOpen || gen !== scanGen) {
+                if (chainOpen && (activeSigner !== "names" || accountsSent)) {
                     scanStarted = true
                     Qt.callLater(discoverOnce)
                 }
@@ -810,6 +999,7 @@ Item {
 
     function fillSettings(r) {
         var s = r.settings || {}
+        walletDirInput = s.wallet_dir || ""
         networkFileField.text = s.network_file || ""
         rpcField.text = s.rpc || ""
         chainField.text = s.chain_id || ""
@@ -934,8 +1124,9 @@ Item {
     onTabChanged: {
         if (tab === "pay") refreshBalances()
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
-        if (!claimRequest) confirm = null
-        if (tab !== "pay") sheet = null
+        if (!claimRequest && !walletPrivateJob) confirm = null
+        if (tab !== "pay") { sheet = null; walletCreateSheet = null }
+        if (tab !== "claimable" && tab !== "unvested") walletTransferSheet = null
         copiedKey = ""
         Qt.callLater(root.pickWorkingDest)
         // Vt2 item 1: a send's result stays (Logic.resultKept) until another action or Close.
@@ -1179,6 +1370,168 @@ Item {
         }
     }
 
+    // ── Wallet-folder direct claims (pre_claim_summary -> confirm -> claim_public / claim_private_start) ──
+
+    function beginWalletPublicClaim(s) {
+        busy = true
+        workingOn = "summary"
+        readChain()
+        call("pre_claim_summary", [Logic.scheduleArg(s), ""], function(r) {
+            busy = false
+            workingOn = ""
+            if (!Logic.sameSelection(s, root.selected, root.receiving)) return
+            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check this claim.", true); return }
+            var sum = r.summary
+            var parsed = Logic.walletPublicFee(sum, root.nativeDecimals)
+            confirm = {
+                id: String(s.id),
+                walletSigner: true,
+                isPrivate: false,
+                isToken: !Logic.isNative(s.token),
+                vestsOverTime: Logic.vestsOverTime(s),
+                allClaimed: Logic.claimTakesTheRest(s),
+                snapshot: Logic.scheduleSnapshot(s),
+                amount: sum.claimable || "",
+                amountDisplay: sum.claimable_display || s.claimable_display,
+                destAccount: s.beneficiary,
+                to: "",
+                approveAs: "",
+                feePayer: s.beneficiary,
+                feeText: parsed.fee,
+                fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+            }
+        }, 120000)
+    }
+
+    function beginWalletPrivateClaim(s, privateAccount) {
+        busy = true
+        workingOn = "summary"
+        readChain()
+        call("pre_claim_summary", [Logic.scheduleArg(s), privateAccount], function(r) {
+            busy = false
+            workingOn = ""
+            if (!Logic.sameSelection(s, root.selected, root.receiving)) return
+            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(r.error || "Couldn't check this private claim.", true); return }
+            var sum = r.summary
+            var checked = Logic.walletPrivateCheck(sum, root.nativeDecimals, root.names)
+            confirm = {
+                id: String(s.id),
+                walletSigner: true,
+                isPrivate: true,
+                isToken: sum.is_token === true || !Logic.isNative(s.token),
+                vestsOverTime: Logic.vestsOverTime(s),
+                allClaimed: Logic.claimTakesTheRest(s),
+                snapshot: Logic.scheduleSnapshot(s),
+                amount: sum.claimable || "",
+                amountDisplay: sum.claimable_display || s.claimable_display,
+                destAccount: sum.destination || privateAccount,
+                signer: "Public/" + Logic.base58Of(s.beneficiary),
+                signerHex: s.beneficiary,
+                disclosure: checked.disclosure,
+                checkingFee: false,
+                checkStartedAt: 0,
+                needsProver: false,
+                quoteChecked: true,
+                checkResult: checked.check,
+                feeText: checked.parsed.fee,
+                fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }
+            }
+        }, 120000)
+    }
+
+    function confirmWalletPublicClaim(c) {
+        var sid = String(c.id || "")
+        resultAt = "claim"
+        resultFor = sid
+        lastDetail = ""
+        busy = true
+        workingOn = "claim"
+        call("claim_public", [sid], function(r) {
+            busy = false
+            workingOn = ""
+            confirm = null
+            resultAt = "claim"
+            resultFor = sid
+            if (!r.ok) {
+                say(r.error || "Couldn't claim.", true, "", false, "", true)
+                return
+            }
+            var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+            say("Claimed " + (r.amount_display || c.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
+                Logic.nextLine("claim", { native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
+            refresh()
+        }, 180000)
+    }
+
+    function confirmWalletPrivateClaim() {
+        if (!confirm || !confirm.walletSigner || !confirm.isPrivate || !confirm.fee.ok) return
+        var c = confirm
+        var sid = String(c.id || "")
+        resultAt = "claim"
+        resultFor = sid
+        lastDetail = ""
+        busy = true
+        workingOn = "claim"
+        call("claim_private_start", [sid, c.destAccount], function(r) {
+            if (!r.ok || !r.job) {
+                busy = false
+                workingOn = ""
+                say(r.error || "Couldn't start the private claim.", true, "", false, "", true)
+                return
+            }
+            walletPrivateJob = {
+                job: String(r.job),
+                scheduleId: sid,
+                amountDisplay: c.amountDisplay || "",
+                isToken: !!c.isToken,
+                allClaimed: !!c.allClaimed,
+                startedAt: Date.now()
+            }
+            walletPrivatePollTimer.restart()
+        }, 60000)
+    }
+
+    function pollWalletPrivateClaim() {
+        if (!walletPrivateJob) { walletPrivatePollTimer.stop(); return }
+        var j = walletPrivateJob
+        call("claim_private_status", [j.job], function(r) {
+            if (!walletPrivateJob || walletPrivateJob.job !== j.job) return
+            if (!r.ok) {
+                walletPrivatePollTimer.stop()
+                walletPrivateJob = null
+                busy = false
+                workingOn = ""
+                confirm = null
+                resultAt = "claim"
+                resultFor = j.scheduleId
+                say(r.error || "Lost track of the private claim.", true, "", false, "", true)
+                return
+            }
+            if (r.status === "running") {
+                walletPrivatePollTimer.restart()
+                return
+            }
+            walletPrivatePollTimer.stop()
+            walletPrivateJob = null
+            busy = false
+            workingOn = ""
+            confirm = null
+            resultAt = "claim"
+            resultFor = j.scheduleId
+            if (r.status === "done") {
+                var tx = r.tx_hash ? String(r.tx_hash) : (r.tx && r.tx.hash ? String(r.tx.hash) : "")
+                say("Claimed " + (r.amount_display || j.amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
+                    Logic.nextLine("claim", { isPrivate: true, native: !j.isToken, allClaimed: !!j.allClaimed }), false, tx, true)
+                refresh()
+            } else {
+                if (r.detail) lastDetail = String(r.detail)
+                say(r.error || "The private claim failed.", true, "", false, "", true)
+                refresh()
+            }
+        }, 30000)
+    }
+    Timer { id: walletPrivatePollTimer; interval: 2000; repeat: false; onTriggered: root.pollWalletPrivateClaim() }
+
     /// The module builds the claim call; the person sees it here, then approves it in their
     /// wallet. Claims go to the schedule's (public) beneficiary account, or (0.9.3) to another of
     /// the person's shared public accounts (`claimDest` "Public/<base58>"): the beneficiary still
@@ -1190,6 +1543,7 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         say("")
+        if (isWalletSigner()) { beginWalletPublicClaim(s); return }
         // A token schedule is claimed publicly only through Names Wallet 0.21 or later.
         var tokenProblem = Logic.tokenWriteProblem(wallet.features, !Logic.isNative(s.token), "claim")
         if (tokenProblem !== "") { say(tokenProblem, true); return }
@@ -1236,6 +1590,7 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         say("")
+        if (isWalletSigner()) { beginWalletPrivateClaim(s, privateAccount); return }
         busy = true
         workingOn = "summary"
         privateClaimGen += 1
@@ -1277,6 +1632,7 @@ Item {
 
     function openPrivateClaim() {
         if (!confirm || !confirm.isPrivate || !confirm.fee.ok) return
+        if (confirm.walletSigner) { confirmWalletPrivateClaim(); return }
         wallet.open()
     }
 
@@ -1337,6 +1693,7 @@ Item {
     function confirmClaim() {
         if (!confirm || !confirm.fee.ok) return
         var c = confirm
+        if (c.walletSigner) { confirmWalletPublicClaim(c); return }
         var sid = String(c.id || "")
         var snap = c.snapshot || Logic.scheduleSnapshot(findById(schedules, sid))
         resultAt = "claim"
@@ -1412,6 +1769,40 @@ Item {
         if (claimRequest) wallet.withdraw(claimRequest.request, function() {}, function(r) { resultAt = "claim"; resultFor = scheduleId; say(r.error, true) })
     }
 
+    function askWalletTransfer(id, typed) {
+        var s = selected
+        var targetLabel = transferTo && transferTo.ok ? transferTo.text : typed.account
+        walletTransferSheet = {
+            id: String(id),
+            schedule: s,
+            target: typed.account,
+            sheet: Logic.walletActionSheet("transfer", { schedule: s, target: typed.account, targetLabel: targetLabel }, root.names)
+        }
+    }
+
+    function confirmWalletTransfer() {
+        if (!walletTransferSheet) return
+        var w = walletTransferSheet
+        walletTransferSheet = null
+        resultAt = "transfer"
+        resultFor = w.id
+        lastDetail = ""
+        busy = true
+        workingOn = "transfer"
+        call("transfer_beneficiary", [w.id, w.target], function(r) {
+            busy = false
+            workingOn = ""
+            resultAt = "transfer"
+            resultFor = w.id
+            if (!r.ok) { say(r.error || "Couldn't transfer schedule.", true, "", false, "", true); return }
+            var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+            var transferCode = Logic.scheduleCodeShort(w.schedule ? w.schedule.address_base58 || w.schedule.address : "")
+            transferField.text = ""
+            say("Schedule " + (w.schedule ? Logic.scheduleNumber(w.schedule) : w.id) + (transferCode ? " · " + transferCode : "") + " now goes to " + w.target + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
+            refresh()
+        }, 180000)
+    }
+
     function doTransfer(id, target) {
         resultAt = "transfer"
         resultFor = String(id)
@@ -1419,6 +1810,7 @@ Item {
         var typed = Logic.accountInput(target)
         if (!typed.ok) { say("Enter the address or LNS name of the person receiving.", true); return }
         if (Logic.problemRole(typed.account) !== "") { say(Logic.problemRole(typed.account), true); return }
+        if (isWalletSigner()) { askWalletTransfer(id, typed); return }
         namesWrite("transfer", "transfer_call", [String(id), typed.account], function(built, v) {
             var tx = Logic.requestTx(v)
             var transferCode = Logic.scheduleCodeShort(built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
@@ -1599,8 +1991,10 @@ Item {
         var p = sharedParams()
         var isTok = root.isTokenCreate
         var tokUnit = root.activeTokenUnit
-        var tokenProblem = Logic.tokenWriteProblem(wallet.features, isTok, "create")
-        if (tokenProblem !== "") { say(tokenProblem, true); return }
+        if (!isWalletSigner()) {
+            var tokenProblem = Logic.tokenWriteProblem(wallet.features, isTok, "create")
+            if (tokenProblem !== "") { say(tokenProblem, true); return }
+        }
         var typedProblem = cAssetMode === "custom" ? Logic.tokenCheckProblem(customTokenCheck, customTokenField.text) : ""
         if (typedProblem !== "") { say(typedProblem, true); return }
         if (isTok) {
@@ -1657,7 +2051,36 @@ Item {
         // What was sent, kept for the receipt: the form may change while Names Wallet asks.
         var creatorId = cCreator
         var sentPayee = root.payee
-        namesWrite("create", "create_call", [JSON.stringify(Logic.toCreateRow(p, creatorId))], function(built, v) {
+        var rowObj = Logic.toCreateRow(p, creatorId)
+        if (isWalletSigner()) {
+            var totalBase = cKind === "milestone" ? Logic.sumAmounts(p.tranches) : p.amount
+            var amtDisp = isTok
+                ? Logic.tokenAmountText(totalBase, tokUnit, root.activeTokenDecimals)
+                : Logic.lezText(totalBase, root.nativeDecimals)
+            var toLabel = Logic.accountKind(typed) === "name" ? typed : Logic.labelled(p.beneficiary, root.names)
+            var spLine = isTok && root.cSponsorOn
+                ? "Includes " + Logic.lezText(p.sponsorDeposit, root.nativeDecimals) + " fee float (" + Logic.lezText(p.sponsorPerClaim, root.nativeDecimals) + " per claim)."
+                : ""
+            walletCreateSheet = {
+                row: rowObj,
+                p: p,
+                creatorId: creatorId,
+                typed: typed,
+                payer: payer,
+                sentPayee: sentPayee,
+                looked: looked,
+                amountDisplay: amtDisp,
+                sheet: Logic.walletActionSheet("create", {
+                    kind: p.kind,
+                    amountDisplay: amtDisp,
+                    toLabel: toLabel,
+                    creator: creatorId,
+                    sponsorLine: spLine
+                }, root.names)
+            }
+            return
+        }
+        namesWrite("create", "create_call", [JSON.stringify(rowObj)], function(built, v) {
             justCreated = true
             beneficiaryField.text = ""
             payee = null
@@ -1705,19 +2128,100 @@ Item {
         }, function(built) { return Logic.createSummary(built, typed) })
     }
 
-    function askGrave(kind, s) {
-        sheet = { kind: kind, schedule: s }
+    function confirmWalletCreate() {
+        if (!walletCreateSheet) return
+        var wc = walletCreateSheet
+        walletCreateSheet = null
+        resultAt = "create"
+        resultFor = ""
+        lastDetail = ""
+        busy = true
+        workingOn = "create"
+        call("create", [JSON.stringify(wc.row)], function(r) {
+            busy = false
+            workingOn = ""
+            resultAt = "create"
+            resultFor = ""
+            if (!r.ok) { say(r.error || "Couldn't create schedule.", true, "", false, "", true); return }
+            justCreated = true
+            beneficiaryField.text = ""
+            payee = null
+            amountField.text = ""
+            startField.ms = -1
+            cliffField.ms = -1
+            endField.ms = -1
+            startField.close()
+            cliffField.close()
+            endField.close()
+            cTranches = [""]
+            trancheCount = 0
+            trancheCount = 1
+            trancheEdits += 1
+            var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+            var id = r.id !== undefined && r.id !== null ? r.id : ""
+            var code = r.schedule_address || ""
+            var amtDisp = (r.schedule && r.schedule.total_display) || wc.amountDisplay || ""
+            var toAddr = Logic.receiptTo(wc.sentPayee, wc.p.beneficiary, wc.typed, r.resolved)
+            root.shownAddr = ({})
+            root.receipt = {
+                id: id, amountDisplay: amtDisp, kind: wc.p.kind, start: wc.p.start, cliff: wc.p.cliff, end: wc.p.end,
+                cancelable: wc.p.cancelable, transferable: wc.p.transferable,
+                tokenAddr: !Logic.isNative(wc.p.token) ? Logic.base58Of(wc.p.token) : "",
+                tokenName: r.token_name || "",
+                sponsorDepositDisplay: wc.p.sponsorDeposit ? Logic.lezText(wc.p.sponsorDeposit, root.nativeDecimals) : "",
+                sponsorPerClaimDisplay: wc.p.sponsorPerClaim ? Logic.lezText(wc.p.sponsorPerClaim, root.nativeDecimals) : "",
+                fromAddr: wc.payer ? wc.payer.base58 : "", fromName: wc.payer && wc.payer.name ? wc.payer.name : "",
+                toAddr: toAddr, toName: Logic.accountKind(wc.typed) === "name" ? wc.typed : (wc.sentPayee && wc.sentPayee.name ? wc.sentPayee.name : ""),
+                tx: tx, code: code
+            }
+            var createdCode = Logic.scheduleCodeShort(code)
+            var createdLabel = id !== ""
+                ? "schedule " + id + (createdCode ? " · " + createdCode : "")
+                : (createdCode ? "schedule " + createdCode : "the schedule")
+            say(Logic.resolvedLines(wc.looked.concat(r.resolved || [])).concat(["Created " + createdLabel + " · " + amtDisp + (tx ? " · transaction " + Logic.short(tx) : "") + "."]).join(" "),
+                false, Logic.nextLine("create", { id: id, code: code }), false, tx, true)
+            refresh()
+        }, 180000)
+    }
+
+    function askGrave(kind, s, extra) {
+        sheet = Object.assign({ kind: kind, schedule: s }, extra || {})
         readChain()
     }
 
     function doGrave() {
-        var k = sheet.kind, s = sheet.schedule
+        var k = sheet.kind, s = sheet.schedule, idx = sheet.index
         resultAt = "manage"
         resultFor = String(s.id)
         lastDetail = ""
         sheet = null
         // Vt1 item 6 (cancel), vt2 item 6 (permanent): everything unlocked while the sheet was open: nothing to send.
-        if (Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT); return }
+        if ((k === "cancel" || k === "irrevocable") && Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT); return }
+        if (isWalletSigner()) {
+            busy = true
+            workingOn = k === "signal" ? ("signal:" + s.id + ":" + idx) : (k + ":" + s.id)
+            var doneDirect = function(r) {
+                busy = false
+                workingOn = ""
+                resultAt = "manage"
+                resultFor = String(s.id)
+                if (!r.ok) { say(r.error || "Couldn't send this change.", true, "", false, "", true); return }
+                var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
+                var code = Logic.scheduleCodeShort(s.address_base58 || s.address)
+                if (k === "cancel") {
+                    say(Logic.cancelResultLine(Logic.scheduleNumber(s), code, r.refund_display || "", "", false, tx), false, Logic.nextLine("cancel"), false, tx, true)
+                } else if (k === "irrevocable") {
+                    say("Schedule " + Logic.scheduleNumber(s) + (code ? " · " + code : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
+                } else {
+                    say("Unlocked milestone " + (Number(idx) + 1) + " of schedule " + Logic.scheduleNumber(s) + (code ? " · " + code : "") + ": " + (r.amount_display || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
+                }
+                refresh()
+            }
+            if (k === "cancel") call("cancel", [Logic.scheduleArg(s)], doneDirect, 180000)
+            else if (k === "irrevocable") call("make_irrevocable", [Logic.scheduleArg(s)], doneDirect, 180000)
+            else call("signal_milestone", [Logic.scheduleArg(s), String(idx)], doneDirect, 180000)
+            return
+        }
         if (k === "cancel")
             namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
@@ -1738,6 +2242,15 @@ Item {
         resultAt = "manage"
         resultFor = String(s.id)
         lastDetail = ""
+        if (isWalletSigner()) {
+            var amtDisp = s.tranches && s.tranches[index] !== undefined
+                ? (Logic.isNative(s.token)
+                    ? Logic.lezText(s.tranches[index], root.nativeDecimals)
+                    : Logic.tokenAmountOf(s.tranches[index], s))
+                : ""
+            askGrave("signal", s, { index: index, amountDisplay: amtDisp })
+            return
+        }
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [Logic.scheduleArg(s), String(index)], function(built, v) {
             var tx = Logic.requestTx(v)
             var sigCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
@@ -1773,7 +2286,7 @@ Item {
                     onPressed: root.tab = modelData.key
                 }
             }
-            Link { objectName: root.wide ? "vest.refreshLink" : ""; look: root.look; Layout.leftMargin: 10; Layout.topMargin: 10; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
+            Link { objectName: root.wide ? "vest.refreshLink" : ""; look: root.look; Layout.leftMargin: 10; Layout.topMargin: 10; visible: root.chainOpen; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
         }
     }
 
@@ -1802,21 +2315,123 @@ Item {
                     network: root.networkName !== "" ? Logic.clean(root.networkName) : ""
                     networkDetail: root.info && root.info.network && root.info.network.rpc ? Logic.hostOf(root.info.network.rpc) : ""
                 }
-                Link { objectName: "vest.stepsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: root.connected && !root.showGuide; text: "Steps"; onPressed: root.guideOpen = true }
+                Link { objectName: "vest.stepsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: root.activeSigner === "names" && !root.showGuide; text: "Steps"; onPressed: root.guideOpen = true }
                 Link { objectName: "vest.settingsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab !== "settings"; text: "Settings"; onPressed: root.tab = "settings" }
                 Link { objectName: "vest.settingsBackLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab === "settings"; text: "Back"; onPressed: root.tab = "claimable" }
             }
 
-            // ── The wallet: none, several, not running, another network, asking ──────
+            // ── Compact signer banner (read-only view, other zone, or locked wallet folder) ──
             Card {
-                visible: ["missing", "none", "unsupported"].indexOf(root.namesState) >= 0 && root.tab !== "settings"
-                Heading { text: "Vest needs Names Wallet" }
-                Body { text: root.namesProblem }
-                Flow {
+                objectName: "vest.signerBanner"
+                visible: root.banner !== null && !root.showGuide && root.tab !== "settings"
+                Heading { text: root.banner ? root.banner.title : "" }
+                Body { text: root.banner ? root.banner.body : ""; color: root.banner && root.banner.mode === "locked" ? look.ink : look.dim }
+
+                // Locked wallet folder: enter password to unlock (never an error on restart).
+                ColumnLayout {
+                    visible: !!(root.banner && root.banner.mode === "locked")
                     Layout.fillWidth: true
-                    spacing: 16
-                    Action { objectName: "vest.missingCheckAgainButton"; look: root.look; label: "Check again"; busyLabel: "Checking…"; working: root.loading; onPressed: root.refresh() }
-                    Link { objectName: "vest.missingSettingsLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Network settings"; onPressed: root.tab = "settings" }
+                    spacing: 8
+                    Field {
+                        id: bannerLockedPassword
+                        objectName: "vest.bannerLockedPassword"
+                        look: root.look
+                        Layout.fillWidth: true
+                        secret: true
+                        hint: "Wallet password"
+                        onAccepted: root.openWalletFolder(root.walletDirInput, bannerLockedPassword.text)
+                    }
+                    Body { text: Logic.WALLET_FOLDER_WARNING }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Action {
+                            objectName: "vest.bannerUnlockButton"
+                            look: root.look; strong: true; changes: true; busy: root.busy || root.walletOpening
+                            label: "Unlock"
+                            busyLabel: "Opening…"
+                            working: root.walletOpening
+                            onPressed: root.openWalletFolder(root.walletDirInput, bannerLockedPassword.text)
+                        }
+                        Link { objectName: "vest.bannerStopFolderLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Stop using this folder"; onPressed: root.closeWalletFolder() }
+                        Link { objectName: "vest.bannerConnectNamesLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Connect Names Wallet"; onPressed: root.chooseConnectNames() }
+                    }
+                }
+
+                // Read-only / missing / other-zone: two signer choices in one wrapping row.
+                Flow {
+                    visible: !!(root.banner && root.banner.mode !== "locked")
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Action {
+                        objectName: "vest.bannerConnectNamesButton"
+                        look: root.look; strong: !root.walletSetupOpen
+                        label: "Connect Names Wallet"
+                        busyLabel: "Checking…"
+                        working: root.connecting
+                        onPressed: root.chooseConnectNames()
+                    }
+                    Action {
+                        objectName: "vest.bannerWalletFolderButton"
+                        look: root.look; strong: root.walletSetupOpen
+                        label: "Use a LEZ wallet folder"
+                        onPressed: root.walletSetupOpen ? (root.walletSetupOpen = false) : root.openWalletSetup()
+                    }
+                    Link { objectName: "vest.bannerSettingsLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Network settings"; onPressed: root.tab = "settings" }
+                }
+
+                // Inline LEZ wallet folder setup panel inside the banner.
+                ColumnLayout {
+                    objectName: "vest.bannerWalletSetup"
+                    visible: !!(root.banner && root.banner.mode !== "locked" && root.walletSetupOpen)
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    spacing: 8
+                    Label { text: "Wallet folder" }
+                    Field {
+                        id: bannerWalletDir
+                        objectName: "vest.bannerWalletDir"
+                        look: root.look
+                        Layout.fillWidth: true
+                        code: true
+                        hint: Logic.WALLET_FOLDER_HINT
+                        text: root.walletDirInput
+                    }
+                    Label { text: "Password (optional)" }
+                    Field {
+                        id: bannerWalletPassword
+                        objectName: "vest.bannerWalletPassword"
+                        look: root.look
+                        Layout.fillWidth: true
+                        secret: true
+                        hint: "Leave empty if the folder is not encrypted"
+                        onAccepted: root.openWalletFolder(bannerWalletDir.text, bannerWalletPassword.text)
+                    }
+                    Body { objectName: "vest.bannerWalletWarning"; text: Logic.WALLET_FOLDER_WARNING }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Action {
+                            objectName: "vest.bannerOpenFolderButton"
+                            look: root.look; strong: true; changes: true; busy: root.busy || root.walletOpening
+                            label: "Open"
+                            busyLabel: "Opening…"
+                            working: root.walletOpening
+                            onPressed: root.openWalletFolder(bannerWalletDir.text, bannerWalletPassword.text)
+                        }
+                        Link {
+                            objectName: "vest.bannerCancelFolderLink"
+                            look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                            text: "Cancel"
+                            onPressed: { bannerWalletPassword.text = ""; root.walletSetupOpen = false; root.walletError = "" }
+                        }
+                    }
+                }
+                Body {
+                    objectName: "vest.bannerWalletError"
+                    visible: root.walletError !== ""
+                    color: look.alarm
+                    text: root.walletError
                 }
             }
             Card {
@@ -1835,22 +2450,11 @@ Item {
                     }
                 }
             }
-            Card {
-                visible: root.namesState === "otherZone" && root.tab !== "settings"
-                Heading { text: root.networkName !== "" ? "Switch Names Wallet to " + Logic.clean(root.networkName) : "Switch Names Wallet to Vest's network" }
-                Body { text: root.namesProblem }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 16
-                    Action { objectName: "vest.otherZoneCheckAgainButton"; look: root.look; label: "Check again"; busyLabel: "Checking…"; working: root.loading; onPressed: root.refresh() }
-                    Link { objectName: "vest.otherZoneSettingsLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Network settings"; onPressed: root.tab = "settings" }
-                }
-            }
             // ── Steps: what to do, one at a time ─────────────────────────────────────
             // The first screen: pick what you came to do, then numbered steps. The step you are
             // on says what to do and holds its button (step 1: connect Names Wallet).
             Card {
-                visible: root.showGuide && ["missing", "none", "choose", "unsupported", "otherZone"].indexOf(root.namesState) < 0
+                visible: root.showGuide
                 Heading { text: "What do you want to do?" }
                 Flow {
                     Layout.fillWidth: true
@@ -1912,6 +2516,7 @@ Item {
                                     onPressed: root.connectNames()
                                 }
                                 Link { objectName: "vest.askingCheckAgainLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: root.namesState === "asking"; text: "Check again"; onPressed: root.readNames() }
+                                Link { objectName: "vest.guideUseWalletFolderLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !root.hasSigner; text: "Use a LEZ wallet folder"; onPressed: { root.tab = "settings"; root.settingsWalletExpanded = true } }
                             }
                             Body {
                                 objectName: "vest.connectError"
@@ -1976,18 +2581,18 @@ Item {
                         onPressed: root.tab = modelData.key
                     }
                 }
-                Link { objectName: !root.wide ? "vest.refreshLink" : ""; look: root.look; height: 36; verticalAlignment: Text.AlignVCenter; visible: root.connected; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
+                Link { objectName: !root.wide ? "vest.refreshLink" : ""; look: root.look; height: 36; verticalAlignment: Text.AlignVCenter; visible: root.chainOpen; text: root.loading ? "Reading…" : "Refresh"; onPressed: if (!root.loading) root.refresh() }
             }
 
             // Looking for schedules on the chain: a quiet line, and one when new ones arrive.
             Body {
                 objectName: "vest.hiddenNonCanonical"
-                visible: root.connected && root.hiddenSchedulesText !== ""
+                visible: root.chainOpen && root.hiddenSchedulesText !== ""
                 text: root.hiddenSchedulesText
             }
             Text {
                 textFormat: Text.PlainText
-                visible: root.connected && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
+                visible: root.chainOpen && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
                 Layout.fillWidth: true
                 text: root.scanText
                 color: look.dim
@@ -1998,7 +2603,7 @@ Item {
             Text {
                 objectName: "vest.scanProblem"
                 textFormat: Text.PlainText
-                visible: root.connected && root.scanProblem !== ""
+                visible: root.chainOpen && root.scanProblem !== ""
                 Layout.fillWidth: true
                 text: Logic.scanProblemLine(root.scanProblem)
                 color: look.dim
@@ -2007,7 +2612,7 @@ Item {
                 wrapMode: Text.Wrap
             }
             RowLayout {
-                visible: root.connected && root.newText !== ""
+                visible: root.chainOpen && root.newText !== ""
                 Layout.fillWidth: true
                 spacing: 12
                 Text { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.newText; color: look.ink; font.family: look.sans; font.pixelSize: look.px(15); font.weight: Font.DemiBold; wrapMode: Text.Wrap }
@@ -2018,7 +2623,7 @@ Item {
             Text {
                 objectName: "vest.actingFor"
                 textFormat: Text.PlainText
-                visible: root.receiving && root.connected && root.actingForText !== ""
+                visible: root.receiving && root.hasSigner && root.actingForText !== ""
                 Layout.fillWidth: true
                 text: root.actingForText
                 color: look.dim
@@ -2030,21 +2635,21 @@ Item {
                 objectName: "vest.scanWaitCard"
                 visible: root.receiveScanWaiting
                 Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }
-                Body { text: "Vest reads the chain for schedules paying your accounts. This takes a few minutes after you connect; they show up here as they are found." }
+                Body { text: root.hasSigner ? "Vest reads the chain for schedules paying your accounts. This takes a few minutes after you connect; they show up here as they are found." : "Vest reads the chain for schedules. They show up here as they are found." }
             }
             Card {
-                visible: root.tab === "claimable" && root.connected && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0
+                visible: root.tab === "claimable" && root.chainOpen && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0
                 Heading { text: "Nothing to claim right now" }
                 Body {
                     text: root.unvestedSchedules.length > 0
                         ? Logic.grouped(String(root.unvestedSchedules.length)) + (root.unvestedSchedules.length === 1 ? " schedule pays you later" : " schedules pay you later") + ": see Unvested for when."
-                        : "When a schedule paying you has unlocked tokens, it shows up here. Vest finds schedules paying your accounts on the chain by itself."
+                        : "When a schedule has unlocked tokens, it shows up here. Vest finds schedules on the chain by itself."
                 }
             }
             Card {
-                visible: root.tab === "unvested" && root.connected && root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
+                visible: root.tab === "unvested" && root.chainOpen && root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0 && root.closedSchedules.length === 0
                 Heading { text: "No schedules on their way to you" }
-                Body { text: "Vest looks on the chain for schedules paying your accounts and lists them here until they unlock. If someone set one up for you and it isn't here, add it with its schedule code below." }
+                Body { text: "Vest looks on the chain for schedules and lists them here until they unlock. If someone set one up and it isn't here, add it with its schedule code below." }
             }
 
             Card {
@@ -2139,7 +2744,7 @@ Item {
                         spacing: 12
                         Link { look: root.look; visible: !!root.selected; text: root.fromFull ? "Hide" : "Show"; onPressed: root.fromFull = !root.fromFull }
                         Link { look: root.look; visible: !!root.selected; text: Logic.copyLinkText("Copy", "Address", !!root.selected && root.copiedKey === "creator:" + root.selected.id); onPressed: root.copy(Logic.base58Of(root.selected.creator), "creator:" + root.selected.id) }
-                        Link { look: root.look; visible: !!root.selected && root.connected; text: "Open in Names"; onPressed: wallet.show(Logic.nameOf(root.selected.creator, root.names) || Logic.base58Of(root.selected.creator), function(r) { if (!r || !r.ok) { root.resultAt = ""; root.say("Names Wallet couldn't open it" + (r && r.error ? ": " + r.error : "") + ".", true) } }) }
+                        Link { look: root.look; visible: !!root.selected && root.activeSigner === "names"; text: "Open in Names"; onPressed: wallet.show(Logic.nameOf(root.selected.creator, root.names) || Logic.base58Of(root.selected.creator), function(r) { if (!r || !r.ok) { root.resultAt = ""; root.say("Names Wallet couldn't open it" + (r && r.error ? ": " + r.error : "") + ".", true) } }) }
                     }
                 }
                 ColumnLayout {
@@ -2166,9 +2771,14 @@ Item {
                     onPressed: root.tab = "pay"
                 }
 
-                // Claim: where to, then the confirmation.
+                // Claim: read-only notice when no signer is active; otherwise destination + confirmation.
+                SignerNeeded {
+                    objectName: "vest.claimNeedsSigner"
+                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable" && !root.hasSigner
+                    action: "claim"
+                }
                 ColumnLayout {
-                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable" && (root.confirm === null || (!root.claimRequest && String(root.confirm.id) !== String(root.selected.id)))
+                    visible: !!root.selected && root.hasSigner && Logic.receiveCategory(root.selected) === "claimable" && (root.confirm === null || (!root.claimRequest && !root.walletPrivateJob && String(root.confirm.id) !== String(root.selected.id)))
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     spacing: 10
@@ -2239,24 +2849,24 @@ Item {
                     }
                     Body {
                         objectName: "vest.sharePrivateLine"
-                        visible: !root.privateReady && root.privateSupported
+                        visible: !root.isWalletSigner() && !root.privateReady && root.privateSupported
                         text: Logic.sharePrivateLine(root.publicAccounts.length, Logic.shareHint(wallet.accounts, [root.selected ? Logic.base58Of(root.selected.beneficiary) : ""]))
                     }
                     Action {
                         objectName: "vest.sharePrivateButton"
-                        visible: !root.privateReady && root.privateSupported
+                        visible: !root.isWalletSigner() && !root.privateReady && root.privateSupported
                         look: root.look; changes: true; busy: root.busy
                         label: "Share a private account"
                         busyLabel: "Working…"; working: root.sharingPrivate
                         onPressed: root.sharePrivateAccount()
                     }
                     Body {
-                        visible: !root.privateSupported
+                        visible: !root.isWalletSigner() && !root.privateSupported
                         text: "To claim privately, update Names Wallet to a version that supports private claims."
                     }
                     Body {
                         objectName: "vest.tokenClaimNeedsNamesUpdate"
-                        visible: root.publicTokenClaimBlocked
+                        visible: !root.isWalletSigner() && root.publicTokenClaimBlocked
                         color: look.alarm
                         text: Logic.TOKEN_PUBLIC_CLAIM_BLOCKED
                     }
@@ -2302,7 +2912,9 @@ Item {
                     Body {
                         objectName: "vest.claimDriftNote"
                         visible: !!(root.confirm && root.confirm.vestsOverTime)
-                        text: "This is the amount now. It grows every minute, so Names Wallet may show slightly more."
+                        text: root.confirm && root.confirm.walletSigner
+                            ? "This is the amount now. It grows every minute, so the settled claim may be slightly more."
+                            : "This is the amount now. It grows every minute, so Names Wallet may show slightly more."
                     }
                     FactRow {
                         look: root.look; key: "Receives"
@@ -2314,13 +2926,13 @@ Item {
                     }
                     FactRow {
                         look: root.look; key: "Signs and pays the fee"
-                        visible: !!(root.confirm && (root.confirm.isPrivate || (root.confirm.to && !root.confirm.needsHolding)))
+                        visible: !!(root.confirm && (root.confirm.isPrivate || (root.confirm.to && !root.confirm.needsHolding) || root.confirm.walletSigner))
                         value: root.confirm && root.confirm.isPrivate ? Logic.labelled(root.confirm.signerHex || root.confirm.signer, root.names)
-                            : root.confirm && root.confirm.to ? Logic.labelled(root.confirm.feePayer, root.names) : ""
+                            : root.confirm && (root.confirm.to || root.confirm.walletSigner) ? Logic.labelled(root.confirm.feePayer, root.names) : ""
                     }
                     FactRow {
                         look: root.look; key: "Network fee"
-                        value: root.confirm && root.confirm.isPrivate
+                        value: root.confirm && (root.confirm.isPrivate || root.confirm.walletSigner)
                             ? (root.confirm.feeText || "Working out the fee…")
                             : root.confirm ? Logic.publicFeeLine(Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)) : ""
                     }
@@ -2338,9 +2950,9 @@ Item {
                         text: root.confirm && root.confirm.isPrivate ? Logic.privateFeeWaitLine(root.confirm.checkStartedAt, root.tick) : ""
                     }
                     Body {
-                        // A public claim says the fee once (the row above); this line is for the
-                        // private fee check and for a refusal.
-                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok))
+                        // A public claim in Names mode says the fee once (the row above); this line
+                        // is for the private fee check, wallet-folder fee check, and any refusal.
+                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok || (root.confirm.walletSigner && root.confirm.fee.message !== "")))
                         text: root.confirm ? root.confirm.fee.message : ""
                         color: root.confirm && !root.confirm.fee.ok && !root.confirm.checkingFee ? look.alarm : look.dim
                     }
@@ -2380,10 +2992,19 @@ Item {
                         }
                     }
                     Body {
-                        visible: !!(root.confirm && root.confirm.isPrivate)
+                        visible: !!(root.confirm && root.confirm.isPrivate && !root.walletPrivateJob)
                         text: root.confirm && root.confirm.isPrivate
-                            ? "Proving runs on this computer and usually takes about " + Logic.privateProofMinutes(root.confirm.isToken) + " minutes on a recent Mac. You can keep using Basecamp while it runs."
+                            ? (root.confirm.walletSigner
+                                ? Logic.WALLET_PROVING_BASE
+                                : "Proving runs on this computer and usually takes about " + Logic.privateProofMinutes(root.confirm.isToken) + " minutes on a recent Mac. You can keep using Basecamp while it runs.")
                             : ""
+                    }
+                    Body {
+                        objectName: "vest.walletProvingLine"
+                        visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId
+                        text: root.walletPrivateJob !== null ? Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick) : ""
+                        color: look.ink
+                        font.weight: Font.Medium
                     }
                     Body {
                         objectName: "vest.proverDownloadNote"
@@ -2424,15 +3045,19 @@ Item {
                             objectName: "vest.confirmClaimButton"
                             visible: !(root.confirm && root.confirm.needsHolding)
                             look: root.look; strong: true; changes: true; busy: root.busy
-                            enabledNow: !!(root.confirm && root.confirm.fee.ok && (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending")))
-                            label: root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet")
-                            busyLabel: root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : (root.claimRequest !== null && Logic.isSentWaiting(root.claimRequest) ? "Waiting for its block…" : "Waiting for Names…")
-                            working: root.workingOn === "claim" || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
+                            enabledNow: !!(root.confirm && root.confirm.fee.ok && (root.confirm.walletSigner ? root.walletPrivateJob === null : (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending"))))
+                            label: root.confirm && root.confirm.walletSigner
+                                ? (root.confirm.isPrivate ? "Claim privately" : "Claim")
+                                : (root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"))
+                            busyLabel: root.confirm && root.confirm.walletSigner
+                                ? (root.confirm.isPrivate ? (root.walletPrivateJob !== null ? "Proving…" : "Starting…") : "Claiming…")
+                                : (root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : (root.claimRequest !== null && Logic.isSentWaiting(root.claimRequest) ? "Waiting for its block…" : "Waiting for Names…"))
+                            working: root.workingOn === "claim" || root.walletPrivateJob !== null || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
                         }
                         Action {
                             objectName: "vest.recheckPrivateClaimButton"
-                            visible: !!(root.confirm && root.confirm.isPrivate && !root.confirm.checkingFee && !root.confirm.fee.ok && root.claimRequest === null)
+                            visible: !!(root.confirm && root.confirm.isPrivate && !root.confirm.checkingFee && !root.confirm.fee.ok && root.claimRequest === null && root.walletPrivateJob === null)
                             look: root.look; changes: true; busy: root.busy
                             label: "Check claim again"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                             onPressed: root.beginPrivateClaim(root.confirm.destAccount)
@@ -2441,13 +3066,13 @@ Item {
                             objectName: "vest.cancelClaimButton"
                             look: root.look
                             label: "Don't claim"
-                            visible: Logic.claimCancelShown(root.workingOn, root.claimRequest)
+                            visible: root.walletPrivateJob === null && Logic.claimCancelShown(root.workingOn, root.claimRequest)
                             onPressed: root.cancelClaim()
                         }
                         Link {
                             objectName: "vest.withdrawClaimLink"
                             look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
-                            visible: Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))
+                            visible: !(root.confirm && root.confirm.walletSigner) && Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))
                             text: "Withdraw the request"
                             onPressed: root.withdrawClaim()
                         }
@@ -2457,44 +3082,80 @@ Item {
             }
 
             Card {
-                visible: root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)
+                visible: root.receiving && (root.canWrite || !root.hasSigner) && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected)
                 Heading { text: "Hand this schedule to someone else" }
                 Body { text: "This schedule was made transferable: what is still locked can go to another account." }
-                Label { text: "Who receives it" }
-                Field {
-                    id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"
-                    onTextChanged: { root.transferTo = null; transferTimer.restart() }
-                    onAccepted: { transferTimer.stop(); root.checkTransferTo("done") }
-                    onEditingFinished: { transferTimer.stop(); root.checkTransferTo("done") }
+                SignerNeeded {
+                    objectName: "vest.transferNeedsSigner"
+                    visible: !root.hasSigner
+                    action: "transfer"
                 }
-                Text {
-                    objectName: "vest.transferToLine"
-                    textFormat: Text.PlainText
-                    visible: root.transferTo !== null
+                ColumnLayout {
+                    visible: root.hasSigner && root.canWrite
                     Layout.fillWidth: true
-                    text: root.transferTo ? root.transferTo.text : ""
-                    color: !root.transferTo || root.transferTo.checking ? look.dim : root.transferTo.ok ? look.ink : look.alarm
-                    font.family: look.sans
-                    font.pixelSize: look.px(14)
-                    font.weight: root.transferTo && root.transferTo.ok ? Font.DemiBold : Font.Normal
-                    wrapMode: Text.Wrap
-                }
-                Action {
-                    objectName: "vest.transferButton"
-                    look: root.look; changes: true; busy: root.busy
-                    label: "Transfer schedule"; busyLabel: "Transferring…"; working: root.workingOn === "transfer"
-                    onPressed: root.doTransfer(root.selected.id, transferField.text)
+                    spacing: 10
+                    Label { text: "Who receives it" }
+                    Field {
+                        id: transferField; objectName: "vest.transferField"; look: root.look; Layout.fillWidth: true; hint: "Address or LNS name"
+                        onTextChanged: { root.transferTo = null; transferTimer.restart() }
+                        onAccepted: { transferTimer.stop(); root.checkTransferTo("done") }
+                        onEditingFinished: { transferTimer.stop(); root.checkTransferTo("done") }
+                    }
+                    Text {
+                        objectName: "vest.transferToLine"
+                        textFormat: Text.PlainText
+                        visible: root.transferTo !== null
+                        Layout.fillWidth: true
+                        text: root.transferTo ? root.transferTo.text : ""
+                        color: !root.transferTo || root.transferTo.checking ? look.dim : root.transferTo.ok ? look.ink : look.alarm
+                        font.family: look.sans
+                        font.pixelSize: look.px(14)
+                        font.weight: root.transferTo && root.transferTo.ok ? Font.DemiBold : Font.Normal
+                        wrapMode: Text.Wrap
+                    }
+                    Action {
+                        objectName: "vest.transferButton"
+                        visible: root.walletTransferSheet === null
+                        look: root.look; changes: true; busy: root.busy
+                        label: "Transfer schedule"; busyLabel: "Transferring…"; working: root.workingOn === "transfer"
+                        onPressed: root.doTransfer(root.selected.id, transferField.text)
+                    }
+                    Sheet {
+                        objectName: "vest.walletTransferSheet"
+                        visible: root.walletTransferSheet !== null && !!root.selected && String(root.walletTransferSheet.id) === String(root.selected.id)
+                        Heading { text: root.walletTransferSheet ? root.walletTransferSheet.sheet.title : "" }
+                        Body { text: root.walletTransferSheet ? root.walletTransferSheet.sheet.what : ""; color: look.ink }
+                        FactRow { look: root.look; key: "From account"; value: root.walletTransferSheet ? root.walletTransferSheet.sheet.from : "" }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Action {
+                                objectName: "vest.confirmWalletTransferButton"
+                                look: root.look; strong: true; grave: true; changes: true; busy: root.busy
+                                label: root.walletTransferSheet ? root.walletTransferSheet.sheet.button : "Confirm transfer"
+                                busyLabel: "Transferring…"
+                                working: root.workingOn === "transfer"
+                                onPressed: root.confirmWalletTransfer()
+                            }
+                            Action {
+                                objectName: "vest.cancelWalletTransferButton"
+                                look: root.look
+                                label: "Cancel"
+                                onPressed: root.walletTransferSheet = null
+                            }
+                        }
+                    }
                 }
                 ResultLines { objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
             }
 
             Card {
-                visible: root.tab === "unvested" && root.connected
+                visible: root.tab === "unvested" && root.chainOpen
                 Heading { text: "Add a schedule by code" }
                 Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
                 Label { text: "Schedule code" }
                 ImportRow {}
-                ResultLines { objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.connected }
+                ResultLines { objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.chainOpen }
             }
 
             TechDetails {
@@ -2523,7 +3184,14 @@ Item {
             // ── Pay out ─────────────────────────────────────────────────────────────
 
             Card {
-                visible: root.tab === "pay" && !root.canWrite && root.connected
+                visible: root.tab === "pay" && !root.hasSigner && root.chainOpen
+                Heading { text: "New schedule" }
+                Body { text: "Lock LEZ or a token for someone and let it unlock over time." }
+                SignerNeeded { objectName: "vest.createNeedsSigner"; action: "create" }
+            }
+
+            Card {
+                visible: root.tab === "pay" && !root.canWrite && root.activeSigner === "names"
                 Heading { text: "Paying out with Names Wallet: not yet" }
                 Body { text: Logic.NAMES_CANT_PAY }
             }
@@ -2550,12 +3218,14 @@ Item {
                 Body {
                     objectName: "vest.noFundsHint"
                     visible: !root.isTokenCreate && root.publicAccounts.length > 0 && root.publicAccounts.every(function(a) { return String(a.balance) === "0" })
-                    text: "Your accounts hold no LEZ yet. Add LEZ to the paying account in Names Wallet first; Create stops until it holds enough."
+                    text: root.isWalletSigner()
+                        ? "Your accounts hold no LEZ yet. Fund the paying account first; Create stops until it holds enough."
+                        : "Your accounts hold no LEZ yet. Add LEZ to the paying account in Names Wallet first; Create stops until it holds enough."
                 }
                 Label { text: "What to pay" }
                 Body {
                     objectName: "vest.tokenNeedsNamesUpdate"
-                    visible: root.namesCanCall && !root.namesReachesTokens
+                    visible: !root.isWalletSigner() && root.namesCanCall && !root.namesReachesTokens
                     color: root.isTokenCreate ? look.alarm : look.dim
                     text: Logic.TOKEN_NAMES_UPDATE
                 }
@@ -2842,7 +3512,11 @@ Item {
 
                 Body {
                     color: look.ink
-                    text: !root.namesCanCall
+                    text: root.isWalletSigner()
+                        ? (Logic.createRefusedLine(root.cAssetMode, Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text)) !== ""
+                            ? Logic.createRefusedLine(root.cAssetMode, Logic.tokenCheckProblem(root.customTokenCheck, customTokenField.text))
+                            : "Vest shows a confirmation sheet with what will be sent and from which account before signing.")
+                        : !root.namesCanCall
                         ? "Create needs Names Wallet 0.18 or later, which can sign a new schedule. Update Names Wallet, then come back."
                         : Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create") !== ""
                         ? Logic.tokenWriteProblem(wallet.features, root.isTokenCreate, "create")
@@ -2854,6 +3528,7 @@ Item {
                 }
                 Action {
                     objectName: "vest.createButton"
+                    visible: root.walletCreateSheet === null
                     look: root.look; strong: true; changes: true; busy: root.busy
                     // C11: greyed and refusing presses on the same test; the line above says why.
                     enabledNow: root.createAllowed
@@ -2861,6 +3536,31 @@ Item {
                     label: "Create schedule"
                     busyLabel: "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()
+                }
+                Sheet {
+                    objectName: "vest.walletCreateSheet"
+                    visible: root.walletCreateSheet !== null
+                    Heading { text: root.walletCreateSheet ? root.walletCreateSheet.sheet.title : "" }
+                    Body { text: root.walletCreateSheet ? root.walletCreateSheet.sheet.what : ""; color: look.ink }
+                    FactRow { look: root.look; key: "From account"; value: root.walletCreateSheet ? root.walletCreateSheet.sheet.from : "" }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Action {
+                            objectName: "vest.confirmWalletCreateButton"
+                            look: root.look; strong: true; changes: true; busy: root.busy
+                            label: root.walletCreateSheet ? root.walletCreateSheet.sheet.button : "Confirm and create"
+                            busyLabel: "Creating…"
+                            working: root.workingOn === "create"
+                            onPressed: root.confirmWalletCreate()
+                        }
+                        Action {
+                            objectName: "vest.cancelWalletCreateButton"
+                            look: root.look
+                            label: "Cancel"
+                            onPressed: root.walletCreateSheet = null
+                        }
+                    }
                 }
                 ResultLines { objectName: "vest.createResult"; active: root.resultAt === "create" }
             }
@@ -2918,7 +3618,12 @@ Item {
 
             Card {
                 visible: root.tab === "pay" && root.mySchedules.length > 0
-                Heading { text: "Schedules you manage" }
+                Heading { text: root.hasSigner ? "Schedules you manage" : "Schedules on the chain" }
+                SignerNeeded {
+                    objectName: "vest.manageNeedsSigner"
+                    visible: !root.hasSigner
+                    action: "manage"
+                }
                 Repeater {
                     model: root.mySchedules
                     delegate: ColumnLayout {
@@ -2977,17 +3682,26 @@ Item {
                             text: Logic.nothingLockedLine(!!managed.modelData.mine.cancel_authority, !!(managed.modelData.mine.cancel_authority || managed.modelData.mine.creator))
                         }
                         Sheet {
+                            id: graveSheet
                             visible: root.sheet !== null && String(root.sheet.schedule.id) === String(managed.modelData.id)
+                            readonly property var wSheet: root.sheet && root.isWalletSigner() && String(root.sheet.schedule.id) === String(managed.modelData.id)
+                                ? Logic.walletActionSheet(root.sheet.kind, root.sheet, root.names) : null
                             Layout.fillWidth: true
                             Layout.topMargin: 4
-                            Heading { text: root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? Logic.confirmText(root.sheet.kind, root.sheet.schedule, root.names) : "" }
+                            Heading {
+                                text: graveSheet.wSheet ? graveSheet.wSheet.title
+                                    : (root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? Logic.confirmText(root.sheet.kind, root.sheet.schedule, root.names) : "")
+                            }
+                            Body { visible: graveSheet.wSheet !== null; text: graveSheet.wSheet ? graveSheet.wSheet.what : ""; color: look.ink }
+                            FactRow { look: root.look; visible: graveSheet.wSheet !== null; key: "From account"; value: graveSheet.wSheet ? graveSheet.wSheet.from : "" }
                             Flow {
                                 Layout.fillWidth: true
                                 spacing: 8
                                 Action {
                                     objectName: root.sheet && String(root.sheet.schedule.id) === String(managed.modelData.id) ? "vest.confirmGraveButton" : ""
-                                    look: root.look; strong: true; grave: true; changes: true; busy: root.busy
-                                    label: root.sheet && root.sheet.kind === "cancel" ? "Cancel schedule" : "Make it permanent"
+                                    look: root.look; strong: true; grave: graveSheet.wSheet ? graveSheet.wSheet.grave : true; changes: true; busy: root.busy
+                                    label: graveSheet.wSheet ? graveSheet.wSheet.button : (root.sheet && root.sheet.kind === "cancel" ? "Cancel schedule" : "Make it permanent")
+                                    busyLabel: graveSheet.wSheet ? graveSheet.wSheet.busyLabel : "Working…"
                                     onPressed: root.doGrave()
                                 }
                                 Action {
@@ -3010,10 +3724,124 @@ Item {
             Card {
                 visible: root.tab === "settings"
                 Heading { text: "Signing" }
-                Body { text: "Vest signs through Names Wallet: you approve every payment and claim in Names Wallet. Vest has no signer of its own." }
-                FactRow { look: root.look; visible: wallet.current !== null; key: "Wallet"; value: Logic.walletDisplayName(wallet.current) }
-                Link { objectName: "vest.disconnectLink"; look: root.look; visible: root.namesState === "connected"; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.resultAt = ""; root.say(r.error, true) }) }
-                Link { objectName: "vest.changeWalletLink"; look: root.look; visible: wallet.wallets.length > 1; text: "Use another wallet"; onPressed: { wallet.forgetWallet(); root.refresh() } }
+                Body { text: "Choose how Vest signs transactions. Names Wallet keeps keys in its own app and shows its own approval screen. A LEZ wallet folder is opened directly by Vest." }
+                Choice {
+                    objectName: "vest.signerNamesChoice"
+                    Layout.fillWidth: true
+                    label: "Names Wallet (recommended)"
+                    detail: root.activeSigner === "names" ? "Connected" : (root.namesState === "otherZone" ? "Wrong network" : (["missing", "none", "unsupported"].indexOf(root.namesState) >= 0 ? "Not found" : "Not connected"))
+                    chosen: !root.walletFolderMode && !root.settingsWalletExpanded
+                    onPressed: { root.settingsWalletExpanded = false; root.chooseConnectNames() }
+                }
+                Choice {
+                    objectName: "vest.signerWalletChoice"
+                    Layout.fillWidth: true
+                    label: "Use a LEZ wallet folder"
+                    detail: root.walletFolderOpen ? "Open" : (root.walletFolderLocked ? "Locked" : "Local folder")
+                    chosen: root.walletFolderMode || root.settingsWalletExpanded
+                    onPressed: { root.settingsWalletExpanded = true; root.walletError = "" }
+                }
+
+                // Names Wallet controls (unchanged when Names Wallet is in use)
+                ColumnLayout {
+                    visible: !root.walletFolderMode && !root.settingsWalletExpanded
+                    Layout.fillWidth: true
+                    spacing: 8
+                    FactRow { look: root.look; visible: wallet.current !== null; key: "Wallet"; value: Logic.walletDisplayName(wallet.current) }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Action {
+                            objectName: "vest.settingsConnectNamesButton"
+                            visible: root.namesState !== "connected"
+                            look: root.look; strong: true
+                            label: "Connect Names Wallet"
+                            busyLabel: "Checking…"
+                            working: root.connecting
+                            onPressed: root.chooseConnectNames()
+                        }
+                        Link { objectName: "vest.disconnectLink"; look: root.look; visible: root.namesState === "connected"; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.resultAt = ""; root.say(r.error, true) }) }
+                        Link { objectName: "vest.changeWalletLink"; look: root.look; visible: wallet.wallets.length > 1; text: "Use another wallet"; onPressed: { wallet.forgetWallet(); root.refresh() } }
+                    }
+                }
+
+                // LEZ wallet folder controls (open, locked, or setup)
+                ColumnLayout {
+                    objectName: "vest.settingsWalletPanel"
+                    visible: root.walletFolderMode || root.settingsWalletExpanded
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    spacing: 8
+                    FactRow { look: root.look; visible: root.walletFolderOpen; key: "Folder"; value: root.walletDirInput; monospace: true }
+                    FactRow { look: root.look; visible: root.walletFolderOpen; key: "Status"; value: "Open (" + root.accounts.length + (root.accounts.length === 1 ? " account)" : " accounts)") }
+                    Body {
+                        objectName: "vest.settingsWalletLockedLine"
+                        visible: root.walletFolderLocked
+                        color: look.ink
+                        text: Logic.WALLET_LOCKED_TEXT
+                    }
+                    ColumnLayout {
+                        visible: !root.walletFolderOpen
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label { text: "Wallet folder" }
+                        Field {
+                            id: settingsWalletDir
+                            objectName: "vest.settingsWalletDir"
+                            look: root.look
+                            Layout.fillWidth: true
+                            code: true
+                            hint: Logic.WALLET_FOLDER_HINT
+                            text: root.walletDirInput
+                        }
+                        Label { text: "Password (optional)" }
+                        Field {
+                            id: settingsWalletPassword
+                            objectName: "vest.settingsWalletPassword"
+                            look: root.look
+                            Layout.fillWidth: true
+                            secret: true
+                            hint: "Leave empty if the folder is not encrypted"
+                            onAccepted: root.openWalletFolder(settingsWalletDir.text, settingsWalletPassword.text)
+                        }
+                    }
+                    Body { objectName: "vest.settingsWalletWarning"; text: Logic.WALLET_FOLDER_WARNING }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Action {
+                            objectName: "vest.settingsOpenFolderButton"
+                            visible: !root.walletFolderOpen
+                            look: root.look; strong: true; changes: true; busy: root.busy || root.walletOpening
+                            label: root.walletFolderLocked ? "Unlock" : "Open"
+                            busyLabel: "Opening…"
+                            working: root.walletOpening
+                            onPressed: root.openWalletFolder(settingsWalletDir.text, settingsWalletPassword.text)
+                        }
+                        Action {
+                            objectName: "vest.stopFolderButton"
+                            visible: root.walletFolderOpen
+                            look: root.look; changes: true; busy: root.busy
+                            label: "Stop using this folder"
+                            busyLabel: "Closing…"
+                            working: root.workingOn === "walletClose"
+                            onPressed: root.closeWalletFolder()
+                        }
+                        Link {
+                            objectName: "vest.settingsStopFolderLink"
+                            visible: !root.walletFolderOpen && root.walletFolderMode
+                            look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                            text: "Stop using this folder"
+                            onPressed: root.closeWalletFolder()
+                        }
+                    }
+                    Body {
+                        objectName: "vest.settingsWalletError"
+                        visible: root.walletError !== ""
+                        color: look.alarm
+                        text: root.walletError
+                    }
+                }
             }
 
             TechDetails {
@@ -3092,6 +3920,31 @@ Item {
     }
 
     // ── Parts of this screen (the shared ones are in ./kit) ────────────────────────────
+
+    component SignerNeeded: ColumnLayout {
+        id: sn
+        property string action: ""
+        Layout.fillWidth: true
+        Layout.topMargin: 6
+        spacing: 8
+        Body { text: Logic.needsSignerLine(sn.action); color: root.look.ink }
+        Flow {
+            Layout.fillWidth: true
+            spacing: 12
+            Action {
+                look: root.look
+                label: "Connect Names Wallet"
+                busyLabel: "Checking…"
+                working: root.connecting
+                onPressed: root.chooseConnectNames()
+            }
+            Action {
+                look: root.look
+                label: "Use a LEZ wallet folder"
+                onPressed: { root.openWalletSetup(); page.contentY = 0 }
+            }
+        }
+    }
 
     component ResultLines: ColumnLayout {
         id: rl

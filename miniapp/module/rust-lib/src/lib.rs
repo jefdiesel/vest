@@ -18,6 +18,8 @@ pub trait VestingModule: Send + 'static {
     fn settings(&mut self) -> String;
     /// Change settings (JSON object; `password` is kept in memory only) and reconnect.
     fn configure(&mut self, settings: String) -> String;
+    /// Drop any opened LEZ wallet folder and its in-memory password, returning to read-only / Names mode.
+    fn close_wallet(&mut self) -> String;
     /// The wallet's accounts and native balances.
     fn accounts(&mut self) -> String;
     /// Token holdings of the shared public accounts under the network's token program.
@@ -39,6 +41,10 @@ pub trait VestingModule: Send + 'static {
     fn claim_public(&mut self, id: String) -> String;
     /// Claim everything vested to a private account the wallet holds.
     fn claim_private(&mut self, id: String, target: String) -> String;
+    /// Start a wallet-folder private claim in the background; returns `{job, status, started_ms}` at once.
+    fn claim_private_start(&mut self, id: String, target: String) -> String;
+    /// Poll a background private claim started with `claim_private_start`: `running`, `done` or `failed`.
+    fn claim_private_status(&mut self, job_id: String) -> String;
     /// Cancel (the cancel authority signs); unvested goes back to the creator.
     fn cancel(&mut self, id: String) -> String;
     /// Make a cancelable schedule irrevocable (one way).
@@ -120,6 +126,9 @@ impl VestingModule for Vesting {
     fn configure(&mut self, settings: String) -> String {
         self.m().configure(&settings)
     }
+    fn close_wallet(&mut self) -> String {
+        self.m().close_wallet()
+    }
     fn accounts(&mut self) -> String {
         self.m().accounts()
     }
@@ -158,6 +167,15 @@ impl VestingModule for Vesting {
             Ok(id) => self.m().claim_private(id, &target),
             Err(error) => bad_input(error),
         }
+    }
+    fn claim_private_start(&mut self, id: String, target: String) -> String {
+        match parse_index("id", &id) {
+            Ok(id) => self.m().claim_private_start(id, &target),
+            Err(error) => bad_input(error),
+        }
+    }
+    fn claim_private_status(&mut self, job_id: String) -> String {
+        self.m().claim_private_status(&job_id)
     }
     fn cancel(&mut self, id: String) -> String {
         match parse_index("id", &id) {

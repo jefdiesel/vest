@@ -296,11 +296,24 @@ check("timelines", [L.timeline("linear").length, L.timeline("cliff-linear")[1].k
 check("what happens next", [L.nextLine("create", { id: 3 }), /address/.test(L.nextLine("import")) || /list/.test(L.nextLine("import")), L.nextLine("nothing")], ["Schedule 3 is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below).", true, ""]);
 {
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
-  check("the words: LEZ is the coin, Logos the network", [/on LEZ\b/.test(qml), /a LEZ wallet/i.test(qml), /Pay tokens out over time, or claim what has unlocked for you\./.test(qml)], [false, false, true]);
-  check("the wallet only through the SDK, never named: no module calls to it, no \"names\" in Vest", [/callModuleAsync\("names"/.test(qml), /"names"/.test(qml.replace('signer: "names"', "")), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|proposePrivateCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, false, true, true]);
+  check("the words: LEZ is the coin, Logos the network", [/on LEZ\b/.test(qml), /Pay tokens out over time, or claim what has unlocked for you\./.test(qml)], [false, true]);
+  check("the wallet only through the SDK: no direct module calls to names", [/callModuleAsync\("names"/.test(qml), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|proposePrivateCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, true, true]);
   check("names calls pass text only", [...qml.matchAll(/wallet\.\w+\(([^)]*)\)/g)].filter(m => /Number\(/.test(m[1])).map(m => m[0]), []);
-  check("first run asks to connect Names Wallet; no wallet folder anywhere", [/What do you want to do\?/.test(qml) && /label: "Connect"/.test(qml), /wallet folder|wallet_dir|password|passwordField/i.test(qml)], [true, false]);
-  check("Vest signs only through the wallet: no module call that signs itself", ["claim_public", "claim_private", "\"create\"", "create_batch", "\"cancel\"", "make_irrevocable", "signal_milestone", "transfer_beneficiary", "pre_claim_summary"].filter(m => qml.includes('call(' + (m.startsWith('"') ? m : '"' + m + '"'))), []);
+  check("0.11.0: both signers offered (Names Wallet default + LEZ wallet folder), password never persisted in QML", [
+    /What do you want to do\?/.test(qml) && /label: "Connect"/.test(qml),
+    /Use a LEZ wallet folder/.test(qml),
+    /Stop using this folder/.test(qml),
+    /secret: true/.test(qml),
+    /Qt\.labs\.settings|Settings\s*\{/.test(qml),
+  ], [true, true, true, true, false]);
+  check("0.11.0: wallet-folder writes use pre_claim_summary, claim_private_start/status and confirmation sheets (never blocking claim_private)", [
+    qml.includes('call("pre_claim_summary"'),
+    qml.includes('call("claim_public"'),
+    qml.includes('call("claim_private_start"'),
+    qml.includes('call("claim_private_status"'),
+    qml.includes('call("claim_private"'),
+    qml.includes('call("close_wallet"'),
+  ], [true, true, true, true, false, true]);
   check("several wallets: Vest offers the choice", [/root\.namesState === "choose"/.test(qml), /wallet\.wallets/.test(qml)], [true, true]);
 }
 
@@ -561,9 +574,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, false, false, false]);
   {
     const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
-    check("Main.qml starts first discover when connected becomes true, not before", [
-      qml.includes("onConnectedChanged:"),
-      qml.includes("if (!connected || !accountsSent || scanStarted) return"),
+    check("Main.qml starts first discover when chainOpen becomes true, not before", [
+      qml.includes("onChainOpenChanged:"),
+      qml.includes("if (!chainOpen || (activeSigner === \"names\" && !accountsSent) || scanStarted) return"),
       qml.includes('if (!scanStarted && namesState === "connected")')
     ], [true, true, false]);
     check("Main.qml refreshes list when discover reports changed or found",
@@ -571,11 +584,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     check("Main.qml stops scanTimer, resets scan state, clears module accounts, and drops stale discover replies on disconnect", [
       qml.includes("scanTimer.stop()"),
       qml.includes('call("set_accounts", ["[]"], function() {})'),
-      qml.includes("if (!connected || gen !== scanGen)"),
+      qml.includes("if (!chainOpen || gen !== scanGen)"),
       qml.includes("if (!connected) { scanTimer.restart(); return }")
     ], [true, true, true, false]);
     check("Main.qml hides scanning line during scanProblem and clears scan state in saveNetwork", [
-      qml.includes('visible: root.connected && root.scanText !== "" && root.scanProblem === ""'),
+      qml.includes('visible: root.chainOpen && root.scanText !== "" && root.scanProblem === ""'),
       /function saveNetwork\(\)[\s\S]{0,160}resetScan\(\)/.test(qml)
     ], [true, true]);
   }
@@ -781,7 +794,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.walletDisplayName({ module: "xwallet", display_name: "X Wallet" }),
     L.walletDisplayName(null)
   ], ["Names Wallet", "X Wallet", ""]);
-  check("Main.qml hides menu before connecting", qml.includes("readonly property bool menuShown: connected\n"), true);
+  check("Main.qml shows menu once chain is readable or a signer is active", qml.includes("readonly property bool menuShown: chainOpen || hasSigner\n"), true);
 
   // V8: scanProblemLine strips repeated retry wording and doubled punctuation.
   check("scanProblemLine: strips repeated 'Try again in a minute' and trailing punctuation", [
@@ -909,9 +922,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
   const factRow = readFileSync(new URL("./qml/kit/FactRow.qml", import.meta.url), "utf8");
 
-  // N1(e): refresh clears scanProblem and retries discoverOnce when connected and idle.
+  // N1(e): refresh clears scanProblem and retries discoverOnce when chainOpen and idle.
   check("Main.qml refresh() clears scanProblem and retries discoverOnce()",
-    /function refresh\(\)[\s\S]{0,600}if \(connected && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
+    /function refresh\(\)[\s\S]{0,600}if \(chainOpen && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
 
   // N2 + single zero-amount wording: DECIMALS = 0, Main.qml reads native_decimals and uses "Amount".
   check("N2: DECIMALS is 0 and Main.qml reads info.network.native_decimals and uses Amount wording", [
@@ -1798,8 +1811,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     both("", sent, true),
     both("claim", pending, false),
     both("", pending, false),
-    qml.includes("visible: Logic.claimCancelShown(root.workingOn, root.claimRequest)"),
-    qml.includes("visible: Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))"),
+    qml.includes("Logic.claimCancelShown(root.workingOn, root.claimRequest)"),
+    qml.includes("Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))"),
   ], [
     [true, false],
     [true, false],
@@ -1824,7 +1837,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { id: A2, base58: L.base58Of(A2) }, { id: A3, base58: L.base58Of(A3) }], {}),
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { base58: "Zz9", "private": true }], {}),
     L.actingForLine([{ base58: "Zz9", "private": true }, { account: "Private/Yy8", account_kind: "private" }], {}),
-    qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0"),
+    qml.includes("visible: root.tab === \"claimable\" && root.chainOpen && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0"),
     qml.includes("root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0"),
     qml.includes("visible: root.receiveScanWaiting"),
     qml.includes("Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }"),
@@ -1928,7 +1941,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.6: app version (journey fixes; module 0.9.3, >=0.9.3)", meta.version, "0.10.6");
+  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.0");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -1966,13 +1979,14 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const holdingsBlock = qml.slice(qml.indexOf("function readTokenHoldings()"), qml.indexOf("function scheduleBalanceRetry("));
   const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
   const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
-  const guard = 'Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")';
+  const acctGuard = 'Logic.answerCurrent(gen, root.connGen, root.hasSigner)';
+  const chainGuard = 'Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading)';
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
-    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
-    holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
+    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(acctGuard) < readAccountsBlock.indexOf("accounts = a.accounts"),
+    holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(acctGuard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
     // vt2 item 2: the `now` read moved to readClock, with the same guard.
-    readChainBlock.includes(guard) && readChainBlock.includes("readClock(false)")
-      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + guard + ') return'),
+    readChainBlock.includes(chainGuard) && readChainBlock.includes("readClock(false)")
+      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + chainGuard + ') return'),
     readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
     readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
@@ -2061,11 +2075,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const rust = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
   const modMeta = JSON.parse(readFileSync(new URL("./module/metadata.json", import.meta.url), "utf8"));
   const appMeta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("claim to another of my accounts: the module offers claim_call_to (0.8.2) and Vest needs it", [
+  check("claim to another of my accounts: the module offers claim_call_to (0.8.2) and Vest 0.11.0 needs module 0.10.0", [
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.9.3", ">=0.9.3"]);
+  ], [true, "0.10.0", ">=0.10.0"]);
 
   // Item 4: the beneficiary's slot is taken
   check("slot taken: said before any press when the beneficiary's account holds another token", [
@@ -2100,7 +2114,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER1), account_kind: "public" }, { account: "Private/Zz9", account_kind: "private" }]), {}),
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER2), account_kind: "public" }]), { [OTHER2]: "bob" }),
     L.grantedRows(null),
-    qml.includes("Logic.actingForLine(grantedAccounts.length ? grantedAccounts : accounts, names)"),
+    qml.includes('Logic.actingForLine(activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts, names)'),
     qml.includes("root.grantedAccounts = Logic.grantedRows(granted)"),
   ], [
     "Acting for " + L.short(b(OTHER1)) + " and 1 private account",
@@ -2285,8 +2299,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)"),
   ], [true, true, true, true, true]);
 
-  check("vt1 item 3: a card left for another schedule (nothing waiting in Names) doesn't hide this one's Check claim", [
-    qml.includes('(root.confirm === null || (!root.claimRequest && String(root.confirm.id) !== String(root.selected.id)))'),
+  check("vt1 item 3: a card left for another schedule (nothing waiting in Names or proving) doesn't hide this one's Check claim", [
+    qml.includes('(root.confirm === null || (!root.claimRequest && !root.walletPrivateJob && String(root.confirm.id) !== String(root.selected.id)))'),
   ], [true]);
 
   // Item 4
@@ -2522,7 +2536,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const clockBlock = between("readonly property var timedSchedules", "function findById(");
   check("vt2 item 2: Main.qml reads `now` every 60 s only while connected, visible and something unlocks", [
     clockBlock.includes('readonly property var timedSchedules: tab === "pay" ? mySchedules : shownSchedules'),
-    clockBlock.includes("readonly property bool clockWanted: connected && appShown && Logic.anyUnlocking(timedSchedules, viewTime())"),
+    clockBlock.includes("readonly property bool clockWanted: chainOpen && appShown && Logic.anyUnlocking(timedSchedules, viewTime())"),
     clockBlock.includes("root.visible && Qt.application.state !== Qt.ApplicationHidden"),
     clockBlock.includes("Timer { id: clockTimer; interval: 60000; repeat: true; running: root.clockWanted; onTriggered: root.readClock(true) }"),
     clockBlock.includes("if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()"),
@@ -2867,4 +2881,152 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rmFn.indexOf("clearCreateError()") > rmFn.indexOf("trancheEdits += 1"),
     rmFn.indexOf("trancheCount = cTranches.length") > rmFn.indexOf("clearCreateError()"),
   ], [true, true, true, true]);
+}
+
+// ── Vest 0.11.0: read-only mode + signer picker (Names Wallet or LEZ wallet folder) ─────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const rustLib = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+  const fieldQml = readFileSync(new URL("./qml/kit/Field.qml", import.meta.url), "utf8");
+  const coreCargo = readFileSync(new URL("./module/core/Cargo.toml", import.meta.url), "utf8");
+  const rustCargo = readFileSync(new URL("./module/rust-lib/Cargo.toml", import.meta.url), "utf8");
+
+  // 1. Read-only schedule visibility vs signed-in visibility
+  const sMine = L.fromModule({ id: 0, claimable: "100", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: true } });
+  const sOther = L.fromModule({ id: "addr1", claimable: "200", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: false } });
+  const sUnvested = L.fromModule({ id: "addr2", claimable: "0", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: false } });
+  check("0.11.0: visibleSchedules shows all chain schedules in read-only mode and only mine with a signer", [
+    L.visibleSchedules([sMine, sOther, sUnvested], "claimable", true).length,
+    L.visibleSchedules([sMine, sOther, sUnvested], "claimable", false).length,
+    L.visibleSchedules([sMine, sOther, sUnvested], "unvested", false).length,
+    L.visibleMenuItems([sMine, sOther, sUnvested], true)[0].count,
+    L.visibleMenuItems([sMine, sOther, sUnvested], false)[0].count,
+    L.visibleMenuItems([sMine, sOther, sUnvested], false)[1].count,
+  ], [1, 2, 1, 1, 2, 1]);
+
+  // 2. Signer banner states (no wallet, locked wallet folder, other zone, signed in)
+  check("0.11.0: signerBanner covers read-only, locked folder, other zone, and hides when signed in", [
+    L.signerBanner({ hasSigner: true, namesState: "connected" }),
+    L.signerBanner({ hasSigner: false, namesState: "choose" }),
+    L.signerBanner({ hasSigner: false, namesState: "missing" }).mode,
+    L.signerBanner({ hasSigner: false, walletFolderLocked: true, walletDir: "~/.lee/wallet", namesState: "missing" }).mode,
+    L.signerBanner({ hasSigner: false, walletFolderLocked: true, walletDir: "~/.lee/wallet", namesState: "missing" }).body.includes(L.WALLET_LOCKED_TEXT),
+    L.signerBanner({ hasSigner: false, namesState: "otherZone", networkName: "lez-testnet" }).mode,
+  ], [null, null, "readonly", "locked", true, "otherZone"]);
+
+  // 3. Plain one-sentence wallet-folder errors
+  check("0.11.0: walletFolderError maps missing folder, locked, wrong password, and wrong network to plain sentences", [
+    L.walletFolderError("no wallet at /tmp/nope"),
+    L.walletFolderError("the wallet is encrypted: give its password"),
+    L.walletFolderError("AEAD decrypt failed"),
+    L.walletFolderError("https://rpc serves zone aa, not bb"),
+    L.walletFolderError(""),
+  ], [
+    "No LEZ wallet folder found at that path.",
+    "This wallet folder is locked. Enter its password to open it.",
+    "Wrong password for this wallet folder.",
+    "This network does not match the expected chain or zone. Check Network settings.",
+    "Couldn't open the wallet folder.",
+  ]);
+
+  // 4. Read-only action notices
+  check("0.11.0: needsSignerLine explains each action and names both signers", [
+    L.needsSignerLine("claim"),
+    L.needsSignerLine("create"),
+    L.needsSignerLine("transfer"),
+    L.needsSignerLine("manage"),
+  ].every(t => t.includes("Names Wallet") && t.includes("LEZ wallet folder")), true);
+
+  // 5. Wallet-folder public claim fee summary
+  check("0.11.0: walletPublicFee formats simulated fee, covered, short, and reverts", [
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: true, fee_available_display: "10,000,000 LEZ" }, 0).ok,
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: false, short_by: "200000", short_by_display: "200,000 LEZ" }, 0).ok,
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: false, short_by: "200000", short_by_display: "200,000 LEZ" }, 0).status.includes("200,000 LEZ"),
+    L.walletPublicFee({ claimable: "100", estimated_fee: "0", fee_simulated: true, revert_reason: "no token holding" }, 0).ok,
+    L.walletPublicFee({ claimable: "0", estimated_fee: "0", fee_simulated: false }, 0).ok,
+  ], [true, false, true, false, false]);
+
+  // 6. Wallet-folder private claim check (covered + short of gas + full disclosure)
+  const privDisc = "Privacy disclosure — claim to a private account\nNot traceable: Private/Dest";
+  const privCov = L.walletPrivateCheck({
+    claimable: "31333", estimated_fee: "5559408", estimated_fee_display: "5,559,408 LEZ",
+    fee_reserve: "5657976", fee_reserve_display: "5,657,976 LEZ",
+    fee_needed: "5657976", fee_needed_display: "5,657,976 LEZ",
+    fee_available: "28431410", fee_available_display: "28,431,410 LEZ",
+    short_by: "0", short_by_display: "0 LEZ",
+    fee_simulated: true, fee_covered: true, beneficiary: "11".repeat(32),
+    beneficiary_base58: L.base58Of("11".repeat(32)), disclosure: privDisc,
+  }, 0, { ["11".repeat(32)]: "alice" });
+  const privShort = L.walletPrivateCheck({
+    claimable: "31333", estimated_fee: "5559408", estimated_fee_display: "5,559,408 LEZ",
+    fee_reserve: "5657976", fee_reserve_display: "5,657,976 LEZ",
+    fee_needed: "5657976", fee_needed_display: "5,657,976 LEZ",
+    fee_available: "2000000", fee_available_display: "2,000,000 LEZ",
+    short_by: "3657976", short_by_display: "3,657,976 LEZ",
+    fee_simulated: true, fee_covered: false, beneficiary: "11".repeat(32),
+    beneficiary_base58: L.base58Of("11".repeat(32)), disclosure: privDisc,
+  }, 0, { ["11".repeat(32)]: "alice" });
+  check("0.11.0: walletPrivateCheck passes when covered, blocks with exact shortfall when short, and preserves disclosure", [
+    privCov.parsed.ok,
+    privCov.disclosure,
+    privShort.parsed.ok,
+    privShort.parsed.status.includes("3,657,976 LEZ"),
+    privShort.parsed.status.includes("2,000,000 LEZ"),
+    privShort.parsed.status.includes("5,657,976 LEZ"),
+  ], [true, privDisc, false, true, true, true]);
+
+  // 7. Proving progress wording + elapsed time
+  check("0.11.0: walletProvingLine shows required proving notice and elapsed time", [
+    L.walletProvingLine(1000, 1000),
+    L.walletProvingLine(1000, 43000),
+    L.walletProvingLine(1000, 136000),
+  ], [
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 0 s.",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 42 s.",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 2 min 15 s.",
+  ]);
+
+  // 8. Confirmation sheets for wallet-folder direct writes
+  const sampleSched = L.fromModule({ id: 2, beneficiary: "22".repeat(32), creator: "11".repeat(32), cancel_authority: "11".repeat(32), milestone_authority: "11".repeat(32), total: "1000", total_display: "1,000 LEZ", claimed: "0", claimed_display: "0 LEZ", locked: "1000", locked_display: "1,000 LEZ" });
+  const nameMap = { ["11".repeat(32)]: "alice", ["22".repeat(32)]: "bob" };
+  check("0.11.0: walletActionSheet states what will be sent and from which account for all 5 write kinds", [
+    L.walletActionSheet("create", { kind: "linear", amountDisplay: "1,000 LEZ", toLabel: "bob", creator: "11".repeat(32) }, nameMap).from.includes("alice"),
+    L.walletActionSheet("cancel", { schedule: sampleSched }, nameMap).from.includes("alice"),
+    L.walletActionSheet("irrevocable", { schedule: sampleSched }, nameMap).from.includes("alice"),
+    L.walletActionSheet("signal", { schedule: sampleSched, index: 0, amountDisplay: "400 LEZ" }, nameMap).what.includes("Milestone 1 (400 LEZ)"),
+    L.walletActionSheet("transfer", { schedule: sampleSched, targetLabel: "carol" }, nameMap).from.includes("bob"),
+  ], [true, true, true, true, true]);
+
+  // 9. QML & module wiring invariants (no startup wallet reset, no blocking card, masked password, exported module methods, wording rules, render scenarios, module Cargo versions)
+  check("0.11.0: Main.qml removes startup wallet reset and blocking card, masks password, wires sheets and proving poller", [
+    !qml.includes('Heading { text: "Vest needs Names Wallet" }'),
+    !qml.includes('if (r.signer === "wallet") {\n                call("configure", [JSON.stringify({ signer: "names" })]'),
+    qml.includes('objectName: "vest.signerBanner"'),
+    qml.includes('objectName: "vest.walletCreateSheet"'),
+    qml.includes('objectName: "vest.walletTransferSheet"'),
+    qml.includes('objectName: "vest.walletProvingLine"'),
+    qml.includes("Timer { id: walletPrivatePollTimer"),
+    fieldQml.includes("echoMode: field.secret ? TextInput.Password : TextInput.Normal"),
+    !/only you can see it/i.test(qml) && !/only you can see it/i.test(logicSrc),
+  ], [true, true, true, true, true, true, true, true, true]);
+
+  check("0.11.0: Rust module exports close_wallet, claim_private_start, claim_private_status with string params and 0.10.0 Cargo versions", [
+    rustLib.includes("fn close_wallet(&mut self) -> String;"),
+    rustLib.includes("fn claim_private_start(&mut self, id: String, target: String) -> String;"),
+    rustLib.includes("fn claim_private_status(&mut self, job_id: String) -> String;"),
+    coreCargo.includes('version = "0.10.0"'),
+    rustCargo.includes('version = "0.10.0"'),
+  ], [true, true, true, true, true]);
+
+  check("0.11.0: render.py includes all 7 new scenarios", [
+    '"readonly-no-wallet"',
+    '"wallet-folder-setup"',
+    '"wallet-folder-locked"',
+    '"wallet-folder-public-claim"',
+    '"wallet-folder-private-claim-covered"',
+    '"wallet-folder-private-claim-short"',
+    '"wallet-folder-proving"',
+  ].every(s => renderPy.includes(s)), true);
 }
