@@ -10,6 +10,12 @@
 import * as SDK from "./NamesWalletSDK.mjs"
 
 /// The three schedule kinds the creator can choose.
+/// How long this network takes to include a send. Declared first: used by text built further down.
+export const NETWORK_WAIT_TIME = "10+ minutes on this network"
+export const USER_READ_TIMEOUT_MS = 60000
+export const USER_READ_TIMEOUT_LINE = "The network did not answer. Try again."
+export const SCAN_FOLLOW_INTERVAL_MS = 30000
+export const TX_FINALITY_DEPTH = 6
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -439,7 +445,7 @@ export function reply(raw) {
     var said = typeof raw === "string" ? raw : JSON.stringify(raw)
     if (/module not connected|module not reachable|no such (module|method)|unknown (module|method)|method not found|module not found|not loaded|is not installed/i.test(said || ""))
         return { ok: false, missing: true, error: "The Vesting module isn't installed or isn't running (" + said + "). Install it and reopen the app." }
-    return { ok: false, error: "No answer from the Vesting module (it may still be busy, e.g. proving a private claim); try again." }
+    return { ok: false, unclear: true, error: "No answer from the Vesting module (it may still be busy, e.g. proving a private claim); try again." }
 }
 
 // ── Module data ──────────────────────────────────────────────────────────────────────
@@ -764,14 +770,23 @@ export function privateFeeNotes(check, opts) {
 /// Busy label for the private-claim action button while Names Wallet checks, proves, sends or confirms.
 export function privateBusyLabel(request) {
     var r = request || {}
-    if (isSentWaiting(r)) return "Waiting for its block…"
+    if (isSentWaiting(r)) return "Sent"
     if (r.state === "running") {
         var phase = String(r.phase || "")
         if (phase === "submit") return "Sending…"
-        if (phase === "confirm") return "Waiting for its block…"
+        if (phase === "confirm" || requestTx(r) !== "") return "Sent"
         return "Proving in Names…"
     }
     return "Working…"
+}
+
+/// Busy label for the wallet-folder private-claim action button:
+/// `"Starting…"` before the job starts, `"Proving…"` while proving locally, and `"Sent"` once the
+/// transaction hash exists (never `"Proving…"` after the private claim is sent).
+export function walletPrivateClaimBusyLabel(walletPrivateJob) {
+    if (!walletPrivateJob) return "Starting…"
+    if (clean(String(walletPrivateJob.txHash || "")).trim() !== "") return "Sent"
+    return "Proving…"
 }
 
 /// Plain-words explanation of a `quote.refusal` code from Names Wallet.
@@ -844,10 +859,10 @@ export function privatePhaseLine(request, nowMs, isToken) {
             var soFar = elapsed < 1 ? "less than 1 min so far" : elapsed + " min so far"
             return "Names Wallet is proving the claim on this computer: " + soFar + ", usually about " + approx + " minutes on a recent Mac. You can keep using Basecamp."
         }
-        if (phase === "submit" || phase === "confirm") return "Sent; waiting for a block…"
+        if (phase === "submit" || phase === "confirm") return sentWaitingLine(r)
         return "Names Wallet is working on the claim…"
     }
-    return SDK.requestLine(r, "the private claim")
+    return requestLine(r, "the private claim")
 }
 
 // ── Plain words for the screen ────────────────────────────────────────────────────────
@@ -942,9 +957,19 @@ export function isFinished(s) {
     return isClosed(s) && !above(s.claimable || "0", "0")
 }
 
-/// The words for a closed schedule: its status line, and the list row's right side.
-export function statusLine(s) {
+/// The words for a schedule's status line: while a claim for it is still in flight (including
+/// after block inclusion before 6-block finality), never say "Fully claimed." yet.
+export function statusLine(s, pending) {
     s = s || {}
+    var phase = pendingClaimRowPhase(s, pending)
+    if (phase === "preparing") return "Preparing the claim…"
+    if (phase === "included") {
+        var blk = pendingClaimIncludedBlock(s, pending)
+        return blk > 0
+            ? "Claim included in block " + grouped(blk) + ", not final yet."
+            : "Claim sent, waiting for the network."
+    }
+    if (phase === "sent") return "Claim sent, waiting for the network."
     if (s.cancelled)
         return "Cancelled" + (s.cancelled_at ? " on " + dateText(s.cancelled_at) : "") + ". "
             + (s.refund_display || "The amount still locked") + " went back to the creator."
@@ -952,8 +977,83 @@ export function statusLine(s) {
     return ""
 }
 
-export function rowState(s) {
+/// Phase of an in-flight claim for schedule `s`:
+/// - `"preparing"` while preparing/signing/proving before a transaction id exists;
+/// - `"included"` when seen included in a block while still checking finality (< 6 blocks deep);
+/// - `"sent"` once the transaction id exists (or after an un-done block returns it to waiting);
+/// - `""` when no claim is pending for `s`.
+export function pendingClaimRowPhase(s, pending) {
+    if (!s || !pending) return ""
+    var sid = String(s.id == null ? "" : s.id)
+    if (sid === "") return ""
+    var sendJob = pending.walletSendJob || null
+    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+        && String(sendJob.scheduleId || "") === sid) {
+        if (clean(String(sendJob.txHash || "")).trim() === "") return "preparing"
+        return Number(sendJob.includedBlock) > 0 ? "included" : "sent"
+    }
+    var privJob = pending.walletPrivateJob || null
+    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid) {
+        if (clean(String(privJob.txHash || "")).trim() === "") return "preparing"
+        return Number(privJob.includedBlock) > 0 ? "included" : "sent"
+    }
+    var act = pending.pendingAction || null
+    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
+        return Number(act.includedBlock) > 0 ? "included" : "sent"
+    }
+    var req = pending.claimRequest || null
+    var conf = pending.confirm || null
+    var reqSid = conf && !conf.needsHolding
+        ? String(conf.id || "")
+        : (req && !req.isSetup ? String(req.scheduleId || "") : "")
+    if (req && reqSid !== "" && reqSid === sid) {
+        if (isSentWaiting(req) || requestTx(req) !== "" || (req.state === "running" && req.phase === "confirm")) {
+            return "sent"
+        }
+        if (req.state === "running" && (req.phase === "submit" || req.phase === "prove" || req.phase === "plan" || req.phase === "simulate")) {
+            return "preparing"
+        }
+    }
+    return ""
+}
+
+function pendingClaimIncludedBlock(s, pending) {
+    if (!s || !pending) return 0
+    var sid = String(s.id == null ? "" : s.id)
+    if (sid === "") return 0
+    var sendJob = pending.walletSendJob || null
+    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+        && String(sendJob.scheduleId || "") === sid && Number(sendJob.includedBlock) > 0) {
+        return Number(sendJob.includedBlock)
+    }
+    var privJob = pending.walletPrivateJob || null
+    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid && Number(privJob.includedBlock) > 0) {
+        return Number(privJob.includedBlock)
+    }
+    var act = pending.pendingAction || null
+    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid && Number(act.includedBlock) > 0) {
+        return Number(act.includedBlock)
+    }
+    return 0
+}
+
+/// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
+/// claim or Names Wallet sent-waiting claim).
+export function hasPendingClaimForSchedule(s, pending) {
+    return pendingClaimRowPhase(s, pending) !== ""
+}
+
+export function rowState(s, pending) {
     s = s || {}
+    var phase = pendingClaimRowPhase(s, pending)
+    if (phase === "preparing") return "preparing the claim"
+    if (phase === "included") {
+        var blk = pendingClaimIncludedBlock(s, pending)
+        return blk > 0
+            ? "included in block " + grouped(blk) + " (not final yet)"
+            : "claim sent, waiting for the network"
+    }
+    if (phase === "sent") return "claim sent, waiting for the network"
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
     var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountOf("0", s)
@@ -996,9 +1096,15 @@ export function isEarlier(s) {
 }
 
 /// The number a person sees for a schedule: an earlier deployment's own number, else its id.
+/// Read-only schedules have no local number, so their address is returned instead of a number
+/// (never `"0"`).
 export function scheduleNumber(s) {
     if (!s) return ""
+    if (s.read_only === true) {
+        return s.address_base58 || s.address || ""
+    }
     if (isEarlier(s) && s.number !== undefined && s.number !== null && s.number !== "") return s.number
+    if (s.id === undefined || s.id === null || s.id === "") return ""
     return s.id
 }
 
@@ -1085,20 +1191,36 @@ export function callOptions(account) {
 
 /// "Earlier schedule 3" for a schedule of the earlier deployment, "Schedule 3" for the current
 /// one: both deployments number from 0, so the word tells them apart (journey round vt1, item 2).
+/// For read-only rows whose `id` is the 32-byte address itself (no local number yet), shortens
+/// the address so rows never show a 44-character unbreakable id.
 export function scheduleName(s) {
     var num = scheduleNumber(s)
     var word = isEarlier(s) ? "Earlier schedule" : "Schedule"
-    return num !== undefined && num !== null && num !== "" ? word + " " + num : word
+    var code = scheduleCodeShort(s)
+    if (s && s.read_only === true) {
+        return code ? word + " " + code : word
+    }
+    if (num === undefined || num === null || num === "") {
+        return code ? word + " " + code : word
+    }
+    var text = String(num).trim()
+    if (text === "") return code ? word + " " + code : word
+    if (HEX.test(text) || (BASE58.test(text) && text.length >= 32))
+        return word + " " + short(base58Of(text))
+    return word + " " + text
 }
 
 /// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5"; "Earlier
 /// schedule 5 · …" for the earlier deployment. Its mark (deploymentLabel) is not part of it: rows
 /// and the detail page show the mark on a line of its own, so a narrow window never cuts it.
+/// Avoids duplicating the short code when `scheduleName(s)` already carries it (read-only rows).
 export function scheduleHeading(s) {
     s = s || {}
     var code = scheduleCodeShort(s)
     var name = scheduleName(s)
-    return code ? name + " · " + code : name
+    if (!code) return name
+    if (name.length >= code.length && name.slice(name.length - code.length) === code) return name
+    return name + " · " + code
 }
 
 /// Journey round vt1, item 6: a cancel would return nothing: everything has unlocked at `now`
@@ -1177,13 +1299,16 @@ export function hostOf(url) {
 /// What the payout box resolved to, as the line under it: `resolve_name`'s answer `{ok, name,
 /// base58}` or its error. `{ok, text}`; ok false means Vest can't pay what was typed.
 /// The transfer box, checked: the payout box's lookup, in the words of a move.
-export function transferToLine(typed, r) {
-    var p = payeeLine(typed, r)
+export function transferToLine(typed, r, signer) {
+    var p = payeeLine(typed, r, signer)
     if (p.ok) p.text = p.name ? "Goes to " + clean(p.name) + " · " + short(p.base58) : "Goes to the address " + short(p.base58) + "."
+    else if (signer === "wallet" && p.text === "Couldn't check this just now. Vest will check again when you create.") {
+        p.text = "Couldn't check this just now. Vest will check again when you transfer."
+    }
     return p
 }
 
-export function payeeLine(typed, r) {
+export function payeeLine(typed, r, signer) {
     var t = String(typed == null ? "" : typed).trim()
     if (r && r.ok && r.base58) {
         var addr = short(r.base58)
@@ -1192,15 +1317,42 @@ export function payeeLine(typed, r) {
     var why = String((r && r.error) || "")
     if (/unknown LNS name|not registered|no such name/i.test(why)) return { ok: false, text: "No one holds the LNS name " + clean(t) + ". Check the spelling, or paste their address." }
     if (/no account in its record|publishes no account|has no owner/i.test(why)) return { ok: false, text: "Can't pay " + clean(t) + " by name yet: its record is missing its account (a Names Wallet bug being fixed). Paste their address for now." }
+    if (signer === "wallet" && ((r && r.unclear === true) || /timed?\s*out|timeout|no answer/i.test(why))) {
+        var kind = accountKind(t)
+        if (kind === "base58" || kind === "hex") {
+            return { ok: false, retry: true, proceed: true, text: "Couldn't check this just now. Vest will check again when you create." }
+        }
+        if (kind === "name") {
+            return { ok: false, retry: true, proceed: false, text: "Couldn't look up this name just now. Try again in a moment." }
+        }
+        return { ok: false, retry: true, proceed: false, text: "Couldn't check this just now. Vest will check again when you create." }
+    }
     if (/rate|429|busy|timed out|network|connect/i.test(why)) return { ok: false, retry: true, text: "Couldn't check " + clean(t) + " just now: " + clean(why) }
     return { ok: false, text: "That isn't an address or an LNS name Vest can find" + (why ? ": " + clean(why) : ".") }
+}
+
+/// Whether the payee lookup state stops Create from proceeding. In wallet-folder mode, a
+/// syntactically valid address whose check timed out (`proceed: true`) lets Create proceed
+/// (Create validates again in the module); an LNS name that couldn't be looked up still blocks.
+/// In Names Wallet mode, behaviour matches 9488047 (`payee && !payee.ok && !payee.checking`).
+export function payeeBlocksCreate(payee, signer) {
+    if (!payee) return false
+    if (payee.ok || payee.checking) return false
+    if (signer === "wallet" && payee.proceed) return false
+    return true
 }
 
 // ── Names Wallet ────────────────────────────────────────────────────────────────────
 // The calls, retries, states and request words are the Names Wallet SDK's (NamesWalletSDK.mjs,
 // copied unchanged from the Names repository); Vest keeps only its own words here.
 
-export const requestLine = SDK.requestLine
+/// Request status line for Names Wallet: always uses Vest's short-hash sent-waiting wording
+/// (`sentWaitingLine`) once a transaction is sent, delegating other states to `SDK.requestLine`.
+export function requestLine(request, what) {
+    var r = request || {}
+    if (isSentWaiting(r)) return sentWaitingLine(r)
+    return SDK.requestLine(r, what)
+}
 export const requestOpen = SDK.requestOpen
 
 /// Transaction hash carried on a Names Wallet request reply, or "".
@@ -1220,10 +1372,60 @@ export function isSentWaiting(v) {
 }
 
 /// Progress line when a transaction was submitted and is waiting for a block.
+/// Uses the exact same waiting wording as wallet-folder mode.
 export function sentWaitingLine(v) {
     var tx = requestTx(v)
-    return tx ? "Sent · transaction " + short(tx) + "; waiting for its block."
-              : "Sent; waiting for its block."
+    return tx ? "Sent · transaction " + short(tx) + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
+              : "Sent · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
+}
+
+/// Live status line for a Names Wallet send waiting for 6-block finality:
+/// - Once seen in a block before 6-block finality: "Included in block <N> (not final yet · <c> of 6 blocks) · transaction <short>."
+/// - While not in any block (or after its block was un-done): same sent-waiting wording as wallet-folder mode.
+export function namesPendingStatusLine(pa) {
+    var p = pa || {}
+    var tx = String(p.tx || "").trim()
+    var blk = Number(p.includedBlock) || 0
+    if (tx !== "" && blk > 0) {
+        var depth = Number(p.finalityDepth) > 0 ? Number(p.finalityDepth) : TX_FINALITY_DEPTH
+        var conf = Math.max(0, Number(p.confirmations) || 0)
+        return "Included in block " + grouped(blk)
+            + " (not final yet · " + conf + " of " + depth + " blocks)"
+            + " · transaction " + short(tx) + "."
+    }
+    return sentWaitingLine({ tx: tx })
+}
+
+/// Classify one `wallet_send_status("tx:<hash>")` poll answer for a Names Wallet send:
+/// - `"final"`: 6+ blocks deep and not reverted;
+/// - `"reverted"`: 6+ blocks deep and reverted;
+/// - `"included"`: in block `block` with `confirmations` < 6;
+/// - `"pending"`: not in any block (`reorged: true` when it was previously included in an un-done block);
+/// - `"unknown"`: transient RPC error (keep current state and retry).
+export function namesPendingTxOutcome(pa, reply) {
+    var prevBlk = Number((pa && pa.includedBlock) || 0)
+    var prevConf = Number((pa && pa.confirmations) || 0)
+    var r = reply || {}
+    if (!r.ok) {
+        return { action: "unknown", block: prevBlk, confirmations: prevConf, finalityDepth: TX_FINALITY_DEPTH, changed: false, reorged: false }
+    }
+    var st = String(r.state || "")
+    var depth = Number(r.finality_depth) > 0 ? Number(r.finality_depth) : TX_FINALITY_DEPTH
+    var blk = r.included_block !== undefined && r.included_block !== null ? Number(r.included_block) : 0
+    var conf = r.confirmations !== undefined && r.confirmations !== null ? Number(r.confirmations) : 0
+    if (st === "final" || (r["final"] === true && r.reverted !== true)) {
+        return { action: "final", block: blk, confirmations: conf, finalityDepth: depth, changed: true, reorged: false }
+    }
+    if (st === "reverted" || (r["final"] === true && r.reverted === true)) {
+        return { action: "reverted", block: blk, confirmations: conf, finalityDepth: depth, changed: true, reorged: false }
+    }
+    if (st === "included" && blk > 0) {
+        return { action: "included", block: blk, confirmations: conf, finalityDepth: depth, changed: blk !== prevBlk || conf !== prevConf, reorged: false }
+    }
+    if (st === "pending") {
+        return { action: "pending", block: 0, confirmations: 0, finalityDepth: depth, changed: prevBlk > 0, reorged: prevBlk > 0 }
+    }
+    return { action: "unknown", block: prevBlk, confirmations: prevConf, finalityDepth: depth, changed: false, reorged: false }
 }
 
 /// Progress wording for an open write request (create, cancel, make permanent, milestone,
@@ -1234,7 +1436,7 @@ export function writeProgress(v, thing) {
     if (isSentWaiting(r)) {
         return {
             line: sentWaitingLine(r),
-            next: "It usually lands in one to three minutes. Vest shows the result here."
+            next: "Vest keeps checking and shows the result here."
         }
     }
     if (r.state === "running") {
@@ -1388,7 +1590,7 @@ export function tokenCheckResult(text, r) {
     // Vest 0.10.3: a listed token's symbol and decimals come with it (amounts in whole tokens).
     if (x.ok) {
         var t = tokenInfo(x)
-        return { text: String(text), checking: false, ok: true, error: "", name: t.name, symbol: t.symbol, decimals: t.decimals }
+        return { text: String(text), checking: false, ok: true, error: "", name: t.name, symbol: t.symbol, decimals: t.decimalsKnown ? t.decimals : null }
     }
     var said = x.earlier_token_program ? earlierTokenRefusal(x) : ""
     return { text: String(text), checking: false, ok: false, error: said || clean(x.error || NON_CANONICAL_TOKEN), name: "" }
@@ -1425,6 +1627,56 @@ export function tokenCheckProblem(check, typed) {
 /// R5-6: the public claim sheet's one fee line.
 export function publicFeeLine(account) {
     return "Names Wallet shows it before you approve. It is paid from " + (account || "this account") + "."
+}
+
+/// Fallback when a public claim's fee quote fails or times out in Names Wallet mode.
+export const NAMES_PUBLIC_FEE_FALLBACK = "Couldn't estimate the fee just now. Names Wallet shows it before you approve."
+
+/// Format `pre_claim_summary` for a Names Wallet public claim confirmation sheet (RFP U4 / Job R #3):
+/// - Says `"About <fee>. Names Wallet shows the exact fee before you approve."` so the estimate
+///   never reads like a fixed number.
+/// - Words the fee check with `"holds <have>; Names Wallet may hold more than the fee while the
+///   call runs"`, and never prints `"ok"` unless the balance covers at least the reserve Vest
+///   itself computes.
+/// - Always returns `ok: true` so the sheet never blocks on the estimate (Names Wallet decides).
+export function namesPublicFee(summary, account, decimals) {
+    if (!summary || !summary.fee_simulated) {
+        return { fee: NAMES_PUBLIC_FEE_FALLBACK, status: "", ok: true, alarm: false }
+    }
+    var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
+    var feeLine = "About " + est + ". Names Wallet shows the exact fee before you approve."
+    if (summary.revert_reason) {
+        var rev = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+        return { fee: feeLine, status: rev, ok: true, alarm: true }
+    }
+    if (!above(summary.claimable || "0", "0")) {
+        return { fee: feeLine, status: "Nothing is claimable right now.", ok: true, alarm: true }
+    }
+    var haveRaw = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available).trim() : ""
+    var haveDisp = summary.fee_available_display || (haveRaw !== "" && /^\d+$/.test(haveRaw) ? lezText(haveRaw, decimals) : "")
+    var needRaw = String(summary.fee_needed || summary.fee_reserve || "").trim()
+    var reserveKnown = /^\d+$/.test(needRaw) && above(needRaw, "0")
+    var shortOfReserve = summary.fee_covered === false || (reserveKnown && haveRaw !== "" && /^\d+$/.test(haveRaw) && !atLeast(haveRaw, needRaw))
+    if (shortOfReserve) {
+        var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || est
+        var msg = shortDisp !== ""
+            ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
+            : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
+        return { fee: feeLine, status: msg, ok: true, alarm: true }
+    }
+    var coversReserve = summary.fee_covered === true && reserveKnown && (haveRaw === "" || (/^\d+$/.test(haveRaw) && atLeast(haveRaw, needRaw)))
+    if (haveDisp !== "") {
+        var detail = "holds " + haveDisp + "; Names Wallet may hold more than the fee while the call runs"
+        var statusLine = coversReserve ? ("Fee check: ok (" + detail + ")") : ("Fee check: " + detail)
+        return { fee: feeLine, status: statusLine, ok: true, alarm: false }
+    }
+    return {
+        fee: feeLine,
+        status: "Names Wallet may hold more than the fee while the call runs.",
+        ok: true,
+        alarm: false
+    }
 }
 
 /// R5-8: what the private fee step says while it runs, with the time so far.
@@ -1620,7 +1872,7 @@ export function guideSteps(role, at) {
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
            "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes " + PRIVATE_PROOF_TIME + " to prove.",
-           "Names Wallet shows the claim and its fee. Approve it there; a public claim usually lands in one to three minutes, and a private claim proves on this computer first."]
+           "Names Wallet shows the claim and its fee. Approve it there; inclusion can take " + NETWORK_WAIT_TIME + ", and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
     })
@@ -1708,32 +1960,53 @@ export function fromBase(base, decimals) {
     return grouped(whole) + (frac ? "." + frac : "")
 }
 
+/// Parse a token's known decimals (`0..38`), or `null` when decimals are unknown (`null`,
+/// `undefined`, `""`, or out of range).
+export function knownDecimals(value) {
+    if (value === null || value === undefined || value === "") return null
+    var n = Number(value)
+    return isFinite(n) && n >= 0 && n <= 38 && Math.floor(n) === n ? n : null
+}
+
 /// A token's decimals as the module gives them (`decimals` on a schedule, holding or token
 /// check): a whole number 0..38, else 0 (an unlisted token, or a row from an older module).
 export function decimalsOf(value) {
-    var n = Number(value)
-    return isFinite(n) && n >= 0 && n <= 38 && Math.floor(n) === n ? n : 0
+    var d = knownDecimals(value)
+    return d === null ? 0 : d
 }
 
-/// Vest 0.10.3: what Vest knows of a token from a module row (a schedule, a holding or a
-/// `check_token` answer). A token the network profile lists has a `symbol` and `decimals`: its
-/// amounts are typed and shown in whole tokens ("1.5 TKNA"). Any other token: base units of its
-/// name, decimals 0. `{listed, symbol, name, decimals}`; never "LEZ".
+/// What Vest knows of a token from a module row (a schedule, a holding or a `check_token` answer).
+/// When the token's decimals are known (`decimals` is an integer 0..38, or the token is listed with
+/// a `symbol`), amounts apply those decimals and show with the token's symbol/name ("300 Names",
+/// "1.5 TKNA"). Only when decimals are unknown (`null`/`undefined`) do amounts show in "base units".
+/// `{listed, decimalsKnown, symbol, name, decimals}`; never "LEZ".
 export function tokenInfo(x) {
     x = x || {}
     var sym = clean(x.symbol || "").trim()
     if (sym.toUpperCase() === TOKEN) sym = ""
     var name = clean(x.token_name || x.name || "").trim()
     if (name.toUpperCase() === TOKEN) name = ""
-    return { listed: sym !== "", symbol: sym, name: sym || name, decimals: sym ? decimalsOf(x.decimals) : 0 }
+    var dec = knownDecimals(x.decimals)
+    if (sym !== "" && dec === null) dec = 0
+    var label = sym || name
+    var decimalsKnown = dec !== null && label !== ""
+    return {
+        listed: sym !== "",
+        decimalsKnown: decimalsKnown,
+        symbol: sym,
+        name: label,
+        decimals: decimalsKnown ? dec : 0
+    }
 }
 
-/// The unit word for a token's amounts: "TKNA" for a listed token, "base units of Acme" for
-/// another named one, "base units" when nothing is known.
+/// The unit word for a token's amounts: its symbol/name ("Names", "TKNA") whenever decimals are
+/// known; "base units of <name>" or "base units" only when decimals are unknown.
 export function tokenUnit(info) {
     var t = info || {}
-    if (t.listed && t.symbol) return t.symbol
-    return t.name ? "base units of " + t.name : "base units"
+    var label = clean(t.symbol || t.name || "").trim()
+    if (label.toUpperCase() === TOKEN) label = ""
+    if ((t.decimalsKnown || t.listed) && label) return label
+    return label ? "base units of " + label : "base units"
 }
 
 /// The token Create pays (Vest 0.10.3): from the paying account's holding when it has one, else
@@ -1830,20 +2103,701 @@ export function tokenAmountHint(unit, decimals) {
     return u + (decimalsOf(decimals) > 0 ? ", e.g. 1.5" : ", e.g. 1000")
 }
 
-/// A schedule's (or holding's) token amount in base units, as Vest shows it: "1.5 TKNA",
-/// "1,000 base units of Acme".
-export function tokenAmountOf(amount, x) {
+/// Single helper for formatting any amount (native LEZ or token) everywhere amounts show:
+/// - Native LEZ (`x.token` is native/LEZ): applies `nativeDecimals` + `" LEZ"`.
+/// - Token with known decimals: applies decimals + token symbol/name (e.g. `"300 Names"`, `"1.5 TKNA"`).
+/// - Token with unknown decimals: keeps `"base units"` (`"300 base units of Acme"` or `"300 base units"`).
+export function formatAmount(amount, x, nativeDecimals) {
+    if (x && x.token !== undefined && isNative(x.token)) return lezText(amount, nativeDecimals)
     var t = tokenInfo(x)
-    return tokenAmountText(amount, tokenUnit(t), t.decimals)
+    return tokenAmountText(amount, tokenUnit(t), t.decimalsKnown ? t.decimals : 0)
 }
 
-/// Label for the Token row on a schedule detail card.
+/// A schedule's (or holding's) token amount in base units, as Vest shows it: "300 Names",
+/// "1.5 TKNA", or "1,000 base units of Acme" when decimals are unknown.
+export function tokenAmountOf(amount, x) {
+    return formatAmount(amount, x)
+}
+
+/// Label for the Token row on a schedule detail card (short form kept for legacy callers).
 export function tokenDetailText(s) {
     s = s || {}
     var b58 = s.tokenBase58 || s.token_base58 || base58Of(s.token || "")
     var nm = s.token_name ? clean(s.token_name).trim() : ""
     if (nm && nm.toUpperCase() !== TOKEN) return nm + " · " + short(b58)
     return short(b58)
+}
+
+/// Plain line shown to the payer for every token schedule (receipt and managed list).
+export const TOKEN_SHARE_HINT = "The receiver's fixed account for this token is set up on first claim if needed."
+
+/// Plain line shown in Names Wallet mode when the Names module cannot sign an ATA Create call.
+export function namesAtaFallbackLine(tokenName, tokenBase58) {
+    var nm = clean(tokenName || "").trim()
+    if (nm === "" || nm.toUpperCase() === TOKEN) nm = short(String(tokenBase58 || "")) || "this token"
+    return "Open Names Wallet > Tokens and add " + nm + " once, then claim here"
+}
+
+/// One-line note explaining fixed token accounts (receive addresses) under the ATA program.
+export const NAMES_RECEIVE_ADDRESS_NOTE = "Each token uses one fixed receive account per owner, created with one approval when needed."
+
+/// Plain line shown when a payer's tokens are only in their fixed account (ATA) and must be
+/// moved to an ordinary token account before Vest can create a schedule (Vest `Create` cannot
+/// spend directly from an ATA PDA without changing `program/`).
+export function fixedAccountPayerLine(tokenName, ataAccount, signer) {
+    var nm = clean(tokenName || "").trim()
+    if (nm === "" || nm.toUpperCase() === TOKEN) nm = "token"
+    var addr = ataAccount ? " (" + short(ataAccount) + ")" : ""
+    if (signer === "wallet")
+        return "Your " + nm + " is in your fixed account" + addr + ". Move the amount to an ordinary token account first, then create."
+    return "Your " + nm + " is at your Names Wallet receive address" + addr + ". Move the amount to a token account in Names Wallet first, then create."
+}
+
+/// Backwards-compatible alias for Names Wallet receive-address payer line.
+export function namesReceiveAddressPayerLine(tokenName, ataAccount) {
+    return fixedAccountPayerLine(tokenName, ataAccount || "", "names")
+}
+
+/// Plain read-only "Paid from" line for token schedules (never a picker / choice).
+export function paidFromTokenLine(payerAccount, tokenChoice, signer, names, nativeDecimals, holdingsLoaded) {
+    if (payerAccount) {
+        var label = labelled(payerAccount.id || payerAccount.base58, names)
+        var hasBal = payerAccount.balance !== null && payerAccount.balance !== undefined && payerAccount.balance !== ""
+        return hasBal ? label + " · " + lezText(payerAccount.balance, nativeDecimals) : label
+    }
+    if (tokenChoice && tokenChoice.hasAtaHolding) {
+        var addr = tokenChoice.ataAccountBase58 ? " (" + short(tokenChoice.ataAccountBase58) + ")" : ""
+        return "No ordinary token account yet — tokens are in your fixed account" + addr
+    }
+    if (signer !== "wallet" && holdingsLoaded === false)
+        return "Checked on chain when you create in Names Wallet"
+    return "No ordinary account holds this token yet"
+}
+
+/// One-sheet offer "Set up your account for <token>" shown on ALL wallets (Names Wallet signer
+/// and LEZ wallet folder) before claiming when `token_account_for(beneficiary, token)` does not
+/// exist yet. Shows token id, fixed address, fee, and one approval button (plus the Names Wallet
+/// fallback line if the Names signer cannot sign an ATA Create).
+export function ataSetupSheetOffer(info) {
+    var x = info || {}
+    var tokName = clean(x.tokenName || x.token_name || x.symbol || x.name || "").trim()
+    var tokId = String(x.tokenBase58 || x.token_base58 || x.definition || "").trim()
+    var label = (tokName !== "" && tokName.toUpperCase() !== TOKEN) ? tokName : (short(tokId) || "this token")
+    var fixed = String(x.ataAccount || x.ata_account || x.account || "").trim()
+    var feeDisp = String(x.feeDisplay || x.setup_fee_display || "").trim()
+    var resDisp = String(x.reserveDisplay || x.setup_reserve_display || "").trim()
+    var payer = String(x.feePayer || x.fee_payer || "").trim()
+    var payerBal = String(x.feePayerBalanceDisplay || x.fee_payer_balance_display || "").trim()
+    var feeLine = ""
+    var simulated = x.signer !== "names" && (x.fee_simulated === true || x.feeSimulated === true)
+    if (feeDisp !== "") {
+        if (simulated) {
+            feeLine = resDisp !== "" && resDisp !== feeDisp
+                ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
+                : (feeDisp + " now (may change if the network fee moves before it is included)")
+        } else {
+            feeLine = "About " + feeDisp
+            if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
+        }
+        if (payer !== "") feeLine += " · paid from " + short(payer) + (payerBal !== "" ? " (holds " + payerBal + ")" : "")
+    }
+    var revertLine = x.revert_reason ? ("The network would refuse this set-up: " + clean(x.revert_reason) + ".") : ""
+    var shortfallLine = x.covered === false
+        ? (revertLine !== "" ? revertLine : ("Needs at least " + (x.shortByDisplay || x.short_by_display || "") + " more LEZ"
+            + (payer !== "" ? " in " + short(payer) : "") + "."))
+        : revertLine
+    var fallback = x.fallbackReason ? namesAtaFallbackLine(label, tokId) : ""
+    return {
+        title: "Set up your account for " + label,
+        label: label,
+        tokenLine: tokenFullLine(tokName, tokId),
+        tokenId: tokId,
+        fixedAddress: fixed,
+        feeLine: feeLine,
+        shortfallLine: shortfallLine,
+        buttonLabel: "Set up your account for " + label,
+        canProceed: x.covered !== false && fallback === "" && fixed !== "",
+        fallbackLine: fallback,
+        line: "Your fixed " + label + " account isn't set up yet. One approval creates it, then your claim goes straight into it."
+    }
+}
+
+/// Full token display: "<name> · <id>" (or "<id>" when unnamed), never spoofing "LEZ".
+export function tokenFullLine(name, id) {
+    var b58 = base58Of(id || "") || String(id == null ? "" : id).trim()
+    var nm = clean(name || "").trim()
+    if (nm !== "" && nm.toUpperCase() !== TOKEN) return nm + " · " + b58
+    return b58
+}
+
+/// Full "Token: <name> · <id>" value for a schedule detail card (payer and receiver).
+export function tokenDetailFullText(s) {
+    s = s || {}
+    var b58 = s.tokenBase58 || s.token_base58 || base58Of(s.token || "")
+    var info = tokenInfo(s)
+    return tokenFullLine(info.name, b58)
+}
+
+/// Schedule code copied by "Copy schedule code": bare base58 address for native LEZ schedules,
+/// or "<schedule_b58> token:<token_b58>" for token schedules so the receiver gets both ids.
+export function scheduleShareCode(scheduleAddr, tokenAddr) {
+    var sched = base58Of(scheduleAddr || "") || String(scheduleAddr == null ? "" : scheduleAddr).trim()
+    if (sched === "") return ""
+    if (!tokenAddr || isNative(tokenAddr)) return sched
+    var tok = base58Of(tokenAddr) || String(tokenAddr).trim()
+    return tok !== "" ? sched + " token:" + tok : sched
+}
+
+/// Parse pasted schedule import text: supports both old bare schedule codes and the new
+/// "<schedule_b58> token:<token_b58>" format.
+export function parseScheduleCode(raw) {
+    var trimmed = String(raw == null ? "" : raw).trim()
+    if (trimmed === "") return { ok: false, account: "", token: "", error: "Paste the schedule code the person paying you sent." }
+    var parts = trimmed.split(/\s+/)
+    var first = parts[0] || ""
+    var token = ""
+    for (var i = 1; i < parts.length; i++) {
+        var m = /^token[:=](.+)$/i.exec(parts[i])
+        if (m && m[1]) token = m[1].trim()
+    }
+    var checked = accountInput(first)
+    if (!checked.ok) return { ok: false, account: "", token: "", error: checked.error }
+    if (token !== "" && tokenAddressProblem(token) !== "") token = ""
+    return { ok: true, account: checked.account, token: token, error: "" }
+}
+
+/// Measured 2026-12-13 on LEZ v0.4.1 current program Ag79c… at base fee 8 (docs/COSTS.md):
+/// token create fee 1,521,856 (linear, 189,164 cycles / 1,068 bytes), 1,524,680 (cliff,
+/// 189,509 cycles / 1,076 bytes), 1,541,264 (3 milestones, 191,554 cycles / 1,104 bytes);
+/// native create fee 734,968 / 737,688 / 754,120.
+/// Reserves apply the wallet's 25% declared-gas headroom on execution cycles plus wire bytes
+/// (1,924,376 for 3-milestone token create; 940,832 for 3-milestone native create), rounded up
+/// to the next 1,000 LEZ so cliff/milestone never under-reserve; sponsorship adds ~6,810 cycles
+/// and ~162 bytes (+70,000 reserve).
+export const MEASURED_TOKEN_CREATE_FEE = "1521856"
+export const MEASURED_TOKEN_CREATE_RESERVE = "1925000"
+export const MEASURED_TOKEN_CREATE_SPONSOR_RESERVE = "1995000"
+export const MEASURED_NATIVE_CREATE_FEE = "734968"
+export const MEASURED_NATIVE_CREATE_RESERVE = "941000"
+
+/// Native LEZ sponsor deposit in base units (always native decimals, never the paid token's
+/// decimals), or "0" when sponsorship is turned off.
+export function sponsorDepositBase(sponsorOn, text, nativeDecimals) {
+    return sponsorOn ? toBase(text, nativeDecimals) : "0"
+}
+
+/// Filter persisted `added_tokens` to visible entries matching the active network's token program
+/// (keeping entries that have no `token_program` recorded).
+export function filterAddedTokens(addedTokens, tokenProgram) {
+    var list = Array.isArray(addedTokens) ? addedTokens : []
+    var tp = String(tokenProgram || "").trim()
+    return list.filter(function(t) {
+        if (!t || t.hidden) return false
+        var entryTp = String(t.token_program || "").trim()
+        return tp === "" || entryTp === "" || entryTp === tp
+    })
+}
+
+/// Confirmation line when removing an added token that already has a pending dedicated account
+/// (Step 1 may have moved LEZ there; removing hides the row but keeps the account for re-add).
+export function removePendingTokenLine(label, pendingAccount) {
+    var name = clean(label) || "this token"
+    var acct = pendingAccount ? " (" + short(pendingAccount) + ")" : ""
+    return "Your " + name + " account" + acct + " holds LEZ for set-up and will be reused if you add " + name + " again. Remove " + name + " from this list?"
+}
+
+/// Whether the Pay form's resolved beneficiary is the paying account itself (token's own account
+/// for token creates, chosen creator account for native LEZ creates).
+export function isSelfPayment(payee, isTokenCreate, creatorAccount, tokenPayerAccount) {
+    if (!payee || !payee.ok) return false
+    var payeeAddr = String(payee.base58 || payee.account || "").trim()
+    if (payeeAddr === "") return false
+    var payer = isTokenCreate ? tokenPayerAccount : creatorAccount
+    if (!payer) return false
+    var payerB58 = String(payer.base58 || base58Of(payer.id || "")).trim()
+    return payerB58 !== "" && payerB58 === payeeAddr
+}
+
+/// Wallet-folder mode: when multiple accounts hold the same token, prefer the account saved for
+/// that token in `added_tokens`, else the holding with the larger balance.
+export function pickPreferredHolding(candidates, savedAccount) {
+    var list = (candidates || []).filter(function(h) { return !!h })
+    if (list.length === 0) return null
+    if (list.length === 1) return list[0]
+    var saved = String(savedAccount || "").trim()
+    if (saved !== "") {
+        var savedLower = saved.toLowerCase()
+        var savedB58 = base58Of(saved)
+        for (var i = 0; i < list.length; i++) {
+            var h = list[i]
+            var hHex = String(h.account || "").trim().toLowerCase()
+            var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+            if ((hHex !== "" && hHex === savedLower) || (hB58 !== "" && hB58 === savedB58))
+                return h
+        }
+    }
+    var best = list[0]
+    for (var j = 1; j < list.length; j++) {
+        if (above(String(list[j].balance || "0"), String(best.balance || "0"))) best = list[j]
+    }
+    return best
+}
+
+/// Unified token choices for "What to pay": lists tokens (never accounts), combining every token
+/// held across ordinary public accounts (`!h.is_ata`), fixed ATA holdings (`h.is_ata`), and every
+/// persisted added token, deduplicated by token definition base58.
+/// On BOTH wallets, when multiple ordinary accounts hold the same token, picks the holding with
+/// the largest balance (no account picker). Fixed ATA holdings are recorded separately
+/// (`hasAtaHolding`, `ataAccountBase58`, `ataBalance`) because Vest `Create` requires an ordinary
+/// holding account.
+export function payTokenChoices(holdings, addedTokens, signer) {
+    var byDef = {}
+    var ordinaryGroups = {}
+    var ataGroups = {}
+    var order = []
+    var register = function(defB58) {
+        if (order.indexOf(defB58) < 0) order.push(defB58)
+    }
+    ;(holdings || []).forEach(function(h) {
+        if (!h) return
+        var defB58 = String(h.definition || base58Of(h.definition_hex || "")).trim()
+        if (defB58 === "") return
+        register(defB58)
+        if (h.is_ata) {
+            if (!ataGroups[defB58]) ataGroups[defB58] = []
+            ataGroups[defB58].push(h)
+        } else {
+            if (!ordinaryGroups[defB58]) ordinaryGroups[defB58] = []
+            ordinaryGroups[defB58].push(h)
+        }
+    })
+    var out = []
+    order.forEach(function(defB58) {
+        var ordList = ordinaryGroups[defB58] || []
+        var ataList = ataGroups[defB58] || []
+        var pickedOrd = ordList.length ? pickPreferredHolding(ordList, "") : null
+        var pickedAta = ataList.length ? pickPreferredHolding(ataList, "") : null
+        var row
+        if (pickedOrd) {
+            row = Object.assign({}, pickedOrd, {
+                definition: defB58,
+                hasHolding: true,
+                holdingAccount: String(pickedOrd.account || ""),
+                holdingAccountBase58: String(pickedOrd.account_base58 || base58Of(pickedOrd.account || "")),
+                ordinaryHoldings: ordList.slice(),
+                ataHoldings: ataList.slice(),
+                hasAtaHolding: !!pickedAta,
+                ataAccount: pickedAta ? String(pickedAta.account || "") : "",
+                ataAccountBase58: pickedAta ? String(pickedAta.account_base58 || base58Of(pickedAta.account || "")) : "",
+                ataOwner: pickedAta ? String(pickedAta.owner || "") : "",
+                ataOwnerBase58: pickedAta ? String(pickedAta.owner_base58 || base58Of(pickedAta.owner || "")) : "",
+                ataBalance: pickedAta ? String(pickedAta.balance || "0") : "0",
+                ataBalanceDisplay: pickedAta ? (pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)) : ""
+            })
+        } else if (pickedAta) {
+            row = Object.assign({}, pickedAta, {
+                definition: defB58,
+                balance: "0",
+                balance_display: tokenAmountOf("0", pickedAta),
+                hasHolding: false,
+                holdingAccount: "",
+                holdingAccountBase58: "",
+                ordinaryHoldings: [],
+                ataHoldings: ataList.slice(),
+                hasAtaHolding: true,
+                ataAccount: String(pickedAta.account || ""),
+                ataAccountBase58: String(pickedAta.account_base58 || base58Of(pickedAta.account || "")),
+                ataOwner: String(pickedAta.owner || ""),
+                ataOwnerBase58: String(pickedAta.owner_base58 || base58Of(pickedAta.owner || "")),
+                ataBalance: String(pickedAta.balance || "0"),
+                ataBalanceDisplay: pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)
+            })
+        } else {
+            return
+        }
+        byDef[defB58] = row
+        out.push(row)
+    })
+    ;(addedTokens || []).forEach(function(t) {
+        if (!t || t.hidden) return
+        var defB58 = String(t.definition || base58Of(t.definition_hex || "")).trim()
+        if (defB58 === "") return
+        if (byDef[defB58]) {
+            if (!byDef[defB58].total_supply && t.total_supply) byDef[defB58].total_supply = t.total_supply
+            return
+        }
+        var info = tokenInfo(t)
+        var row = {
+            definition: defB58,
+            definition_hex: String(t.definition_hex || ""),
+            name: t.name || "",
+            symbol: t.symbol || "",
+            decimals: info.decimals,
+            balance: "0",
+            balance_display: tokenAmountOf("0", t),
+            total_supply: t.total_supply || "",
+            total_supply_display: t.total_supply_display || "",
+            hasHolding: false,
+            hasAtaHolding: false,
+            ordinaryHoldings: [],
+            ataHoldings: [],
+            ataAccount: "",
+            ataAccountBase58: "",
+            ataBalance: "0",
+            ataBalanceDisplay: "",
+            pendingAccount: "",
+            holdingAccount: "",
+            holdingAccountBase58: ""
+        }
+        byDef[defB58] = row
+        out.push(row)
+    })
+    return out
+}
+
+/// Find the public account object in `accounts` that owns the holding for `tokenChoice` (or null).
+/// Under the one-token-per-account rule, the paying account IS that token's own account.
+export function tokenCreateAccount(tokenChoice, accounts) {
+    if (!tokenChoice || !tokenChoice.hasHolding) return null
+    var acctHex = String(tokenChoice.holdingAccount || tokenChoice.account || "").trim().toLowerCase()
+    var acctB58 = String(tokenChoice.holdingAccountBase58 || tokenChoice.account_base58 || base58Of(acctHex)).trim()
+    var list = accounts || []
+    for (var i = 0; i < list.length; i++) {
+        var a = list[i]
+        if (!a || a["private"] === true) continue
+        if (acctHex !== "" && String(a.id || "").trim().toLowerCase() === acctHex) return a
+        if (acctB58 !== "" && String(a.base58 || "").trim() === acctB58) return a
+    }
+    return null
+}
+
+/// Check whether a token's paying account holds enough LEZ to pay the create network fee (plus
+/// optional sponsor deposit). Returns { ok, known, checking, need, needDisplay, feeDisplay, have,
+/// haveDisplay, shortBy, shortByDisplay, line }.
+/// In wallet-folder mode (default when `signer !== "names"`), an unread balance returns
+/// `ok: false, checking: true` so Create stays off until the balance is read. Names Wallet mode
+/// keeps `ok: true` when unread so Names Wallet's own approval sheet remains unchanged.
+export function tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals, signer) {
+    var sponsor = String(sponsorDepositBase || "0").trim()
+    if (!/^\d+$/.test(sponsor)) sponsor = "0"
+    var sponsored = above(sponsor, "0")
+    var reserve = sponsored ? MEASURED_TOKEN_CREATE_SPONSOR_RESERVE : MEASURED_TOKEN_CREATE_RESERVE
+    var need = sumAmounts([reserve, sponsor])
+    var feeDisplay = lezText(MEASURED_TOKEN_CREATE_FEE, decimals)
+    var needDisplay = lezText(need, decimals)
+    if (!payerAccount || payerAccount.balance === null || payerAccount.balance === undefined || payerAccount.balance === "") {
+        if (signer === "names") {
+            return {
+                ok: true,
+                known: false,
+                checking: false,
+                need: need,
+                needDisplay: needDisplay,
+                feeDisplay: feeDisplay,
+                have: "",
+                haveDisplay: "",
+                shortBy: "0",
+                shortByDisplay: lezText("0", decimals),
+                line: "Create fee (about " + feeDisplay + ", reserves " + needDisplay + ") is paid by this token's account."
+            }
+        }
+        return {
+            ok: false,
+            known: false,
+            checking: true,
+            need: need,
+            needDisplay: needDisplay,
+            feeDisplay: feeDisplay,
+            have: "",
+            haveDisplay: "",
+            shortBy: "0",
+            shortByDisplay: lezText("0", decimals),
+            line: "Checking this token's account balance for the create fee (about " + feeDisplay + ", reserves " + needDisplay + ")…"
+        }
+    }
+    var have = String(payerAccount.balance)
+    var haveDisplay = lezText(have, decimals)
+    var acctLabel = short(payerAccount.base58 || base58Of(payerAccount.id || ""))
+    if (above(need, have)) {
+        var shortBy = subBig(need, have)
+        var shortByDisplay = lezText(shortBy, decimals)
+        if (signer === "names") {
+            return {
+                ok: true,
+                known: true,
+                checking: false,
+                need: need,
+                needDisplay: needDisplay,
+                feeDisplay: feeDisplay,
+                have: have,
+                haveDisplay: haveDisplay,
+                shortBy: shortBy,
+                shortByDisplay: shortByDisplay,
+                line: "Create fee (about " + feeDisplay + ") is paid by " + acctLabel + " (holds " + haveDisplay + "); Names Wallet checks the exact fee before you approve."
+            }
+        }
+        return {
+            ok: false,
+            known: true,
+            checking: false,
+            need: need,
+            needDisplay: needDisplay,
+            feeDisplay: feeDisplay,
+            have: have,
+            haveDisplay: haveDisplay,
+            shortBy: shortBy,
+            shortByDisplay: shortByDisplay,
+            line: "This token's account (" + acctLabel + ") pays the create fee (about " + feeDisplay + ", reserves " + needDisplay + ") and holds " + haveDisplay + ". Move at least " + shortByDisplay + " to it first."
+        }
+    }
+    return {
+        ok: true,
+        known: true,
+        checking: false,
+        need: need,
+        needDisplay: needDisplay,
+        feeDisplay: feeDisplay,
+        have: have,
+        haveDisplay: haveDisplay,
+        shortBy: "0",
+        shortByDisplay: lezText("0", decimals),
+        line: "Create fee is paid by this token's account (" + acctLabel + "): about " + feeDisplay + ", holds " + haveDisplay + "."
+    }
+}
+
+/// Unsigned decimal subtraction `a - b` (clamped at 0) for big base-unit strings.
+function subBig(a, b) {
+    if (!above(a, b)) return "0"
+    if (typeof BigInt !== "undefined") return (BigInt(a) - BigInt(b)).toString()
+    var x = String(a).replace(/^0+/, "") || "0"
+    var y = String(b).replace(/^0+/, "") || "0"
+    var out = []
+    var borrow = 0
+    for (var i = 0; i < x.length; i++) {
+        var dx = x.charCodeAt(x.length - 1 - i) - 48 - borrow
+        var dy = i < y.length ? y.charCodeAt(y.length - 1 - i) - 48 : 0
+        if (dx < dy) { dx += 10; borrow = 1 } else borrow = 0
+        out.push(dx - dy)
+    }
+    while (out.length > 1 && out[out.length - 1] === 0) out.pop()
+    return out.reverse().join("")
+}
+
+/// Status and blocking decision when paying out a selected token (same rule on all wallets:
+/// Vest `Create` spends from an ordinary account holding the token; if tokens sit only in the
+/// payer's fixed ATA account, shows a plain line saying to move them to an ordinary token account
+/// first. In Names Wallet mode when `holdingsLoaded === false`, does not falsely block custom
+/// tokens — `create_call` verifies on chain).
+export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, payerAccount, sponsorDepositBase, decimals, holdingsLoaded) {
+    if (!tokenChoice) return { ok: true, line: "", receiveAddressHint: false, needsAddToken: false, shortFee: false }
+    if (signer !== "wallet" && holdingsLoaded === false) {
+        return {
+            ok: true,
+            checking: false,
+            line: "",
+            receiveAddressHint: false,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
+    var name = tokenNameOf(tokenChoice) || short(tokenChoice.definition || "")
+    var needTok = tranchesBase && tranchesBase.length
+        ? sumAmounts(tranchesBase.map(function(t) { return String(t || "0") }))
+        : String(amountBase || "0")
+    var holdingShort = !tokenChoice.hasHolding || (above(needTok, "0") && above(needTok, String(tokenChoice.balance || "0")))
+    if (!tokenChoice.hasHolding && tokenChoice.hasAtaHolding) {
+        return {
+            ok: false,
+            line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
+            receiveAddressHint: true,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
+    if (signer !== "wallet" && holdingShort) {
+        return {
+            ok: false,
+            line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
+            receiveAddressHint: true,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
+    if (signer === "wallet" && !tokenChoice.hasHolding) {
+        return {
+            ok: false,
+            line: "No ordinary account in this wallet holds " + name + " yet. Move " + name + " to an ordinary public account first, then create.",
+            receiveAddressHint: false,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
+    if (above(needTok, "0") && above(needTok, String(tokenChoice.balance || "0"))) {
+        if (tokenChoice.hasAtaHolding && above(String(tokenChoice.ataBalance || "0"), "0")) {
+            return {
+                ok: false,
+                line: fixedAccountPayerLine(name, tokenChoice.ataAccountBase58, signer),
+                receiveAddressHint: true,
+                needsAddToken: false,
+                shortFee: false
+            }
+        }
+        var info = tokenInfo(tokenChoice)
+        return {
+            ok: false,
+            line: shortOfTokenFunds(tokenChoice.balance, amountBase, tranchesBase, tokenUnit(info), info.decimals),
+            receiveAddressHint: false,
+            needsAddToken: false,
+            shortFee: false
+        }
+    }
+    var feeCheck = tokenCreateFeeCheck(payerAccount, sponsorDepositBase, decimals, signer)
+    if (!feeCheck.ok) {
+        return {
+            ok: false,
+            checking: !!feeCheck.checking,
+            line: feeCheck.line,
+            receiveAddressHint: false,
+            needsAddToken: false,
+            shortFee: !feeCheck.checking,
+            feeCheck: feeCheck
+        }
+    }
+    return {
+        ok: true,
+        checking: false,
+        line: feeCheck.line,
+        receiveAddressHint: false,
+        needsAddToken: false,
+        shortFee: false,
+        feeCheck: feeCheck
+    }
+}
+
+/// Plain line shown in the Add token / Set up account sheet when no signer is connected.
+export const NO_SIGNER_TOKEN_SETUP_LINE = "A signer is needed to set up a token account. Connect Names Wallet or use a LEZ wallet folder."
+
+/// Format the one-action Add token confirmation view from `token_setup_plan` reply (single-step
+/// fixed ATA creation on both wallet-folder and Names Wallet modes).
+export function addTokenPlanView(plan, decimals, hasSigner) {
+    var p = plan || {}
+    var info = tokenInfo(p)
+    var label = info.name || short(p.definition || "")
+    var full = tokenFullLine(info.name, p.definition || "")
+    var supply = p.total_supply_display || (p.total_supply ? formatAmount(p.total_supply, p) : "")
+    var acct = String(p.account || "").trim()
+    var isNames = p.signer === "names"
+    var isAta = p.is_ata !== false
+    var addressLabel = isAta ? "Fixed address" : ("Your " + label + " account")
+    var copyAddressLabel = isAta ? "Copy fixed address" : "Copy address"
+    var copiedAddressLabel = isAta ? "Fixed address" : "Address"
+    if (p.ready === true) {
+        return {
+            title: label + " is ready",
+            tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
+            isAta: isAta,
+            addressLabel: addressLabel,
+            copyAddressLabel: copyAddressLabel,
+            copiedAddressLabel: copiedAddressLabel,
+            supplyLine: supply,
+            stepsLine: "Your wallet already has an account for " + label + (acct ? " (" + short(acct) + ")" : "") + ".",
+            feeLine: "",
+            shortfallLine: "",
+            canProceed: !p.already_added,
+            buttonLabel: p.already_added ? "Already added" : "Remember " + label,
+            isNames: isNames,
+            alreadyReady: true
+        }
+    }
+    var hasPositiveFee = above(String(p.setup_fee || "0"), "0")
+        || above(String(p.setup_reserve || "0"), "0")
+        || /[1-9]/.test(String(p.setup_fee_display || ""))
+        || /[1-9]/.test(String(p.setup_reserve_display || ""))
+    var noSigner = hasSigner === false
+        || p.no_signer === true
+        || (isNames && !p.owner && !p.setup && !hasPositiveFee)
+    if (noSigner) {
+        return {
+            title: "Set up your account for " + label,
+            tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
+            isAta: true,
+            addressLabel: "Fixed address",
+            copyAddressLabel: "Copy fixed address",
+            copiedAddressLabel: "Fixed address",
+            supplyLine: supply,
+            stepsLine: NO_SIGNER_TOKEN_SETUP_LINE,
+            feeLine: "",
+            shortfallLine: "",
+            canProceed: false,
+            buttonLabel: "Set up your account for " + label,
+            isNames: isNames,
+            alreadyReady: false
+        }
+    }
+    var feeDisp = p.setup_fee_display || lezText(p.setup_fee || "0", decimals)
+    var resDisp = p.setup_reserve_display || lezText(p.setup_reserve || "0", decimals)
+    var hasPayer = !!(p.fee_payer && String(p.fee_payer).trim() !== "")
+    if (!isNames && !hasPayer) {
+        return {
+            title: "Set up your account for " + label,
+            tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
+            isAta: true,
+            addressLabel: "Fixed address",
+            copyAddressLabel: "Copy fixed address",
+            copiedAddressLabel: "Fixed address",
+            supplyLine: supply,
+            stepsLine: hasPositiveFee
+                ? ("Setting up your fixed " + label + " account needs a public account in this wallet folder with at least " + resDisp + ".")
+                : ("Setting up your fixed " + label + " account needs a public account with LEZ in this wallet folder."),
+            feeLine: "",
+            shortfallLine: hasPositiveFee
+                ? ("No account in this wallet folder has enough LEZ for the set-up fee (" + resDisp + ").")
+                : "No public account in this wallet folder has enough LEZ for the set-up fee.",
+            canProceed: false,
+            buttonLabel: "Set up your account for " + label,
+            isNames: false,
+            alreadyReady: false
+        }
+    }
+    var stepsLine = "Creates your fixed " + label + " account" + (acct ? " (" + short(acct) + ")" : "") + " in 1 transaction so you can receive " + label + " claims."
+    var simulated = p.fee_simulated === true
+    var feeLine = !hasPositiveFee
+        ? ""
+        : (isNames
+            ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
+            : (simulated
+                ? ("Network fee: " + (resDisp !== "" && resDisp !== feeDisp
+                    ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
+                    : (feeDisp + " now (may change if the network fee moves before it is included)"))
+                    + ", paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
+                : ("Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")))
+    var shortfallLine = (!isNames && p.covered === false)
+        ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ", needs " + resDisp + ")."
+        : (p.revert_reason ? "Simulation reverted: " + clean(p.revert_reason) : "")
+    return {
+        title: "Set up your account for " + label,
+        tokenLine: full,
+        tokenId: String(p.definition || ""),
+        fixedAddress: acct,
+        isAta: true,
+        addressLabel: "Fixed address",
+        copyAddressLabel: "Copy fixed address",
+        copiedAddressLabel: "Fixed address",
+        supplyLine: supply,
+        stepsLine: stepsLine,
+        feeLine: feeLine,
+        shortfallLine: shortfallLine,
+        canProceed: isNames ? true : p.covered !== false,
+        buttonLabel: "Set up your account for " + label,
+        isNames: isNames,
+        alreadyReady: false
+    }
 }
 
 /// Why `text` isn't a valid custom token definition address, or "".
@@ -1997,10 +2951,12 @@ export function receiptOf(r) {
         { key: "Amount", value: r.amountDisplay || "" }
     ]
     if (r.tokenAddr) {
-        var tokLabel = r.tokenName && String(r.tokenName).trim().toUpperCase() !== TOKEN
-            ? clean(r.tokenName) + " · " + short(r.tokenAddr)
-            : short(r.tokenAddr)
-        rows.push({ key: "Token", value: tokLabel, addr: r.tokenAddr })
+        rows.push({
+            key: "Token",
+            value: tokenFullLine(r.tokenName, r.tokenAddr),
+            addr: r.tokenAddr,
+            fullShown: true
+        })
     }
     if (r.sponsorDepositDisplay) {
         rows.push({
@@ -2016,8 +2972,10 @@ export function receiptOf(r) {
         { key: "Transaction", value: r.tx ? short(r.tx) : "sent", addr: r.tx || "" },
         { key: "Schedule code", value: r.code ? short(r.code) : "", addr: r.code || "" }
     )
-    var share = "It shows up in their Vest by itself, under Unvested or Claimable. If it doesn't, send them the schedule code (Copy schedule code, below): they add it under Unvested."
-    return { title: "Schedule " + (r.id !== undefined && r.id !== "" ? r.id + " " : "") + "created", rows: rows, share: share }
+    var baseShare = "It shows up in their Vest by itself, under Unvested or Claimable. If it doesn't, send them the schedule code (Copy schedule code, below): they add it under Unvested."
+    var share = r.tokenAddr ? TOKEN_SHARE_HINT + " " + baseShare : baseShare
+    var shareCode = scheduleShareCode(r.code || "", r.tokenAddr || "")
+    return { title: "Schedule " + (r.id !== undefined && r.id !== "" ? r.id + " " : "") + "created", rows: rows, share: share, shareCode: shareCode }
 }
 
 /// What a Names write is called in its status line ("the cancel"), from the view's step name.
@@ -2043,19 +3001,20 @@ export const MENU = [
     { key: "settings", label: "Settings" }
 ]
 
-/// Where a schedule paying you belongs: "claimable" (something to claim now), "closed" (all
-/// claimed, or cancelled with nothing left) or "unvested" (nothing now, more to come). The same
-/// words as the module's incoming().
-export function receiveCategory(s) {
+/// Where a schedule paying you belongs: "claimable" (something to claim now, or a claim for it
+/// is still in flight / waiting for 6-block finality), "closed" (all claimed, or cancelled with
+/// nothing left) or "unvested" (nothing now, more to come). The same words as the module's incoming().
+export function receiveCategory(s, pending) {
     s = s || {}
+    if (hasPendingClaimForSchedule(s, pending)) return "claimable"
     if (above(s.claimable || "0", "0")) return "claimable"
     if (s.cancelled || isFullyClaimed(s)) return "closed"
     return "unvested"
 }
 
 /// The schedules paying you that are in `category`.
-export function paying(schedules, category) {
-    return (schedules || []).filter(function(s) { return s && s.mine && s.mine.beneficiary && receiveCategory(s) === category })
+export function paying(schedules, category, pending) {
+    return (schedules || []).filter(function(s) { return s && s.mine && s.mine.beneficiary && receiveCategory(s, pending) === category })
 }
 
 /// The menu with a count badge on Claimable and Unvested: `[{key, label, count}]` (count -1: none).
@@ -2109,35 +3068,86 @@ export function unvestedRow(s, names, now) {
     }
 }
 
-/// Where a scan stands: {where, at, tip}. `where` is "" for the current Vest, or " in the earlier
-/// Vest" once the current one is at the tip and an earlier deployment (the answer's `earlier`:
-/// [{to_block, from_block, done}]) is still read (Vest 0.10.2, vt2 item 7: the counter showed
-/// "block 12,897 of 12,897" for minutes while the earlier Vest was scanned). `at` is null when the
-/// part being read has no block yet.
+/// Where the CURRENT deployment's scan stands: {at, tip, known, pending, done}.
+/// Never switches to an earlier deployment's block/count (earlier deployments have their own
+/// smaller status line via `earlierScanLine`).
 function scanProgress(scan) {
     var s = scan || {}
     var blockOf = function(p) { var b = p.to_block === null || p.to_block === undefined ? p.from_block : p.to_block; return b === undefined ? null : b }
     var at = blockOf(s)
     var tip = s.tip
-    var ownAtTip = !!tip && at !== null && Number(at) >= Number(tip)
-    var later = (s.earlier || []).filter(function(e) { return e && e.done === false })
-    if (!s.done && ownAtTip && later.length) return { where: " in the earlier Vest", at: blockOf(later[0]), tip: tip }
-    return { where: "", at: at, tip: tip }
+    var earlierList = Array.isArray(s.earlier) ? s.earlier : []
+    var earlierKnown = 0
+    var earlierPending = 0
+    for (var i = 0; i < earlierList.length; i++) {
+        var e = earlierList[i]
+        if (!e) continue
+        earlierKnown += Math.max(0, Number(e.known) || 0)
+        earlierPending += Math.max(0, Number(e.pending) || 0)
+    }
+    var known = s.own_known !== undefined && s.own_known !== null
+        ? Math.max(0, Number(s.own_known) || 0)
+        : Math.max(0, (Number(s.known) || 0) - earlierKnown)
+    var pending = s.own_pending !== undefined && s.own_pending !== null
+        ? Math.max(0, Number(s.own_pending) || 0)
+        : Math.max(0, (Number(s.pending) || 0) - earlierPending)
+    var ownDone = s.own_done !== undefined && s.own_done !== null
+        ? !!s.own_done
+        : (!!s.done || (!!tip && at !== null && Number(at) >= Number(tip) && pending === 0))
+    return { at: at, tip: tip, known: known, pending: pending, done: ownDone }
 }
 
 function scanWords(lead, scan) {
     var p = scanProgress(scan)
-    if (p.at === null || !p.tip) return lead + "…" + p.where
-    var blocks = "block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
-    return p.where ? lead + "…" + p.where + " (" + blocks + ")" : lead + "… " + blocks
+    if (p.at === null || !p.tip) return lead + "…"
+    return "Up to block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
+        + " · " + grouped(String(p.known)) + " found"
+        + (p.pending > 0 ? ", " + grouped(String(p.pending)) + " still loading" : "")
 }
 
-/// The quiet line while Vest reads the chain: "Looking for schedules on the chain… block X of Y",
-/// or "… in the earlier Vest (block X of Y)". `scan`: the last discover answer (`to_block`, `tip`,
-/// `done`, `earlier`) or null. "" once at the tip.
+/// The quiet headline progress line while Vest reads the chain: always reports the CURRENT
+/// deployment's progress and count ("Up to block N of M · K found[, P still loading]").
+/// "" once everything (current and any earlier deployments) is done.
 export function scanLine(scan) {
     if (!scan || scan.done) return ""
     return scanWords("Looking for schedules on the chain", scan)
+}
+
+/// Second, smaller status line for an earlier deployment, shown ONLY while an earlier deployment
+/// is still scanning (`e.done === false`). "" once earlier deployments finish or when none exist.
+export function earlierScanLine(scan) {
+    if (!scan || scan.done) return ""
+    var later = (scan.earlier || []).filter(function(e) { return e && e.done === false })
+    if (!later.length) return ""
+    var e = later[0]
+    var at = e.to_block === null || e.to_block === undefined ? e.from_block : e.to_block
+    var tip = scan.tip
+    if (at === null || at === undefined || !tip)
+        return "Earlier Vest: looking for schedules on the chain…"
+    var known = Math.max(0, Number(e.known) || 0)
+    var pending = Math.max(0, Number(e.pending) || 0)
+    return "Earlier Vest: up to block " + grouped(String(at)) + " of " + grouped(String(tip))
+        + " · " + grouped(String(known)) + " found"
+        + (pending > 0 ? ", " + grouped(String(pending)) + " still loading" : "")
+}
+
+/// Scan progress line for the header, keeping the last seen numbers (`scanSeen`) across
+/// signer switches (e.g. "Stop using this folder") so it never regresses to bare
+/// "Looking for schedules on the chain…" with no numbers.
+export function scanStatusLine(scan, scanSeen, scanBusy, scanDone) {
+    if (scan) return scanLine(scan)
+    if (scanDone) return ""
+    if (scanSeen && scanSeen.tip) return scanLine(Object.assign({}, scanSeen, { done: false }))
+    return scanBusy ? "Looking for schedules on the chain…" : ""
+}
+
+/// Earlier-deployment status line for the header (second, smaller line), keeping last seen
+/// numbers while still scanning and returning "" once done or when no earlier deployment scans.
+export function earlierScanStatusLine(scan, scanSeen, scanDone) {
+    if (scan) return earlierScanLine(scan)
+    if (scanDone) return ""
+    if (scanSeen && scanSeen.tip) return earlierScanLine(Object.assign({}, scanSeen, { done: false }))
+    return ""
 }
 
 /// R6-8: the card on Claimable or Unvested while the first scan of this connection still runs.
@@ -2145,10 +3155,77 @@ export function scanWaitLine(scan) {
     return scanWords("Still looking for schedules on the chain", scan)
 }
 
-/// R6-8: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for (`accounts` rows:
-/// {id, base58, name, private}). "" when there are none.
-export function actingForLine(accounts, names) {
-    var shown = [], privateCount = 0
+/// Whether a `discover` error is `-32008` / "Response is too big" (handled by shrinking the
+/// block range; never shown as a red error line).
+export function isResponseTooBigError(err) {
+    var text = String(err || "").toLowerCase()
+    return text.indexOf("-32008") >= 0
+        || text.indexOf("response is too big") >= 0
+        || text.indexOf("too big") >= 0
+        || text.indexOf("too large") >= 0
+}
+
+/// Whether a scan error should show the problem line: never for `-32008` / oversized ranges,
+/// and only after the network has been unreachable for more than 60 seconds.
+export function shouldShowScanProblem(err, firstFailureAt, nowMs) {
+    if (!err || isResponseTooBigError(err)) return false
+    var first = Number(firstFailureAt) || 0
+    var now = Number(nowMs) || 0
+    return first > 0 && (now - first) >= 60000
+}
+
+function normalizeAccountKey(id) {
+    var s = String(id == null ? "" : id).trim()
+    if (!s) return ""
+    s = s.replace(/^(Public|Private)\//, "")
+    return base58Of(s)
+}
+
+/// Keep refreshed wallet accounts in their previously established order so `"Acting for …"`
+/// never jumps by itself across background account refreshes. Still-present accounts stay in
+/// their previous positions (with updated fields); newly added accounts are appended at the end.
+export function stabilizeAccountOrder(prevAccounts, nextAccounts) {
+    var next = Array.isArray(nextAccounts) ? nextAccounts.slice() : []
+    var prev = Array.isArray(prevAccounts) ? prevAccounts : []
+    if (!prev.length || !next.length) return next
+    var byKey = {}
+    var unkeyed = []
+    for (var i = 0; i < next.length; i++) {
+        var a = next[i]
+        if (!a) continue
+        var k = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        if (k) byKey[k] = a
+        else unkeyed.push(a)
+    }
+    var out = []
+    var used = {}
+    for (var j = 0; j < prev.length; j++) {
+        var p = prev[j]
+        if (!p) continue
+        var pk = normalizeAccountKey(p.base58 || p.id || p.account || "")
+        if (pk && byKey[pk] && !used[pk]) {
+            out.push(byKey[pk])
+            used[pk] = true
+        }
+    }
+    for (var n = 0; n < next.length; n++) {
+        var b = next[n]
+        if (!b) continue
+        var nk = normalizeAccountKey(b.base58 || b.id || b.account || "")
+        if (nk && !used[nk]) {
+            out.push(b)
+            used[nk] = true
+        }
+    }
+    return out.concat(unkeyed)
+}
+
+/// R6-8 / Job L: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for
+/// (`accounts` rows: {id, base58, name, private}). "" when there are none.
+/// When `preferred` (string or array of account ids/addresses) is supplied, names the first
+/// matching public account (the wallet's chosen/default account) first.
+export function actingForLine(accounts, names, preferred) {
+    var entries = [], privateCount = 0
     ;(accounts || []).forEach(function(a) {
         if (!a) return
         if (a["private"] === true || a.account_kind === "private" || String(a.account || "").indexOf("Private/") === 0) {
@@ -2158,9 +3235,26 @@ export function actingForLine(accounts, names) {
         var id = a.id || a.base58 || a.account || ""
         if (!id) return
         var label = a.name ? clean(a.name) + " · " + short(a.base58 || base58Of(id)) : labelled(id, names)
-        shown.push(label)
+        var key = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        entries.push({ label: label, key: key })
     })
-    if (!shown.length && !privateCount) return ""
+    if (!entries.length && !privateCount) return ""
+    var prefList = Array.isArray(preferred) ? preferred : (preferred ? [preferred] : [])
+    for (var p = 0; p < prefList.length; p++) {
+        var want = normalizeAccountKey(prefList[p])
+        if (!want) continue
+        var foundIdx = -1
+        for (var i = 0; i < entries.length; i++) {
+            if (entries[i].key === want) { foundIdx = i; break }
+        }
+        if (foundIdx > 0) {
+            var chosen = entries.splice(foundIdx, 1)[0]
+            entries.unshift(chosen)
+            break
+        }
+        if (foundIdx === 0) break
+    }
+    var shown = entries.map(function(e) { return e.label })
     var parts = shown.slice(0, 1)
     var more = shown.length - parts.length
     if (more > 0) parts.push(more + " more")
@@ -2215,6 +3309,36 @@ export function newLine(found, names) {
 /// Whether a `discover` reply changed or added any schedule involving the wallet's accounts.
 export function scanHasChanges(r) {
     return !!(r && (r.changed || (r.found && r.found.length)))
+}
+
+/// Whether a `discover` reply should trigger a `list` reload into the view:
+/// - Always when `scanHasChanges(r)` reports new or updated schedules, OR
+/// - When the view currently shows 0 schedules while the scan knows schedules that belong in the
+///   view (`incoming > 0`, or read-only mode with canonical `known > 0`), OR
+/// - When no `list` reply has loaded yet for this connection (`!listLoadedOnce`) and the disk scan
+///   is complete with `known > 0`.
+/// Never loops when a signed-in wallet legitimately has 0 schedules (`hasSigner && incoming === 0`
+/// after `listLoadedOnce === true`).
+export function scanNeedsListReload(r, schedulesCount, hasSigner, listLoadedOnce) {
+    if (scanHasChanges(r)) return true
+    if (!r || r.ok !== true) return false
+    if ((Number(schedulesCount) || 0) > 0) return false
+    var known = Number(r.known) || 0
+    var incoming = Number(r.incoming) || 0
+    if (incoming > 0) return true
+    var skipped = Array.isArray(r.skipped_non_canonical) ? r.skipped_non_canonical.length : 0
+    if (!hasSigner && known > skipped) return true
+    if (listLoadedOnce === true) return false
+    return known > 0 && r.done === true
+}
+
+/// Whether restoring a wallet folder after an earlier `list` reply (for example, on restart when
+/// the wallet folder opens on the first `list()` call) needs an immediate follow-up `list` reload:
+/// true when the view is still empty, hasn't finished loading a list yet, or still holds read-only rows.
+export function signerRestoredNeedsListReload(schedules, listLoadedOnce) {
+    var rows = toList(schedules)
+    if (rows.length === 0 || listLoadedOnce !== true) return true
+    return rows.some(function(s) { return !!(s && s.read_only === true) })
 }
 
 /// Plain scan-error line without repeated "Try again in a minute." or doubled punctuation.
@@ -2329,6 +3453,17 @@ export function answerCurrent(gen, current, namesConnected) {
     return gen === current && namesConnected === true
 }
 
+/// Whether a `list` (or initial `now`) reply still belongs to the active session.
+/// Drops replies from before a disconnect or wallet switch (`gen !== current`), while accepting
+/// the cold-start reply that opens the chain connection before the follow-up async `settings`
+/// call updates `chainOpen` (checked via `wasLoading` captured before clearing `loading`, or
+/// `reply.ok === true`).
+export function listAnswerCurrent(gen, current, canReadChain, wasLoading, reply) {
+    if (gen !== current) return false
+    if (canReadChain === true || wasLoading === true) return true
+    return !!(reply && reply.ok === true)
+}
+
 /// C1: whether the steps card (which holds Connect) shows: always while disconnected (except on
 /// Settings, which keeps its own Back link to it), on request, and until the guide is done.
 export function guideShown(guideOpen, connected, guideDone, tab) {
@@ -2394,40 +3529,287 @@ export function holdingsForSchedule(s, current, earlier, loaded, currentProgram)
     return entry.holdings
 }
 
-/// Item 4: the beneficiary's own public account holds a DIFFERENT token of the token program, so
-/// a public claim to it can't land. The holding row in the way, or null. `holdings`: the
-/// module's `token_holdings` rows.
+/// Find the holding account for `s`'s token in `holdings` under the one-account-per-token rule:
+/// (a) the beneficiary account itself if it holds `s`'s token,
+/// (b) the fixed ATA holding for `(beneficiary, s.token)` if it exists,
+/// (c) any other ordinary account in `holdings` holding `s`'s token (highest balance wins).
+/// Same rule on ALL wallets (Names Wallet signer and LEZ wallet folder).
+export function findTokenHoldingForSchedule(s, holdings, addedTokens, signer) {
+    if (!s || isNative(s.token)) return null
+    var def = String(s.token_base58 || s.token || "").trim()
+    var defLower = def.toLowerCase()
+    var defB58 = base58Of(def)
+    var benB58 = base58Of(s.beneficiary || "")
+    var benLower = String(s.beneficiary || "").trim().toLowerCase()
+    var matches = (holdings || []).filter(function(h) {
+        if (!h) return false
+        return String(h.definition || "").trim() === defB58
+            || String(h.definition_hex || "").trim().toLowerCase() === defLower
+            || (s.token && String(h.definition_hex || "").trim().toLowerCase() === String(s.token).toLowerCase())
+    })
+    if (matches.length === 0) return null
+    // (a) Beneficiary itself holding the token.
+    for (var i = 0; i < matches.length; i++) {
+        var h = matches[i]
+        if (h.is_ata) continue
+        var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+        var hHex = String(h.account || "").trim().toLowerCase()
+        if ((benB58 !== "" && hB58 === benB58) || (benLower !== "" && hHex === benLower)) return h
+    }
+    // (b) Fixed ATA for this beneficiary ONLY (never another owner's fixed account).
+    for (var j = 0; j < matches.length; j++) {
+        var a = matches[j]
+        if (!a.is_ata) continue
+        var oB58 = String(a.owner_base58 || base58Of(a.owner || "")).trim()
+        var oHex = String(a.owner || "").trim().toLowerCase()
+        if ((benB58 !== "" && oB58 === benB58) || (benLower !== "" && oHex === benLower)) return a
+    }
+    // (c) Any existing ordinary holding (never another owner's fixed ATA).
+    var ordinary = matches.filter(function(m) { return !m.is_ata })
+    if (ordinary.length) return pickPreferredHolding(ordinary, "")
+    return null
+}
+
+/// Whether `pendingSend` (e.g. `walletSendJob`) is a pending fixed-account set-up (`add_token`)
+/// for schedule `s`'s `(beneficiary, token)` pair. Returns the pending job or null.
+export function pendingSetupForSchedule(s, pendingSend) {
+    if (!s || isNative(s.token) || !pendingSend) return null
+    if (!pendingSend.job && !pendingSend.pendingStart) return null
+    if (pendingSend.kind !== "add_token") return null
+    var tokKey = normalizeAccountKey(s.token_base58 || s.token || "")
+    var jobTokKey = normalizeAccountKey(pendingSend.definition || "")
+    if (tokKey === "" || jobTokKey === "" || tokKey !== jobTokKey) return null
+    var benKey = normalizeAccountKey(s.beneficiary || "")
+    var jobOwnerKey = normalizeAccountKey(pendingSend.owner || "")
+    if (jobOwnerKey !== "") return benKey !== "" && jobOwnerKey === benKey ? pendingSend : null
+    if (pendingSend.scheduleId !== undefined && pendingSend.scheduleId !== null && String(pendingSend.scheduleId) !== "")
+        return String(pendingSend.scheduleId) === String(s.id) ? pendingSend : null
+    return null
+}
+
+/// Receiver status for a token schedule under the one-account-per-token rule (same on ALL wallets):
+/// - If the user already has an account holding this token (beneficiary itself, beneficiary's own
+///   fixed ATA, or existing ordinary holding — NEVER another owner's fixed ATA) -> public claims go
+///   straight to it.
+/// - Else if this beneficiary's fixed account set-up is currently pending -> shows
+///   "Your <token> account (<short>) is being set up · transaction <short>."
+/// - Else for an earlier-deployment token in wallet-folder mode -> can be claimed privately.
+/// - Else -> `needsSetup: true` and `ready: !blocked` so pressing "Check claim" opens the one
+///   sheet "Set up your account for <token>" (showing token id, fixed address, fee; one approval;
+///   then the claim). Never blocks on beneficiary holding another token when ATA is configured!
+export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured, pendingSend, holdingsError) {
+    if (!s || isNative(s.token)) return null
+    var hasAta = ataConfigured !== false
+    var token = scheduleTokenName(s)
+    if (!loaded) {
+        var errText = String(holdingsError || "").trim()
+        if (errText !== "") {
+            return {
+                ready: !blocked,
+                loading: false,
+                error: true,
+                destAccount: "",
+                destHex: "",
+                needsAddToken: false,
+                needsSetup: hasAta,
+                setupPending: false,
+                resuming: false,
+                blockedByOther: false,
+                buttonLabel: "",
+                line: userReadErrorText({ error: errText }, USER_READ_TIMEOUT_LINE)
+            }
+        }
+        return {
+            ready: false,
+            loading: true,
+            error: false,
+            destAccount: "",
+            destHex: "",
+            needsAddToken: false,
+            needsSetup: false,
+            setupPending: false,
+            resuming: false,
+            blockedByOther: false,
+            buttonLabel: "",
+            line: "Checking your wallet for a " + token + " account…"
+        }
+    }
+    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
+    if (existing) {
+        var acctB58 = String(existing.account_base58 || base58Of(existing.account || ""))
+        return {
+            ready: !blocked,
+            loading: false,
+            destAccount: acctB58,
+            destHex: String(existing.account || ""),
+            isAta: !!existing.is_ata,
+            needsAddToken: false,
+            needsSetup: false,
+            setupPending: false,
+            resuming: false,
+            blockedByOther: false,
+            buttonLabel: "",
+            line: "Public claims go to your " + token + " account (" + short(acctB58) + ")."
+        }
+    }
+    var pending = pendingSetupForSchedule(s, pendingSend)
+    if (pending) {
+        var pendingAcct = String(pending.account || "").trim()
+        var pendingTx = clean(String(pending.txHash || "")).trim()
+        var acctPart = pendingAcct ? " (" + short(pendingAcct) + ")" : ""
+        var pendingLine = pendingTx !== ""
+            ? "Your " + token + " account" + acctPart + " is being set up · transaction " + short(pendingTx) + "."
+            : "Your " + token + " account" + acctPart + " is being set up…"
+        return {
+            ready: false,
+            loading: false,
+            destAccount: pendingAcct,
+            destHex: "",
+            isAta: true,
+            needsAddToken: false,
+            needsSetup: false,
+            setupPending: true,
+            resuming: false,
+            pendingAccount: pendingAcct,
+            pendingTx: pendingTx,
+            blockedByOther: false,
+            buttonLabel: "",
+            line: pendingLine
+        }
+    }
+    if (signer === "wallet" && isEarlier(s)) {
+        return {
+            ready: false,
+            loading: false,
+            destAccount: "",
+            destHex: "",
+            needsAddToken: false,
+            needsSetup: false,
+            resuming: false,
+            pendingAccount: "",
+            blockedByOther: false,
+            buttonLabel: "",
+            line: token + " is from an earlier Vest deployment and this wallet has no holding for it. It can be claimed privately."
+        }
+    }
+    if (hasAta) {
+        return {
+            ready: !blocked,
+            loading: false,
+            destAccount: "",
+            destHex: "",
+            needsAddToken: false,
+            needsSetup: true,
+            resuming: false,
+            pendingAccount: "",
+            blockedByOther: false,
+            buttonLabel: "Set up your account for " + token,
+            line: "You don't have a " + token + " account yet. Press Check claim to set up your fixed " + token + " account (one approval), then claim."
+        }
+    }
+    // Custom network without ATA program configured: fall back to beneficiary-slot check.
+    var other = beneficiarySlotTaken(s, holdings)
+    if (other) {
+        return {
+            ready: false,
+            loading: false,
+            destAccount: "",
+            destHex: "",
+            needsAddToken: false,
+            needsSetup: false,
+            resuming: false,
+            blockedByOther: true,
+            otherToken: holdingTokenName(other),
+            buttonLabel: "",
+            line: "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(other) + ", so it can't hold " + token + " too. Claim privately instead."
+        }
+    }
+    return {
+        ready: !blocked,
+        loading: false,
+        destAccount: base58Of(s.beneficiary),
+        destHex: String(s.beneficiary || ""),
+        needsAddToken: false,
+        needsSetup: true,
+        resuming: false,
+        blockedByOther: false,
+        buttonLabel: "",
+        line: ""
+    }
+}
+
+/// Item 4: the beneficiary's own public account holds a DIFFERENT token of the token program,
+/// AND no other account in `holdings` holds `s`'s token. The holding row in the way, or null.
 export function beneficiarySlotTaken(s, holdings) {
     if (!s || isNative(s.token)) return null
+    if (findTokenHoldingForSchedule(s, holdings)) return null
     var mine = holdingsForAccount(holdings, s.beneficiary)
     if (!mine.length) return null
     if (findHolding(mine, s.token) || (s.token_base58 && findHolding(mine, s.token_base58))) return null
     return mine[0]
 }
 
-/// Item 4: the sentence on the claim card before any press ("" when the account can receive).
-export function slotTakenLine(s, holdings) {
+/// Item 4: the sentence on the claim card before any press ("" when the account can receive,
+/// or whenever the network configures ATA so the fixed account never collides with another token).
+export function slotTakenLine(s, holdings, ataConfigured) {
+    if (ataConfigured !== false) return ""
     var h = beneficiarySlotTaken(s, holdings)
     if (!h) return ""
     var token = scheduleTokenName(s)
     return "Your account " + short(base58Of(s.beneficiary)) + " already holds " + holdingTokenName(h)
-        + ", so it can't receive " + token + ". Claim to another of your accounts, or privately."
+        + ", so it can't hold " + token + " too. Claim privately instead."
 }
 
-/// Vest 0.10.3: the detail of the "My public account" choice (the beneficiary's own account),
-/// said like the other rows: "4J7bxx…abcd · needs a TKNA holding first" when it holds nothing
-/// of the token yet, "· holds TKNA" when it does, "· holds another token" when it holds another.
-/// Native LEZ, or holdings not read yet: the account alone.
-export function ownDestinationDetail(s, holdings, loaded, blocked, names) {
+/// Format a holding row's balance clause for destination details:
+/// shows the real balance when > 0 ("holds 180 Names"), and "set up, empty" at 0 (never "holds" at 0).
+export function holdingBalanceClause(holding) {
+    if (!holding) return "set up, empty"
+    var bal = String(holding.balance || "0")
+    if (!above(bal, "0")) return "set up, empty"
+    var disp = holding.balance_display || tokenAmountOf(bal, holding)
+    return "holds " + disp
+}
+
+/// Vest 0.10.3+: the detail of the public claim choice: for a token schedule, names the holding
+/// account with its real balance (or "set up, empty" at 0), or the pending set-up, or notes the
+/// fixed account will be set up on first claim. While `!loaded` on a token schedule, NEVER falls
+/// back to the beneficiary/owner address: shows the known fixed account (`knownDest`), pending
+/// set-up account, or `"Checking…"`.
+export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured, pendingSend, knownDest) {
     if (!s) return ""
     if (blocked) return "Needs Names Wallet 0.21.0"
     var label = labelled(s.beneficiary, names)
-    if (isNative(s.token) || !loaded) return label
-    var mine = holdingsForAccount(holdings, s.beneficiary)
+    if (isNative(s.token)) return label
     var token = scheduleTokenName(s)
+    var pending = pendingSetupForSchedule(s, pendingSend)
+    if (!loaded) {
+        if (pending) {
+            var pAcct0 = String(pending.account || "").trim()
+            var pTx0 = clean(String(pending.txHash || "")).trim()
+            return (pAcct0 ? short(pAcct0) : "Fixed " + token + " account")
+                + " · being set up" + (pTx0 ? " · transaction " + short(pTx0) : "")
+        }
+        var hint = String(knownDest || "").trim()
+        if (hint !== "" && normalizeAccountKey(hint) !== normalizeAccountKey(s.beneficiary || "")) {
+            return short(base58Of(hint))
+        }
+        return "Checking…"
+    }
+    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
+    if (existing) {
+        var acctLabel = labelled(existing.account || existing.account_base58, names)
+        return acctLabel + " · " + holdingBalanceClause(existing)
+    }
+    if (pending) {
+        var pAcct = String(pending.account || "").trim()
+        var pTx = clean(String(pending.txHash || "")).trim()
+        return (pAcct ? short(pAcct) : "Fixed " + token + " account")
+            + " · being set up" + (pTx ? " · transaction " + short(pTx) : "")
+    }
+    if (ataConfigured !== false) return "Fixed " + token + " account · set up on first claim"
+    var mine = holdingsForAccount(holdings, s.beneficiary)
     if (!mine.length) return label + " · needs a " + token + " holding first"
-    if (findHolding(mine, s.token) || (s.token_base58 && findHolding(mine, s.token_base58))) return label + " · holds " + token
-    return label + " · holds another token"
+    return label + " · " + holdingBalanceClause(mine[0])
 }
 
 /// Vest 0.10.3: said before the claim card once a holding set-up has landed.
@@ -2435,54 +3817,27 @@ export function setupDoneLine(account, token) {
     return "Set up: " + (account || "your account") + " can now receive " + (token || "the token") + "."
 }
 
-/// Item 3: "Another of my accounts" for a claim: the shared public accounts other than the
-/// beneficiary, each with what it can do with this schedule's token. `accounts`: the module's
-/// `accounts` rows ({id, base58, name, private}); `holdings`: `token_holdings` rows;
-/// `loaded`: the holdings have been read; `blocked`: this Names Wallet can't claim a token
-/// publicly. Each: {id: "Public/<base58>", base58, label, status, detail, why, usable}, status
-/// "lez" (native schedule: any account receives LEZ), "holds" (holds this token: the claim
-/// goes straight there), "free" (no holding: set it up first, then claim), "other" (holds
-/// another token: can't, greyed with `why`), "unknown" (holdings not read yet: the claim
-/// check decides), "blocked" (Names Wallet too old for a public token claim).
+/// "Another of my accounts" for a claim: for NATIVE LEZ schedules only.
+/// Under the one-token-per-account rule, token schedules NEVER offer another public account as a
+/// destination choice (they automatically claim to the receiver's account for that token).
 export function claimDestinations(s, accounts, holdings, loaded, blocked, names) {
-    if (!s) return []
+    if (!s || !isNative(s.token)) return []
     var ben = base58Of(s.beneficiary || "")
-    var token = scheduleTokenName(s)
-    var isLez = isNative(s.token)
     var out = []
     ;(accounts || []).forEach(function(a) {
         if (!a || a["private"] === true || a.account_kind === "private") return
         var b58 = String(a.base58 || base58Of(a.id || "")).replace(/^Public\//, "")
         if (b58 === "" || b58 === ben) return
         var label = a.name ? clean(a.name) + " · " + short(b58) : labelled(a.id || b58, names)
-        var row = { id: "Public/" + b58, base58: b58, label: label, status: "", detail: "", why: "", usable: true }
-        if (isLez) {
-            row.status = "lez"
-            row.detail = "Receives " + TOKEN
-        } else if (blocked) {
-            row.status = "blocked"
-            row.detail = "Needs Names Wallet 0.21.0"
-            row.usable = false
-            row.why = TOKEN_PUBLIC_CLAIM_BLOCKED
-        } else if (!loaded) {
-            row.status = "unknown"
-            row.detail = "Checking its tokens…"
-        } else {
-            var own = holdingsForAccount(holdings, a.id || b58)
-            if (!own.length) {
-                row.status = "free"
-                row.detail = "Free: set up its " + token + " holding first"
-            } else if (findHolding(own, s.token) || (s.token_base58 && findHolding(own, s.token_base58))) {
-                row.status = "holds"
-                row.detail = "Holds " + token
-            } else {
-                row.status = "other"
-                row.detail = "Holds " + holdingTokenName(own[0])
-                row.usable = false
-                row.why = "This account already holds " + holdingTokenName(own[0]) + ", and an account holds one token at a time, so it can't receive " + token + "."
-            }
-        }
-        out.push(row)
+        out.push({
+            id: "Public/" + b58,
+            base58: b58,
+            label: label,
+            status: "lez",
+            detail: "Receives " + TOKEN,
+            why: "",
+            usable: true
+        })
     })
     return out
 }
@@ -2561,4 +3916,2582 @@ export function grantedRows(granted) {
         return isPrivate ? { account: acct, account_kind: "private", "private": true }
             : { id: acct.replace(/^Public\//, ""), base58: acct.replace(/^Public\//, ""), "private": false }
     })
+}
+
+// ── 0.11.0: read-only mode + signer picker (Names Wallet or LEZ wallet folder) ──────────────
+
+export const WALLET_FOLDER_HINT = "~/.lee/wallet"
+export const WALLET_FOLDER_WARNING = "Do not use the same wallet folder in another app at the same time."
+export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to use it."
+export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
+export const WALLET_PROVING_LOCK_LINE = "A private claim is still proving. Wait for it to finish before changing signers or network settings."
+export const WALLET_POLL_RETRY_LINE = "Still proving; checking again…"
+export const WALLET_SENDING_BASE = "Preparing and signing… (about 30 s)"
+export const WALLET_SEND_LOCK_LINE = "A transaction is still being sent. Wait for it to finish before changing signers or network settings."
+export const WALLET_SEND_POLL_RETRY_LINE = "Still sending; checking again…"
+export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before sending again."
+export const WALLET_POLL_MAX_FAILURES = 60
+export const WALLET_START_IDLE_MIN_MS = 60000
+
+/// Re-label existing (e.g. read-only) schedule rows with `mine` flags using the newly opened
+/// wallet's accounts so opening a wallet on top of a read-only list never blanks the screen while
+/// waiting for `list()` to return.
+export function relabelSchedulesForWallet(schedules, accounts) {
+    var list = schedules || []
+    var keys = {}
+    var count = 0
+    ;(accounts || []).forEach(function(a) {
+        if (!a) return
+        var k = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        if (k) { keys[k] = true; count += 1 }
+    })
+    if (count === 0) return list
+    return list.map(function(s) {
+        if (!s) return s
+        var ben = normalizeAccountKey(s.beneficiary || "")
+        var cre = normalizeAccountKey(s.creator || "")
+        var can = normalizeAccountKey(s.cancel_authority || "")
+        var mil = normalizeAccountKey(s.milestone_authority || "")
+        var mine = {
+            beneficiary: !!(ben && keys[ben]),
+            creator: !!(cre && keys[cre]),
+            cancel_authority: !!(can && keys[can]),
+            milestone_authority: !!(mil && keys[mil])
+        }
+        return Object.assign({}, s, { mine: mine, mine_labeled: true })
+    })
+}
+
+function keepUnlabeledReadOnly(list, hasSigner, accountsLoaded) {
+    return !!hasSigner && accountsLoaded === false && list.some(function(s) {
+        return s && s.read_only === true && !s.mine_labeled
+    })
+}
+
+/// Schedules shown on the receiving tabs (all categories), sorted by a fixed stable key.
+export function visibleRecipientSchedules(schedules, hasSigner, accountsLoaded, pending) {
+    var list = schedules || []
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list
+        : list.filter(function(s) { return s && s.mine && s.mine.beneficiary })
+    return sortSchedulesStable(filtered, pending)
+}
+
+/// Schedules shown on Paying out, sorted by a fixed stable key (claimable first, then number, then code).
+export function visibleMySchedules(schedules, hasSigner, accountsLoaded, pending) {
+    var list = schedules || []
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list
+        : list.filter(function(s) {
+            return s && s.mine && (s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
+        })
+    return sortSchedulesStable(filtered, pending)
+}
+
+/// Schedules shown in `category` ("claimable" | "unvested" | "closed"), sorted by a fixed stable key.
+/// With a signer: only schedules paying your accounts, except while read-only rows are still
+/// waiting for the newly opened wallet's accounts (`accountsLoaded === false`) so the list never
+/// blanks on wallet open.
+/// Without a signer (read-only mode): all schedules read from the chain in that category.
+export function visibleSchedules(schedules, category, hasSigner, accountsLoaded, pending) {
+    var list = schedules || []
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list.filter(function(s) { return receiveCategory(s, pending) === category })
+        : paying(list, category, pending)
+    return sortSchedulesStable(filtered, pending)
+}
+
+/// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
+export function visibleMenuItems(schedules, hasSigner, accountsLoaded, pending) {
+    var counts = {
+        claimable: visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pending).length,
+        unvested: visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded, pending).length
+    }
+    return MENU.map(function(m) {
+        return { key: m.key, label: m.label, count: counts[m.key] === undefined ? -1 : counts[m.key] }
+    })
+}
+
+/// Find the matching schedule after a list refresh, falling back from `id` to `address_base58`
+/// when read-only rows (base58 ids) are replaced by wallet rows (numeric ids).
+export function findScheduleMatch(schedules, currentId, fallbackAddress) {
+    var list = schedules || []
+    var wantId = currentId !== undefined && currentId !== null ? String(currentId) : ""
+    if (wantId !== "") {
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && String(list[i].id) === wantId) return list[i]
+        }
+    }
+    var wantAddr = normalizeAccountKey(fallbackAddress || wantId)
+    if (wantAddr !== "") {
+        for (var j = 0; j < list.length; j++) {
+            var s = list[j]
+            if (!s) continue
+            var addr = normalizeAccountKey(s.address_base58 || s.address || "")
+            if (addr && addr === wantAddr) return s
+        }
+    }
+    return null
+}
+
+/// Turn a wallet-folder open/configure error into one plain sentence (never echoing a password).
+export function walletFolderError(error) {
+    var raw = clean(String(error || "")).trim()
+    if (raw === "") return "Couldn't open the wallet folder."
+    var low = raw.toLowerCase()
+    if (low.indexOf("no wallet at") >= 0 || low.indexOf("no lez wallet folder") >= 0 || low.indexOf("missing storage.json") >= 0)
+        return "No LEZ wallet folder found at that path."
+    if (low.indexOf("encrypted") >= 0 || low.indexOf("wallet folder is locked") >= 0 || low.indexOf("give its password") >= 0)
+        return "This wallet folder is locked. Enter its password to open it."
+    if (low.indexOf("wrong password") >= 0 || low.indexOf("decrypt") >= 0 || low.indexOf("aead") >= 0 || low.indexOf("cipher") >= 0 || low.indexOf("failed to load storage") >= 0)
+        return "Wrong password for this wallet folder."
+    if (low.indexOf("serves zone") >= 0 || low.indexOf("serves chain") >= 0 || low.indexOf("wrong zone") >= 0 || low.indexOf("expected chain or zone") >= 0)
+        return "This network does not match the expected chain or zone. Check Network settings."
+    return raw
+}
+
+/// Top signer banner state when no signer is active (returns null when a signer is active or
+/// when the multi-wallet picker is on screen).
+export function signerBanner(opts) {
+    var o = opts || {}
+    if (o.hasSigner) return null
+    if (o.namesState === "choose") return null
+    var namesMissing = ["missing", "none", "unsupported"].indexOf(o.namesState) >= 0
+    if (o.walletFolderLocked) {
+        var dir = clean(o.walletDir || "").trim()
+        return {
+            mode: "locked",
+            title: "Wallet folder locked",
+            body: WALLET_LOCKED_TEXT + (dir !== "" ? " Folder: " + dir + "." : ""),
+            namesMissing: namesMissing
+        }
+    }
+    if (o.namesState === "otherZone") {
+        var net = clean(o.networkName || "").trim()
+        return {
+            mode: "otherZone",
+            title: net !== "" ? "Names Wallet is on another network" : "Names Wallet is on another network",
+            body: "Switch Names Wallet to " + (net !== "" ? net : "Vest's network") + ", or use a LEZ wallet folder. Schedules below are read-only.",
+            namesMissing: false
+        }
+    }
+    if (namesMissing) {
+        return {
+            mode: "readonly",
+            title: "Read-only view",
+            body: "Schedules are read from the chain. Connect Names Wallet or use a LEZ wallet folder to sign.",
+            namesMissing: true
+        }
+    }
+    return {
+        mode: "disconnected",
+        title: "Read-only view",
+        body: "Connect Names Wallet or use a LEZ wallet folder to claim or create schedules.",
+        namesMissing: false
+    }
+}
+
+/// Plain sentence shown on an action that requires a signer when in read-only mode.
+export function needsSignerLine(action) {
+    if (action === "claim") return "A signer is needed to claim this schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "transfer") return "A signer is needed to move this schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "create") return "A signer is needed to create a schedule. Connect Names Wallet or use a LEZ wallet folder."
+    if (action === "manage") return "A signer is needed to cancel, make permanent, or unlock a milestone. Connect Names Wallet or use a LEZ wallet folder."
+    return "A signer is needed for this action. Connect Names Wallet or use a LEZ wallet folder."
+}
+
+/// Format `pre_claim_summary` for a wallet-folder public claim confirmation sheet.
+/// LEZ execution and storage base fees can move between quote time and block inclusion, so a
+/// simulated fee states the fee at current head plus the upper reserve bound in plain words.
+export function walletPublicFee(summary, decimals) {
+    if (!summary) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
+    var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
+    var resDisp = summary.fee_reserve_display || (summary.fee_reserve ? lezText(summary.fee_reserve, decimals) : "")
+    var feeText = summary.fee_simulated
+        ? (resDisp !== "" && resDisp !== est
+            ? (est + " now (at most " + resDisp + " if the network fee rises before it is included)")
+            : (est + " now (may change if the network fee moves before it is included)"))
+        : (above(summary.claimable || "0", "0") ? est : "None (nothing claimable)")
+    if (summary.revert_reason) {
+        var rev = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+        return { fee: feeText, status: rev, ok: false, action: rev }
+    }
+    if (!above(summary.claimable || "0", "0")) {
+        return { fee: feeText, status: "Nothing is claimable right now.", ok: false, action: "" }
+    }
+    if (summary.fee_simulated && summary.fee_covered === false) {
+        var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
+        var haveDisp = summary.fee_available_display || (summary.fee_available ? lezText(summary.fee_available, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || est
+        var msg = shortDisp !== ""
+            ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
+            : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
+        return { fee: feeText, status: msg, ok: false, action: msg }
+    }
+    var okLine = summary.fee_simulated ? "Fee check: ok" + (summary.fee_available_display ? " (holds " + summary.fee_available_display + ")" : "") : ""
+    return { fee: feeText, status: okLine, ok: true, action: "" }
+}
+
+/// Format `" · fee <amount>"` for a landed result line when the module read the fee actually
+/// charged on chain (`tx.fee_charged_display` / `tx.fee_charged`), or `""` when not readable.
+export function txFeeSuffix(res, decimals) {
+    var r = res || {}
+    var tx = r.tx && typeof r.tx === "object" ? r.tx : {}
+    var disp = clean(String(tx.fee_charged_display || r.fee_charged_display || "")).trim()
+    if (disp !== "") return " · fee " + disp
+    var raw = clean(String(tx.fee_charged || r.fee_charged || "")).trim()
+    if (/^\d+$/.test(raw) && above(raw, "0")) return " · fee " + lezText(raw, decimals)
+    return ""
+}
+
+/// Convert `pre_claim_summary` for a wallet-folder private claim into `{ check, parsed, disclosure }`,
+/// reusing `privateFeeText` so the gas check and exact shortfall match Names Wallet's wording.
+export function walletPrivateCheck(summary, decimals, names) {
+    if (!summary) {
+        return {
+            check: null,
+            parsed: { fee: "Working out the fee…", status: "", ok: false, action: "" },
+            disclosure: ""
+        }
+    }
+    var feeAbout = String(summary.estimated_fee || "0")
+    var reserve = String(summary.fee_reserve || feeAbout)
+    var needed = String(summary.fee_needed || reserve)
+    var avail = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available) : null
+    var shortBy = summary.short_by !== null && summary.short_by !== undefined ? String(summary.short_by) : "0"
+    var reverts = !!summary.revert_reason
+    var hasClaimable = above(summary.claimable || "0", "0")
+    var feeOk = !summary.fee_simulated || summary.fee_covered === true
+    var covered = !reverts && hasClaimable && feeOk
+    var payerLabel = summary.beneficiary ? labelled(summary.beneficiary, names) : (summary.beneficiary_base58 ? short(summary.beneficiary_base58) : "the paying account")
+    var action = ""
+    if (reverts) {
+        action = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+    } else if (!hasClaimable) {
+        action = "Nothing is claimable right now."
+    } else if (!feeOk) {
+        var shortDisp = summary.short_by_display || (above(shortBy, "0") ? lezText(shortBy, decimals) : "")
+        var haveDisp = summary.fee_available_display || (avail !== null ? lezText(avail, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || lezText(needed, decimals)
+        if (shortDisp !== "" && haveDisp !== "")
+            action = "Add at least " + shortDisp + " to " + payerLabel + " (it holds " + haveDisp + "; the fee reserves " + needDisp + "), then Check claim again."
+        else if (shortDisp !== "")
+            action = "Add at least " + shortDisp + " to " + payerLabel + ", then Check claim again."
+        else
+            action = "Add LEZ to " + payerLabel + ", then Check claim again."
+    }
+    var check = {
+        fee_about: feeAbout,
+        fee_about_display: summary.estimated_fee_display || lezText(feeAbout, decimals),
+        fee_at_most: reserve,
+        fee_at_most_display: summary.fee_reserve_display || lezText(reserve, decimals),
+        reserve: reserve,
+        reserve_display: summary.fee_reserve_display || lezText(reserve, decimals),
+        needed: needed,
+        needed_display: summary.fee_needed_display || lezText(needed, decimals),
+        available: avail,
+        available_display: summary.fee_available_display || (avail !== null ? lezText(avail, decimals) : null),
+        short_by: shortBy,
+        short_by_display: summary.short_by_display || (above(shortBy, "0") ? lezText(shortBy, decimals) : ""),
+        covered: covered,
+        reverts: reverts,
+        revert_reason: summary.revert_reason || "",
+        refused: false,
+        refusal: !feeOk ? "fee_short" : null,
+        payer: summary.beneficiary_base58 ? "Public/" + summary.beneficiary_base58 : "",
+        action: action,
+        disclosure: summary.disclosure || ""
+    }
+    return {
+        check: check,
+        parsed: privateFeeText(check, decimals),
+        disclosure: String(summary.disclosure || "")
+    }
+}
+
+/// Format elapsed duration between `startedAt` and `nowMs`: "42 s" or "1 min 20 s".
+export function formatElapsed(startedAt, nowMs) {
+    var start = num(startedAt)
+    var now = num(nowMs)
+    var secs = start > 0 && now > start ? Math.floor((now - start) / 1000) : 0
+    var mins = Math.floor(secs / 60)
+    var rem = secs % 60
+    return mins > 0 ? mins + " min " + rem + " s" : secs + " s"
+}
+
+/// Live proving progress line for wallet-folder private claims: fixed notice plus elapsed time,
+/// with an optional status note (e.g. "Still proving; checking again…" after a timed-out poll).
+export function walletProvingLine(startedAt, nowMs, note) {
+    var base = WALLET_PROVING_BASE + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+    var extra = note ? clean(String(note)).trim() : ""
+    return extra !== "" ? base + " " + extra : base
+}
+
+/// Live sending progress line for background wallet-folder sends:
+/// - Once included in a block (`includedBlock > 0`) before finality (< 6 blocks deep): shows
+///   `"Included in block <N> (not final yet · <c> of 6 blocks) · transaction <short>. Vest keeps checking."`
+/// - Once submitted (`txHash` non-empty, or returned to waiting after an un-done block): shows
+///   `"Sent · transaction <short> · waiting for the network to include it (10+ minutes on this
+///   network). You can close this; Vest keeps checking."`
+/// - Before submission: per-step label (when given) or "Preparing and signing… (about 30 s)",
+///   plus elapsed time and optional poll retry note.
+export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash, includedBlock, confirmations, finalityDepth) {
+    var hash = clean(String(txHash || "")).trim()
+    var extra = note ? clean(String(note)).trim() : ""
+    var blk = Number(includedBlock) || 0
+    if (hash !== "" && blk > 0) {
+        var depth = Number(finalityDepth) > 0 ? Number(finalityDepth) : TX_FINALITY_DEPTH
+        var conf = Math.max(0, Number(confirmations) || 0)
+        var incBase = "Included in block " + grouped(blk)
+            + " (not final yet · " + conf + " of " + depth + " blocks)"
+            + " · transaction " + short(hash)
+            + ". Vest keeps checking."
+            + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+        return extra !== "" ? incBase + " " + extra : incBase
+    }
+    if (hash !== "") {
+        var sentBase = "Sent · transaction " + short(hash)
+            + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
+            + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+        return extra !== "" ? sentBase + " " + extra : sentBase
+    }
+    var head = stepLabel ? clean(String(stepLabel)).trim() : ""
+    var lead = head !== "" ? head : WALLET_SENDING_BASE
+    var sep = /[.!?…]$/.test(lead) ? " " : ". "
+    var base = lead + sep + "Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+    return extra !== "" ? base + " " + extra : base
+}
+
+/// Heading for the background wallet-folder send card (shown when away from the action or resumed).
+export function walletSendHeading(kind) {
+    if (kind === "create") return "Creating schedule"
+    if (kind === "claim") return "Claiming schedule"
+    if (kind === "cancel") return "Cancelling schedule"
+    if (kind === "make_irrevocable") return "Making schedule permanent"
+    if (kind === "signal_milestone") return "Unlocking milestone"
+    if (kind === "transfer") return "Transferring schedule"
+    if (kind === "add_token") return "Adding token"
+    return "Sending transaction"
+}
+
+/// Controls disabled while a wallet-folder private claim is proving or a send is in progress.
+export function walletProvingLock(job, sendJob, startingSend) {
+    var proving = !!(job && job.job)
+    var sending = !!(sendJob && (sendJob.job || sendJob.pendingStart)) || !!startingSend
+    var locked = proving || sending
+    return {
+        proving: locked,
+        sending: sending,
+        canChangeSigner: !locked,
+        canCloseFolder: !locked,
+        canOpenFolder: !locked,
+        canSaveNetwork: !locked,
+        reason: proving ? WALLET_PROVING_LOCK_LINE : (sending ? WALLET_SEND_LOCK_LINE : "")
+    }
+}
+
+/// Interpret the `configure` answer for opening a LEZ wallet folder:
+/// keeps the read-only view and locked password field when the module fell back cleanly.
+export function walletOpenOutcome(r) {
+    var x = r || {}
+    if (x.proving === true || x.sending === true) {
+        return {
+            ok: false,
+            proving: x.proving === true,
+            sending: x.sending === true,
+            keepReadOnly: false,
+            locked: false,
+            error: clean(x.error || (x.sending === true ? WALLET_SEND_LOCK_LINE : WALLET_PROVING_LOCK_LINE))
+        }
+    }
+    if (x.ok === true) {
+        return { ok: true, proving: false, sending: false, keepReadOnly: false, locked: false, error: "" }
+    }
+    var keepReadOnly = x.connected === true
+    var locked = x.signer === "wallet" && x.wallet_open !== true && x.wallet_locked === true
+    return {
+        ok: false,
+        proving: false,
+        sending: false,
+        keepReadOnly: keepReadOnly,
+        locked: locked,
+        error: walletFolderError(x.error)
+    }
+}
+
+/// Classify one `claim_private_status` poll answer: transient poll errors or timeouts keep
+/// polling up to `WALLET_POLL_MAX_FAILURES` (60) consecutive failures; a missing module or
+/// hitting the failure cap stops and asks the user to check the list.
+export function walletClaimPollAction(r, failures) {
+    var x = r || {}
+    var fails = num(failures)
+    if (x.ok === true) {
+        if (x.status === "done") return { action: "done" }
+        if (x.status === "failed") return { action: "failed", error: clean(x.error || "The private claim failed.") }
+        if (x.status === "running") return {
+            action: "running",
+            txHash: clean(x.tx_hash || "").trim(),
+            includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+            confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+            finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+            reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+            refreshNeeded: x.refresh_needed === true
+        }
+        if (fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+        return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+    }
+    if (x.missing === true) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    if (x.unknown === true) {
+        return { action: "unknown", error: clean(x.error || "Unknown private claim job.") }
+    }
+    if (fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    return { action: "retry", note: WALLET_POLL_RETRY_LINE }
+}
+
+/// Classify one `wallet_send_status` poll answer:
+/// - While `hasSubmittedTx` is true (transaction already submitted to the network), NEVER give up
+///   with "No answer yet": keep retrying indefinitely until the transaction lands (applied or
+///   reverted) or the module itself is missing.
+/// - Only a send that was never submitted (`!hasSubmittedTx`) may give up after
+///   `WALLET_POLL_MAX_FAILURES` consecutive failures.
+export function walletSendPollAction(r, failures, hasSubmittedTx) {
+    var x = r || {}
+    var fails = num(failures)
+    var submitted = !!hasSubmittedTx || !!(x.tx_hash && String(x.tx_hash).trim() !== "")
+    if (x.ok === true) {
+        var st = x.state || x.status || ""
+        if (st === "done") return { action: "done", result: x.result || x, txHash: clean(x.tx_hash || "").trim() }
+        if (st === "failed") {
+            var res = x.result && typeof x.result === "object"
+                ? x.result
+                : { ok: false, error: x.error || "The transaction failed." }
+            var rawErr = String(res.error || x.error || "The transaction failed.")
+            var parsedPending = parseAlreadyPendingError(rawErr, res.pending_account || x.signer || "")
+            var alreadyPending = !!(x.already_pending || res.already_pending || parsedPending)
+            var cleanErr = parsedPending ? parsedPending.message : clean(rawErr)
+            var outRes = Object.assign({}, res, { error: cleanErr })
+            if (alreadyPending) {
+                outRes.already_pending = true
+                if (parsedPending && parsedPending.account && !outRes.pending_account) outRes.pending_account = parsedPending.account
+            }
+            return { action: "failed", result: outRes, error: cleanErr, alreadyPending: alreadyPending }
+        }
+        if (st === "running") return {
+            action: "running",
+            step: num(x.step),
+            steps: num(x.steps),
+            stepLabel: clean(x.step_label || "").trim(),
+            txHash: clean(x.tx_hash || "").trim(),
+            signer: clean(x.signer || "").trim(),
+            nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
+            submittedAt: num(x.submitted_at),
+            includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+            confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+            finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+            reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+            refreshNeeded: x.refresh_needed === true,
+            definition: clean(x.definition || "").trim(),
+            owner: clean(x.owner || "").trim(),
+            account: clean(x.account || "").trim(),
+            tokenLabel: clean(x.token_label || "").trim()
+        }
+        if (!submitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+        return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
+    }
+    if (x.missing === true) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    if (x.unknown === true) {
+        return { action: "unknown", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    if (!submitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
+    }
+    return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE }
+}
+
+/// Classify one `wallet_send_status("")` recovery poll after a timed-out/unclear
+/// `wallet_send_start`. Keeps polling until it gets a running job (switches to by-id polling),
+/// a final `done`/`failed` result, a missing module / `WALLET_POLL_MAX_FAILURES` consecutive
+/// failed polls (only when never submitted), or two consecutive clean `idle` answers at least
+/// 60 s after the start was sent.
+export function walletSendStartPollAction(r, state, nowMs) {
+    var x = r || {}
+    var s = state || {}
+    var startSentAt = num(s.startSentAt)
+    var idleHits = num(s.idleHits)
+    var fails = num(s.failures)
+    var hasSubmitted = !!(s.txHash && String(s.txHash).trim() !== "")
+    var now = num(nowMs)
+    if (x.ok === true) {
+        var st = x.state || x.status || ""
+        if (st === "running" && x.job) {
+            return {
+                action: "running",
+                job: String(x.job),
+                kind: String(x.kind || ""),
+                elapsedMs: num(x.elapsed_ms),
+                step: num(x.step),
+                steps: num(x.steps),
+                stepLabel: clean(x.step_label || "").trim(),
+                txHash: clean(x.tx_hash || "").trim(),
+                signer: clean(x.signer || "").trim(),
+                nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
+                submittedAt: num(x.submitted_at),
+                includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+                confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+                finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+                reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+                refreshNeeded: x.refresh_needed === true,
+                definition: clean(x.definition || "").trim(),
+                owner: clean(x.owner || "").trim(),
+                account: clean(x.account || "").trim(),
+                tokenLabel: clean(x.token_label || "").trim(),
+                idleHits: 0,
+                failures: 0
+            }
+        }
+        if (st === "done") return { action: "done", result: x.result || x, txHash: clean(x.tx_hash || "").trim(), idleHits: 0, failures: 0 }
+        if (st === "failed") {
+            var res = x.result && typeof x.result === "object"
+                ? x.result
+                : { ok: false, error: x.error || "The transaction failed." }
+            var rawErr = String(res.error || x.error || "The transaction failed.")
+            var parsedPending = parseAlreadyPendingError(rawErr, res.pending_account || x.signer || "")
+            var alreadyPending = !!(x.already_pending || res.already_pending || parsedPending)
+            var cleanErr = parsedPending ? parsedPending.message : clean(rawErr)
+            var outRes = Object.assign({}, res, { error: cleanErr })
+            if (alreadyPending) outRes.already_pending = true
+            return { action: "failed", result: outRes, error: cleanErr, alreadyPending: alreadyPending, idleHits: 0, failures: 0 }
+        }
+        if (st === "idle") {
+            var pastWindow = startSentAt > 0 && (now - startSentAt) >= WALLET_START_IDLE_MIN_MS
+            var nextIdle = pastWindow ? idleHits + 1 : 0
+            if (!hasSubmitted && nextIdle >= 2) {
+                return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: nextIdle, failures: 0 }
+            }
+            return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: nextIdle, failures: 0 }
+        }
+        if (!hasSubmitted && fails + 1 >= WALLET_POLL_MAX_FAILURES) {
+            return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
+        }
+        return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
+    }
+    if (x.missing === true || (!hasSubmitted && fails + 1 >= WALLET_POLL_MAX_FAILURES)) {
+        return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE, idleHits: 0, failures: fails + 1 }
+    }
+    return { action: "retry", note: WALLET_SEND_POLL_RETRY_LINE, idleHits: 0, failures: fails + 1 }
+}
+
+/// Whether a direct wallet-folder write reply or failed job result timed out or was unclear
+/// (may still have been sent): tell the user to check the list rather than a plain red failure.
+export function walletWriteUnclear(r) {
+    if (!r || typeof r !== "object") return true
+    if (r.ok === true) return false
+    if (r.unclear === true) return true
+    var err = String(r.error || "")
+    if (err.trim() === "") return true
+    if (/timed?\s*out|timeout|no answer from the vesting module|unreadable reply|not included|stopped unexpectedly/i.test(err)) return true
+    return false
+}
+
+/// True when two milestone tranche lists hold the exact same strings.
+export function sameTranches(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (var i = 0; i < a.length; i++) if (String(a[i]) !== String(b[i])) return false
+    return true
+}
+
+/// Confirmation sheet copy for wallet-folder direct writes (create, cancel, irrevocable, signal, transfer).
+export function walletActionSheet(kind, opts, names) {
+    var o = opts || {}
+    var s = o.schedule || {}
+    if (kind === "create") {
+        var kindLabel = o.kind === "cliff-linear" ? "cliff-linear" : (o.kind === "milestone" ? "milestone" : "linear")
+        var what = "Create a " + kindLabel + " schedule of " + (o.amountDisplay || "") + " to " + (o.toLabel || "") + "."
+        if (o.sponsorLine) what += " " + o.sponsorLine
+        return {
+            title: "Create this schedule?",
+            what: what,
+            from: labelled(o.creator || "", names),
+            feeLine: o.feeLine || "",
+            feeOk: o.feeOk !== false,
+            button: "Confirm and create",
+            busyLabel: "Creating…",
+            grave: false
+        }
+    }
+    if (kind === "cancel") {
+        return {
+            title: "Cancel schedule " + scheduleNumber(s) + "?",
+            what: confirmText("cancel", s, names),
+            from: labelled(s.cancel_authority || "", names),
+            button: "Confirm cancel",
+            busyLabel: "Cancelling…",
+            grave: true
+        }
+    }
+    if (kind === "irrevocable") {
+        return {
+            title: "Make schedule " + scheduleNumber(s) + " permanent?",
+            what: confirmText("irrevocable", s, names),
+            from: labelled(o.caller || s.cancel_authority || s.creator || "", names),
+            button: "Confirm permanent",
+            busyLabel: "Updating…",
+            grave: true
+        }
+    }
+    if (kind === "signal") {
+        var idx = Number(o.index || 0)
+        var amt = o.amountDisplay || ""
+        return {
+            title: "Unlock milestone " + (idx + 1) + " of schedule " + scheduleNumber(s) + "?",
+            what: "Milestone " + (idx + 1) + (amt !== "" ? " (" + amt + ")" : "") + " becomes claimable by " + labelled(s.beneficiary || "", names) + ".",
+            from: labelled(s.milestone_authority || "", names),
+            button: "Confirm unlock",
+            busyLabel: "Unlocking…",
+            grave: false
+        }
+    }
+    if (kind === "transfer") {
+        return {
+            title: "Move schedule " + scheduleNumber(s) + " to another payee?",
+            what: "Move schedule " + scheduleNumber(s) + " to " + (o.targetLabel || o.target || "") + ". This cannot be undone.",
+            from: labelled(s.beneficiary || "", names),
+            button: "Confirm transfer",
+            busyLabel: "Transferring…",
+            grave: true
+        }
+    }
+    return { title: "Confirm action?", what: "", from: "", button: "Confirm", busyLabel: "Sending…", grave: false }
+}
+
+// ── Job H: UX, refresh, wallet status, and scan scheduling helpers ───────────────────
+
+/// After a claim refreshes `schedules`, stay on the page the user is on (never auto-jump from
+/// Claimable to Finished/Unvested). The result line offers a `"See it under Finished"` link
+/// whenever the claimed schedule moved to Finished.
+export function postClaimTab(schedules, scheduleId, currentTab, hasSigner) {
+    return currentTab
+}
+
+/// Whether the result line should offer a `"See it under Finished"` link: shown after a claim
+/// succeeded and moved `resultFor` into Finished (`closed`) while the user stayed on another tab
+/// (e.g. Claimable).
+export function showSeeInFinishedLink(resultAt, resultFor, resultBad, resultSent, tab, schedules, hasSigner, accountsLoaded, pending) {
+    if (String(resultAt || "") !== "claim" || resultBad || !resultSent) return false
+    var sid = String(resultFor == null ? "" : resultFor).trim()
+    if (sid === "" || String(tab || "") === "unvested") return false
+    return visibleSchedules(schedules || [], "closed", !!hasSigner, accountsLoaded, pending).some(function(s) {
+        return s && String(s.id) === sid
+    })
+}
+
+/// Target `contentY` to scroll an item (`top..bottom`) into view inside a Flickable viewport
+/// (`contentY`, `viewHeight`, `contentHeight`), or `null` if it is already fully visible.
+export function scrollTargetY(top, bottom, contentY, viewHeight, contentHeight) {
+    var t = Number(top) || 0
+    var b = Number(bottom) || 0
+    var y = Number(contentY) || 0
+    var vh = Number(viewHeight) || 0
+    var ch = Number(contentHeight) || 0
+    if (vh <= 0) return null
+    var maxY = Math.max(0, ch - vh)
+    if (t >= y && b <= y + vh) return null
+    if (t < y) return Math.max(0, Math.min(t - 24, maxY))
+    return Math.max(0, Math.min(Math.min(t - 24, b - vh + 24), maxY))
+}
+
+/// Whether the bottom fallback `vest.pageResult` should be shown.
+/// Never prints a claim/transfer/manage/create result at the bottom of Settings (Settings shows
+/// only its own `settingsResult` or a global `resultAt === ""` line).
+export function pageResultActive(state) {
+    var s = state || {}
+    var at = String(s.resultAt || "")
+    var tab = String(s.tab || "")
+    var rFor = String(s.resultFor || "")
+    var selId = String(s.selectedId || "")
+    if (at === "") return true
+    if (tab === "settings") return false
+    if (at === "settings") return true
+    if (at === "claim") return !(s.receiving && selId !== "" && (rFor === "" || selId === rFor))
+    if (at === "transfer") return !(s.receiving && s.canWrite && selId !== "" && s.selectedTransferable && !s.selectedClosed && (rFor === "" || selId === rFor))
+    if (at === "manage") {
+        var ids = s.myScheduleIds || []
+        return !(tab === "pay" && ids.some(function(id) { return String(id) === rFor }))
+    }
+    if (at === "create") return !(tab === "pay" && s.connected)
+    return false
+}
+
+/// Small plain line shown only when a background `list` refresh timed out while the schedule list
+/// is empty or stale.
+export const LIST_STILL_LOADING_LINE = "Still loading your schedules…"
+
+/// Whether a failed `list` reply is a timeout / transient no-answer error.
+export function isListTimeoutError(reply) {
+    if (!reply || reply.ok) return false
+    if (reply.unclear === true || reply.timeout === true) return true
+    return /timeout|timed out|no answer|did not answer/i.test(String(reply.error || ""))
+}
+
+/// Whether a failed user-read reply is a timeout / no-answer error.
+export function isUserReadTimeoutError(reply) {
+    if (!reply || reply.ok) return false
+    if (reply.timeout === true || reply.unclear === true) return true
+    return /timeout|timed out|no answer|did not answer/i.test(String(reply.error || ""))
+}
+
+/// Plain error line for a user read: timeout / no-answer errors always become
+/// `"The network did not answer. Try again."`.
+export function userReadErrorText(reply, fallback) {
+    if (isUserReadTimeoutError(reply)) return USER_READ_TIMEOUT_LINE
+    var msg = reply && reply.error ? clean(String(reply.error)).trim() : ""
+    return msg !== "" ? msg : (fallback || USER_READ_TIMEOUT_LINE)
+}
+
+/// Return the ids of pending user reads whose elapsed time at `nowMs` has reached `timeoutMs`
+/// (defaults to `USER_READ_TIMEOUT_MS` = 60 s).
+export function expiredUserReadIds(pending, nowMs, timeoutMs) {
+    var now = Number(nowMs) || 0
+    var limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : USER_READ_TIMEOUT_MS
+    var out = []
+    if (!pending) return out
+    if (Array.isArray(pending)) {
+        for (var i = 0; i < pending.length; i++) {
+            var e = pending[i]
+            if (!e) continue
+            var cap = Number(e.timeout) > 0 ? Math.min(Number(e.timeout), limit) : limit
+            if (now - (Number(e.startedAt) || 0) >= cap) out.push(String(e.id))
+        }
+        return out
+    }
+    var keys = Object.keys(pending)
+    for (var k = 0; k < keys.length; k++) {
+        var key = keys[k]
+        var entry = pending[key]
+        if (!entry) continue
+        var entryCap = Number(entry.timeout) > 0 ? Math.min(Number(entry.timeout), limit) : limit
+        if (now - (Number(entry.startedAt) || 0) >= entryCap) out.push(key)
+    }
+    return out
+}
+
+/// Decide how the UI reacts to a `list` reply:
+/// - Background refresh timeout (or timeout while scan runs): never show a red error; retry
+///   quietly, and show the small plain `"Still loading your schedules…"` only if the list is
+///   empty or stale.
+export function listRefreshOutcome(reply, state) {
+    var r = reply || {}
+    var s = state || {}
+    if (r.ok) {
+        return { ok: true, showRedError: false, retry: false, retryDelayMs: 0, quietLine: "", error: "" }
+    }
+    if (isListTimeoutError(r) && (s.background || s.scanRunning)) {
+        var retries = (Number(s.retries) || 0) + 1
+        var needsQuiet = !s.hasSchedules || !!s.listStale
+        return {
+            ok: false,
+            showRedError: false,
+            retry: true,
+            retryDelayMs: scanRetryDelay(retries),
+            quietLine: needsQuiet ? LIST_STILL_LOADING_LINE : "",
+            error: ""
+        }
+    }
+    return {
+        ok: false,
+        showRedError: true,
+        retry: false,
+        retryDelayMs: 0,
+        quietLine: "",
+        error: r.error || "Couldn't read your schedules."
+    }
+}
+
+/// Immediate `walletSendJob` record created as soon as a wallet-folder send starts (before
+/// `wallet_send_start` answers) so the `"Sending… waiting for the network to include it"` line
+/// shows at once instead of leaving only `"Claiming…"` on the button.
+export function initialWalletSendJob(token, kind, meta, nowMs) {
+    var m = meta || {}
+    var started = Number(nowMs) || Date.now()
+    return {
+        token: token,
+        job: "",
+        pendingStart: true,
+        kind: String(kind || ""),
+        workingOn: m.workingOn || String(kind || ""),
+        resultAt: m.resultAt || "",
+        resultFor: m.resultFor || "",
+        scheduleId: m.scheduleId || "",
+        startedAt: started,
+        startSentAt: started,
+        stepLabel: m.stepLabel || "",
+        txHash: m.txHash || "",
+        signer: m.signer || "",
+        nonce: m.nonce !== undefined ? m.nonce : null,
+        submittedAt: m.submittedAt || 0,
+        includedBlock: Number(m.includedBlock) || 0,
+        confirmations: Number(m.confirmations) || 0,
+        finalityDepth: Number(m.finalityDepth) > 0 ? Number(m.finalityDepth) : TX_FINALITY_DEPTH,
+        reorgedFrom: Number(m.reorgedFrom) || 0,
+        definition: m.definition || "",
+        owner: m.owner || "",
+        account: m.account || "",
+        tokenLabel: m.tokenLabel || "",
+        pollNote: "",
+        pollFailures: 0,
+        idleHits: 0,
+        sentValues: m.sentValues || null,
+        onDone: m.onDone || null,
+        onFailed: m.onFailed || null,
+        fallbackError: m.fallbackError || "Couldn't send this transaction."
+    }
+}
+
+/// Status line for an open LEZ wallet folder: shows `"Opening…"` until the accounts are read
+/// so `"Open (0 accounts)"` never flashes before the real count arrives.
+export function walletFolderStatusLine(walletOpen, accountsLoaded, accountCount) {
+    if (!walletOpen) return ""
+    if (!accountsLoaded) return "Opening…"
+    var n = Math.max(0, Number(accountCount) || 0)
+    return "Open (" + n + (n === 1 ? " account)" : " accounts)")
+}
+
+/// Whether a `token_holdings` answer is still the newest request for the current connection.
+export function holdingsRefreshCurrent(reqGen, curGen, reqConnGen, curConnGen, hasSigner) {
+    return !!hasSigner && reqConnGen === curConnGen && reqGen === curGen
+}
+
+/// Whether a module method is an interactive user-initiated read that should go ahead of
+/// background chain-scan chunks on the single-threaded module.
+export function isUserReadMethod(method) {
+    var m = String(method || "")
+    return m === "pre_claim_summary"
+        || m === "import_schedule"
+        || m === "check_token"
+        || m === "token_setup_plan"
+        || m === "accounts"
+        || m === "token_holdings"
+        || m === "list"
+        || m === "show"
+        || m === "claim_call"
+        || m === "claim_call_to"
+        || m === "private_claim_call"
+        || m === "private_claim_check"
+        || m === "resolve_name"
+}
+
+/// Whether a synchronous wallet-folder call (open/close/start) is actively occupying the module
+/// thread. A background pending send (`walletSendJob` once started, or `walletPrivateJob`) runs
+/// on a worker thread and MUST NOT pause the chain scan: its poll and the scan take turns instead.
+export function isBlockingWalletWrite(busy, activeSigner, walletSendJob, walletPrivateJob) {
+    if (!busy || activeSigner !== "wallet") return false
+    if (walletPrivateJob && walletPrivateJob.job) return false
+    if (walletSendJob && walletSendJob.job && !walletSendJob.pendingStart) return false
+    return true
+}
+
+/// Whether the background chain scan should defer starting its next chunk so user-requested reads,
+/// synchronous wallet calls, or a due/in-flight pending-send poll go first.
+export function shouldPauseScan(walletWriting, userReadsInFlight, pendingPollActive) {
+    return !!(walletWriting || (Number(userReadsInFlight) || 0) > 0 || pendingPollActive)
+}
+
+/// Turn-taking priority between interactive user reads, pending-send status polls, and chain scan
+/// chunks (Job N #3):
+/// 1. User reads (or synchronous wallet calls) first -> `"wait"`.
+/// 2. Pending-send poll second (when due and nothing is in flight) -> `"poll"`.
+/// 3. One scan chunk third (when catching up or a tick was deferred) -> `"scan"`.
+/// 4. Otherwise `"idle"`.
+export function nextBackgroundTurn(state) {
+    var s = state || {}
+    if ((Number(s.userReadsInFlight) || 0) > 0 || !!s.walletWriting) return "wait"
+    if (s.pendingPollInFlight || s.scanBusy) return "wait"
+    if (s.pendingPollDue) return "poll"
+    if (s.chainOpen && s.scanStarted && (!s.scanDone || !!s.scanDeferred)) return "scan"
+    return "idle"
+}
+
+/// Decision when the steady-state tip-following timer fires (every `SCAN_FOLLOW_INTERVAL_MS` = 30 s,
+/// whether a wallet is open or closed):
+/// - If disconnected or a discover call is already running, do nothing (`run: false, defer: false`).
+/// - If paused by a synchronous wallet call, in-flight user read, or pending-send poll, defer
+///   (`run: false, defer: true`) so `scanResumeAction` / turn-taking triggers it right after.
+/// - Otherwise run `discoverOnce()` now (`run: true, defer: false`).
+export function scanTimerAction(state) {
+    var s = state || {}
+    if (!s.chainOpen || s.scanBusy) return { run: false, defer: false }
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight, s.pendingPollActive)) return { run: false, defer: true }
+    return { run: true, defer: false }
+}
+
+/// Decision when a user read finishes, a pending-send poll finishes, or `walletWriting` ends:
+/// resume scanning whenever the initial scan is still catching up (`!scanDone`) OR a tip-follow
+/// tick was deferred (`scanDeferred`), so tip-following never stalls with a wallet open or while
+/// a claim is pending.
+export function scanResumeAction(state) {
+    var s = state || {}
+    if (!s.chainOpen || !s.scanStarted || s.scanBusy) return "none"
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight, s.pendingPollActive)) return "none"
+    if (!s.scanDone || !!s.scanDeferred) return "next"
+    return "none"
+}
+
+/// Whether opening a wallet folder needs to reset scan state: never restart a scan that already
+/// ran on the same network/program; reset only when switching to a different network or program.
+export function shouldResetScanOnOpen(prevNet, nextNet, scanAlreadyRan) {
+    if (!prevNet || !nextNet) return !scanAlreadyRan
+    var same = String(prevNet.rpc || "") === String(nextNet.rpc || "")
+        && String(prevNet.chain_id || "") === String(nextNet.chain_id || "")
+        && String(prevNet.zone_id || "") === String(nextNet.zone_id || "")
+        && String(prevNet.program || "") === String(nextNet.program || "")
+    if (same) return false
+    return true
+}
+
+// ── Job I: Slow-network send survival, sheet transitions, and immediate refresh ──────────
+
+/// Poll interval backoff for background wallet-folder sends: fast initially so the submitted
+/// transaction id appears at once, then backs off to every 15 s with no time limit.
+export function walletSendPollInterval(elapsedMs) {
+    var ms = Math.max(0, Number(elapsedMs) || 0)
+    if (ms < 30000) return 3000
+    if (ms < 90000) return 5000
+    if (ms < 180000) return 10000
+    return 15000
+}
+
+/// Parse a raw sequencer `"Account <acct> nonce <n> is already pending"` error (never shown raw).
+/// Returns `{ account, nonce, message }` or `null` for unrelated errors.
+export function parseAlreadyPendingError(raw, fallbackAccount) {
+    var text = String(raw || "")
+    if (!/already\s+pending/i.test(text) || !/\bnonce\b/i.test(text)) return null
+    var acctMatch = text.match(/\baccount\s+([A-Za-z0-9]+)/i)
+    var nonceMatch = text.match(/\bnonce\s+(\d+)/i)
+    var acct = acctMatch && acctMatch[1] && !/^nonce$/i.test(acctMatch[1])
+        ? acctMatch[1]
+        : clean(String(fallbackAccount || "")).trim()
+    var who = acct ? short(base58Of(acct)) : "your account"
+    return {
+        account: acct || "",
+        nonce: nonceMatch ? Number(nonceMatch[1]) : null,
+        message: "An earlier transaction from " + who + " is still waiting for the network. Vest will continue when it lands."
+    }
+}
+
+/// Map a raw error through `parseAlreadyPendingError` so `"nonce … already pending"` never shows raw.
+export function mapAlreadyPendingError(raw, fallbackAccount) {
+    var parsed = parseAlreadyPendingError(raw, fallbackAccount)
+    if (parsed) return parsed.message
+    return clean(String(raw || ""))
+}
+
+/// Whether `walletSendJob` is currently pending for `account` (or for any account if `account` is empty).
+export function walletSendPendingForAccount(walletSendJob, account) {
+    if (!walletSendJob || (!walletSendJob.job && !walletSendJob.pendingStart)) return false
+    var target = normalizeAccountKey(account)
+    if (!target) return true
+    var s = normalizeAccountKey(walletSendJob.signer || "")
+    var o = normalizeAccountKey(walletSendJob.owner || "")
+    if (!s && !o) return true
+    return s === target || o === target
+}
+
+/// Heading for the claim / token set-up sheet (Item D):
+/// once set-up lands and transitions to the claim sheet, reads
+/// `"Your <token> account is set up. Claim <amount>?"`.
+export function claimSheetHeading(confirm) {
+    if (!confirm) return ""
+    if (confirm.needsHolding) return confirm.offer ? (confirm.offer.title || "") : ""
+    var action = confirm.isPrivate
+        ? "Claim " + (confirm.amountDisplay || "") + " privately?"
+        : "Claim " + (confirm.amountDisplay || "") + "?"
+    if (confirm.setupJustDone) {
+        var label = clean(confirm.setupJustDone.label || confirm.tokenName || "token").trim() || "token"
+        return "Your " + label + " account is set up. " + action
+    }
+    return action
+}
+
+/// Button & status visibility on the token set-up / claim sheet while a send or earlier pending
+/// transaction is in flight:
+/// - No button that sends again while one is pending for the same account.
+/// - Shows `"Close"` instead of `"Don't claim"` while pending so closing never says `"Nothing was sent."`.
+export function ataSetupSheetActionState(confirm, walletSendJob, walletPrivateJob, claimRequest) {
+    var c = confirm || null
+    var needsHolding = !!(c && c.needsHolding)
+    var pendingForAcct = !!(c && c.walletSigner && walletSendPendingForAccount(walletSendJob, c.feePayer || c.ownerBase58 || ""))
+    var sendingSetup = !!(walletSendJob && walletSendJob.kind === "add_token")
+    var sendingClaim = !!(walletSendJob && walletSendJob.kind === "claim" && c && String(c.id) === String(walletSendJob.scheduleId || ""))
+    var privateSent = !!(walletPrivateJob && walletPrivateJob.job && c && String(c.id) === String(walletPrivateJob.scheduleId || "") && clean(String(walletPrivateJob.txHash || "")).trim() !== "")
+    var namesSentWaiting = !!(claimRequest && isSentWaiting(claimRequest))
+    var alreadyPending = !!(c && c.pendingAlreadyLine)
+    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "") || privateSent || namesSentWaiting
+    var pendingSetup = needsHolding && (sendingSetup || pendingForAcct || alreadyPending || namesSentWaiting)
+    var pendingClaim = !needsHolding && (sendingClaim || privateSent || pendingForAcct || alreadyPending || namesSentWaiting)
+    return {
+        sendingSetup: sendingSetup,
+        sendingClaim: sendingClaim,
+        privateSent: privateSent,
+        namesSentWaiting: namesSentWaiting,
+        pendingSetup: pendingSetup,
+        pendingClaim: pendingClaim,
+        hasSubmittedTx: hasSubmittedTx,
+        showSetupButton: needsHolding && !(c && c.ataFallback) && !pendingSetup,
+        showConfirmClaimButton: !needsHolding && !pendingClaim,
+        showCloseButton: pendingSetup || pendingClaim,
+        showDontClaimButton: !(pendingSetup || pendingClaim)
+    }
+}
+
+/// Result line when the user presses `"Don't claim"` (Item E):
+/// `"Nothing was sent."` ONLY when nothing was sent in this sheet; if the token account set-up was
+/// sent in this sheet, says `"Your <token> account was set up (transaction <short>). The claim was not sent."`.
+export function cancelClaimResultLine(opts) {
+    var o = opts || {}
+    if (o.setupSent) {
+        var label = clean(o.tokenLabel || "token").trim() || "token"
+        var tx = clean(o.setupTx || "").trim()
+        var txPart = tx !== "" ? " (transaction " + short(tx) + ")" : ""
+        return "Your " + label + " account was set up" + txPart + ". The claim was not sent."
+    }
+    if (o.hadRequest) return "Nothing was sent. The request in Names Wallet was withdrawn."
+    return "Nothing was sent."
+}
+
+/// Live elapsed wait line under Check claim (Item F): shows what it is doing and elapsed time.
+export function checkClaimWaitLine(startedAt, nowMs, label) {
+    var what = clean(label || "Checking the fee on the network…").trim()
+    if (!what) what = "Checking the fee on the network…"
+    return what + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+}
+
+/// Wallet-folder status line covering opening, encrypted unlock, and open states (Item G).
+export function walletFolderStatusFromState(walletOpening, walletOpen, accountsLoaded, accountCount) {
+    if (walletOpening) return "Opening…"
+    return walletFolderStatusLine(walletOpen, accountsLoaded, accountCount)
+}
+
+/// Immediately apply a confirmed claim result to the local `schedules` list so the schedule's own
+/// rows update at once (no leftover "Ready to claim / Claimed 0 / Check claim" while `list` refreshes).
+export function applyClaimResultToSchedules(schedules, scheduleId, claimResult, nativeDecimals) {
+    var sid = String(scheduleId == null ? "" : scheduleId)
+    var res = claimResult || {}
+    if (!Array.isArray(schedules) || sid === "") return schedules || []
+    var dec = nativeDecimals !== undefined && nativeDecimals !== null ? nativeDecimals : 0
+    return schedules.map(function(s) {
+        if (!s || String(s.id) !== sid) return s
+        var prevClaimed = norm(s.claimed || "0")
+        var total = norm(s.total || "0")
+        var rawDelta = res.amount !== undefined && res.amount !== null && String(res.amount) !== ""
+            ? String(res.amount)
+            : (res.fallbackAmount !== undefined && res.fallbackAmount !== null && String(res.fallbackAmount) !== ""
+                ? String(res.fallbackAmount) : "")
+        var delta = rawDelta !== "" ? norm(rawDelta) : ""
+        var nextClaimed = res.claimed_total !== undefined && res.claimed_total !== null && String(res.claimed_total) !== ""
+            ? norm(String(res.claimed_total))
+            : (delta !== "" ? fromLimbs(addLimbs(limbs(prevClaimed), limbs(delta))) : prevClaimed)
+        if (above(nextClaimed, total) && above(total, "0")) nextClaimed = total
+        var actuallyDelta = above(nextClaimed, prevClaimed) ? subBig(nextClaimed, prevClaimed) : (delta || "0")
+        var prevClaimable = norm(s.claimable || "0")
+        var nextClaimable = res.claimable !== undefined && res.claimable !== null && String(res.claimable) !== ""
+            ? norm(String(res.claimable))
+            : (above(prevClaimable, actuallyDelta) ? subBig(prevClaimable, actuallyDelta) : "0")
+        if (norm(nextClaimed) === total) nextClaimable = "0"
+        var nextLocked = res.locked !== undefined && res.locked !== null && String(res.locked) !== ""
+            ? norm(String(res.locked))
+            : (norm(nextClaimed) === total ? "0" : norm(s.locked || "0"))
+        var claimedDisplay = res.claimed_total_display
+            ? String(res.claimed_total_display)
+            : formatAmount(nextClaimed, s, dec)
+        var claimableDisplay = res.claimable_display
+            ? String(res.claimable_display)
+            : formatAmount(nextClaimable, s, dec)
+        var lockedDisplay = res.locked_display
+            ? String(res.locked_display)
+            : (norm(nextClaimed) === total ? formatAmount("0", s, dec) : (s.locked_display || formatAmount(nextLocked, s, dec)))
+        var next = Object.assign({}, s, {
+            claimed: nextClaimed,
+            claimed_display: claimedDisplay,
+            claimable: nextClaimable,
+            claimable_display: claimableDisplay,
+            locked: nextLocked,
+            locked_display: lockedDisplay
+        })
+        if (isFullyClaimed(next)) {
+            next.status = "fully claimed"
+        }
+        return next
+    })
+}
+
+/// Remove entries from the `"New: N schedule"` scan banner once the matching schedule is fully
+/// claimed or closed (Item H), clear completely in read-only view (`hasSigner === false`), keep
+/// only schedules involving the open wallet (`accounts` / `sc.mine`), and deduplicate entries
+/// (Job O #3).
+export function pruneNewFound(newFound, schedules, hasSigner, accounts) {
+    if (hasSigner === false) return []
+    var list = Array.isArray(newFound) ? newFound : []
+    var all = Array.isArray(schedules) ? schedules : []
+    if (!list.length) return []
+    var acctKeys = {}
+    var hasAcctKeys = false
+    if (Array.isArray(accounts)) {
+        for (var a = 0; a < accounts.length; a++) {
+            var acct = accounts[a]
+            if (!acct) continue
+            var k = normalizeAccountKey(acct.base58 || acct.id || acct.account || "")
+            if (k) { acctKeys[k] = true; hasAcctKeys = true }
+        }
+    }
+    var objInvolvesWallet = function(obj) {
+        if (!obj) return false
+        if (hasAcctKeys) {
+            var roles = [obj.beneficiary, obj.creator, obj.cancel_authority, obj.milestone_authority]
+            for (var r = 0; r < roles.length; r++) {
+                var rk = normalizeAccountKey(roles[r] || "")
+                if (rk && acctKeys[rk]) return true
+            }
+            return false
+        }
+        if (obj.mine && typeof obj.mine === "object") {
+            return !!(obj.mine.beneficiary || obj.mine.creator || obj.mine.cancel_authority || obj.mine.milestone_authority)
+        }
+        return hasSigner !== true
+    }
+    var seen = {}
+    return list.filter(function(item) {
+        if (!item) return false
+        var itemId = item.id !== undefined && item.id !== null ? String(item.id) : ""
+        var itemAddr = normalizeAccountKey(item.address_base58 || item.address || "")
+        var dedupKey = itemAddr || itemId
+        if (dedupKey) {
+            if (seen[dedupKey]) return false
+            seen[dedupKey] = true
+        }
+        var matched = null
+        for (var i = 0; i < all.length; i++) {
+            var sc = all[i]
+            if (!sc) continue
+            var sameById = itemId !== "" && String(sc.id) === itemId
+            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address_base58 || sc.address || "") === itemAddr
+            if (sameById || sameByAddr) {
+                matched = sc
+                break
+            }
+        }
+        if (matched) {
+            if (isFullyClaimed(matched) || isClosed(matched)) return false
+            if (hasSigner === true || hasAcctKeys) return objInvolvesWallet(matched)
+            return true
+        }
+        if (hasAcctKeys) {
+            var hasRoleField = !!(item.beneficiary || item.creator || item.cancel_authority || item.milestone_authority)
+            if (item.beneficiary || item.cancel_authority || item.milestone_authority) {
+                return objInvolvesWallet(item)
+            }
+            if (all.length > 0) return false
+            return hasRoleField ? objInvolvesWallet(item) : false
+        }
+        if (hasSigner === true && all.length > 0) return false
+        return true
+    })
+}
+
+/// Merge incoming `discover` `"new"` items into `prevNewFound` only when the current signer's list
+/// has already loaded (`listLoadedOnce`), the connection generation matches (`cGen === connGen`),
+/// a signer is open (`hasSigner`), and the item is not already present as a beneficiary schedule in
+/// `schedules`. Prevents false `"New:"` banners on signer open, switch, or restart.
+export function mergeNewFound(prevNewFound, incomingNew, schedules, opts) {
+    var prev = toList(prevNewFound)
+    var o = opts || {}
+    var all = toList(schedules)
+    if (o.hasSigner !== true || o.cGen !== o.connGen || o.listLoadedOnce !== true) {
+        return pruneNewFound(prev, all, o.hasSigner, o.activeSignerAccounts)
+    }
+    var inc = toList(incomingNew).filter(function(item) {
+        if (!item) return false
+        var itemId = item.id !== undefined && item.id !== null ? String(item.id) : ""
+        var itemAddr = normalizeAccountKey(item.address_base58 || item.address || "")
+        for (var i = 0; i < all.length; i++) {
+            var sc = all[i]
+            if (!sc) continue
+            var sameById = itemId !== "" && String(sc.id) === itemId
+            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address_base58 || sc.address || "") === itemAddr
+            if ((sameById || sameByAddr) && sc.mine && sc.mine.beneficiary) {
+                return false
+            }
+        }
+        return true
+    })
+    return pruneNewFound(prev.concat(inc), all, o.hasSigner, o.activeSignerAccounts)
+}
+
+// ── Job J: Check-token elapsed, sheet scroll anchoring, instant import, holdings & intro ──
+
+/// Live elapsed wait line on the Add token sheet while `token_setup_plan` checks the chain.
+export function checkTokenWaitLine(startedAt, nowMs) {
+    return checkClaimWaitLine(startedAt, nowMs, "Checking the token on the network…")
+}
+
+/// Adjust scroll `contentY` when items above an open schedule sheet grow or shrink by `deltaY`,
+/// keeping the open sheet and its action button stationary on screen. Returns null when unchanged.
+export function anchoredScrollY(contentY, deltaY, viewHeight, contentHeight) {
+    var d = Number(deltaY)
+    if (!isFinite(d) || Math.abs(d) < 0.5) return null
+    var y = Number(contentY) || 0
+    var maxY = Math.max(0, (Number(contentHeight) || 0) - (Number(viewHeight) || 0))
+    var target = Math.max(0, Math.min(y + d, maxY))
+    return Math.abs(target - y) >= 0.5 ? target : null
+}
+
+/// Find an existing schedule row matching a pasted schedule code (`<addr>` or `<addr> token:<tok>`),
+/// by normalized `address_base58`, `address`, or `id`. Returns `null` when not in `schedules`.
+export function findScheduleByCode(schedules, codeInput) {
+    var list = Array.isArray(schedules) ? schedules : []
+    var parsed = parseScheduleCode(codeInput)
+    var key = normalizeAccountKey(parsed && parsed.ok ? parsed.account : codeInput)
+    if (!key) return null
+    for (var i = 0; i < list.length; i++) {
+        var s = list[i]
+        if (!s) continue
+        if (normalizeAccountKey(s.address_base58 || "") === key
+                || normalizeAccountKey(s.address || "") === key
+                || normalizeAccountKey(s.id !== undefined && s.id !== null ? String(s.id) : "") === key) {
+            return s
+        }
+    }
+    return null
+}
+
+/// Normalize an imported or read-only schedule row for the active signer state.
+/// When no signer is connected (`hasSigner === false`), a schedule has no wallet-assigned number
+/// yet, so it must carry `read_only: true` and use its base58 address as `id` (never numeric `0`).
+export function normalizeRowForSigner(rawRow, hasSigner) {
+    if (!rawRow || typeof rawRow !== "object") return rawRow
+    var adapted = fromModule(rawRow)
+    if (hasSigner === false || adapted.read_only === true) {
+        var addrB58 = String(adapted.address_base58 || base58Of(adapted.address || "")).trim()
+        var nextId = addrB58 !== "" ? addrB58 : (adapted.id !== undefined && adapted.id !== null ? adapted.id : "")
+        return Object.assign({}, adapted, { read_only: true, id: nextId })
+    }
+    return adapted
+}
+
+/// Plain-words result line after `import_schedule` adds a schedule by code.
+/// When the schedule's number is not known yet (read-only / no signer, or missing id), shows the
+/// short code only (`"Added schedule Epwu5K…2Mnj."`), never `"Added schedule 0 · Epwu5K…2Mnj."`.
+export function importResultLine(reply, inserted, fallbackCode, hasSigner) {
+    var r = reply || {}
+    var row = inserted || r
+    var shortCode = scheduleCodeShort(
+        (inserted && (inserted.address_base58 || inserted.address))
+        || r.address_base58
+        || (r.schedule && (r.schedule.address_base58 || r.schedule.address))
+        || fallbackCode
+    )
+    var earlier = isEarlier(row) || isEarlier(r) ? " · " + EARLIER_VEST : ""
+    var numberUnknown = hasSigner === false
+        || r.read_only === true
+        || (inserted && inserted.read_only === true)
+    if (!numberUnknown) {
+        var num = scheduleNumber(inserted || r)
+        var text = num !== undefined && num !== null ? String(num).trim() : ""
+        if (text === "" || HEX.test(text) || (BASE58.test(text) && text.length >= 32)) {
+            numberUnknown = true
+        }
+    }
+    if (numberUnknown) {
+        return shortCode
+            ? "Added schedule " + shortCode + earlier + "."
+            : "Added schedule" + earlier + "."
+    }
+    return "Added schedule " + scheduleNumber(inserted || r) + (shortCode ? " · " + shortCode : "") + earlier + "."
+}
+
+/// Insert or update a single schedule row (from `import_schedule`) in `schedules` immediately so
+/// the row appears before a full `list()` refresh completes. Never mutates or reorders a schedule
+/// that is already in the list (`already_in_list`) and never overwrites a read-only schedule's id
+/// with a bogus numeric `0`.
+export function upsertScheduleRow(schedules, rawRow, hasSigner) {
+    var list = Array.isArray(schedules) ? schedules.slice() : []
+    if (!rawRow || typeof rawRow !== "object") return list
+    var adapted = hasSigner === false ? normalizeRowForSigner(rawRow, false) : fromModule(rawRow)
+    var rowId = adapted.id !== undefined && adapted.id !== null ? String(adapted.id) : ""
+    var rowAddr = normalizeAccountKey(adapted.address_base58 || adapted.address || "")
+    var replaced = false
+    for (var i = 0; i < list.length; i++) {
+        var cur = list[i]
+        if (!cur) continue
+        var sameId = rowId !== "" && String(cur.id) === rowId
+        var sameAddr = rowAddr !== "" && normalizeAccountKey(cur.address_base58 || cur.address || "") === rowAddr
+        if (sameId || sameAddr) {
+            if (rawRow.already_in_list === true) return list
+            if (cur.read_only === true && (adapted.read_only === true || rowId === "0")) return list
+            list[i] = adapted
+            replaced = true
+            break
+        }
+    }
+    if (!replaced) list.push(adapted)
+    return list
+}
+
+/// Status line for token holdings on the Paying out page: shows a small `"Updating…"` note when
+/// refreshing over last-known holdings, and `"Reading tokens held by your accounts…"` only on the
+/// first load before any holdings are known.
+export function tokenHoldingsStatusLine(loading, loaded, error) {
+    if (loading) return loaded ? "Updating…" : "Reading tokens held by your accounts…"
+    if (error) {
+        var cleaned = clean(error).trim()
+        return cleaned === USER_READ_TIMEOUT_LINE ? USER_READ_TIMEOUT_LINE : ("Couldn't read token holdings: " + cleaned)
+    }
+    return ""
+}
+
+/// Intro line on the Add token sheet: pre-check explains the 1-transaction set-up; once the check
+/// finds an existing account (`alreadyReady`), omit it so it is never repeated.
+export function addTokenIntroLine(view) {
+    if (view && view.alreadyReady) return ""
+    return "Paste the token's definition address. Vest checks it on the chain and sets up your fixed receive account for it in 1 transaction."
+}
+
+// ── Job K: Multi-owner Tokens list, pending note on schedule, stale status clear, Add by code ──
+
+/// Format a holding amount for Settings → Tokens lines: strips redundant trailing token name when
+/// the line already names the token ("250 Names" → "250"), keeping units when unlisted ("250 base units").
+function settingsAmountOnly(holding, tokLabel) {
+    var bal = String((holding && holding.balance) || "0")
+    var disp = (holding && holding.balance_display) ? String(holding.balance_display) : tokenAmountOf(bal, holding)
+    var suffix = tokLabel ? " " + tokLabel : ""
+    if (suffix && disp.length > suffix.length && disp.slice(disp.length - suffix.length) === suffix)
+        return disp.slice(0, disp.length - suffix.length)
+    return disp
+}
+
+/// Settings → Tokens account lines for one token row (from `payTokenChoices`), listing EVERY
+/// fixed account (with its owner) and EVERY ordinary account in the wallet for that token.
+/// Example:
+/// - "Names · held by D…: 250 (fixed account BsYQ…)"
+/// - "held by R…: 180 (fixed account EZ66…)"
+/// Never says "holds" / "held" at 0 balance (says "set up, empty").
+export function settingsTokenAccountLines(tokenRow, names, allHoldings) {
+    if (!tokenRow) return []
+    var defB58 = String(tokenRow.definition || base58Of(tokenRow.definition_hex || "")).trim()
+    var tokLabel = tokenNameOf(tokenRow) || short(defB58)
+    var atas = toList(tokenRow.ataHoldings)
+    var ords = toList(tokenRow.ordinaryHoldings)
+    // When `allHoldings` (top-level `root.tokenHoldings`) is passed, read directly from it so
+    // Qt/QML Repeater `modelData` proxy conversion can never strip nested arrays or owner fields.
+    var rawAll = toList(allHoldings)
+    if (rawAll.length > 0 && defB58 !== "") {
+        var directAtas = []
+        var directOrds = []
+        for (var k = 0; k < rawAll.length; k++) {
+            var item = rawAll[k]
+            if (!item) continue
+            var itemDef = String(item.definition || base58Of(item.definition_hex || "")).trim()
+            if (itemDef !== defB58) continue
+            if (item.is_ata) directAtas.push(item)
+            else directOrds.push(item)
+        }
+        if (directAtas.length >= atas.length) atas = directAtas
+        if (directOrds.length >= ords.length) ords = directOrds
+    }
+    // Backwards-compatible fallback when a caller constructs a synthetic tokenRow without arrays.
+    if (!atas.length && tokenRow.hasAtaHolding && tokenRow.ataAccountBase58) {
+        atas = [{
+            account: tokenRow.ataAccount || tokenRow.ataAccountBase58,
+            account_base58: tokenRow.ataAccountBase58,
+            owner: tokenRow.ataOwner || tokenRow.owner || "",
+            owner_base58: tokenRow.ataOwnerBase58 || tokenRow.owner_base58 || "",
+            balance: tokenRow.ataBalance || "0",
+            balance_display: tokenRow.ataBalanceDisplay || "",
+            name: tokenRow.name || "",
+            symbol: tokenRow.symbol || "",
+            decimals: tokenRow.decimals,
+            is_ata: true
+        }]
+    }
+    if (!ords.length && tokenRow.hasHolding && tokenRow.holdingAccountBase58) {
+        ords = [{
+            account: tokenRow.holdingAccount || tokenRow.holdingAccountBase58,
+            account_base58: tokenRow.holdingAccountBase58,
+            balance: tokenRow.balance || "0",
+            balance_display: tokenRow.balance_display || "",
+            name: tokenRow.name || "",
+            symbol: tokenRow.symbol || "",
+            decimals: tokenRow.decimals,
+            is_ata: false
+        }]
+    }
+    var lines = []
+    for (var i = 0; i < atas.length; i++) {
+        var a = atas[i]
+        var ownerRaw = a.owner_base58 || base58Of(a.owner || "")
+        var ownerLabel = ownerRaw ? labelled(a.owner || ownerRaw, names) : "unknown owner"
+        var acctShort = short(a.account_base58 || base58Of(a.account || ""))
+        var prefix = lines.length === 0 ? tokLabel + " · " : ""
+        if (above(String(a.balance || "0"), "0")) {
+            lines.push(prefix + "held by " + ownerLabel + ": " + settingsAmountOnly(a, tokLabel) + " (fixed account " + acctShort + ")")
+        } else {
+            lines.push(prefix + ownerLabel + ": set up, empty (fixed account " + acctShort + ")")
+        }
+    }
+    for (var j = 0; j < ords.length; j++) {
+        var h = ords[j]
+        var acctLabel = labelled(h.account || h.account_base58, names)
+        var ordPrefix = lines.length === 0 ? tokLabel + " · " : ""
+        if (above(String(h.balance || "0"), "0")) {
+            lines.push(ordPrefix + "held by " + acctLabel + ": " + settingsAmountOnly(h, tokLabel) + " (ordinary account)")
+        } else {
+            lines.push(ordPrefix + acctLabel + ": set up, empty (ordinary account)")
+        }
+    }
+    if (lines.length === 0) return ["Not set up yet"]
+    return lines
+}
+
+/// Detail line for a token row on the Paying out picker when tokens sit in fixed account(s):
+/// shows the real balance or "set up, empty" at 0 (never "holds" at 0).
+export function payTokenChoiceDetail(row) {
+    if (!row) return ""
+    if (row.hasHolding) {
+        if (!above(String(row.balance || "0"), "0")) return "Set up, empty"
+        return row.balance_display || tokenAmountOf(row.balance, row)
+    }
+    if (row.hasAtaHolding) {
+        if (!above(String(row.ataBalance || "0"), "0")) return "Fixed account · set up, empty"
+        return "Fixed account · " + (row.ataBalanceDisplay || tokenAmountOf(row.ataBalance, row))
+    }
+    return "Not set up yet"
+}
+
+/// One-line note shown on a schedule right next to a greyed button while a wallet-folder send
+/// (set-up, claim, transfer, cancel, etc.) or private-claim proof is pending and blocks actions.
+export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
+    if (walletSendJob && (walletSendJob.job || walletSendJob.pendingStart)) {
+        var kind = String(walletSendJob.kind || "")
+        var tx = clean(String(walletSendJob.txHash || "")).trim()
+        var blk = Number(walletSendJob.includedBlock) || 0
+        var what = kind === "add_token" ? "Set-up"
+            : kind === "claim" ? "Claim"
+            : kind === "transfer" ? "Transfer"
+            : kind === "cancel" ? "Cancel"
+            : kind === "make_irrevocable" ? "Update"
+            : kind === "signal_milestone" ? "Milestone unlock"
+            : "Transaction"
+        if (tx !== "" && blk > 0) {
+            return what + " included in block " + grouped(blk) + " (not final yet) · transaction " + short(tx) + ". Vest keeps checking."
+        }
+        if (tx !== "") {
+            return what + " sent · transaction " + short(tx) + " · waiting for the network. Vest continues by itself."
+        }
+        return what + " in progress · preparing and signing… Vest continues by itself."
+    }
+    if (walletPrivateJob && walletPrivateJob.job) {
+        var ptx = clean(String(walletPrivateJob.txHash || "")).trim()
+        var pblk = Number(walletPrivateJob.includedBlock) || 0
+        if (ptx !== "" && pblk > 0) {
+            return "Private claim included in block " + grouped(pblk) + " (not final yet) · transaction " + short(ptx) + ". Vest keeps checking."
+        }
+        if (ptx !== "") {
+            return "Private claim sent · transaction " + short(ptx) + " · waiting for the network. Vest continues by itself."
+        }
+        return "Private claim proving on this computer… Vest continues by itself."
+    }
+    return ""
+}
+
+/// Whether a transient status line (such as "…Checking the claim…") should be cleared once
+/// the follow-up claim check has finished and the claim sheet opens.
+export function shouldClearClaimCheckStatus(resultText, resultBad) {
+    if (resultBad) return true
+    return /Checking the claim/i.test(String(resultText || ""))
+}
+
+/// Convert a JS array OR a Qt/QML QVariantList (array-like with `.length` where `Array.isArray`
+/// can return `false` inside QV4) into a plain JS Array.
+function toList(v) {
+    if (!v) return []
+    if (Array.isArray(v)) return v
+    if (typeof v === "object" && typeof v.length === "number" && v.length >= 0) {
+        var out = []
+        for (var i = 0; i < v.length; i++) out.push(v[i])
+        return out
+    }
+    return []
+}
+
+/// Cache key for the per-beneficiary destination read (`token_setup_plan`) of schedule `s`.
+export function receiverDestKey(s) {
+    if (!s || isNative(s.token)) return ""
+    var ben = base58Of(s.beneficiary || "")
+    var tok = base58Of(s.token_base58 || s.token || "")
+    if (!ben || !tok) return ""
+    return ben + ":" + tok
+}
+
+/// Whether the authoritative per-beneficiary destination read for schedule `s` has answered.
+/// For current-deployment token schedules this waits on `destPlan` (`token_setup_plan`, the exact
+/// same chain read as the confirmation sheet) so the detail page shows `"Checking your wallet for
+/// a <token> account…"` instead of falsely claiming `"You don't have a <token> account yet."`.
+export function isDestPlanLoaded(s, destPlan, holdingsLoaded) {
+    if (!s || isNative(s.token) || isEarlier(s)) return !!holdingsLoaded
+    return !!(destPlan && destPlan.loaded === true)
+}
+
+/// Error text for the destination read of schedule `s`, or `""` while loading / ok.
+export function destPlanError(s, destPlan, holdingsError) {
+    if (!s || isNative(s.token) || isEarlier(s)) return String(holdingsError || "")
+    if (destPlan && !destPlan.loaded && destPlan.error) return String(destPlan.error)
+    return ""
+}
+
+/// Combine `holdings` with the authoritative per-beneficiary `destPlan` (`token_setup_plan` reply)
+/// so the schedule detail page always agrees with the confirm sheet.
+export function holdingsWithDestPlan(s, holdings, destPlan) {
+    var list = toList(holdings)
+    if (!s || isNative(s.token) || isEarlier(s)) return list
+    if (!destPlan || destPlan.loaded !== true) return []
+    var defB58 = base58Of(s.token_base58 || s.token || "")
+    var benB58 = base58Of(s.beneficiary || "")
+    if (destPlan.ready === true && destPlan.account) {
+        var acctB58 = String(destPlan.account || "")
+        var acctHex = String(destPlan.account_hex || "")
+        var ownerB58 = String(destPlan.owner || benB58)
+        var ownerHex = String(destPlan.owner_hex || s.beneficiary || "")
+        var isAta = destPlan.is_ata === true
+        var bal = destPlan.balance !== undefined && destPlan.balance !== null ? String(destPlan.balance) : "0"
+        var auth = {
+            account: acctHex || acctB58,
+            account_base58: acctB58,
+            definition: String(destPlan.definition || defB58),
+            definition_hex: String(s.token || ""),
+            name: destPlan.name || s.token_name || "",
+            symbol: destPlan.symbol || s.symbol || "",
+            decimals: destPlan.decimals !== undefined && destPlan.decimals !== null ? destPlan.decimals : s.decimals,
+            balance: bal,
+            balance_display: destPlan.balance_display ? String(destPlan.balance_display) : "",
+            is_ata: isAta,
+            owner: isAta ? ownerHex : null,
+            owner_base58: isAta ? ownerB58 : null
+        }
+        var rest = list.filter(function(h) {
+            if (!h) return false
+            var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+            return hB58 !== acctB58
+        })
+        return [auth].concat(rest)
+    }
+    // Authoritatively ready=false: exclude any stale holding that would falsely match this beneficiary/token.
+    return list.filter(function(h) {
+        if (!h) return false
+        var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+        if (hDef !== defB58) return true
+        if (!h.is_ata) return false
+        var hOwner = String(h.owner_base58 || base58Of(h.owner || "")).trim()
+        return hOwner !== benB58
+    })
+}
+
+/// Merge a fresh `ready: true` `token_setup_plan` reply into `holdings` so Settings → Tokens and
+/// the schedule detail page share the exact same fresh balance after a claim or set-up lands.
+export function mergeResolvedHolding(holdings, plan) {
+    var list = toList(holdings).slice()
+    if (!plan || plan.ready !== true || !plan.account || !plan.definition) return list
+    var acctB58 = String(plan.account || "").trim()
+    var defB58 = String(plan.definition || "").trim()
+    var isAta = plan.is_ata === true
+    var bal = plan.balance !== undefined && plan.balance !== null ? String(plan.balance) : "0"
+    var balDisp = plan.balance_display ? String(plan.balance_display) : ""
+    var ownerB58 = isAta ? String(plan.owner || "").trim() : ""
+    var ownerHex = isAta ? String(plan.owner_hex || "").trim() : ""
+    var updated = false
+    for (var i = 0; i < list.length; i++) {
+        var h = list[i]
+        if (!h) continue
+        var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+        var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+        if (hB58 === acctB58 && hDef === defB58) {
+            list[i] = Object.assign({}, h, {
+                balance: bal,
+                balance_display: balDisp || h.balance_display || "",
+                is_ata: isAta,
+                owner: isAta ? (ownerHex || h.owner || null) : null,
+                owner_base58: isAta ? (ownerB58 || h.owner_base58 || null) : null
+            })
+            updated = true
+            break
+        }
+    }
+    if (!updated) {
+        list.push({
+            account: String(plan.account_hex || acctB58),
+            account_base58: acctB58,
+            definition: defB58,
+            definition_hex: "",
+            name: plan.name || "",
+            symbol: plan.symbol || "",
+            decimals: plan.decimals !== undefined ? plan.decimals : null,
+            balance: bal,
+            balance_display: balDisp,
+            is_ata: isAta,
+            owner: isAta ? (ownerHex || ownerB58 || null) : null,
+            owner_base58: isAta ? (ownerB58 || null) : null
+        })
+    }
+    return list
+}
+
+/// Sync loaded entries in `destCache` with fresh balances from `token_holdings` so the detail page
+/// and Settings → Tokens always show the same fresh balance after a claim lands.
+export function syncDestCacheFromHoldings(destCache, holdings) {
+    if (!destCache || typeof destCache !== "object") return {}
+    var list = toList(holdings)
+    var keys = Object.keys(destCache)
+    if (!keys.length) return destCache
+    var changed = false
+    var out = Object.assign({}, destCache)
+    for (var i = 0; i < keys.length; i++) {
+        var key = keys[i]
+        var entry = destCache[key]
+        if (!entry || !entry.loaded) continue
+        var parts = key.split(":")
+        if (parts.length !== 2) continue
+        var benB58 = parts[0]
+        var defB58 = parts[1]
+        if (entry.ready && entry.account) {
+            for (var j = 0; j < list.length; j++) {
+                var h = list[j]
+                if (!h) continue
+                var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+                var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+                if (hB58 === entry.account && hDef === defB58) {
+                    var nextBal = String(h.balance || "0")
+                    var nextDisp = String(h.balance_display || "")
+                    if (nextBal !== String(entry.balance || "0") || nextDisp !== String(entry.balance_display || "")) {
+                        out[key] = Object.assign({}, entry, { balance: nextBal, balance_display: nextDisp })
+                        changed = true
+                    }
+                    break
+                }
+            }
+        } else if (!entry.ready) {
+            var fakeSched = { beneficiary: benB58, token: defB58, token_base58: defB58 }
+            var found = findTokenHoldingForSchedule(fakeSched, list)
+            if (found) {
+                out[key] = Object.assign({}, entry, {
+                    ready: true,
+                    account: String(found.account_base58 || base58Of(found.account || "")),
+                    account_hex: String(found.account || ""),
+                    is_ata: !!found.is_ata,
+                    owner: String(found.owner_base58 || benB58),
+                    owner_hex: String(found.owner || ""),
+                    balance: String(found.balance || "0"),
+                    balance_display: String(found.balance_display || "")
+                })
+                changed = true
+            }
+        }
+    }
+    return changed ? out : destCache
+}
+
+/// Resolve the actual receiving account and fixed-account flag for a Names Wallet public claim
+/// sheet from the module's `claim_call` / `claim_call_to` reply `r`. Always prefers the module's
+/// resolved destination (`r.to_hex`, `r.ata_account_hex`, `r.to`, `r.ata_account`) over `beneficiary`
+/// so the sheet's "Receives" row shows the real destination (the fixed account, or the ordinary
+/// account that already holds the token), never the owner when the call pays another account.
+export function namesClaimDestination(reply, explicitTo, beneficiary, receiverToken) {
+    var r = reply || {}
+    var stripPub = function(v) { return String(v || "").trim().replace(/^Public\//, "") }
+    var destAccount = stripPub(r.to_hex)
+        || stripPub(r.ata_account_hex)
+        || stripPub(r.to)
+        || stripPub(r.ata_account)
+        || stripPub(explicitTo)
+        || stripPub(beneficiary)
+    var destKey = normalizeAccountKey(destAccount)
+    var isAta = !!(r.ata_account && destKey !== "" && destKey === normalizeAccountKey(r.ata_account))
+        || !!(r.ata_account_hex && destKey !== "" && destKey === normalizeAccountKey(r.ata_account_hex))
+        || !!(receiverToken && receiverToken.isAta && receiverToken.destAccount && destKey !== "" && destKey === normalizeAccountKey(receiverToken.destAccount))
+    return { destAccount: destAccount, isAta: isAta }
+}
+
+/// Plain-words value for the confirm sheet's "Receives" row:
+/// - Private claim: `"<short> (private)"`.
+/// - Public token claim to another ordinary account in the open wallet that already holds the
+///   token (distinct from the beneficiary/signer and not a fixed ATA): explains why in plain words:
+///   `"<acct>: the account in this wallet that already holds <token>"`.
+/// - Any other public claim: `"<acct> (public)"`.
+export function claimSheetReceivesValue(confirm, names) {
+    if (!confirm) return ""
+    if (confirm.isPrivate) {
+        return short(String(confirm.destAccount || "").replace(/^Private\//, "")) + " (private)"
+    }
+    var destLabel = labelled(confirm.destAccount, names)
+    var destKey = normalizeAccountKey(confirm.destAccount || "")
+    var signerKey = normalizeAccountKey(confirm.feePayer || confirm.signerHex || confirm.signer || "")
+    if (confirm.isToken && !confirm.isAta && destKey !== "" && signerKey !== "" && destKey !== signerKey) {
+        var tok = clean(confirm.tokenName || "").trim() || "this token"
+        return destLabel + ": the account in this wallet that already holds " + tok
+    }
+    return destLabel + " (public)"
+}
+
+/// Destination label for `nextLine("claim", { toLabel })`: names the receiving account whenever
+/// a public claim lands in a different account than the beneficiary/signer (e.g. an ordinary
+/// account in the wallet that already holds the token, or a fixed account), so the result line
+/// says `"The tokens are in DSW6CC…Yrck."` instead of `"your account"`.
+export function claimResultToLabel(confirm, names) {
+    if (!confirm || confirm.isPrivate) return ""
+    if (confirm.to) return labelled(confirm.destAccount || confirm.to, names)
+    var destKey = normalizeAccountKey(confirm.destAccount || "")
+    var signerKey = normalizeAccountKey(confirm.feePayer || confirm.signerHex || confirm.signer || "")
+    if (destKey !== "" && signerKey !== "" && destKey !== signerKey) {
+        return labelled(confirm.destAccount, names)
+    }
+    return ""
+}
+
+/// Whether the "Add a schedule by code" card is shown on `tab`: shown on every schedule list page
+/// (Claimable, Unvested, Paying out) — both in empty states and at the bottom of each list.
+export function addScheduleByCodeShown(tab, chainOpen) {
+    if (!chainOpen) return false
+    var t = String(tab || "")
+    return t === "claimable" || t === "unvested" || t === "pay"
+}
+
+// ── Job N: Row preservation on rescan, instant wallet switch/close, post-claim selection ──
+
+/// Merge a fresh `list()` schedule array into the currently displayed `prevSchedules`.
+/// - When `opts.walletChanged` is true (wallet switched, opened, closed, or network changed):
+///   replaces the list completely with `nextSchedules`.
+/// - Otherwise (same wallet / same read-only session): updates existing rows in place (matched by
+///   `id` or `address_base58`/`address`) and appends new rows. Rows already on screen are ONLY
+///   removed when the chain explicitly says they are gone (`opts.removed`) or hidden (`opts.hidden`),
+///   never dropped by a rescan or partial list reply.
+export function mergeScheduleList(prevSchedules, nextSchedules, opts) {
+    var next = toList(nextSchedules)
+    var o = opts || {}
+    if (o.walletChanged) return next.slice()
+    var prev = toList(prevSchedules)
+    if (!prev.length) return next.slice()
+    var removedKeys = {}
+    toList(o.removed).forEach(function(item) {
+        var raw = typeof item === "object" && item ? (item.address_base58 || item.address || item.id || "") : item
+        var k = normalizeAccountKey(raw)
+        if (k) removedKeys[k] = true
+    })
+    toList(o.hidden).forEach(function(item) {
+        if (!item) return
+        var k = normalizeAccountKey(item.address_base58 || item.address || "")
+        if (k) removedKeys[k] = true
+        if (item.id !== undefined && item.id !== null && String(item.id) !== "") removedKeys["id:" + String(item.id)] = true
+    })
+    var nextById = {}
+    var nextByAddr = {}
+    var usedNext = {}
+    for (var i = 0; i < next.length; i++) {
+        var nr = next[i]
+        if (!nr) continue
+        var nid = nr.id !== undefined && nr.id !== null && String(nr.id) !== "" ? String(nr.id) : ""
+        var naddr = normalizeAccountKey(nr.address_base58 || nr.address || "")
+        if (nid) nextById[nid] = i
+        if (naddr) nextByAddr[naddr] = i
+    }
+    var out = []
+    for (var j = 0; j < prev.length; j++) {
+        var pr = prev[j]
+        if (!pr) continue
+        var pid = pr.id !== undefined && pr.id !== null && String(pr.id) !== "" ? String(pr.id) : ""
+        var paddr = normalizeAccountKey(pr.address_base58 || pr.address || "")
+        var matchIdx = -1
+        if (pid && nextById[pid] !== undefined) matchIdx = nextById[pid]
+        else if (paddr && nextByAddr[paddr] !== undefined) matchIdx = nextByAddr[paddr]
+        if (matchIdx >= 0) {
+            if (!usedNext[matchIdx]) {
+                out.push(next[matchIdx])
+                usedNext[matchIdx] = true
+            }
+        } else {
+            var isRemoved = (paddr && removedKeys[paddr]) || (pid && removedKeys["id:" + pid])
+            if (!isRemoved) out.push(pr)
+        }
+    }
+    for (var k = 0; k < next.length; k++) {
+        if (next[k] && !usedNext[k]) out.push(next[k])
+    }
+    return out
+}
+
+/// Immediate schedules to show when opening or switching to a wallet folder:
+/// 1. If the module already returned `cachedSchedules` (matching schedules from `vesting-discover*.json`),
+///    adapt and use them immediately.
+/// 2. Otherwise, relabel `allScannedSchedules` (from the read-only chain scan) against `newAccounts`
+///    and keep only schedules involving the new wallet's accounts — never leaving the previous wallet's
+///    schedules in the model and never flashing an empty list while matching data exists.
+export function schedulesForWalletSwitch(allScannedSchedules, newAccounts, cachedSchedules) {
+    var fromMod = toList(cachedSchedules)
+    if (fromMod.length > 0) return fromMod.map(fromModule)
+    var pool = toList(allScannedSchedules)
+    if (!pool.length) return []
+    var labeled = relabelSchedulesForWallet(pool, newAccounts)
+    return labeled.filter(function(s) {
+        return s && s.mine && (s.mine.beneficiary || s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
+    })
+}
+
+/// Immediate read-only schedule list after closing a wallet folder ("Stop using this folder"):
+/// prefers `cachedSchedules` from `close_wallet` (all canonical schedules from `vesting-discover*.json`),
+/// else falls back to `allScannedSchedules` with any leftover `mine` wallet filter stripped.
+export function readOnlySchedulesFromCache(allScannedSchedules, cachedSchedules) {
+    var fromMod = toList(cachedSchedules)
+    if (fromMod.length > 0) return fromMod.map(fromModule)
+    return toList(allScannedSchedules).map(function(s) {
+        if (!s) return s
+        return Object.assign({}, s, {
+            read_only: true,
+            mine_labeled: false,
+            mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false }
+        })
+    })
+}
+
+/// Resolve the currently selected schedule on receiving tabs (`claimable` / `unvested`).
+/// Normally picks `recipientId` from `shownSchedules`, falling back to `shownSchedules[0]` when
+/// a signer is connected (`hasSigner !== false`). When no signer is connected (`hasSigner === false`),
+/// never auto-selects a schedule (returns `null` unless the user explicitly picked one).
+/// After a claim lands (`resultAt === "claim"` with `resultFor` matching `recipientId`), keeps
+/// the selection on the claimed schedule (even after it moves to Finished / Unvested) so its
+/// finished state and result line stay in view with NO other schedule's Check claim button
+/// beside it, until the user picks another schedule or closes the result.
+export function resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor, hasSigner) {
+    var shown = toList(shownSchedules)
+    var all = toList(recipientSchedules)
+    var want = recipientId !== undefined && recipientId !== null && String(recipientId) !== "" ? String(recipientId) : ""
+    if (want !== "") {
+        for (var i = 0; i < shown.length; i++) {
+            if (shown[i] && String(shown[i].id) === want) return shown[i]
+        }
+        var rFor = resultFor !== undefined && resultFor !== null ? String(resultFor) : ""
+        if (String(resultAt || "") === "claim" && rFor !== "" && rFor === want) {
+            for (var j = 0; j < all.length; j++) {
+                if (all[j] && String(all[j].id) === want) return all[j]
+            }
+        }
+    }
+    if (hasSigner === false) return null
+    return shown.length ? shown[0] : null
+}
+
+// ── Job R #4: Persist and resume Names Wallet requests across a Vest restart ─────────────
+
+/// Serialize an open Names Wallet request (`kind`: `"claim"` | `"setup"` | `"write"` | `"add_token"`)
+/// for persistence in `settings.pending_names_request`. Returns `""` when `req` has no request id.
+export function serializePendingNamesRequest(kind, req, meta) {
+    if (!req || !req.request) return ""
+    var k = String(kind || "").trim()
+    if (!k) return ""
+    var m = meta || {}
+    var tx = requestTx(req)
+    var st = String(req.state || (tx !== "" ? "sent" : "pending"))
+    var out = {
+        kind: k,
+        request: String(req.request),
+        state: st,
+        tx: tx
+    }
+    if (m.id !== undefined && m.id !== null && String(m.id) !== "") out.id = String(m.id)
+    if (m.amount) out.amount = String(m.amount)
+    if (m.amountDisplay) out.amountDisplay = String(m.amountDisplay)
+    if (m.destAccount) out.destAccount = String(m.destAccount)
+    if (m.feePayer) out.feePayer = String(m.feePayer)
+    if (m.isToken !== undefined) out.isToken = !!m.isToken
+    if (m.isAta !== undefined) out.isAta = !!m.isAta
+    if (m.tokenName) out.tokenName = String(m.tokenName)
+    if (m.to) out.to = String(m.to)
+    if (m.allClaimed !== undefined) out.allClaimed = !!m.allClaimed
+    if (m.needsAtaSetup !== undefined) out.needsAtaSetup = !!m.needsAtaSetup
+    if (m.ataAccount) out.ataAccount = String(m.ataAccount)
+    if (m.tokenBase58) out.tokenBase58 = String(m.tokenBase58)
+    if (m.actionKind) out.actionKind = String(m.actionKind)
+    if (m.what) out.what = String(m.what)
+    if (m.targetAt) out.targetAt = String(m.targetAt)
+    if (m.targetFor !== undefined && m.targetFor !== null && String(m.targetFor) !== "") out.targetFor = String(m.targetFor)
+    if (m.scheduleAddress) out.scheduleAddress = String(m.scheduleAddress)
+    if (m.source) out.source = String(m.source)
+    if (m.definition) out.definition = String(m.definition)
+    if (m.label) out.label = String(m.label)
+    if (m.account) out.account = String(m.account)
+    if (m.snapshot && typeof m.snapshot === "object") out.snapshot = m.snapshot
+    return JSON.stringify(out)
+}
+
+/// Parse `settings.pending_names_request` JSON string, returning a normalized object or `null`.
+export function parsePendingNamesRequest(raw) {
+    var text = String(raw == null ? "" : raw).trim()
+    if (text === "") return null
+    var parsed = null
+    try { parsed = JSON.parse(text) } catch (error) { return null }
+    if (!parsed || typeof parsed !== "object") return null
+    var reqId = String(parsed.request || "").trim()
+    var kind = String(parsed.kind || "").trim()
+    if (reqId === "" || (kind !== "claim" && kind !== "setup" && kind !== "write" && kind !== "add_token")) return null
+    var tx = String(parsed.tx || "").trim()
+    return {
+        kind: kind,
+        request: reqId,
+        state: String(parsed.state || (tx !== "" ? "sent" : "pending")),
+        tx: tx,
+        id: parsed.id !== undefined && parsed.id !== null ? String(parsed.id) : "",
+        amount: String(parsed.amount || ""),
+        amountDisplay: String(parsed.amountDisplay || ""),
+        destAccount: String(parsed.destAccount || ""),
+        feePayer: String(parsed.feePayer || ""),
+        isToken: !!parsed.isToken,
+        isAta: !!parsed.isAta,
+        tokenName: String(parsed.tokenName || ""),
+        to: String(parsed.to || ""),
+        allClaimed: !!parsed.allClaimed,
+        needsAtaSetup: !!parsed.needsAtaSetup,
+        ataAccount: String(parsed.ataAccount || ""),
+        tokenBase58: String(parsed.tokenBase58 || ""),
+        actionKind: String(parsed.actionKind || ""),
+        what: String(parsed.what || ""),
+        targetAt: String(parsed.targetAt || ""),
+        targetFor: parsed.targetFor !== undefined && parsed.targetFor !== null ? String(parsed.targetFor) : "",
+        scheduleAddress: String(parsed.scheduleAddress || ""),
+        source: String(parsed.source || ""),
+        definition: String(parsed.definition || ""),
+        label: String(parsed.label || ""),
+        account: String(parsed.account || ""),
+        snapshot: parsed.snapshot && typeof parsed.snapshot === "object" ? parsed.snapshot : null
+    }
+}
+
+/// Human label passed to `requestLine(req, what)` for a resumed Names Wallet request.
+export function resumedNamesWhat(saved) {
+    var s = saved || {}
+    if (s.kind === "claim") return "the claim"
+    if (s.kind === "setup") return "the holding set-up"
+    if (s.kind === "add_token") {
+        var lbl = clean(s.label || "").trim() || "token"
+        return "setting up your " + lbl + " account"
+    }
+    if (s.kind === "write") return s.what || writeWhat(s.actionKind)
+    return "the request"
+}
+
+/// Whether a Names Wallet `request_status` / `cancel_request` error indicates Names Wallet no
+/// longer has that request id (e.g. Names Wallet itself restarted or pruned old requests).
+export function isUnknownNamesRequestError(error) {
+    return /unknown request|no such request|request not found|not found|does not exist/i.test(String(error == null ? "" : error))
+}
+
+/// Rebuild the `confirm` sheet object for a resumed public Names Wallet `"claim"` or `"setup"`
+/// request so the claim sheet shows `"Waiting for you to approve the claim in Names Wallet."`
+/// with `"Withdraw the request"` (or the sent-waiting line with `"Close"` once sent).
+export function resumedNamesConfirm(saved, schedule) {
+    var s = saved || {}
+    var sc = schedule || null
+    var sid = String(s.id || (sc && sc.id !== undefined ? sc.id : ""))
+    if (s.kind === "setup") {
+        var tok = clean(s.tokenName || (sc && (sc.tokenLabel || sc.token_name)) || "").trim() || "token"
+        return {
+            id: sid,
+            resumed: true,
+            isPrivate: false,
+            isToken: true,
+            needsHolding: true,
+            needsAtaSetup: !!s.needsAtaSetup,
+            tokenBase58: s.tokenBase58 || "",
+            ataAccount: s.ataAccount || "",
+            ataFallback: "",
+            tokenName: tok,
+            offer: {
+                title: s.needsAtaSetup ? ("Set up your " + tok + " account") : ("Set up a " + tok + " holding"),
+                line: "Waiting for your approval in Names Wallet.",
+                tokenLine: s.tokenBase58 ? tokenFullLine(tok, s.tokenBase58) : tok,
+                buttonLabel: ""
+            },
+            amountDisplay: s.amountDisplay || "",
+            destAccount: s.destAccount || s.ataAccount || "",
+            to: s.to || "",
+            approveAs: "",
+            feePayer: s.feePayer || (sc && sc.beneficiary) || "",
+            feeText: "Names Wallet shows the exact fee before you approve.",
+            fee: { ok: true, message: "", alarm: false }
+        }
+    }
+    var tokName = clean(s.tokenName || (sc && (sc.tokenLabel || sc.token_name)) || "").trim()
+    return {
+        id: sid,
+        resumed: true,
+        isPrivate: false,
+        isToken: !!s.isToken || (sc ? !isNative(sc.token) : false),
+        isAta: !!s.isAta,
+        tokenName: tokName,
+        vestsOverTime: sc ? vestsOverTime(sc) : false,
+        allClaimed: !!s.allClaimed || (sc ? claimTakesTheRest(sc) : false),
+        snapshot: s.snapshot || scheduleSnapshot(sc),
+        amount: s.amount || (sc && sc.claimable) || "",
+        amountDisplay: s.amountDisplay || (sc && sc.claimable_display) || "",
+        destAccount: s.destAccount || (sc && sc.beneficiary) || "",
+        to: s.to || "",
+        approveAs: "",
+        feePayer: s.feePayer || (sc && sc.beneficiary) || "",
+        feeText: "Names Wallet shows the exact fee before you approve.",
+        fee: { ok: true, message: "", alarm: false }
+    }
+}
+
+// ── Job T #1: Fast wallet-folder claim / set-up sheet with async dry-run fee ──────────────
+
+export const ESTIMATING_FEE_LINE = "Estimating the fee…"
+
+/// Initial wallet-folder public claim confirmation sheet as soon as fast chain reads know the
+/// claimable amount and destination (before the dry run answers). Shows `"Estimating the fee…"`
+/// with `checkingFee: true` and `fee.ok: false` so the Claim button stays disabled until the fee
+/// check answers.
+export function walletPublicConfirmBeforeFee(s, sum, opts) {
+    var sched = s || {}
+    var sm = sum || {}
+    var o = opts || {}
+    var isTok = !isNative(sched.token)
+    var toArg = String(o.toArg || "")
+    var tokDest = String(o.tokDest || "")
+    var receiverToken = o.receiverToken || null
+    var tokLabel = sm.token_name || sched.tokenLabel || ""
+    var sumDest = sm.destination ? String(sm.destination).replace(/^Public\//, "") : ""
+    var resolvedDest = sumDest !== ""
+        ? sumDest
+        : (tokDest !== ""
+            ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
+            : sched.beneficiary)
+    var destIsAta = sm.destination_is_ata === true
+        || (sm.destination_is_ata === undefined && !!(receiverToken && receiverToken.isAta && base58Of(resolvedDest) === receiverToken.destAccount))
+    var hasClaimable = above(sm.claimable || "0", "0")
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: false,
+        isToken: isTok,
+        isAta: destIsAta,
+        tokenName: tokLabel,
+        setupJustDone: o.setupJustDone || null,
+        vestsOverTime: vestsOverTime(sched),
+        allClaimed: claimTakesTheRest(sched),
+        snapshot: scheduleSnapshot(sched),
+        amount: sm.claimable || "",
+        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        destAccount: resolvedDest,
+        to: toArg,
+        approveAs: "",
+        feePayer: sched.beneficiary || "",
+        checkingFee: hasClaimable,
+        feeText: hasClaimable ? ESTIMATING_FEE_LINE : "None (nothing claimable)",
+        fee: hasClaimable
+            ? { ok: false, message: "", action: "" }
+            : { ok: false, message: "Nothing is claimable right now.", action: "" }
+    }
+}
+
+/// Apply the dry-run `pre_claim_summary` reply onto an open wallet-folder public claim sheet.
+export function walletPublicConfirmAfterFee(prev, reply, decimals, fallbackBeneficiary) {
+    if (!prev) return null
+    if (!reply || !reply.ok || !reply.summary) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackBeneficiary || prev.feePayer || ""),
+                action: ""
+            }
+        })
+    }
+    var sum = reply.summary
+    var parsed = walletPublicFee(sum, decimals)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        amount: sum.claimable || prev.amount || "",
+        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        feeText: parsed.fee,
+        fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+    })
+}
+
+/// Initial wallet-folder fixed token account (ATA) set-up sheet from fast chain reads
+/// (`token_setup_plan` with `simulate: false`), before the dry run answers. Shows
+/// `"Estimating the fee…"` and keeps the set-up button disabled until the fee check answers.
+export function walletAtaSetupConfirmBeforeFee(s, plan, opts) {
+    var sched = s || {}
+    var r = plan || {}
+    var o = opts || {}
+    var tokB58 = String(o.tokB58 || r.definition || "")
+    var ownerB58 = String(o.ownerB58 || r.owner || base58Of(sched.beneficiary || ""))
+    var offer = ataSetupSheetOffer(r)
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: false,
+        isToken: true,
+        needsHolding: true,
+        needsAtaSetup: true,
+        plan: r,
+        tokenBase58: r.definition || tokB58,
+        tokenName: offer.label,
+        ownerBase58: ownerB58,
+        ataAccount: r.account || "",
+        ataFallback: "",
+        pendingAlreadyLine: "",
+        offer: offer,
+        snapshot: scheduleSnapshot(sched),
+        amountDisplay: sched.claimable_display || "",
+        destAccount: r.account || "",
+        to: r.account ? ("Public/" + r.account) : "",
+        approveAs: "",
+        feePayer: r.fee_payer || sched.beneficiary || "",
+        checkingFee: true,
+        feeText: ESTIMATING_FEE_LINE,
+        fee: { ok: false, message: "" }
+    }
+}
+
+/// Apply the dry-run `token_setup_plan` (`simulate: true`) reply onto an open wallet-folder ATA
+/// set-up sheet.
+export function walletAtaSetupConfirmAfterFee(prev, reply, fallbackOwner) {
+    if (!prev) return null
+    if (!reply || !reply.ok) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackOwner || prev.ownerBase58 || "")
+            }
+        })
+    }
+    var offer = ataSetupSheetOffer(reply)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        plan: reply,
+        offer: offer,
+        feePayer: reply.fee_payer || prev.feePayer || "",
+        feeText: offer.feeLine,
+        fee: { ok: offer.canProceed, message: offer.shortfallLine }
+    })
+}
+
+/// Initial wallet-folder private claim sheet from fast chain reads (`simulate: false`), before
+/// the dry run answers. Shows `"Estimating the fee…"` with Claim privately disabled until done.
+export function walletPrivateConfirmBeforeFee(s, sum, privateAccount) {
+    var sched = s || {}
+    var sm = sum || {}
+    var hasClaimable = above(sm.claimable || "0", "0")
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: true,
+        isToken: sm.is_token === true || !isNative(sched.token),
+        vestsOverTime: vestsOverTime(sched),
+        allClaimed: claimTakesTheRest(sched),
+        snapshot: scheduleSnapshot(sched),
+        amount: sm.claimable || "",
+        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        destAccount: sm.destination || String(privateAccount || ""),
+        signer: "Public/" + base58Of(sched.beneficiary || ""),
+        signerHex: sched.beneficiary || "",
+        disclosure: String(sm.disclosure || ""),
+        checkingFee: hasClaimable,
+        checkStartedAt: hasClaimable ? Date.now() : 0,
+        needsProver: false,
+        quoteChecked: !hasClaimable,
+        checkResult: null,
+        feeText: hasClaimable ? ESTIMATING_FEE_LINE : "None (nothing claimable)",
+        fee: hasClaimable
+            ? { ok: false, message: "", action: "" }
+            : { ok: false, message: "Nothing is claimable right now.", action: "" }
+    }
+}
+
+/// Apply the dry-run `pre_claim_summary` reply onto an open wallet-folder private claim sheet.
+export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallbackBeneficiary) {
+    if (!prev) return null
+    if (!reply || !reply.ok || !reply.summary) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            quoteChecked: true,
+            checkResult: null,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackBeneficiary || prev.signerHex || ""),
+                action: ""
+            }
+        })
+    }
+    var sum = reply.summary
+    var checked = walletPrivateCheck(sum, decimals, names)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        quoteChecked: true,
+        checkResult: checked.check,
+        amount: sum.claimable || prev.amount || "",
+        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        disclosure: checked.disclosure || prev.disclosure || "",
+        feeText: checked.parsed.fee,
+        fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }
+    })
+}
+
+/// Whether the Claim / Claim privately button on the confirm sheet is enabled:
+/// stays disabled while `checkingFee` is true or `!fee.ok`, and while a wallet send/proof runs.
+export function confirmClaimButtonEnabled(confirm, walletSendJob, walletPrivateJob, claimRequest) {
+    if (!confirm || confirm.checkingFee === true) return false
+    if (!confirm.fee || confirm.fee.ok !== true) return false
+    if (confirm.walletSigner) {
+        return walletPrivateJob === null && walletSendJob === null
+    }
+    return !confirm.isPrivate || (claimRequest !== null && claimRequest.state === "pending")
+}
+
+/// Whether the Set up holding / fixed account button on the confirm sheet is enabled:
+/// stays disabled while `checkingFee` is true, when an ATA fee check failed, or while sending.
+export function setupHoldingButtonEnabled(confirm, walletSendJob) {
+    if (!confirm || !confirm.needsHolding || confirm.checkingFee === true) return false
+    if (confirm.needsAtaSetup && (!confirm.fee || confirm.fee.ok !== true)) return false
+    return walletSendJob === null
+}
+
+// ── Job T #2: Stopping wallet folder while Names Wallet stays connected ───────────────────
+
+/// Decide the immediate schedule list and mode after `"Stop using this folder"` (`close_wallet`):
+/// - When Names Wallet is still connected (`namesConnected === true`), filter the cached chain
+///   pool directly to `namesAccounts` so the view goes straight to Names Wallet's rows and never
+///   flashes the full read-only list under `"Acting for …"`.
+/// - Otherwise (no remaining signer), return the full read-only schedule list and reload via
+///   `readChain(true)`.
+export function schedulesAfterCloseWallet(allScannedSchedules, cachedSchedules, namesConnected, namesAccounts) {
+    var roRows = readOnlySchedulesFromCache(allScannedSchedules, cachedSchedules)
+    if (namesConnected === true) {
+        var accts = toList(namesAccounts)
+        if (accts.length > 0) {
+            var pool = roRows.length > 0 ? roRows : toList(allScannedSchedules)
+            var namesRows = schedulesForWalletSwitch(pool, accts, [])
+            return {
+                mode: "names",
+                rows: namesRows,
+                pool: roRows,
+                accountsLoaded: true,
+                readChainNow: false
+            }
+        }
+        return {
+            mode: "names",
+            rows: [],
+            pool: roRows,
+            accountsLoaded: false,
+            readChainNow: false
+        }
+    }
+    return {
+        mode: "readonly",
+        rows: roRows,
+        pool: roRows,
+        accountsLoaded: false,
+        readChainNow: true
+    }
+}
+
+// ── Job T #3: Settings signer panel shows Names Wallet when Names is connected ────────────
+
+/// Whether the Settings → Signing card shows the Names Wallet panel (with `"Disconnect Names
+/// Wallet"`) or the LEZ wallet folder panel.
+export function settingsSignerPanelState(walletFolderMode, settingsWalletExpanded, namesState) {
+    var walletShown = !!walletFolderMode || !!settingsWalletExpanded
+    var namesShown = !walletShown
+    return {
+        namesChosen: namesShown,
+        walletChosen: walletShown,
+        showNamesPanel: namesShown,
+        showWalletPanel: walletShown,
+        showDisconnectNames: namesShown && String(namesState || "") === "connected"
+    }
+}
+
+// ── Job T #7: Fast Names Wallet install detection & distinct error states ─────────────────
+
+export const NAMES_NOT_INSTALLED_LINE = "Names Wallet isn't installed in this Basecamp. Install it from the package manager, or use a LEZ wallet folder."
+export const NAMES_SLOW_LINE = "Names Wallet is installed, but isn't answering yet (it may still be starting). Try again in a moment."
+export const NAMES_PKG_TIMEOUT_MS = 3000
+export const NAMES_PROBE_TIMEOUT_MS = 4500
+export const NAMES_SLOW_TIMEOUT_MS = 20000
+
+/// Parse Basecamp's `package_manager.getInstalledPackages` reply into `{known, packages, wallets, hasWallet}`.
+/// Returns `known: true` when a valid non-empty installed-package list was returned so the SDK can
+/// decide immediately with zero IPC calls to `names`.
+export function parseInstalledPackages(raw) {
+    var parsed = raw
+    for (var depth = 0; depth < 2 && typeof parsed === "string"; depth++) {
+        try { parsed = JSON.parse(parsed) } catch (error) { break }
+    }
+    var list = null
+    if (Array.isArray(parsed)) {
+        list = parsed
+    } else if (parsed && typeof parsed === "object") {
+        if (parsed.success === false) return { known: false, packages: null, wallets: [], hasWallet: false }
+        if (Array.isArray(parsed.packages)) list = parsed.packages
+        else if (Array.isArray(parsed.installed)) list = parsed.installed
+        else if (Array.isArray(parsed.value)) list = parsed.value
+    }
+    if (!Array.isArray(list) || list.length === 0) {
+        return { known: false, packages: null, wallets: [], hasWallet: false }
+    }
+    var wallets = SDK.walletRows(list)
+    return {
+        known: true,
+        packages: list,
+        wallets: wallets,
+        hasWallet: wallets.length > 0
+    }
+}
+
+/// Classify a Names Wallet connection failure into `"not_installed"`, `"slow"`, or `"other"`,
+/// ensuring `"not_installed"` never offers `"Open Names Wallet"` and uses a distinct message from
+/// `"installed but slow to answer"`.
+export function classifyNamesConnectFailure(failure, namesInstallState, namesState) {
+    var f = (failure && typeof failure === "object") ? failure : { error: String(failure == null ? "" : failure) }
+    var install = String(namesInstallState || "unknown")
+    var st = String(namesState || "")
+    var errText = String(f.error == null ? "" : f.error)
+    if (install === "not_installed" || st === "none" || f.none === true) {
+        return {
+            kind: "not_installed",
+            text: NAMES_NOT_INSTALLED_LINE,
+            showOpenNames: false,
+            showUseWalletFolder: true,
+            showCheckAgain: false
+        }
+    }
+    var cp = connectProblem(errText)
+    if (install === "installed") {
+        if (cp.noWallet) {
+            return {
+                kind: "other",
+                text: cp.text,
+                showOpenNames: true,
+                showUseWalletFolder: false,
+                showCheckAgain: true
+            }
+        }
+        if (f.timedOut === true || f.missing === true || f.unclear === true || f.busy === true
+                || /not answering|no answer|restarting|not reachable|busy|timed out/i.test(errText)) {
+            return {
+                kind: "slow",
+                text: NAMES_SLOW_LINE,
+                showOpenNames: true,
+                showUseWalletFolder: false,
+                showCheckAgain: true
+            }
+        }
+        return {
+            kind: "other",
+            text: cp.text || NAMES_SLOW_LINE,
+            showOpenNames: true,
+            showUseWalletFolder: false,
+            showCheckAgain: true
+        }
+    }
+    // Installation state unknown: an unanswered/unreachable probe means Names Wallet is not installed.
+    if (st === "missing" || f.missing === true || f.unclear === true || f.timedOut === true
+            || /not installed|not reachable|not found|not loaded|no answer|not answering|restarting|no such|unknown (module|method)/i.test(errText)) {
+        return {
+            kind: "not_installed",
+            text: NAMES_NOT_INSTALLED_LINE,
+            showOpenNames: false,
+            showUseWalletFolder: true,
+            showCheckAgain: false
+        }
+    }
+    return {
+        kind: "other",
+        text: cp.text || NAMES_NOT_INSTALLED_LINE,
+        showOpenNames: false,
+        showUseWalletFolder: true,
+        showCheckAgain: true
+    }
+}
+
+/// Whether `"Open Names Wallet"` may be shown beside a connection error: ONLY when Names Wallet is
+/// confirmed installed (never when missing/not installed, so Basecamp's raw load error is never hit).
+export function showOpenNamesOnConnectError(connectErrorKind, namesInstallState, namesState) {
+    if (String(connectErrorKind || "") === "not_installed") return false
+    var st = String(namesState || "")
+    if (st === "none" || st === "missing") return false
+    return String(namesInstallState || "") === "installed"
+}
+
+// ── Job T #9: Scroll schedule detail card into view after clicking a row ──────────────────
+
+/// Target `contentY` to bring the schedule detail card (`top..bottom`) into view after clicking a
+/// row in a long schedule list (e.g. 211 rows, ~11,000 px above the detail card). Returns `null`
+/// if the detail card's heading and body are already visible in the viewport; otherwise scrolls so
+/// the top of the detail card sits cleanly near the top of the viewport (24 px margin).
+export function scrollDetailTargetY(top, bottom, contentY, viewHeight, contentHeight) {
+    var t = Number(top) || 0
+    var b = Number(bottom) || 0
+    var y = Number(contentY) || 0
+    var vh = Number(viewHeight) || 0
+    var ch = Number(contentHeight) || 0
+    if (vh <= 0) return null
+    var maxY = Math.max(0, ch - vh)
+    if (t >= y && b <= y + vh) return null
+    return Math.max(0, Math.min(t - 24, maxY))
+}
+
+// ── Job T #11: "Stop using this folder" only when a folder is actually open ──────────────
+
+/// Whether `"Stop using this folder"` may be shown: ONLY when a LEZ wallet folder is actually open
+/// (never after a failed wallet-folder open).
+export function showStopFolderControl(walletFolderOpen) {
+    return walletFolderOpen === true
+}
+
+// ── Job T #12: Read-only top line and Unvested tab subtitle without a signer ─────────────
+
+export const READ_ONLY_TOP_LINE = "Read-only view: connect a signer to claim or create."
+
+/// Short line near the top of the screen when no signer is connected (`""` once connected).
+export function readOnlyTopLine(hasSigner) {
+    return hasSigner ? "" : READ_ONLY_TOP_LINE
+}
+
+/// Subtitle of the Still unvested card: personal wording only when a signer is connected;
+/// neutral chain-wide wording in read-only mode.
+export function unvestedSubtitle(hasSigner) {
+    return hasSigner
+        ? "These pay you later: nothing to claim yet."
+        : "Schedules on the chain that have not fully unlocked yet."
+}
+
+// ── Job V #16: Inline Names Wallet connection status under SignerNeeded buttons ──────────
+
+export const CHECKING_NAMES_LABEL = "Checking Names Wallet…"
+
+/// Button busy state and inline status line shown directly under a SignerNeeded block's buttons
+/// so every press of "Connect Names Wallet" gives visible feedback right where it was pressed.
+export function signerConnectStatus(opts) {
+    var o = opts || {}
+    var connecting = !!o.connecting
+    var namesState = String(o.namesState || "")
+    var connectError = String(o.connectError || "").trim()
+    var connectErrorKind = String(o.connectErrorKind || "")
+    var namesInstallState = String(o.namesInstallState || "unknown")
+    var working = connecting || namesState === "asking"
+    var busyLabel = connecting
+        ? CHECKING_NAMES_LABEL
+        : (namesState === "asking" ? "Waiting for you in Names…" : CHECKING_NAMES_LABEL)
+    var line = ""
+    var alarm = false
+    if (connecting) {
+        line = CHECKING_NAMES_LABEL
+    } else if (namesState === "asking") {
+        line = "Names Wallet is open with the request: tick the accounts you use for Vest and approve. You come back here after."
+    } else if (connectError !== "") {
+        line = connectError
+        alarm = true
+    }
+    var showOpenNames = connectError !== "" && !working
+        && showOpenNamesOnConnectError(connectErrorKind, namesInstallState, namesState)
+    var showCheckAgain = (namesState === "asking")
+        || (connectError !== "" && !working && connectErrorKind !== "not_installed")
+    return {
+        working: working,
+        busyLabel: busyLabel,
+        line: line,
+        alarm: alarm,
+        showOpenNames: showOpenNames,
+        showCheckAgain: showCheckAgain
+    }
+}
+
+// ── Job V #19: Open-detail scroll anchoring & stable deterministic list order ────────────
+
+/// Whether a vertical layout shift of the open schedule detail card should adjust `page.contentY`
+/// so rows arriving above it during a scan keep the open detail stationary on screen.
+/// - Always true while an action sheet (confirm, transfer, add-token) is open on the card.
+/// - True whenever the card overlapped the visible viewport before the shift.
+/// - False when the card was completely off-screen (e.g. user clicked "Back to list" to browse top).
+export function shouldAnchorDetailScroll(prevTop, prevBottom, contentY, viewHeight, sheetActive) {
+    if (sheetActive === true) return true
+    var vh = Number(viewHeight) || 0
+    if (vh <= 0) return false
+    var top = Number(prevTop) || 0
+    var bottom = Number(prevBottom)
+    if (!isFinite(bottom) || bottom < top) bottom = top
+    var y = Number(contentY) || 0
+    return bottom > y && top < (y + vh)
+}
+
+function scheduleCategoryRank(s, pending) {
+    var cat = receiveCategory(s, pending)
+    if (cat === "claimable") return 0
+    if (cat === "unvested") return 1
+    return 2
+}
+
+function scheduleNumericKey(s) {
+    if (!s || s.read_only === true) return null
+    var raw = s.number !== undefined && s.number !== null ? s.number : s.id
+    if (typeof raw === "number") return isFinite(raw) && raw >= 0 ? raw : null
+    var text = String(raw == null ? "" : raw).trim()
+    if (/^\d+$/.test(text)) return Number(text)
+    return null
+}
+
+function scheduleCodeKey(s) {
+    if (!s) return ""
+    var b58 = String(s.address_base58 || "").trim()
+    if (b58 !== "") return b58
+    var addr = String(s.address || "").trim()
+    if (addr !== "") return base58Of(addr) || addr
+    return s.id !== undefined && s.id !== null ? String(s.id).trim() : ""
+}
+
+/// Fixed deterministic schedule comparator across restarts:
+/// 1. Category: claimable first, then unvested, then closed.
+/// 2. Schedule number ascending when known (numbered rows before unnumbered).
+/// 3. Schedule code (`address_base58`, else canonical base58 of `address`, else `id`) ascending.
+export function compareSchedulesStable(a, b, pending) {
+    var rankDiff = scheduleCategoryRank(a, pending) - scheduleCategoryRank(b, pending)
+    if (rankDiff !== 0) return rankDiff
+    var numA = scheduleNumericKey(a)
+    var numB = scheduleNumericKey(b)
+    if (numA !== null && numB !== null && numA !== numB) return numA - numB
+    if (numA !== null && numB === null) return -1
+    if (numA === null && numB !== null) return 1
+    var codeA = scheduleCodeKey(a)
+    var codeB = scheduleCodeKey(b)
+    if (codeA < codeB) return -1
+    if (codeA > codeB) return 1
+    var idA = a && a.id !== undefined && a.id !== null ? String(a.id) : ""
+    var idB = b && b.id !== undefined && b.id !== null ? String(b.id) : ""
+    if (idA < idB) return -1
+    if (idA > idB) return 1
+    return 0
+}
+
+/// Return a stably sorted copy of `schedules` using `compareSchedulesStable`.
+export function sortSchedulesStable(schedules, pending) {
+    var arr = toList(schedules).filter(function(s) { return !!s }).slice()
+    arr.sort(function(a, b) { return compareSchedulesStable(a, b, pending) })
+    return arr
 }

@@ -1,24 +1,95 @@
 #!/usr/bin/env python3
 """Read Vest program events back from a LEZ v0.4.1 indexer_service with getEvents.
 
-Usage: query-vest-events.py [indexer_url] [tx_list.tsv]
+Usage: query-vest-events.py [indexer_url] [tx_list.tsv ...] [--program PROGRAM_ID] [--profile NAME_OR_PATH]
 Writes the requests, raw results and decoded events to stdout (the run script tees it into
 getevents-vest.log). Read-only: only getStatus / getLastFinalizedBlockId / getEvents calls.
 """
-import base64, hashlib, json, struct, sys, urllib.request, datetime
+import argparse, base64, datetime, hashlib, json, os, struct, sys, urllib.request
 
-URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8779"
-TXS = sys.argv[2] if len(sys.argv) > 2 else __import__("os").path.join(__import__("os").path.dirname(__file__), "vest-txs.tsv")
-VEST = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+NETWORKS_DIR = os.path.join(REPO_ROOT, "networks")
+DEFAULT_TX_LISTS = [
+    os.path.join(SCRIPT_DIR, "txs-ag79c-20261213.tsv"),
+    os.path.join(SCRIPT_DIR, "txs-ag79c-20261214.tsv"),
+]
+
+
+def default_program_id(profile=None):
+    """Load the current Vest program id from networks/ (default network in networks/index.json)."""
+    if profile and os.path.isfile(profile):
+        path = profile
+    else:
+        name = profile
+        if not name:
+            index_path = os.path.join(NETWORKS_DIR, "index.json")
+            with open(index_path, "r", encoding="utf-8") as f:
+                name = json.load(f)["default"]
+        path = os.path.join(NETWORKS_DIR, f"{name}.json")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    vesting = data["programs"]["vesting"]
+    return vesting["id"] if isinstance(vesting, dict) else vesting
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Read Vest program events back from a LEZ v0.4.1 indexer_service with getEvents."
+    )
+    parser.add_argument(
+        "indexer_url",
+        nargs="?",
+        default="http://127.0.0.1:8779",
+        help="Indexer JSON-RPC URL (default: http://127.0.0.1:8779)",
+    )
+    parser.add_argument(
+        "tx_lists",
+        nargs="*",
+        default=None,
+        help="TSV list(s) of transactions to point-query (default: txs-ag79c-20261213.tsv and txs-ag79c-20261214.tsv)",
+    )
+    parser.add_argument(
+        "--program",
+        dest="program",
+        default=None,
+        help="Vest program id (base58). Defaults to programs.vesting.id from networks/.",
+    )
+    parser.add_argument(
+        "--profile",
+        dest="profile",
+        default=None,
+        help="Network profile name in networks/ or path to JSON profile (default: networks/index.json default).",
+    )
+    args = parser.parse_args(argv)
+    if not args.tx_lists:
+        args.tx_lists = list(DEFAULT_TX_LISTS)
+    if not args.program:
+        args.program = default_program_id(args.profile)
+    return args
+
+
+URL = "http://127.0.0.1:8779"
+TXS = list(DEFAULT_TX_LISTS)
+VEST = default_program_id()
 VARIANTS = ["Created", "Claimed", "Cancelled", "MilestoneSignalled",
             "BeneficiaryTransferred", "MadeIrrevocable"]
-SELECTORS = {hashlib.sha256(f"vesting::{v}".encode()).hexdigest()[:16]: v for v in VARIANTS}
+CONFIG_INITIALIZED = "ConfigInitialized"
+ALL_EVENTS = VARIANTS + [CONFIG_INITIALIZED]
+SELECTORS = {hashlib.sha256(f"vesting::{v}".encode()).hexdigest()[:16]: v for v in ALL_EVENTS}
+CONFIG_INITIALIZED_SELECTOR = hashlib.sha256(f"vesting::{CONFIG_INITIALIZED}".encode()).hexdigest()[:16]
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 def b58(b):
     n = int.from_bytes(b, "big"); s = ""
     while n: n, r = divmod(n, 58); s = B58[r] + s
     return "1" * (len(b) - len(b.lstrip(b"\0"))) + s
+
+def b58dec(s):
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    return n.to_bytes(32, "big")
 
 _id = 0
 def rpc(method, *params, log=True):
@@ -46,7 +117,17 @@ class R:
 
 def ts(ms): return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
 
-def decode(data):
+def decode(data, selector=None):
+    if selector == CONFIG_INITIALIZED_SELECTOR:
+        r = R(data)
+        out = {
+            "kind": CONFIG_INITIALIZED,
+            "config": r.acc(),
+            "token_program": r.acc(),
+        }
+        if r.i != len(data):
+            out["trailing_bytes"] = len(data) - r.i
+        return out
     r = R(data); out = {"schedule": r.acc()}
     tag = r.u8(); kind = VARIANTS[tag] if tag < len(VARIANTS) else f"?{tag}"; out["kind"] = kind
     if kind == "Created":
@@ -73,12 +154,49 @@ def decode(data):
 def show(ev):
     data = base64.b64decode(ev["data"])
     sel = ev["selector"]
-    d = decode(data) if ev["program_account_id"] == VEST else {}
+    d = decode(data, selector=sel) if ev["program_account_id"] == VEST else {}
     if d and SELECTORS.get(sel) != d.get("kind"):
         d["selector_mismatch"] = SELECTORS.get(sel)
     return d
 
-def main():
+
+def parse_tx_row(line):
+    """Parse one TSV line from either the 4-column legacy format (vest-txs.tsv) or
+    the 6-column Ag79c format (txs-ag79c-*.tsv). Returns a dict describing the row."""
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) == 4:
+        label, block, txh, expected = parts
+        return {
+            "label": label,
+            "block": int(block),
+            "tx": txh,
+            "expected": expected,
+            "format": "legacy",
+            "kind": expected.split()[0] if expected.split() else "",
+            "count": None,
+            "checks": "",
+        }
+    parts += [""] * (6 - len(parts))
+    label, block, txh, kind, count, checks = parts[:6]
+    exp_text = f"{kind} x{count}" + (f" ({checks})" if checks else "")
+    return {
+        "label": label,
+        "block": int(block),
+        "tx": txh,
+        "expected": exp_text,
+        "format": "ag79c",
+        "kind": kind,
+        "count": int(count) if count else 0,
+        "checks": checks,
+    }
+
+
+def main(argv=None):
+    global URL, TXS, VEST
+    args = parse_args(argv)
+    URL = args.indexer_url
+    TXS = args.tx_lists
+    VEST = args.program
     print(f"# getEvents read-back of Vest ({VEST}) from {URL}, run {datetime.datetime.now(datetime.timezone.utc).isoformat()}")
     print("# selectors: " + ", ".join(f"{v}={k}" for k, v in SELECTORS.items()))
     status = rpc("getStatus")
@@ -100,45 +218,82 @@ def main():
     # 2. Point queries by tx hash for each live transaction.
     print("\n## 2. Point query per live transaction (getEvents {tx_hash})")
     rows = []
-    for line in open(TXS):
-        if not line.strip() or line.startswith("#"): continue
-        label, block, txh, expected = line.rstrip("\n").split("\t")
-        block = int(block)
-        err = None
-        try:
-            res = rpc("getEvents", {"tx_hash": txh})
-        except Exception as e:
-            res = None; err = e.args[0] if e.args else e; print(f"    error: {err}")
-        vest = [e for e in (res or []) if e["program_account_id"] == VEST]
-        for ev in vest:
-            print(f"    decoded: block {ev['block_id']} {json.dumps(show(ev))}")
-        if vest:
-            ev = vest[0]; d = show(ev)
-            amt = d.get("amount", d.get("refund", d.get("total", "")))
-            status_ = "FOUND"
-            detail = f"{d['kind']} schedule {d['schedule'][:8]}… amount {amt}"
-            if d.get("to_private"): detail += " to_private"
-            detail += f" block {ev['block_id']}"
-            if len(vest) > 1: detail += f" (+{len(vest)-1} more Vest events)"
-            # Check against the expected column: kind, then the first number if any, then to_private.
-            exp = expected.split()
-            problems = []
-            if exp and exp[0] != d["kind"]: problems.append(f"kind {d['kind']} != {exp[0]}")
-            nums = [int(x) for x in exp[1:] if x.isdigit()]
-            if d["kind"] == "MilestoneSignalled" and nums:
-                if d.get("index") != nums[0]: problems.append(f"index {d.get('index')} != {nums[0]}")
-                if len(nums) > 1 and d.get("amount") != nums[1]: problems.append(f"amount {d.get('amount')} != {nums[1]}")
-            elif nums and amt != nums[0]: problems.append(f"amount {amt} != {nums[0]}")
-            if "to_private" in exp and not d.get("to_private"): problems.append("to_private false")
-            if ev["block_id"] != block: problems.append(f"block {ev['block_id']} != log block {block}")
-            if problems: status_ = "MISMATCH"; detail += " [" + "; ".join(problems) + "]"
-        elif tip is None or block > tip:
-            status_ = "PENDING"; detail = f"block {block} not yet finalized on Bedrock (indexer tip {tip})"
-        elif res is None:
-            status_ = "NOT INDEXED"; detail = f"block {block} <= tip {tip} but the indexer does not know the tx: {err}"
-        else:
-            status_ = "NO EVENT"; detail = f"tx indexed in block <= tip {tip}; getEvents returned {len(res)} event(s), none from Vest"
-        rows.append((label, block, txh, expected, status_, detail))
+    for tx_path in TXS:
+        print(f"# list: {tx_path}")
+        with open(tx_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip() or line.startswith("#"): continue
+                row = parse_tx_row(line)
+                label, block, txh, expected = row["label"], row["block"], row["tx"], row["expected"]
+                if "…" in txh:
+                    pre, suf = txh.split("…", 1)
+                    matches = [h for h in by_tx if h.startswith(pre) and h.endswith(suf)]
+                    if len(matches) != 1:
+                        rows.append((label, block, txh, expected, "NOT INDEXED", f"{len(matches)} matches in range scan"))
+                        continue
+                    txh = matches[0]
+                err = None
+                try:
+                    res = rpc("getEvents", {"tx_hash": txh})
+                except Exception as e:
+                    res = None; err = e.args[0] if e.args else e; print(f"    error: {err}")
+                vest = [e for e in (res or []) if e["program_account_id"] == VEST]
+                decoded = [show(ev) for ev in vest]
+                for ev, d in zip(vest, decoded):
+                    print(f"    decoded: block {ev['block_id']} {json.dumps(d)}")
+                if vest:
+                    ev, d = vest[0], decoded[0]
+                    amt = d.get("amount", d.get("refund", d.get("total", "")))
+                    status_ = "FOUND"
+                    if d["kind"] == CONFIG_INITIALIZED:
+                        detail = f"{d['kind']} config {d['config'][:8]}… token_program {d['token_program'][:8]}…"
+                    else:
+                        detail = f"{d['kind']} schedule {d['schedule'][:8]}… amount {amt}"
+                    if d.get("to_private"): detail += " to_private"
+                    detail += f" block {ev['block_id']}"
+                    if len(vest) > 1: detail += f" (+{len(vest)-1} more Vest events)"
+                    problems = []
+                    if row["format"] == "legacy":
+                        exp = expected.split()
+                        if exp and exp[0] != d["kind"]: problems.append(f"kind {d['kind']} != {exp[0]}")
+                        nums = [int(x) for x in exp[1:] if x.isdigit()]
+                        if d["kind"] == "MilestoneSignalled" and nums:
+                            if d.get("index") != nums[0]: problems.append(f"index {d.get('index')} != {nums[0]}")
+                            if len(nums) > 1 and d.get("amount") != nums[1]: problems.append(f"amount {d.get('amount')} != {nums[1]}")
+                        elif nums and amt != nums[0]: problems.append(f"amount {amt} != {nums[0]}")
+                        if "to_private" in exp and not d.get("to_private"): problems.append("to_private false")
+                        if block and ev["block_id"] != block: problems.append(f"block {ev['block_id']} != log block {block}")
+                    else:
+                        if row["kind"] and any(item["kind"] != row["kind"] for item in decoded):
+                            problems.append(f"kind {d['kind']} != {row['kind']}")
+                        if row["count"] is not None and len(vest) != row["count"]:
+                            problems.append(f"count {len(vest)} != {row['count']}")
+                        if block and ev["block_id"] != block:
+                            problems.append(f"block {ev['block_id']} != log block {block}")
+                        for kv in filter(None, row["checks"].split(",")):
+                            k, v = kv.split("=", 1)
+                            targets = decoded if k == "token" else decoded[:1]
+                            for item in targets:
+                                if k == "schedule_hex":
+                                    got, want = b58dec(item["schedule"]).hex(), v
+                                elif k in ("to_private", "transferable", "cancelable"):
+                                    got, want = item.get(k), bool(int(v))
+                                elif v.isdigit():
+                                    got, want = item.get(k), int(v)
+                                else:
+                                    got, want = item.get(k), v
+                                if got != want:
+                                    problems.append(f"{k} {got} != {want}")
+                    if problems: status_ = "MISMATCH"; detail += " [" + "; ".join(problems) + "]"
+                elif row["format"] == "ag79c" and row["kind"] == "none" and res is not None:
+                    status_ = "FOUND"; detail = f"no Vest event (expected none), block {block}"
+                elif tip is None or (block and block > tip):
+                    status_ = "PENDING"; detail = f"block {block} not yet finalized on Bedrock (indexer tip {tip})"
+                elif res is None:
+                    status_ = "NOT INDEXED"; detail = f"block {block} <= tip {tip} but the indexer does not know the tx: {err}"
+                else:
+                    status_ = "NO EVENT"; detail = f"tx indexed in block <= tip {tip}; getEvents returned {len(res)} event(s), none from Vest"
+                rows.append((label, block, txh, expected, status_, detail))
 
     print("\n## 3. Summary (live transaction -> event)")
     print(f"{'label':24} {'block':>5}  {'status':8}  expected / found")
@@ -147,4 +302,6 @@ def main():
     n = {s: sum(1 for r in rows if r[4] == s) for s in ("FOUND", "MISMATCH", "NO EVENT", "NOT INDEXED", "PENDING")}
     print(f"\n# totals: {n}; Vest events in range scan: {sum(len(v) for v in by_tx.values())}")
 
-main()
+
+if __name__ == "__main__":
+    main()

@@ -1,12 +1,63 @@
 //! Full lifecycle API for modules built on the vesting program.
 
-use crate::backend::{Backend, FeeEstimate, ScheduleId};
+use crate::backend::{Backend, FeeEstimate, ScheduleId, TokenAccount};
 use crate::error::SdkError;
 use vesting_core::{
     cancel, claim, claimable, create, create_batch, make_irrevocable, next_unlock,
     signal_milestone, transfer_beneficiary, AccountId, Amount, CreateParams, Event, Schedule,
     Timestamp,
 };
+
+/// LEZ v0.4.1 execution cap for one public transaction (zkVM cycles).
+/// Single source of truth shared with `docs/COSTS.md` and `sdk/tests/docs_guards.rs`.
+pub const LEZ_PUBLIC_TX_CYCLE_CAP: u64 = 10_000_000;
+
+/// Measured per-schedule cycle cost for a native batch create on LEZ v0.4.1 (`Ag79c…`,
+/// 2026-12-14, `docs/COSTS.md`): 129 native schedules took 9,938,125 cycles
+/// (`ceil(9_938_125 / 129) = 77_040`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 77_040 == 129`).
+pub const MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE: u64 = 77_040;
+
+/// Measured chain maximum for native batch create on LEZ v0.4.1 (`Ag79c…`, 2026-12-14):
+/// 129 apply (9,938,125 cycles); 130 revert with `Execution exceeded its cycle budget`.
+pub const MEASURED_NATIVE_BATCH_CHAIN_MAX: usize = 129;
+
+/// Measured per-schedule cycle cost for a canonical token batch create on LEZ v0.4.1 (`Ag79c…`,
+/// 2026-12-14, `docs/COSTS.md`): 63 token schedules took 9,965,887 cycles
+/// (`ceil(9_965_887 / 63) = 158_189`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 158_189 == 63`).
+pub const MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE: u64 = 158_189;
+
+/// Measured chain maximum for canonical token batch create on LEZ v0.4.1 (`Ag79c…`, 2026-12-14):
+/// 63 apply (9,965,887 cycles); 64 revert with `Execution exceeded its cycle budget`.
+pub const MEASURED_TOKEN_BATCH_CHAIN_MAX: usize = 63;
+
+/// Measured fee at head (native LEZ) for a batch at the CLI native limit (`MAX_BATCH = 120`)
+/// on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
+pub const MEASURED_NATIVE_MAX_BATCH_FEE: u64 = 74_151_920;
+
+/// Measured fee reserve (native LEZ) that the paying account must hold for a batch at the CLI
+/// native limit (`MAX_BATCH = 120`) on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
+pub const MEASURED_NATIVE_MAX_BATCH_RESERVE: u64 = 80_291_640;
+
+/// The most token schedules one create batch may carry. Measured maximum on LEZ v0.4.1
+/// (2026-12-14, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
+/// margin for heavier schedule kinds (cliff, milestone).
+pub const MAX_TOKEN_BATCH: usize = 60;
+
+/// Plain-language refusal when a token batch exceeds [`MAX_TOKEN_BATCH`].
+pub const MAX_TOKEN_BATCH_MSG: &str =
+    "A token batch carries at most 60 schedules (the chain fits 63). Split the batch.";
+
+/// Static check for token batches next to `core::MAX_BATCH`: refuses any batch containing at
+/// least one non-native token schedule with more than [`MAX_TOKEN_BATCH`] schedules.
+pub fn check_token_batch_limit(params: &[CreateParams]) -> Result<(), SdkError> {
+    if params.len() > MAX_TOKEN_BATCH && params.iter().any(|p| p.token != [0u8; 32]) {
+        return Err(SdkError::TokenBatchTooLarge {
+            count: params.len(),
+            max: MAX_TOKEN_BATCH,
+        });
+    }
+    Ok(())
+}
 
 /// Account kinds, modelled locally until LEZ exposes them in a shared crate.
 ///
@@ -87,6 +138,11 @@ pub fn pre_claim_summary<B: Backend>(
         // backend's next claim.
         if to_private {
             backend.set_claim_target(destination.id);
+            backend.clear_public_claim_target();
+        } else if destination.id != caller {
+            backend.set_public_claim_target(destination.id);
+        } else {
+            backend.clear_public_claim_target();
         }
         backend.set_caller(caller);
         backend.set_claim_as_of(now);
@@ -162,6 +218,7 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: Vec<CreateParams>,
     ) -> Result<Vec<(ScheduleId, Schedule, Event)>, SdkError> {
+        check_token_batch_limit(&params)?;
         let now = self.try_now()?;
         let (states, events) = create_batch(params, now)?;
         let mut created = Vec::with_capacity(states.len());
@@ -235,19 +292,104 @@ impl<B: Backend> Client<B> {
             self.backend.set_claim_target(target);
         }
         self.record(id, &next, event.clone())?;
-        // What the ledger did, which on LEZ is what the chain paid.
-        let after = self.schedule(id)?;
+        // What the ledger did, which on LEZ is what the chain paid. If an RPC node serves a
+        // lagging view right after inclusion, fall back to the confirmed local transition.
+        let loaded = self.schedule(id)?;
+        let after = if loaded.claimed < next.claimed {
+            next
+        } else {
+            loaded
+        };
         let amount = after.claimed.saturating_sub(state.claimed);
         Ok((after, amount, event))
     }
 
-    /// Claim to a public account.
+    /// Resolve the token-holding account for `(owner, definition)`:
+    /// (a) `owner` itself if it holds `definition`, else (b) the fixed ATA account (exists or not).
+    pub fn token_account_for(
+        &self,
+        owner: AccountId,
+        definition: AccountId,
+    ) -> Result<Option<TokenAccount>, SdkError> {
+        self.backend
+            .token_account_for(owner, definition)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+    /// report its fee without sending anything.
+    pub fn estimate_create_token_account_fee(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<Option<FeeEstimate>, SdkError> {
+        self.backend
+            .estimate_create_token_account_fee(owner, definition, fee_payer)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Create the fixed token account (ATA) for `(owner, definition)`, paid by `fee_payer`.
+    pub fn create_token_account(
+        &mut self,
+        owner: AccountId,
+        definition: AccountId,
+        fee_payer: AccountId,
+    ) -> Result<AccountId, SdkError> {
+        self.backend
+            .create_token_account(owner, definition, fee_payer)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Claim to a public account: for a native LEZ schedule, pays the beneficiary directly; for a
+    /// token schedule when the backend resolves `token_account_for(caller, token)`, pays that
+    /// account (either `caller` itself if it holds the token, or the fixed ATA receive account).
     pub fn claim_public(
         &mut self,
         id: ScheduleId,
         caller: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
+        let state = self.schedule(id)?;
+        if state.token != [0u8; 32] {
+            if let Some(ta) = self
+                .backend
+                .token_account_for(caller, state.token)
+                .map_err(|error| SdkError::Backend(error.to_string()))?
+            {
+                return self.claim_public_to(id, caller, ta.account);
+            }
+        }
+        self.backend.clear_public_claim_target();
         self.claim(id, caller, false)
+    }
+
+    /// Claim publicly to an explicit public destination account (e.g. a token's dedicated account
+    /// in the receiver's wallet), signed by `caller` (the schedule's beneficiary).
+    pub fn claim_public_to(
+        &mut self,
+        id: ScheduleId,
+        caller: AccountId,
+        destination: AccountId,
+    ) -> Result<(Schedule, Amount, Event), SdkError> {
+        let state = self.schedule(id)?;
+        let now = self.try_now()?;
+        let (next, _local, event) = claim(&state, caller, now, false)?;
+        self.backend.set_caller(caller);
+        self.backend.set_claim_as_of(now);
+        if destination != caller {
+            self.backend.set_public_claim_target(destination);
+        } else {
+            self.backend.clear_public_claim_target();
+        }
+        self.record(id, &next, event.clone())?;
+        let loaded = self.schedule(id)?;
+        let after = if loaded.claimed < next.claimed {
+            next
+        } else {
+            loaded
+        };
+        let amount = after.claimed.saturating_sub(state.claimed);
+        Ok((after, amount, event))
     }
 
     /// Claim to a private account, refusing a target that is not private

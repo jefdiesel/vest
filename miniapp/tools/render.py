@@ -74,9 +74,65 @@ CLAIMED = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
     schedule(0, {"type": "linear", "start": NOW - 9 * DAY, "end": NOW - DAY}, "1000000", "1000000", "0",
              {"beneficiary": True, "creator": True, "cancel_authority": True, "milestone_authority": True})]}
 FIRST = dict(SETTINGS, connected=False, status="not opened yet", signer="names")
-NAMES_SETTINGS = dict(SETTINGS, signer="names")
-# A wallet-folder signer saved by an older Vest: switched off at once (configure signer names).
-OLD_WALLET = dict(SETTINGS, signer="wallet")
+READONLY_SETTINGS = dict(SETTINGS, connected=True, status="ready", signer="names", wallet_open=False, wallet_locked=False)
+NAMES_SETTINGS = dict(SETTINGS, signer="names", wallet_open=False, wallet_locked=False)
+# Saved wallet folder after restart (no password in memory): locked, not an error, chain still readable.
+WALLET_LOCKED = dict(SETTINGS, connected=True, status="wallet locked", signer="wallet", wallet_open=False, wallet_locked=True,
+                     settings=dict(SETTINGS["settings"], wallet_dir="~/.lee/wallet"))
+# Opened wallet folder ready to sign directly with Vest's own confirmation sheets.
+WALLET_OPEN = dict(SETTINGS, connected=True, status="ready", signer="wallet", wallet_open=True, wallet_locked=False,
+                   settings=dict(SETTINGS["settings"], wallet_dir="~/.lee/wallet"))
+OLD_WALLET = WALLET_LOCKED
+WALLET_DISCLOSURE = (
+    "Privacy disclosure — claim to a private account\n"
+    f"Claiming {lez('31333')} from schedule 0.\n"
+    f"Visible on-chain: the claim amount ({lez('31333')}), the beneficiary address (alice), and the vesting schedule address.\n"
+    "The fee is paid in public from alice.\n"
+    "Not traceable: the destination private account (Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR) and any subsequent movements of the claimed tokens.\n"
+    "A one-time address receives it; only your wallet can link it to your account."
+)
+WALLET_PUBLIC_SUMMARY = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": lez("31333"),
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "estimated_fee": "466192", "estimated_fee_display": lez("466192"),
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "512000", "fee_reserve_display": lez("512000"),
+    "fee_needed": "512000", "fee_needed_display": lez("512000"),
+    "fee_available": "28431410", "fee_available_display": lez("28431410"),
+    "short_by": "0", "short_by_display": lez("0"),
+    "fee_covered": True, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "public", "disclosure": None
+}}
+WALLET_PRIVATE_COVERED = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": lez("31333"),
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR",
+    "estimated_fee": "5559408", "estimated_fee_display": lez("5559408"),
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "5657976", "fee_reserve_display": lez("5657976"),
+    "fee_needed": "5657976", "fee_needed_display": lez("5657976"),
+    "fee_available": "28431410", "fee_available_display": lez("28431410"),
+    "short_by": "0", "short_by_display": lez("0"),
+    "fee_covered": True, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "private", "disclosure": WALLET_DISCLOSURE
+}}
+WALLET_PRIVATE_SHORT = {"ok": True, "summary": {
+    "schedule": 0, "claimable": "31333", "claimable_display": lez("31333"),
+    "is_token": False, "token_name": None, "beneficiary": ME,
+    "beneficiary_base58": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+    "destination": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR",
+    "estimated_fee": "5559408", "estimated_fee_display": lez("5559408"),
+    "fee_simulated": True, "fee_payer": "caller",
+    "fee_reserve": "5657976", "fee_reserve_display": lez("5657976"),
+    "fee_needed": "5657976", "fee_needed_display": lez("5657976"),
+    "fee_available": "2000000", "fee_available_display": lez("2000000"),
+    "short_by": "3657976", "short_by_display": lez("3657976"),
+    "fee_covered": False, "revert_reason": None, "next_unlock": None,
+    "destination_kind": "private", "disclosure": WALLET_DISCLOSURE
+}}
 CHAIN = SETTINGS["network"]["chain_id"]
 CONFIG = {"zone": {"id": "home", "channel": CHAIN, "home": True}, "features": ["request_access_with"]}
 GRANTED = {"connected": True, "accounts": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public"}]}
@@ -156,6 +212,8 @@ SCENARIOS = {
                   {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, ""),
     "claim-confirm": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                       {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
+    "claim-confirm-fee-estimate": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL, "pre_claim_summary": WALLET_PUBLIC_SUMMARY},
+                                   {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
     "claim-approval-pending": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                                {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": [],
                                 "propose_call": {"request": "cd" * 16, "kind": "call", "state": "pending"},
@@ -228,6 +286,93 @@ SCENARIOS = {
     "narrow-unvested": ({"settings": DONE_GUIDE, "list": INCOMING}, WALLET_ON, "root.width = 560", "root.tab = 'unvested'; root.recipientId = 3"),
     "chose-other-wallet": ({"settings": DONE_GUIDE}, dict(WALLET_ON, __packages=[NAMES_ROW, {"name": "xwallet", "type": "core", "category": "wallet", "displayName": "X Wallet"}]),
                            "wallet.chooseWallet('xwallet'); root.tab = 'settings'"),
+    # Vest 0.11.0: read-only mode without a wallet + LEZ wallet folder signer flows.
+    "readonly-no-wallet": ({"settings": READONLY_SETTINGS, "list": INCOMING}, {"__missing": True}, ""),
+    "wallet-folder-setup": ({"settings": READONLY_SETTINGS, "list": INCOMING}, {"__missing": True}, "root.openWalletSetup()"),
+    "wallet-folder-locked": ({"settings": WALLET_LOCKED, "list": INCOMING}, {"__missing": True}, ""),
+    "wallet-folder-public-claim": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PUBLIC_SUMMARY}, {"__missing": True}, "", "root.beginClaim(); scroll.start()"),
+    "wallet-folder-private-claim-covered": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_COVERED}, {"__missing": True}, "", "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'); scroll.start()"),
+    "wallet-folder-private-claim-short": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_SHORT}, {"__missing": True}, "", "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'); scroll.start()"),
+    "wallet-folder-proving": ({"settings": WALLET_OPEN, "pre_claim_summary": WALLET_PRIVATE_COVERED,
+                               "claim_private_start": {"ok": True, "job": "pc-1", "schedule_id": 0, "status": "running", "started_ms": NOW},
+                               "claim_private_status": {"ok": True, "job": "pc-1", "schedule_id": 0, "status": "running", "started_ms": NOW, "elapsed_ms": 42000}},
+                              {"__missing": True},
+                              "root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR')",
+                              "root.confirmWalletPrivateClaim(); scroll.start()"),
+    "wallet-folder-sending": ({"settings": WALLET_OPEN,
+                               "wallet_send_start": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW},
+                               "wallet_send_status": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW, "elapsed_ms": 80000}},
+                              {"__missing": True},
+                              "root.tab = 'pay'; root.cKind = 'linear'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; amountField.text = '100'",
+                              "root.busy = true; root.workingOn = 'create'; root.walletSendJob = { job: 'ws-1', kind: 'create', workingOn: 'create', resultAt: 'create', resultFor: '', scheduleId: '', startedAt: Date.now() - 80000, pollNote: '' }; scroll.start()"),
+    "wallet-folder-send-poll-failed": ({"settings": WALLET_OPEN,
+                                        "wallet_send_start": {"ok": True, "job": "ws-1", "kind": "create", "state": "running", "started_ms": NOW},
+                                        "wallet_send_status": {"ok": False, "error": "Basecamp refused the call (wallet_send_status): timeout."}},
+                                       {"__missing": True},
+                                       "root.tab = 'pay'; root.cKind = 'linear'; beneficiaryField.text = '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD'; amountField.text = '100'",
+                                       "root.busy = true; root.workingOn = 'create'; root.walletSendJob = { job: 'ws-1', kind: 'create', workingOn: 'create', resultAt: 'create', resultFor: '', scheduleId: '', startedAt: Date.now() - 80000, pollNote: '' }; root.pollWalletSend(); scroll.start()"),
+    # Job D: Add token sheet (wallet-folder mode), token id on created schedule, receiver needs holding, payer's token at Names receive address.
+    "add-token-sheet": ({"settings": WALLET_OPEN,
+                         "token_setup_plan": {
+                             "ok": True, "signer": "wallet",
+                             "definition": "7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                             "name": "ACME", "symbol": None, "decimals": 0,
+                             "total_supply": "50000000", "total_supply_display": "50,000,000 base units of ACME",
+                             "token_program": PROFILE_PROGRAMS.get("token"),
+                             "already_added": False, "ready": False, "resuming": False,
+                             "needs_step1": True, "needs_step2": True, "account": None,
+                             "account_balance": "0", "account_balance_display": "0 LEZ",
+                             "step1_amount": "460900", "step1_amount_display": lez("460900"),
+                             "funder": "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+                             "funder_balance": "28431410", "funder_balance_display": lez("28431410"),
+                             "setup_fee": "336000", "setup_fee_display": lez("336000"),
+                             "setup_reserve": "419000", "setup_reserve_display": lez("419000"),
+                             "fund_target": "460900", "fund_target_display": lez("460900"),
+                             "transfer_fee": "123200", "transfer_fee_display": lez("123200"),
+                             "transfer_reserve": "153200", "transfer_reserve_display": lez("153200"),
+                             "total_needed": "614100", "total_needed_display": lez("614100"),
+                             "covered": True, "short_by": "0", "short_by_display": "0 LEZ"
+                         }},
+                        {"__missing": True},
+                        "root.tab = 'settings'",
+                        "root.openAddToken('settings', '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh'); scroll.start()"),
+    "token-created-receipt": ({"settings": WALLET_OPEN},
+                              {"__missing": True},
+                              "root.tab = 'pay'",
+                              "root.receipt = { id: 7, amountDisplay: '5,000 base units of ACME', kind: 'linear', start: 1795200000000, cliff: 0, end: 1826736000000, cancelable: true, transferable: false, tokenAddr: '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh', tokenName: 'ACME', fromAddr: '2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD', fromName: 'alice', toAddr: '4J7bxxExampleReceiver111111111111111111111111', toName: '', tx: 'ab12cd34ef567890', code: '5T7AzScheduleCode111111111111111111111111111' }; scroll.start()"),
+    "receiver-needs-holding": ({"settings": WALLET_OPEN,
+                                "list": {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
+                                    schedule(9, {"type": "linear", "start": NOW - 30 * DAY, "end": NOW + 330 * DAY}, "5000", "0", "450",
+                                             {"beneficiary": True, "creator": False, "cancel_authority": False, "milestone_authority": False},
+                                             token="64" * 32, is_token=True, token_base58="7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                                             token_name="ACME", symbol=None, decimals=0,
+                                             total_display="5,000 base units of ACME", claimed_display="0 base units of ACME",
+                                             claimable_display="450 base units of ACME", locked_display="4,550 base units of ACME")
+                                ]},
+                                "token_holdings": {"ok": True, "token_program": PROFILE_PROGRAMS.get("token"), "holdings": [], "added_tokens": []}},
+                               {"__missing": True},
+                               "root.tab = 'claimable'",
+                               "scroll.start()"),
+    "payer-token-receive-address": ({"settings": NAMES_SETTINGS,
+                                     "token_holdings": {
+                                         "ok": True,
+                                         "token_program": PROFILE_PROGRAMS.get("token"),
+                                         "holdings": [],
+                                         "added_tokens": [{
+                                             "definition": "7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh",
+                                             "definition_hex": "64" * 32,
+                                             "name": "ACME", "symbol": None, "decimals": 0,
+                                             "total_supply": "50000000",
+                                             "total_supply_display": "50,000,000 base units of ACME",
+                                             "token_program": PROFILE_PROGRAMS.get("token"),
+                                             "account": None
+                                         }]
+                                     }},
+                                    {"get_config": {"features": ["call_reads_clock", "call_reaches_tokens", "call_prefer"], "zone": PROFILE.get("zone_id", ""), "channel": PROFILE.get("channel_id", ""), "sequencer": PROFILE.get("rpc", "")},
+                                     "granted_accounts": {"connected": True, "accounts": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public"}]},
+                                     "account_balances": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public", "balance": "28431410"}]},
+                                    "root.tab = 'pay'",
+                                    "root.cAssetMode = 'holding'; root.cTokenDef = '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh'"),
 }
 
 BRIDGE = r"""
@@ -254,6 +399,10 @@ BRIDGE = r"""
                 var seq = answers.__discover_seq
                 return JSON.stringify(JSON.stringify(seq[Math.min(root.renderDiscoverCalls++, seq.length - 1)]))
             }
+            if (method === "claim_private_status" && args && String(args[0] || "") === "" && answers.__resume_proving !== true)
+                return JSON.stringify(JSON.stringify({ ok: true, status: "idle" }))
+            if (method === "wallet_send_status" && args && String(args[0] || "") === "" && answers.__resume_send !== true)
+                return JSON.stringify(JSON.stringify({ ok: true, state: "idle" }))
             var a = answers[method]
             // Basecamp may hand the module's JSON text encoded once more.
             return a === undefined ? JSON.stringify(JSON.stringify({ ok: false, error: "no answer in this scenario" })) : JSON.stringify(JSON.stringify(a))
@@ -280,7 +429,9 @@ def main():
         late = SCENARIOS[name][3] if len(SCENARIOS[name]) > 3 else ""
         answers = {"settings": SETTINGS, "accounts": ACCOUNTS, "token_holdings": {"ok": True, "token_program": PROFILE_PROGRAMS.get("token"), "holdings": []},
                    "list": LIST, "now": {"ok": True, "time": NOW}, "set_accounts": {"ok": True},
-                   "configure": {"ok": True}, "discover": SCAN_DONE}
+                   "configure": {"ok": True}, "discover": SCAN_DONE,
+                   "claim_private_status": {"ok": True, "status": "idle"},
+                   "wallet_send_status": {"ok": True, "state": "idle"}}
         answers.update(extra)
         out = os.path.join(out_dir, name + ".png")
         bridge = BRIDGE % {"answers": json.dumps(answers), "names": json.dumps(names), "scenario": script or "0", "late": late or "0", "out": out, "height": int(os.environ.get("RENDER_HEIGHT", "700"))}

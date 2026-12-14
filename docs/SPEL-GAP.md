@@ -1,69 +1,83 @@
-# Vest — SPEL and the vesting IDL — what exists, what is missing
+# Vest — SPEL v0.8.1 and the vesting IDL
 
-Read-only survey of `logos-co/spel`
-(2026-11-20). SPEL **can** describe this program's interface: use the `refactor/lez-v0.4.x`
-branch's **IDL v2**, which models LEZ 0.4 actors by messages, state and events. `idl/vesting.json`
-is written in that format and checked against the real Borsh encoding by `idl-check`.
+Updated **2026-12-14** (replaces the earlier 2026-11-20 survey of `logos-co/spel`).
 
-## What SPEL supports today
+## What changed since November 2026
 
-- **Default branch `main`** (`README.md:5-7`, `docs/reference/idl.md`) is the *retired*
-  instruction-based framework: `#[lez_program]`, `spel init`, scaffolding, and IDL **v1** (top-level
-  `instructions`, `accounts`, `args`, with `discriminator`, `execution`, `variant`). It targets the
-  older LEZ account-list model, not the 0.4 actor model. Its IDL v1 has no way to express our
-  message tags, the actor state, or the event selectors; it is the wrong format for this program.
-- **Branch `origin/refactor/lez-v0.4.x`** (not merged to `main`) is explicitly the LEZ 0.4 actor
-  toolchain. Its `README.md` says: "The client toolchain for programs on LEZ's actor model... On
-  LEZ's actor model a program is written against `lee_core` directly: an actor is an (account,
-  program) pair... SPEL no longer provides a guest framework; the `#[lez_program]` macros, `spel
-  init` scaffolding and instruction-style transactions were retired". Its
-  `docs/reference/idl.md` defines IDL **v2**: `version: "2"`, `messages` with positional Borsh
-  `tag`s, `state`, `events` with `sha256("<name>::<event>")[..8]` selectors, and a self-contained
-  `types` array. The CLI on that branch refuses a v1 IDL.
-- Generation: `spel generate-idl <CRATE_DIR> --message <ENUM> [--state <TYPE>] [--events <MODULE>]`
-  (`docs/reference/cli.md:281-302`). It parses the core crate with `syn`, needs no annotations,
-  and reads types across path dependencies. Golden files: `spel-framework-core/tests/fixtures/
-  golden/{token,nft}.json` on that branch.
+In November 2026, `logos-co/spel`'s default `main` branch still targeted the retired
+instruction-based IDL v1 (`#[lez_program]`, `spel init`), and the LEZ 0.4 actor-model IDL v2
+generator lived only on an unmerged `refactor/lez-v0.4.x` branch.
 
-## Why `idl/vesting.json` is hand-written rather than generated
+On **2026-12-04**, Logos released **SPEL v0.8.1** (`github.com/logos-co/spel`, tag `v0.8.1`):
+- Targets **LEZ 0.4.x** and the actor model directly.
+- Emits **IDL format v2** with top-level keys `version` (`"2"`), `name`, `messages` (with
+  positional Borsh `tag`s), `state_types` (a list of state type names), `events` (with
+  `sha256("<name>::<event>")[..8]` selectors and per-event payload structs), and a self-contained
+  `types` array (omitting `"fields"` on unit enum variants).
+- Provides `spel generate-idl <CRATE_DIR> --message <ENUM> [--state <TYPE>...] [--events <MODULE>]`,
+  which parses a crate directly with `syn` with **no proc-macro annotations required**. Events are
+  discovered from structs implementing a local event trait with `const NAME: &'static str` inside
+  the `--events` module.
 
-1. `spel generate-idl` parses a crate with `syn` and needs the message enum, state type and event
-   module in one core crate. The program's messages are in `program/` (`Instruction`, `NewSchedule`,
-   `Op`, `Pending`, `ScheduleState`, `VestingEvent`), but its events and schedule state are
-   `vesting-core`'s types (`Event`, `Schedule`), and the generator's event rule expects one event
-   type per selector rather than a wrapper carrying a core enum. A generated file would need
-   hand edits anyway.
-2. The 0.4 branch's `spel-client-gen` is excluded from its workspace with the comment "Parked until
-   `spel send` works on LEZ's actor model: it generates clients for instruction account lists,
-   which actor programs no longer have" (`Cargo.toml` on `refactor/lez-v0.4.x`). So even a
-   generated IDL cannot yet produce the typed client a full SPEL integration would want.
+## Crate shape and how Vest feeds `spel generate-idl`
 
-The hand-written IDL is therefore checked against the program itself: `idl-check` builds every
-message, both shapes of the state and every event with the program's own types, re-encodes the
-same values from the IDL's types with an independent small Borsh encoder, and asserts the bytes
-are identical; it also checks the message tags and each event's selector against the program's.
+`vesting-program` (`program/`) and `vesting-core` (`core/`) are kept byte-identical to the
+deployed testnet program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, image `1335ec31…`).
+Because `program/src/lib.rs` splits types across `program/` and `core/` and wraps the six schedule
+events inside a single `VestingEvent { schedule, event: core::Event }` struct, the workspace adds a
+small, self-contained mirror crate **`idl-source/`** (package `vesting`, library
+`vesting_idl_source`; **not** part of the guest image and **not** a dependency of `program/` or
+`core/`):
 
-## Exact gaps to raise upstream (draft issue — NOT posted)
+- **Message enum:** `Instruction` (all 8 root variants, tags `0..=7`, matching
+  `vesting_program::Instruction`).
+- **State types:** `ScheduleState` and `ConfigState` (for the write-once `(C, V)` config PDA),
+  both passed via `--state` so SPEL emits both in `state_types` and `types`.
+- **Events module:** `pub mod events` (`idl-source/src/events.rs`), defining
+  `pub trait VestEvent: BorshSerialize { const NAME: &'static str; }` plus one public struct and
+  `impl VestEvent` per emitted event selector (`Created`, `Claimed`, `Cancelled`,
+  `MilestoneSignalled`, `BeneficiaryTransferred`, `MadeIrrevocable`, `ConfigInitialized`), each
+  matching the exact Borsh payload emitted by `vesting-program` (`{ schedule, event }` for the six
+  schedule events and `{ config, token_program }` for `ConfigInitialized`).
 
-> **Title:** Please land/mark the LEZ 0.4 (actor-model) IDL v2 work on `main`
->
-> We are an RFP-017 team writing an IDL for a vesting program on LEZ testnet 0.4 (`bafd07be`,
-> actor model). The default `main` branch documents only the retired `#[lez_program]` /
-> instruction-style IDL v1, which cannot express actor messages, state or event selectors. The
-> `refactor/lez-v0.4.x` branch has IDL v2 and the right generator, but it is not on `main` and its
-> `spel-client-gen` is parked.
->
-> Questions:
-> 1. Is `refactor/lez-v0.4.x` the supported branch for 0.4/actor programs, and what is its
->    stability commitment? Could its IDL v2 docs be merged to `main` and the v1 docs marked legacy?
-> 2. `spel generate-idl` requires the message enum in a core crate in the same dependency graph.
->    Can it generate from a crate that only re-exports the enum (our events wrap
->    another crate's enum), or from a `--message-path <file>`?
-> 3. `spel-client-gen` is excluded from that branch. What replaces typed client generation for
->    actor messages, and is there a timeline?
-> 4. The `events` selector rule `sha256("<namespace>::<event>")[..8]` is documented; is there a
->    helper the generator/CLI exposes to compute and verify it from a program's `Event` enum?
->
-> Our current workaround is a hand-authored v2 IDL plus a byte-level test against the program's
-> Borsh encoding. References: `docs/reference/idl.md` on `main` vs `refactor/lez-v0.4.x`;
-> the parked `spel-client-gen` note in that branch's `Cargo.toml`.
+`idl-source`'s own unit tests (`cargo test -p vesting`) serialize every mirrored type alongside the
+real `vesting-program` / `vesting-core` types and assert byte-for-byte Borsh identity and selector
+identity, so the mirror cannot drift from the deployed program.
+
+## How to regenerate and verify
+
+Run one command from the repository root:
+
+```sh
+bash scripts/generate-idl.sh
+```
+
+What `scripts/generate-idl.sh` does:
+1. Uses `spel` v0.8.1 (installing it from `https://github.com/logos-co/spel.git` at tag `v0.8.1` if
+   not already installed).
+2. Runs `cargo test -p vesting` to verify `idl-source/` matches `vesting-program` byte-for-byte.
+3. Runs `spel generate-idl idl-source --message Instruction --state ScheduleState --state ConfigState --events events`
+   (falling back to `--state ScheduleState,ConfigState` if needed), writing
+   **`idl/vesting.spel.json`**.
+4. Runs `cargo run -p idl-check -- --require-config-state idl/vesting.spel.json`, which:
+   - understands the real SPEL v0.8.1 format (`state_types` list, unit enum variants without
+     `"fields"`, per-event payload structs);
+   - byte-checks every message, tag, both state types (`ScheduleState` and `ConfigState`), every
+     event payload, and every event selector in `idl/vesting.spel.json` against `vesting-program`
+     using an independent Borsh encoder; and
+   - compares `idl/vesting.spel.json` field by field against the earlier hand-written reference
+     `idl/vesting.json`, printing any structural differences (such as per-event struct wrappers
+     `Created`, `Claimed`, … vs the shared `VestingEvent` wrapper, noting identical Borsh layout).
+
+CI (`.github/workflows/e2e.yml`, job `spel-idl`) runs `bash scripts/generate-idl.sh --check` (using
+the exact same commands) and fails if fresh SPEL v0.8.1 generation differs from the committed
+`idl/vesting.spel.json`.
+
+## Reference files
+
+- `idl/vesting.spel.json` — **primary IDL**: generated with SPEL v0.8.1 via
+  `scripts/generate-idl.sh` and byte-checked against `vesting-program` by `idl-check`.
+- `idl/vesting.json` — earlier hand-written SPEL IDL v2 reference, kept alongside
+  `idl/vesting.spel.json` and still byte-checked by `idl-check`.
+- `idl-source/` — self-contained mirror crate parsed by `spel generate-idl`.
+- `idl-check/` — offline byte-level verifier and field-by-field diff tool.

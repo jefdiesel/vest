@@ -87,6 +87,7 @@ NOW=$(nowms)
 r create-linear ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 500000000 --kind linear --start $((NOW-60000)) --end $((NOW+120000)); L=$(id)
 r summary-public ok fee_ok b "${common[@]}" summary "$L"
 r claim-public ok b "${common[@]}" claim "$L" --yes
+r claim-private-public-target fail b "${common[@]}" claim "$L" --to-private "$BH" --yes
 r summary-private-native ok fee_ok b "${common[@]}" summary "$L" --to-private "$P1H"
 r claim-private-native ok ${PROVE:-} "$V" --network "$RPC" --wallet "$WB" "${common[@]}" claim "$L" --to-private "$P1H" --yes
 r balance-P1 ok b "${common[@]}" balance "$P1H"

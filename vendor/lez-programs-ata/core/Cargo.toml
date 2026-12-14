@@ -1,0 +1,16 @@
+# Vendored from logos-blockchain/lez-programs programs/ata/core at 06c539b599dccde382947aaa22b3ae21274283b4
+# (branch refactor/lez-v0.4.x). Unchanged source; the optional SPEL IDL markers are left off. Vendored so
+# the offline package build needs no extra git source. See ../../lez-programs-token/README.md.
+[package]
+name = "ata_core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lints.rust]
+unexpected_cfgs = "allow"
+
+[dependencies]
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+borsh = { version = "1.5", features = ["derive"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false }

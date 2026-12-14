@@ -571,6 +571,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ata_core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "lee_core",
+ "risc0-zkvm",
+]
+
+[[package]]
 name = "atomic-polyfill"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9273,7 +9282,7 @@ dependencies = [
 
 [[package]]
 name = "vesting-module-core"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "borsh",
  "bs58",
@@ -9305,6 +9314,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "ata_core",
  "borsh",
  "bs58",
  "clap",
@@ -9332,7 +9342,7 @@ dependencies = [
 
 [[package]]
 name = "vesting_module"
-version = "0.2.0"
+version = "0.10.0"
 dependencies = [
  "logos-rust-sdk",
  "rust-rapidsnark",

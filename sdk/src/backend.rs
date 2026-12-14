@@ -3,7 +3,21 @@
 //! `LezBackend` (feature `lez`) implements it on the chain; the CLI and the Basecamp module's
 //! tests supply a JSON-file implementation, and the SDK's tests an in-memory one.
 
-use vesting_core::{Amount, Event, Schedule, Timestamp};
+use vesting_core::{AccountId, Amount, Event, Schedule, Timestamp};
+
+/// Resolved token-holding account for `(owner, definition)` under the single destination rule
+/// shared by the module, CLI `summary`, and CLI `claim`:
+/// (a) `owner` itself if it already holds `definition`,
+/// (b) the beneficiary's fixed account (ATA PDA) if it already exists on chain,
+/// (c) any other ordinary public account in the wallet that already holds `definition`,
+/// (d) else the beneficiary's fixed account (ATA PDA) with `exists = false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenAccount {
+    pub account: AccountId,
+    pub exists: bool,
+    pub balance: Amount,
+    pub is_ata: bool,
+}
 
 /// Backend-local handle for a schedule. The chain backend will map this to a
 /// program account address.
@@ -14,6 +28,18 @@ pub enum BackendError {
     Io(String),
     Decode(String),
     NotFound(ScheduleId),
+    /// A transaction was submitted (`hash`) but was not yet found in a block after the extended
+    /// polling window. Callers (the CLI) exit with code 2 and do not consume a local schedule id.
+    NotConfirmed {
+        hash: String,
+    },
+    /// A dry-run simulation completed without sending a transaction; holds the wallet's report.
+    DryRun(String),
+    /// A `create` / `create-batch` targeted a schedule address that already exists on chain
+    /// (for example, an earlier send timed out locally and landed later).
+    AlreadyExists {
+        address: String,
+    },
 }
 
 impl std::fmt::Display for BackendError {
@@ -22,6 +48,15 @@ impl std::fmt::Display for BackendError {
             BackendError::Io(message) => write!(f, "backend I/O error: {}", message),
             BackendError::Decode(message) => write!(f, "backend data is corrupt: {}", message),
             BackendError::NotFound(id) => write!(f, "no schedule with id {}", id),
+            BackendError::NotConfirmed { hash } => write!(
+                f,
+                "not confirmed yet: transaction {hash}; check again with `vesting show-tx {hash}`"
+            ),
+            BackendError::DryRun(report) => write!(f, "dry run:\n{}", report),
+            BackendError::AlreadyExists { address } => write!(
+                f,
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {address}` to add it to your list."
+            ),
         }
     }
 }
@@ -93,6 +128,14 @@ impl FeeEstimate {
     pub fn covered(&self) -> Option<bool> {
         self.available.map(|have| have >= self.needed())
     }
+
+    /// How much native LEZ the fee payer is short of [`Self::needed`] (the fee reserve for a
+    /// public payer), or `None` when covered or when the payer's balance is unknown.
+    pub fn shortfall(&self) -> Option<Amount> {
+        let have = self.available?;
+        let need = self.needed();
+        (have < need).then_some(need - have)
+    }
 }
 
 /// Everything the SDK needs from a ledger. Kept deliberately small.
@@ -113,10 +156,19 @@ pub trait Backend {
     /// Record an event from a successful state transition.
     fn submit(&mut self, event: &Event) -> Result<(), BackendError>;
 
-    /// Destination account for the next claim. The LEZ backend needs it to build a one-time
+    /// Destination account for the next private claim. The LEZ backend needs it to build a one-time
     /// blinded alias; other backends ignore it. Account *kind* is never taken from the caller —
     /// LEZ asks the wallet. Defaults to a no-op so existing backends need no change.
     fn set_claim_target(&mut self, _target: [u8; 32]) {}
+
+    /// Explicit public destination account for the next public claim (e.g., a token's dedicated
+    /// account in the receiver's wallet when it differs from the schedule's beneficiary). Ignored
+    /// for private claims and by backends that do not distinguish destination from beneficiary.
+    fn set_public_claim_target(&mut self, _target: [u8; 32]) {}
+
+    /// Clear any previously queued public claim destination so a subsequent claim pays the
+    /// beneficiary directly.
+    fn clear_public_claim_target(&mut self) {}
 
     /// The chain's current clock timestamp for the next `ClaimAsOf` (distinct from `event.at`,
     /// which applies `max(now, state.last_time)`). When the canonical clock steps backwards below
@@ -151,5 +203,40 @@ pub trait Backend {
             self.submit(event)?;
         }
         Ok(())
+    }
+
+    /// Resolve the token-holding account for `(owner, definition)`:
+    /// (a) `owner` itself if it holds `definition`, else (b) the fixed ATA account (exists or not).
+    /// Returns `Ok(None)` on local/in-memory backends that have no token/ATA program.
+    fn token_account_for(
+        &self,
+        _owner: AccountId,
+        _definition: AccountId,
+    ) -> Result<Option<TokenAccount>, BackendError> {
+        Ok(None)
+    }
+
+    /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+    /// report its fee without sending anything. `Ok(None)` when this backend charges no fees.
+    fn estimate_create_token_account_fee(
+        &mut self,
+        _owner: AccountId,
+        _definition: AccountId,
+        _fee_payer: AccountId,
+    ) -> Result<Option<FeeEstimate>, BackendError> {
+        Ok(None)
+    }
+
+    /// Create the fixed token account (ATA) for `(owner, definition)` via `ata_core::Message::Create`,
+    /// with `fee_payer` signing and paying the public transaction fee. Returns the ATA account id.
+    fn create_token_account(
+        &mut self,
+        _owner: AccountId,
+        _definition: AccountId,
+        _fee_payer: AccountId,
+    ) -> Result<AccountId, BackendError> {
+        Err(BackendError::Io(
+            "creating a fixed token account requires the LEZ backend".into(),
+        ))
     }
 }

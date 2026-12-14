@@ -8,6 +8,7 @@ Rectangle {
     property string hint: ""
     property bool code: false
     property bool readOnly: false
+    property bool secret: false
     property string glyph: ""
     property int size: 17
     signal accepted()
@@ -25,6 +26,7 @@ Rectangle {
         anchors.rightMargin: field.glyph !== "" ? 36 : 12
         verticalAlignment: TextInput.AlignVCenter
         readOnly: field.readOnly
+        echoMode: field.secret ? TextInput.Password : TextInput.Normal
         color: field.readOnly ? look.dim : look.ink
         selectionColor: look.brass
         selectedTextColor: look.slate

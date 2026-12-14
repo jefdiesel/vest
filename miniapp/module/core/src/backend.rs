@@ -6,7 +6,7 @@
 //!   with a fixed clock and a list of "wallet" accounts from the settings. It moves nothing and
 //!   exists for the module's tests.
 
-use vesting_core::AccountId;
+use vesting_core::{AccountId, Schedule};
 use vesting_sdk::{Backend, ScheduleId};
 
 /// One account of the connected wallet.
@@ -24,6 +24,23 @@ pub trait ModuleBackend: Backend {
     fn accounts(&self) -> Result<Vec<WalletAccount>, String>;
     /// Give an existing on-chain schedule account a local id.
     fn import_account(&mut self, account: AccountId) -> Result<ScheduleId, String>;
+    /// Like [`Self::import_account`], also returning the decoded [`Schedule`] already read during
+    /// import so callers can surface the new row immediately with zero extra RPC calls.
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
+        self.import_account(account).map(|id| (id, None))
+    }
+    /// Register already-verified canonical schedule accounts from the chain scan into the local
+    /// id map with zero network reads (persisting once). Returns how many new accounts were added.
+    fn register_known_accounts(&mut self, _accounts: &[AccountId]) -> Result<usize, String> {
+        Ok(0)
+    }
+    /// Snapshot of all `(local_id, account)` entries currently in the local id map (0 RPCs).
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        Vec::new()
+    }
     /// The on-chain account of a schedule id, when there is one.
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId>;
     /// The local id of an already-imported schedule account, when known.
@@ -55,6 +72,21 @@ impl ModuleBackend for vesting_sdk::LezBackend {
         // The SDK keeps a known account's id and refuses one that holds no schedule of this
         // program before it gets an id (nothing is saved for it).
         vesting_sdk::LezBackend::import(self, account).map_err(|e| e.to_string())
+    }
+
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
+        vesting_sdk::LezBackend::import_with_state(self, account).map_err(|e| e.to_string())
+    }
+
+    fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+        vesting_sdk::LezBackend::register_known(self, accounts).map_err(|e| e.to_string())
+    }
+
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        vesting_sdk::LezBackend::id_map_entries(self)
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
@@ -96,6 +128,12 @@ mod json {
         now: Timestamp,
         state: StateFile,
         accounts: Vec<WalletAccount>,
+        sponsor: Option<(u128, u128)>,
+        submitted_sponsors: Vec<Option<(u128, u128)>>,
+        ata_fee_estimate: Option<vesting_sdk::FeeEstimate>,
+        /// In-memory schedule account id map for `discover` / `adopt_known_wallet_schedules` tests.
+        id_map: BTreeMap<ScheduleId, AccountId>,
+        next_map_id: ScheduleId,
     }
 
     impl JsonFileBackend {
@@ -121,7 +159,48 @@ mod json {
                 now,
                 state,
                 accounts,
+                sponsor: None,
+                submitted_sponsors: Vec::new(),
+                ata_fee_estimate: None,
+                id_map: BTreeMap::new(),
+                next_map_id: 0,
             })
+        }
+
+        #[allow(dead_code)]
+        pub fn set_ata_fee_estimate(&mut self, est: Option<vesting_sdk::FeeEstimate>) {
+            self.ata_fee_estimate = est;
+        }
+
+        pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
+            self.sponsor = Some((deposit, per_claim));
+        }
+
+        pub fn clear_sponsor(&mut self) {
+            self.sponsor = None;
+        }
+
+        pub fn reload_after_external_write(&mut self) {
+            if let Ok(bytes) = fs::read(&self.path) {
+                if let Ok(state) = serde_json::from_slice::<StateFile>(&bytes) {
+                    self.state = state;
+                }
+            }
+            self.sponsor = None;
+        }
+
+        pub fn set_accounts(&mut self, accounts: Vec<WalletAccount>) {
+            self.accounts = accounts;
+        }
+
+        #[allow(dead_code)]
+        pub fn sponsor(&self) -> Option<(u128, u128)> {
+            self.sponsor
+        }
+
+        #[allow(dead_code)]
+        pub fn submitted_sponsors(&self) -> &[Option<(u128, u128)>] {
+            &self.submitted_sponsors
         }
 
         fn flush(&self) -> Result<(), BackendError> {
@@ -173,7 +252,17 @@ mod json {
         fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
             let bytes = borsh::to_vec(event).map_err(|e| BackendError::Decode(e.to_string()))?;
             self.state.events.push(hex::encode(bytes));
+            self.submitted_sponsors.push(self.sponsor);
             self.flush()
+        }
+
+        fn estimate_create_token_account_fee(
+            &mut self,
+            _owner: AccountId,
+            _definition: AccountId,
+            _fee_payer: AccountId,
+        ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+            Ok(self.ata_fee_estimate.clone())
         }
     }
 
@@ -186,8 +275,33 @@ mod json {
             Err("importing a schedule account needs the chain (the lez feature)".into())
         }
 
-        fn schedule_address(&self, _id: ScheduleId) -> Option<AccountId> {
-            None
+        fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+            let mut added = 0usize;
+            for &account in accounts {
+                if self.schedule_id(&account).is_some() {
+                    continue;
+                }
+                let id = self.next_map_id;
+                self.next_map_id = id.saturating_add(1);
+                self.id_map.insert(id, account);
+                added += 1;
+            }
+            Ok(added)
+        }
+
+        fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+            self.id_map.iter().map(|(&id, &a)| (id, a)).collect()
+        }
+
+        fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
+            self.id_map.get(&id).copied()
+        }
+
+        fn schedule_id(&self, account: &AccountId) -> Option<ScheduleId> {
+            self.id_map
+                .iter()
+                .find(|(_, a)| *a == account)
+                .map(|(&id, _)| id)
         }
     }
 }

@@ -187,7 +187,15 @@ check("names replies through the SDK: value, busy, refusal, missing, unclear", [
   SDK.reply({ success: false, value: null, error: "ask for access first" }).error,
   SDK.reply("Module not connected: names").missing,
   SDK.reply("").unclear], [true, true, "ask for access first", true, true]);
-check("Vest's Names words are the SDK's shared ones", L.requestLine === SDK.requestLine, true);
+check("Vest's Names words delegate non-sent states to the SDK and override sent with short-hash waiting text", [
+  L.requestLine({ state: "pending" }, "the claim") === SDK.requestLine({ state: "pending" }, "the claim"),
+  L.requestLine({ state: "rejected" }, "the claim") === SDK.requestLine({ state: "rejected" }, "the claim"),
+  L.requestLine({ state: "sent", tx: "c056f400000000000000000000000000000000000000000000000000000013f4" }, "the claim"),
+], [
+  true,
+  true,
+  "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+]);
 check("zone check", [L.zoneProblem({ zone: { channel: "0404" } }, "0404"), /Switch Names Wallet to Vest's network/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404")), /Switch Names Wallet to lez-testnet/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404", "lez-testnet")), L.zoneProblem({}, "0404")], ["", true, true, ""]);
 check("request lines", [L.requestLine({ state: "pending" }, "the claim"), L.requestLine({ state: "rejected" }, "the claim"), L.requestLine({ state: "done" }), L.requestOpen({ state: "running" }), L.requestOpen({ state: "done" })],
   ["Waiting for you to approve the claim in Names Wallet.", "You declined the claim in Names Wallet. Nothing was sent.", "", true, false]);
@@ -296,11 +304,26 @@ check("timelines", [L.timeline("linear").length, L.timeline("cliff-linear")[1].k
 check("what happens next", [L.nextLine("create", { id: 3 }), /address/.test(L.nextLine("import")) || /list/.test(L.nextLine("import")), L.nextLine("nothing")], ["Schedule 3 is live. It shows up in their Vest by itself. If it doesn't, send them its schedule code (Copy schedule code, below).", true, ""]);
 {
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
-  check("the words: LEZ is the coin, Logos the network", [/on LEZ\b/.test(qml), /a LEZ wallet/i.test(qml), /Pay tokens out over time, or claim what has unlocked for you\./.test(qml)], [false, false, true]);
-  check("the wallet only through the SDK, never named: no module calls to it, no \"names\" in Vest", [/callModuleAsync\("names"/.test(qml), /"names"/.test(qml.replace('signer: "names"', "")), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|proposePrivateCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, false, true, true]);
+  check("the words: LEZ is the coin, Logos the network", [/on LEZ\b/.test(qml), /Pay tokens out over time, or claim what has unlocked for you\./.test(qml)], [false, true]);
+  check("the wallet only through the SDK: no direct module calls to names", [/callModuleAsync\("names"/.test(qml), /NamesWallet \{ id: wallet; app: "vesting_ui"/.test(qml), /wallet\.(connect|proposeCall|proposePrivateCall|withdraw|resolve|check|disconnect|chooseWallet)\(/.test(qml)], [false, true, true]);
   check("names calls pass text only", [...qml.matchAll(/wallet\.\w+\(([^)]*)\)/g)].filter(m => /Number\(/.test(m[1])).map(m => m[0]), []);
-  check("first run asks to connect Names Wallet; no wallet folder anywhere", [/What do you want to do\?/.test(qml) && /label: "Connect"/.test(qml), /wallet folder|wallet_dir|password|passwordField/i.test(qml)], [true, false]);
-  check("Vest signs only through the wallet: no module call that signs itself", ["claim_public", "claim_private", "\"create\"", "create_batch", "\"cancel\"", "make_irrevocable", "signal_milestone", "transfer_beneficiary", "pre_claim_summary"].filter(m => qml.includes('call(' + (m.startsWith('"') ? m : '"' + m + '"'))), []);
+  check("0.11.0: both signers offered (Names Wallet default + LEZ wallet folder), password never persisted in QML", [
+    /What do you want to do\?/.test(qml) && /label: "Connect"/.test(qml),
+    /Use a LEZ wallet folder/.test(qml),
+    /Stop using this folder/.test(qml),
+    /secret: true/.test(qml),
+    /Qt\.labs\.settings|Settings\s*\{/.test(qml),
+  ], [true, true, true, true, false]);
+  check("0.11.0: wallet-folder writes use pre_claim_summary, wallet_send_start/status, claim_private_start/status and confirmation sheets (never blocking sends)", [
+    qml.includes('call("pre_claim_summary"'),
+    qml.includes('call("wallet_send_start"'),
+    qml.includes('call("wallet_send_status"'),
+    qml.includes('call("claim_private_start"'),
+    qml.includes('call("claim_private_status"'),
+    qml.includes('call("claim_public"'),
+    qml.includes('call("claim_private"'),
+    qml.includes('call("close_wallet"'),
+  ], [true, true, true, true, true, false, false, true]);
   check("several wallets: Vest offers the choice", [/root\.namesState === "choose"/.test(qml), /wallet\.wallets/.test(qml)], [true, true]);
 }
 
@@ -544,7 +567,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("until: a milestone has no date", L.untilLine(row({ kind: "milestone" }), NOW), "Nothing to claim until the creator says the next milestone is reached.");
   check("unvested row: from the LNS name", L.unvestedRow(later, { ["0a".repeat(32)]: "alice" }, NOW), { label: "Schedule 3 · 1,000 LEZ from alice", detail: "until " + L.dateText(NOW + DAY) });
   check("unvested row: from a short address without a name", /^Schedule 3 · 1,000 LEZ from \w{6}…\w{4}$/.test(L.unvestedRow(later, {}, NOW).label), true);
-  check("scan line: block X of Y while reading", L.scanLine({ to_block: 40000, tip: 45883, done: false }), "Looking for schedules on the chain… block 40,000 of 45,883");
+  check("scan line: Up to block N of M · K found while reading", L.scanLine({ to_block: 40000, tip: 45883, known: 12, pending: 4, done: false }), "Up to block 40,000 of 45,883 · 12 found, 4 still loading");
   check("scan line: quiet once at the tip, or before the first answer", [L.scanLine({ to_block: 45883, tip: 45883, done: true }), L.scanLine(null), L.scanLine({ done: false })], ["", "", "Looking for schedules on the chain…"]);
   const names = { ["0a".repeat(32)]: "alice", ["0b".repeat(32)]: "bob" };
   check("new line: one schedule", L.newLine([{ creator: "0a".repeat(32) }], names), "New: 1 schedule from alice");
@@ -561,22 +584,22 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, false, false, false]);
   {
     const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
-    check("Main.qml starts first discover when connected becomes true, not before", [
-      qml.includes("onConnectedChanged:"),
-      qml.includes("if (!connected || !accountsSent || scanStarted) return"),
+    check("Main.qml starts first discover when chainOpen becomes true, not before", [
+      qml.includes("onChainOpenChanged:"),
+      qml.includes("if (!chainOpen || (activeSigner === \"names\" && !accountsSent) || scanStarted) return"),
       qml.includes('if (!scanStarted && namesState === "connected")')
     ], [true, true, false]);
-    check("Main.qml refreshes list when discover reports changed or found",
-      qml.includes("if (Logic.scanHasChanges(r)) scanFoundUnread = true"), true);
+    check("Main.qml refreshes list when discover reports changed, found, or an unloaded complete disk scan",
+      qml.includes("if (Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)) scanFoundUnread = true"), true);
     check("Main.qml stops scanTimer, resets scan state, clears module accounts, and drops stale discover replies on disconnect", [
-      qml.includes("scanTimer.stop()"),
+      qml.includes("running: root.chainOpen && root.scanStarted && root.scanDone && !root.scanBusy && root.scanFailures === 0"),
       qml.includes('call("set_accounts", ["[]"], function() {})'),
-      qml.includes("if (!connected || gen !== scanGen)"),
+      qml.includes("if (!chainOpen || gen !== scanGen)"),
       qml.includes("if (!connected) { scanTimer.restart(); return }")
     ], [true, true, true, false]);
     check("Main.qml hides scanning line during scanProblem and clears scan state in saveNetwork", [
-      qml.includes('visible: root.connected && root.scanText !== "" && root.scanProblem === ""'),
-      /function saveNetwork\(\)[\s\S]{0,160}resetScan\(\)/.test(qml)
+      qml.includes('visible: root.chainOpen && root.scanText !== "" && root.scanProblem === ""'),
+      /function saveNetwork\(\)[\s\S]{0,1500}resetScan\(\)/.test(qml)
     ], [true, true]);
   }
 }
@@ -637,7 +660,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.receiptTo(null, "ab".repeat(32), "ab".repeat(32), [{ name: "bob", base58: "Other" }]) === L.base58Of("ab".repeat(32))
   ], ["AcctNames", "AcctVest", "AcctVest", ID, true]);
   check("Main.qml: the create receipt uses what was sent, not the form after approval", [
-    /var creatorId = cCreator/.test(qml), /var sentPayee = root\.payee/.test(qml),
+    /var creatorId = payer \? payer\.id : cCreator/.test(qml), /var sentPayee = root\.payee/.test(qml),
     /Logic\.receiptTo\(sentPayee, p\.beneficiary, typed, built\.resolved\)/.test(qml),
     /var payerAcct = findById\(publicAccounts, cCreator\)/.test(qml)
   ], [true, true, true, false]);
@@ -680,10 +703,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('text: "Network settings"; onPressed: root.tab = "settings"')
   ], [true, true, true]);
 
-  // Finding #6: schedule code copy uses base58 consistently across detail and managed schedules.
-  check("Main.qml copies base58 schedule codes consistently", [
-    qml.includes('root.copy(Logic.base58Of(root.selected.address), "code:" + root.selected.id)'),
-    qml.includes('root.copy(Logic.base58Of(managed.modelData.address), "managedCode:" + managed.modelData.id)')
+  // Finding #6 + Job D: schedule code copy uses scheduleShareCode (base58 + token id for token schedules) consistently.
+  check("Main.qml copies schedule share codes consistently", [
+    qml.includes('root.copy(Logic.scheduleShareCode(root.selected.address, root.selected.token), "code:" + root.selected.id)'),
+    qml.includes('root.copy(Logic.scheduleShareCode(managed.modelData.address, managed.modelData.token), "managedCode:" + managed.modelData.id)')
   ], [true, true]);
 
   // Finding #14: labelled strips Public/ and resolves hex names; createSummary includes beneficiary_base58.
@@ -781,7 +804,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.walletDisplayName({ module: "xwallet", display_name: "X Wallet" }),
     L.walletDisplayName(null)
   ], ["Names Wallet", "X Wallet", ""]);
-  check("Main.qml hides menu before connecting", qml.includes("readonly property bool menuShown: connected\n"), true);
+  check("Main.qml shows menu once chain is readable or a signer is active", qml.includes("readonly property bool menuShown: chainOpen || hasSigner\n"), true);
 
   // V8: scanProblemLine strips repeated retry wording and doubled punctuation.
   check("scanProblemLine: strips repeated 'Try again in a minute' and trailing punctuation", [
@@ -876,8 +899,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
     "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
     "Names Wallet is proving the claim on this computer: 4 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
-    "Sent; waiting for a block…",
-    "Sent; waiting for a block…",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
     "You declined the private claim in Names Wallet. Nothing was sent."
   ]);
 
@@ -909,9 +932,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
   const factRow = readFileSync(new URL("./qml/kit/FactRow.qml", import.meta.url), "utf8");
 
-  // N1(e): refresh clears scanProblem and retries discoverOnce when connected and idle.
+  // N1(e): refresh clears scanProblem and retries discoverOnce when chainOpen and idle.
   check("Main.qml refresh() clears scanProblem and retries discoverOnce()",
-    /function refresh\(\)[\s\S]{0,600}if \(connected && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
+    /function refresh\(\)[\s\S]{0,1200}if \(chainOpen && !scanBusy\)\s*\{\s*scanProblem = ""\s*discoverOnce\(\)\s*\}/.test(qml), true);
 
   // N2 + single zero-amount wording: DECIMALS = 0, Main.qml reads native_decimals and uses "Amount".
   check("N2: DECIMALS is 0 and Main.qml reads info.network.native_decimals and uses Amount wording", [
@@ -923,7 +946,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // N3 + guide link wrapping at 390 wide.
   check("N3: narrow 390px layout uses GridLayout in Choice/ImportRow/FactRow and wraps vest.guideLink", [
-    /component Choice:[\s\S]{0,900}GridLayout \{/.test(qml),
+    /component Choice:[\s\S]{0,1100}GridLayout \{/.test(qml),
     /component ImportRow: GridLayout \{/.test(qml),
     /objectName: "vest\.guideLink"[\s\S]{0,400}wrapMode: Text\.Wrap/.test(qml),
     /objectName: "vest\.guideLink"[\s\S]{0,400}Math\.min\(implicitWidth, parent\.width\)/.test(qml),
@@ -1049,9 +1072,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, false,
     false, false, true, false,
     tx,
-    "Sent · transaction c6d0f1…3e3a; waiting for its block.",
-    "Sent; waiting for its block.",
-    "Sent · transaction c6d0f1…3e3a; waiting for its block."
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking."
   ]);
   check("P1: Main.qml handles isSentWaiting as progress and polls with pendingPollTimer", [
     qml.includes("Logic.isSentWaiting(v)"),
@@ -1173,12 +1196,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Milestone 2: enter a whole number of LEZ, for example 1000."
   ]);
 
-  // P17: Don't claim sets a plain result line under claim.
+  // P17: Don't claim sets a plain result line under claim (via Logic.cancelClaimResultLine).
   const cancelClaimBlock = qml.slice(qml.indexOf("function cancelClaim()"), qml.indexOf("function withdrawClaim()"));
   check("P17: cancelClaim sets resultAt, resultFor and plain withdrawn/not-sent message", [
     cancelClaimBlock.includes('resultAt = "claim"'),
     cancelClaimBlock.includes("resultFor = scheduleId"),
-    cancelClaimBlock.includes("Nothing was sent. The request in Names Wallet was withdrawn.")
+    cancelClaimBlock.includes("Logic.cancelClaimResultLine(")
+      && L.cancelClaimResultLine({ hadRequest: true }) === "Nothing was sent. The request in Names Wallet was withdrawn."
   ], [true, true, true]);
 
   // P19: fromModule uses token_name for tokenLabel when present (base58 short id fallback).
@@ -1374,7 +1398,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     return [sum, rc.rows[1], rc.rows[2]];
   })(), [
     "Create a Vest schedule: 1,000 Acme from this account, to alice (" + L.short(ID) + "), plus 12,000,000 LEZ fee float",
-    { key: "Token", value: "Acme · " + L.short(DEF1_B58), addr: DEF1_B58 },
+    { key: "Token", value: "Acme · " + DEF1_B58, addr: DEF1_B58, fullShown: true },
     { key: "Claim fee float", value: "12,000,000 LEZ (6,000,000 LEZ per private claim)" }
   ]);
 
@@ -1545,8 +1569,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Proving in Names…",
     "Proving in Names…",
     "Sending…",
-    "Waiting for its block…",
-    "Waiting for its block…",
+    "Sent",
+    "Sent",
     true
   ]);
 
@@ -1735,9 +1759,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes('"vest.privateFeeWait"'),
   ], ["Names Wallet runs the claim once without proving to size the fee. This usually takes about a minute, longer on a busy computer. (1 min 15 s so far)", true, true]);
   check("R5-9: balances are read again on each scan tick and when Vest is shown", [
-    qml.includes("onTriggered: { root.refreshBalances(); root.discoverOnce() }"),
+    qml.includes("root.discoverOnce()") && qml.includes("root.refreshBalances()") && qml.indexOf("root.discoverOnce()", qml.indexOf("id: scanTimer")) < qml.indexOf("root.refreshBalances()", qml.indexOf("id: scanTimer")),
     qml.includes("onVisibleChanged: if (visible) refreshBalances()"),
-    qml.includes('if (tab === "pay") refreshBalances()'),
+    qml.includes('if (tab === "pay" || tab === "settings") refreshBalances()'),
   ], [true, true, true]);
   check("scan: an RPC error is retried with backoff, not after a minute", [
     [1, 2, 3, 6, 10].map(L.scanRetryDelay),
@@ -1798,8 +1822,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     both("", sent, true),
     both("claim", pending, false),
     both("", pending, false),
-    qml.includes("visible: Logic.claimCancelShown(root.workingOn, root.claimRequest)"),
-    qml.includes("visible: Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))"),
+    qml.includes("Logic.claimCancelShown(root.workingOn, root.claimRequest)"),
+    qml.includes("Logic.claimWithdrawShown(root.workingOn, root.claimRequest, !!(root.confirm && root.confirm.isPrivate))"),
   ], [
     [true, false],
     [true, false],
@@ -1824,7 +1848,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { id: A2, base58: L.base58Of(A2) }, { id: A3, base58: L.base58Of(A3) }], {}),
     L.actingForLine([{ id: A1, base58: L.base58Of(A1), name: "alice" }, { base58: "Zz9", "private": true }], {}),
     L.actingForLine([{ base58: "Zz9", "private": true }, { account: "Private/Yy8", account_kind: "private" }], {}),
-    qml.includes("visible: root.tab === \"claimable\" && root.connected && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0"),
+    qml.includes("visible: root.tab === \"claimable\" && root.chainOpen && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0"),
     qml.includes("root.scanDone && !root.loading && !root.listPending && root.unvestedSchedules.length === 0"),
     qml.includes("visible: root.receiveScanWaiting"),
     qml.includes("Heading { text: Logic.scanWaitLine(root.scan || root.scanSeen) }"),
@@ -1833,7 +1857,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("text: root.actingForText"),
   ], [
     "Still looking for schedules on the chain…",
-    "Still looking for schedules on the chain… block 12,000 of 345,678",
+    "Up to block 12,000 of 345,678 · 0 found",
     "",
     "",
     "Acting for alice · " + L.short(L.base58Of(A1)),
@@ -1928,7 +1952,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.10.6: app version (journey fixes; module 0.9.3, >=0.9.3)", meta.version, "0.10.6");
+  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.0");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -1966,15 +1990,16 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const holdingsBlock = qml.slice(qml.indexOf("function readTokenHoldings()"), qml.indexOf("function scheduleBalanceRetry("));
   const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
   const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
-  const guard = 'Logic.answerCurrent(gen, root.connGen, root.namesState === "connected")';
+  const acctGuard = 'Logic.answerCurrent(gen, root.connGen, root.hasSigner)';
+  const listGuard = 'Logic.listAnswerCurrent(gen, root.connGen, root.canReadChain, root.loading, ';
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
-    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(guard) < readAccountsBlock.indexOf("accounts = a.accounts"),
-    holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(guard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
-    // vt2 item 2: the `now` read moved to readClock, with the same guard.
-    readChainBlock.includes(guard) && readChainBlock.includes("readClock(false)")
-      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + guard + ') return'),
-    readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
-    readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
+    readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(acctGuard) < readAccountsBlock.indexOf("applyWalletAccounts(a.accounts"),
+    holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(acctGuard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
+    // vt2 item 2 + Job P #3: readClock and readChain guard via listAnswerCurrent (before loading = false).
+    readChainBlock.includes(listGuard + 'l)') && readChainBlock.includes("readClock(false)")
+      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + listGuard + 'n)) return'),
+    readChainBlock.indexOf("if (!stillCurrent) return") < readChainBlock.indexOf("schedules = Logic.mergeScheduleList("),
+    readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!stillCurrent) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
     qml.includes("readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)"),
   ], [true, true, true, true, true, true, true]);
@@ -1994,29 +2019,21 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Create is off: Vest only accepts tokens made with the network's token program. Choose another token, or pay in LEZ.",
     "", "", true]);
 
-  // Item 3: another of my accounts
+  // Item 3 (updated for RULE FROM THE OWNER): no other-public-account picker for token schedules;
+  // native LEZ schedules keep "Another of my accounts", while token schedules return [].
   const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
-  check("claim to another of my accounts: each shared public account (not the beneficiary, not private) with its token status", dests.map(d => [d.id, d.status, d.detail, d.usable]), [
-    ["Public/" + b(OTHER1), "holds", "Holds VESTTEST", true],
-    ["Public/" + b(OTHER2), "other", "Holds GOLD", false],
-    ["Public/" + b(OTHER3), "free", "Free: set up its VESTTEST holding first", true],
-  ]);
-  check("claim to another of my accounts: labels and the one sentence why a greyed account can't", [
-    dests[0].label, dests[1].label, dests[1].why, dests[0].why,
-  ], [
-    L.short(b(OTHER1)), "bob · " + L.short(b(OTHER2)),
-    "This account already holds GOLD, and an account holds one token at a time, so it can't receive VESTTEST.", "",
-  ]);
-  check("claim to another of my accounts: LEZ schedules work to any account; holdings not read yet; old Names Wallet", [
-    L.claimDestinations(lez, accounts, holdings, true, false, {}).map(d => [d.status, d.detail, d.usable]),
-    L.claimDestinations(sched, accounts, [], false, false, {}).map(d => d.status),
-    L.claimDestinations(sched, accounts, holdings, true, true, {}).map(d => [d.status, d.usable]),
+  check("one account per token: claimDestinations returns [] for token schedules and lists other public accounts for LEZ only", [
+    dests,
+    L.claimDestinations(lez, accounts, holdings, true, false, {}).map(d => [d.id, d.status, d.detail, d.usable]),
     L.claimDestinations(null, accounts, holdings, true, false, {}),
-    L.claimDestinations(sched, [accounts[0]], holdings, true, false, {}),
+    L.claimDestinations(lez, [accounts[0]], holdings, true, false, {}),
   ], [
-    [["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true], ["lez", "Receives LEZ", true]],
-    ["unknown", "unknown", "unknown"],
-    [["blocked", false], ["blocked", false], ["blocked", false]],
+    [],
+    [
+      ["Public/" + b(OTHER1), "lez", "Receives LEZ", true],
+      ["Public/" + b(OTHER2), "lez", "Receives LEZ", true],
+      ["Public/" + b(OTHER3), "lez", "Receives LEZ", true],
+    ],
     [],
     [],
   ]);
@@ -2061,35 +2078,40 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const rust = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
   const modMeta = JSON.parse(readFileSync(new URL("./module/metadata.json", import.meta.url), "utf8"));
   const appMeta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("claim to another of my accounts: the module offers claim_call_to (0.8.2) and Vest needs it", [
+  check("claim to another of my accounts: the module offers claim_call_to (0.8.2) and Vest 0.11.0 needs module 0.10.0", [
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.9.3", ">=0.9.3"]);
+  ], [true, "0.10.0", ">=0.10.0"]);
 
-  // Item 4: the beneficiary's slot is taken
-  check("slot taken: said before any press when the beneficiary's account holds another token", [
-    L.slotTakenLine(sched, holdings),
-    L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")]),
-    L.slotTakenLine(sched, []),
-    L.slotTakenLine(lez, holdings),
-    L.slotTakenLine(null, holdings),
-    L.slotTakenLine(sched, [holding(BEN, OTOK, null)]),
+  // Item 4 (updated for Job G ATA): with ATA configured (default), a beneficiary holding another
+  // token NEVER blocks public claims (they go to the fixed ATA). Only when a custom network has
+  // no ATA program (`ataConfigured === false`) does slotTakenLine warn.
+  check("slot taken: said before any press when beneficiary holds another token and no account holds this token", [
+    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")]), // ATA default -> not blocked!
+    L.slotTakenLine(sched, [holding(BEN, OTOK, "GOLD")], false),
+    L.slotTakenLine(sched, holdings, false), // OTHER1 holds VESTTEST -> not blocked!
+    L.slotTakenLine(sched, [holding(BEN, TOK, "VESTTEST")], false),
+    L.slotTakenLine(sched, [], false),
+    L.slotTakenLine(lez, holdings, false),
+    L.slotTakenLine(null, holdings, false),
+    L.slotTakenLine(sched, [holding(BEN, OTOK, null)], false),
   ], [
-    "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
-    "", "", "", "",
-    "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't receive VESTTEST. Claim to another of your accounts, or privately.",
+    "",
+    "Your account " + L.short(b(BEN)) + " already holds GOLD, so it can't hold VESTTEST too. Claim privately instead.",
+    "", "", "", "", "",
+    "Your account " + L.short(b(BEN)) + " already holds token " + L.short(b(OTOK)) + ", so it can't hold VESTTEST too. Claim privately instead.",
   ]);
-  check("slot taken: a working destination is preselected (holds, then free, then private), none when nothing works", [
-    L.workingDestination(dests, ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status !== "holds"), ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status === "other"), ["Private/Zz9"]),
-    L.workingDestination(dests.filter(d => d.status === "other"), []),
+  const lezDests = L.claimDestinations(lez, accounts, holdings, true, false, {});
+  check("slot taken: workingDestination picks usable destination or falls back to private", [
+    L.workingDestination(lezDests, ["Private/Zz9"]),
+    L.workingDestination([], ["Private/Zz9"]),
+    L.workingDestination([], []),
     L.workingDestination([], null),
-  ], ["Public/" + b(OTHER1), "Public/" + b(OTHER3), "Private/Zz9", "", ""]);
-  check("slot taken: Main.qml shows the warning, greys My public account and preselects only over the default", [
+  ], ["Public/" + b(OTHER1), "Private/Zz9", "", ""]);
+  check("slot taken: Main.qml shows the warning, guards public choice and preselects only over the default", [
     qml.includes('objectName: "vest.slotTakenLine"'),
-    qml.includes('enabled: root.slotTakenText === ""'),
+    qml.includes('enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""'),
     qml.includes('if (claimDest !== "public" || confirm !== null || !selected || slotTakenText === "") return'),
     qml.includes('if (claimDest.indexOf("Public/") === 0 && confirm === null && !(chosenOther && chosenOther.usable)) pickQuietly(function() { claimDest = "public" })'),
     qml.includes("enabledNow: root.claimDestUsable"),
@@ -2100,7 +2122,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER1), account_kind: "public" }, { account: "Private/Zz9", account_kind: "private" }]), {}),
     L.actingForLine(L.grantedRows([{ account: "Public/" + b(OTHER2), account_kind: "public" }]), { [OTHER2]: "bob" }),
     L.grantedRows(null),
-    qml.includes("Logic.actingForLine(grantedAccounts.length ? grantedAccounts : accounts, names)"),
+    qml.includes('Logic.actingForLine(\n        activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts,\n        names,'),
     qml.includes("root.grantedAccounts = Logic.grantedRows(granted)"),
   ], [
     "Acting for " + L.short(b(OTHER1)) + " and 1 private account",
@@ -2112,7 +2134,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("if (r.tip) scanSeen = r"),
     qml.slice(qml.indexOf("function resetScan()"), qml.indexOf("function startScan()")).includes("scanSeen"),
     qml.slice(qml.indexOf("function saveNetwork()"), qml.indexOf("function doImport()")).includes("scanSeen = null"),
-  ], ["Still looking for schedules on the chain… block 7,989 of 10,282", true, false, true]);
+  ], ["Up to block 7,989 of 10,282 · 0 found", true, false, true]);
   const disclosure = "Privacy disclosure — claim to a private account\nClaiming 611,061 LEZ from schedule 0.\nVisible on-chain: the claim amount (611,061 LEZ), the beneficiary address (4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND), and the vesting schedule address.\nThe fee is paid in public from alice (4gqTip…).\nNot traceable: the destination private account (Private/E4nLMPqtAXS9yS7HBzAHwDwNYK9zmShAFDny7FzLY) and any subsequent movements of the claimed tokens.\nA one-time address receives it; only your wallet can link it to your account.";
   check("privacy disclosure: a title and paragraphs, long ids shortened", L.disclosureParts(disclosure), {
     title: "Privacy disclosure — claim to a private account",
@@ -2209,7 +2231,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     writeBlock.includes("var otherProgram = Logic.callProgramProblem(r, targetSchedule)"),
     writeBlock.indexOf("Logic.callProgramProblem(r, targetSchedule)") < writeBlock.indexOf("wallet.proposeCall("),
     graveBlock.includes('namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)]'),
-    qml.includes('"Added schedule " + Logic.scheduleNumber(r)'),
+    qml.includes("Logic.importResultLine(r, inserted, a.account, root.hasSigner)"),
   ], [true, true, true, true, true, true, true, true]);
   // New schedules: the create call is the module's, which builds it for the current program only.
   check("two deployments: the view never names a program when it creates", /create_call", \[[^\]]*program/.test(qml), false);
@@ -2244,18 +2266,17 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.holdingsForSchedule(older, [holding(OTHER, DEF, "VESTTEST")], [], true, NEW_TOKEN),
   ], [[holding(OTHER, DEF, "VESTTEST")], [holding(BEN, DEF, "VESTTEST")], null, null, null, [holding(OTHER, DEF, "VESTTEST")],
     [holding(OTHER, DEF, "VESTTEST")], null]);
-  const dests = (h) => L.claimDestinations(older, accounts, h || [], h !== null, false, {});
-  check("vt1 item 1: \"Another of my accounts\" says an account holding VESTTEST on the earlier token program holds it (not \"Free\")", [
-    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].status,
-    dests(L.holdingsForSchedule(older, [], earlierHoldings, true))[0].detail,
-    dests(L.holdingsForSchedule(older, [], [{ program: OLD, error: "busy" }], true))[0].status,
+  check("vt1 item 1: receiverTokenStatus finds the account holding VESTTEST on the earlier token program automatically (no picker)", [
+    L.receiverTokenStatus(older, L.holdingsForSchedule(older, [], earlierHoldings, true), true, [], "names", false, {}).ready,
+    L.receiverTokenStatus(older, L.holdingsForSchedule(older, [], earlierHoldings, true), true, [], "names", false, {}).destAccount,
+    L.receiverTokenStatus(older, [], false, [], "names", false, {}).loading,
     L.slotTakenLine(older, L.holdingsForSchedule(older, [holding(BEN, "63".repeat(32), "GOLD")], [{ program: OLD, token_program: OLD_TOKEN, holdings: [] }], true)),
-  ], ["holds", "Holds VESTTEST", "unknown", ""]);
+  ], [true, L.base58Of(OTHER), true, ""]);
   check("vt1 item 1: Main.qml keeps the earlier holdings and picks them per schedule", [
     between("function readTokenHoldings()", "function scheduleBalanceRetry(").includes("tokenHoldingsEarlier = r.earlier || []"),
     qml.includes("Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)"),
     qml.includes("Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null,"),
-    qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [])"),
+    qml.includes("Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured)"),
     between("function onDisconnected()", "function discoverOnce()").includes("tokenHoldingsEarlier = []"),
   ], [true, true, true, true, true]);
 
@@ -2285,8 +2306,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)"),
   ], [true, true, true, true, true]);
 
-  check("vt1 item 3: a card left for another schedule (nothing waiting in Names) doesn't hide this one's Check claim", [
-    qml.includes('(root.confirm === null || (!root.claimRequest && String(root.confirm.id) !== String(root.selected.id)))'),
+  check("vt1 item 3: a card left for another schedule (nothing waiting in Names or proving) doesn't hide this one's Check claim", [
+    qml.includes('(root.confirm === null || (!root.claimRequest && !root.walletPrivateJob && String(root.confirm.id) !== String(root.selected.id)))'),
   ], [true]);
 
   // Item 4
@@ -2363,7 +2384,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "The tokens are in your account. Come back when more unlocks.",
   ]);
   check("vt1 item 7: Main.qml says which, for public and private claims", [
-    qml.includes("isToken: !Logic.isNative(s.token), vestsOverTime"),
+    qml.includes("isToken: !Logic.isNative(s.token),") && qml.includes("vestsOverTime: Logic.vestsOverTime(s),"),
     qml.includes("native: c.isToken === false"),
     qml.includes('Logic.nextLine("claim", { isPrivate: true, native: !isToken,'),
   ], [true, true, true]);
@@ -2448,24 +2469,29 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     between("function askGrave(", "function doGrave()").includes("readChain()") && !between("function askGrave(", "function doGrave()").includes('if (kind === "cancel") readChain()'),
   ], [true, true, true, true]);
 
-  // Item 7: the earlier Vest is said while it is scanned after the current one reached the tip.
-  const earlierScan = { done: false, from_block: 12897, to_block: 12897, tip: 12897, earlier: [{ program: "H4", from_block: 5000, to_block: 6200, floor: 2690, done: false }] };
-  check("vt2 item 7: \"in the earlier Vest (block X of Y)\" once the current Vest is at the tip", [
+  // Item 7 (updated by Job L #4): the headline always reports the current deployment's progress and
+  // count; an earlier deployment is a second, smaller line only while it is still scanning.
+  const earlierScan = { done: false, from_block: 12897, to_block: 12897, tip: 12897, known: 200, own_known: 200, earlier: [{ program: "H4", from_block: 5000, to_block: 6200, floor: 2690, done: false, known: 0 }] };
+  check("vt2 item 7 / Job L #4: headline stays on current Vest; earlier Vest has its own second line only while scanning", [
     L.scanWaitLine(earlierScan),
     L.scanLine(earlierScan),
-    L.scanWaitLine({ ...earlierScan, earlier: [{ from_block: null, to_block: null, done: false }] }),
+    L.earlierScanLine(earlierScan),
+    L.earlierScanLine({ ...earlierScan, earlier: [{ from_block: null, to_block: null, done: false }] }),
     L.scanWaitLine({ ...earlierScan, to_block: 9000 }),
-    L.scanWaitLine({ ...earlierScan, earlier: [{ to_block: 12897, done: true }] }),
+    L.earlierScanLine({ ...earlierScan, earlier: [{ to_block: 12897, done: true }] }),
     L.scanLine({ ...earlierScan, done: true }),
+    L.earlierScanLine({ ...earlierScan, done: true }),
     L.scanWaitLine({ done: false, from_block: 0, to_block: 12000, tip: 345678 }),
   ], [
-    "Still looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
-    "Looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
-    "Still looking for schedules on the chain… in the earlier Vest",
-    "Still looking for schedules on the chain… block 9,000 of 12,897",
-    "Still looking for schedules on the chain… block 12,897 of 12,897",
+    "Up to block 12,897 of 12,897 · 200 found",
+    "Up to block 12,897 of 12,897 · 200 found",
+    "Earlier Vest: up to block 6,200 of 12,897 · 0 found",
+    "Earlier Vest: looking for schedules on the chain…",
+    "Up to block 9,000 of 12,897 · 200 found",
     "",
-    "Still looking for schedules on the chain… block 12,000 of 345,678",
+    "",
+    "",
+    "Up to block 12,000 of 345,678 · 0 found",
   ]);
 
   // Item 5: every Copy says it copied next to the link pressed, not at the page's bottom.
@@ -2482,7 +2508,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 7, 7, true, true, true]);
+  ], [false, false, true, 19, 19, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -2503,7 +2529,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     (pickBlock.match(/pickQuietly\(function\(\) \{ claimDest = /g) || []).length,
     (pickBlock.match(/[^.]claimDest = /g) || []).length - (pickBlock.match(/\{ claimDest = /g) || []).length,
     qml.includes("pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })"),
-    pageBlock.includes('(root.resultAt === "create" && !(root.tab === "pay" && root.connected))'),
+    pageBlock.includes("Logic.pageResultActive({"),
     qml.includes('objectName: rl.active ? "vest.resultCloseLink" : ""'),
     qml.includes("readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== \"\" && !root.busy"),
   ], [true, true, true, true, 2, 0, true, true, true, true]);
@@ -2522,7 +2548,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const clockBlock = between("readonly property var timedSchedules", "function findById(");
   check("vt2 item 2: Main.qml reads `now` every 60 s only while connected, visible and something unlocks", [
     clockBlock.includes('readonly property var timedSchedules: tab === "pay" ? mySchedules : shownSchedules'),
-    clockBlock.includes("readonly property bool clockWanted: connected && appShown && Logic.anyUnlocking(timedSchedules, viewTime())"),
+    clockBlock.includes("readonly property bool clockWanted: chainOpen && appShown && Logic.anyUnlocking(timedSchedules, viewTime())"),
     clockBlock.includes("root.visible && Qt.application.state !== Qt.ApplicationHidden"),
     clockBlock.includes("Timer { id: clockTimer; interval: 60000; repeat: true; running: root.clockWanted; onTriggered: root.readClock(true) }"),
     clockBlock.includes("if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()"),
@@ -2550,7 +2576,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("0.10.3: lezText is fromBase plus LEZ, unchanged", [L.lezText("1500", 0), L.lezText("94138000", 9), L.lezText("1000000000", 9)], ["1,500 LEZ", "0.094138 LEZ", "1 LEZ"]);
 
   const TKNA = { symbol: "TKNA", name: "Token A", decimals: 18, balance: "100" + E18.slice(1) };
-  const ACME = { symbol: null, name: "Acme", decimals: 0, balance: "1000" };
+  const ACME = { symbol: null, name: "Acme", decimals: null, balance: "1000" };
   check("0.10.3: tokenInfo, tokenUnit and tokenAmountOf: a listed token by its symbol in whole tokens, another in base units", [
     L.tokenInfo(TKNA), L.tokenInfo(ACME), L.tokenInfo({ symbol: "LEZ", decimals: 18 }), L.tokenInfo({ token_name: "TKNA", symbol: "TKNA", decimals: 18 }),
     L.tokenUnit(L.tokenInfo(TKNA)), L.tokenUnit(L.tokenInfo(ACME)), L.tokenUnit(null),
@@ -2558,8 +2584,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.tokenUnitLabel(TKNA), L.tokenAmountHint("TKNA", 18), L.tokenAmountHint("base units of Acme", 0),
     L.decimalsOf(18), L.decimalsOf("18"), L.decimalsOf(39), L.decimalsOf(1.5), L.decimalsOf(undefined),
   ], [
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 }, { listed: false, symbol: "", name: "Acme", decimals: 0 },
-    { listed: false, symbol: "", name: "", decimals: 0 }, { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 }, { listed: false, decimalsKnown: false, symbol: "", name: "Acme", decimals: 0 },
+    { listed: false, decimalsKnown: false, symbol: "", name: "", decimals: 0 }, { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
     "TKNA", "base units of Acme", "base units",
     "100 TKNA", "1.5 TKNA", "1,000 base units of Acme", "7 base units",
     "TKNA", "TKNA, e.g. 1.5", "base units of Acme, e.g. 1000",
@@ -2600,8 +2626,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.tokenCheckLine(checked),
   ], [
     { text: DEF, checking: false, ok: true, error: "", name: "TKNA", symbol: "TKNA", decimals: 18 },
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
-    { listed: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
+    { listed: true, decimalsKnown: true, symbol: "TKNA", name: "TKNA", decimals: 18 },
     null, null, null,
     "Token: TKNA",
   ]);
@@ -2629,20 +2655,24 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const OTHER = "33".repeat(32), OTOK = "63".repeat(32);
   const h = (acct, def, extra) => ({ account: acct, account_base58: L.base58Of(acct), definition: L.base58Of(def), definition_hex: def, balance: "5", ...extra });
   const own = L.short(L.base58Of(BEN));
-  check("0.10.3: the beneficiary's own claim row says when it needs a holding of the token first, like the other rows", [
+  check("0.10.3: ownDestinationDetail names the token's holding account or setup state without offering another account", [
     L.ownDestinationDetail(row, [], true, false, {}),
     L.ownDestinationDetail(row, [h(BEN, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
+    L.ownDestinationDetail(row, [h(OTHER, TOK, { symbol: "TKNA", decimals: 18 })], true, false, {}),
     L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}),
+    L.ownDestinationDetail(row, [h(BEN, OTOK, { name: "Other" })], true, false, {}, [], "names", false),
     L.ownDestinationDetail(row, [], false, false, {}),
     L.ownDestinationDetail(row, [], true, true, {}),
     L.ownDestinationDetail(L.fromModule({ id: 1, beneficiary: BEN, token: "LEZ" }), [], true, false, {}),
-    L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {})[0].detail,
+    L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {}),
   ], [
-    own + " · needs a TKNA holding first",
-    own + " · holds TKNA",
-    own + " · holds another token",
-    own, "Needs Names Wallet 0.21.0", own,
-    "Free: set up its TKNA holding first",
+    "Fixed TKNA account · set up on first claim",
+    own + " · holds 0.000000000000000005 TKNA",
+    L.short(L.base58Of(OTHER)) + " · holds 0.000000000000000005 TKNA",
+    "Fixed TKNA account · set up on first claim",
+    own + " · holds 5 base units of Other",
+    "Checking…", "Needs Names Wallet 0.21.0", own,
+    [],
   ]);
   check("0.10.3: after a holding set-up lands, and when a claim takes the rest", [
     L.setupDoneLine("4J7bxx…abcd", "TKNA"),
@@ -2663,20 +2693,20 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ]);
   check("0.10.3: Main.qml reads the token's decimals for Create and wires the small items", [
     qml.includes("return Logic.toBase(text, root.isTokenCreate ? root.activeTokenDecimals : root.nativeDecimals)"),
-    qml.includes("Logic.createTokenInfo(selectedHolding, customTokenCheck, customTokenField.text)"),
+    qml.includes("Logic.createTokenInfo(selectedPayToken || selectedHolding, customTokenCheck, customTokenField.text)"),
     qml.includes("if (root.activeToken === null) { say(Logic.TOKEN_NOT_CHECKED, true); return }"),
     qml.includes('Logic.tokenAmountProblem(amountField.text, "Amount", tokUnit, root.activeTokenDecimals)'),
-    qml.includes("Logic.shortOfTokenFunds(holding.balance, p.amount, p.tranches, tokUnit, root.activeTokenDecimals)"),
+    qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
-    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names)"),
-    qml.includes("root.setupDone = { id: sid, line: Logic.setupDoneLine(Logic.labelled(c.destAccount, root.names), token) }"),
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob, root.selectedDestAccountHint)"),
+    qml.includes("line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token)"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
     qml.includes("allClaimed: !!c.allClaimed"),
     qml.includes('allClaimed: pa.kind === "claim" && Logic.isFullyClaimed(afterPending)'),
     qml.includes("onConfirmChanged: if (confirm === null) setupDone = null"),
-    qml.indexOf("root.confirm = null\n                    // Vest 0.10.3: said before the claim card that follows.\n                    root.setupDone = {") >= 0,
+    qml.includes("root.confirm = null") && qml.includes("root.setupDone = {"),
   ], [true, true, true, true, true, true, 0, true, true, true, true, true, true, true, true]);
 
   // The profile's tokens: the same list in the SDK profile, the module's built-in copy and the
@@ -2694,6 +2724,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     ["TKNB", "88Zf33VCtg8PGFwgEbdWWtLUcPeb5K5tSz7voB5HmRs9", 18],
     ["COLLATERAL", "FRWmosWX4dgKNio1cK4LD1s2D6GU1qMfyMkFRMMtgvhg", 18],
     ["VESTTEST", "A8gixPChaXwPbMSoC1Pt54pP53Kk3KiXcJacfELubVzm", 0],
+    ["Names", "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk", 0],
   ]]);
 }
 
@@ -2780,13 +2811,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const claim = between("function confirmClaim()", "function cancelClaim()");
   const write = between("function namesWrite(", "// ── ");
   check("Main.qml: the holding set-up prefers its owner (the claim's destination), the claim its beneficiary, every other change the module's caller", [
-    /wallet\.proposeCall\(c\.setup\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.to\)\)\s*\}\s*$/.test(setup),
+    /var prefer = c\.needsAtaSetup \? c\.names\.caller : c\.names\.to[\s\S]*wallet\.proposeCall\(c\.setup\.program[\s\S]*\}, Logic\.callOptions\(prefer\)\)\s*\}\s*$/.test(setup),
     /wallet\.proposeCall\(c\.names\.program[\s\S]*\}, Logic\.callOptions\(c\.names\.caller\)\)\s*\}\s*$/.test(claim),
     /wallet\.proposeCall\(r\.program[\s\S]*\}, Logic\.callOptions\(r\.caller\)\)\s*\}, 120000\)/.test(write),
     (qml.match(/wallet\.proposeCall\(/g) || []).length,
     (qml.match(/Logic\.callOptions\(/g) || []).length,
     /proposePrivateCall\([^\n]*callOptions/.test(qml),
-  ], [true, true, true, 3, 3, false]);
+  ], [true, true, true, 4, 4, false]);
 }
 
 // ── Vest 0.10.6: journey review fixes ──────────────────────────────────────────────────
@@ -2807,8 +2838,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     null,
     { line: "Names Wallet is sending the new schedule…", next: "" },
     { line: "Names Wallet is sending the request…", next: "" },
-    { line: "Sent; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
-    { line: "Sent · transaction c6d0f1…3e3a; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
+    { line: "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.", next: "Vest keeps checking and shows the result here." },
+    { line: "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.", next: "Vest keeps checking and shows the result here." },
     null,
   ]);
   const writeBlock = between("function namesWrite(", "function checkPayee(");
@@ -2844,18 +2875,18 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.resultKept("claim", true, false, false),
   ], [false, false, false, false, true, true, true, true, false]);
   const cancelBlock = between("function cancelClaim()", "function withdrawClaim()");
-  check("0.10.6 item 3: cancelClaim leaves resultSent off", [
+  check("0.10.6 item 3: cancelClaim leaves resultSent off when nothing was sent", [
     qml.includes("property bool resultSent: false"),
-    cancelBlock.includes('say(hadRequest ? "Nothing was sent. The request in Names Wallet was withdrawn." : "Nothing was sent.")'),
+    cancelBlock.includes("if (setupSent) say(msg, false, \"\", false, setupTx, true)") && cancelBlock.includes("else say(msg)"),
   ], [true, true]);
 
-  // Item 4: Choice label wraps at every width, 2-line max + elide on wide, keeping detail on the right.
+  // Item 4 (updated by Job L #5): Choice label wraps cleanly at every width without eliding amount/payer.
   const choiceBlock = between("component Choice: Rectangle", "component ChoiceInline");
   const choiceLabelBlock = choiceBlock.slice(choiceBlock.indexOf("text: choice.label"), choiceBlock.indexOf('objectName: "vest.choiceMark"'));
-  check("0.10.6 item 4: Choice label wraps at every width with two-line elide on wide screens", [
-    choiceLabelBlock.includes("wrapMode: Text.Wrap"),
-    choiceLabelBlock.includes("maximumLineCount: choice.narrow ? 8 : 2"),
-    choiceLabelBlock.includes("elide: choice.narrow ? Text.ElideNone : Text.ElideRight"),
+  check("0.10.6 item 4 / Job L #5: Choice label wraps at every width without cutting off amount and payer", [
+    choiceLabelBlock.includes("wrapMode: Text.WrapAtWordBoundaryOrAnywhere"),
+    choiceLabelBlock.includes("elide: Text.ElideNone"),
+    !choiceLabelBlock.includes("Text.ElideRight"),
     !choiceLabelBlock.includes("Text.NoWrap"),
   ], [true, true, true, true]);
 
@@ -2867,4 +2898,4520 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rmFn.indexOf("clearCreateError()") > rmFn.indexOf("trancheEdits += 1"),
     rmFn.indexOf("trancheCount = cTranches.length") > rmFn.indexOf("clearCreateError()"),
   ], [true, true, true, true]);
+}
+
+// ── Vest 0.11.0: read-only mode + signer picker (Names Wallet or LEZ wallet folder) ─────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const rustLib = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+  const fieldQml = readFileSync(new URL("./qml/kit/Field.qml", import.meta.url), "utf8");
+  const coreCargo = readFileSync(new URL("./module/core/Cargo.toml", import.meta.url), "utf8");
+  const rustCargo = readFileSync(new URL("./module/rust-lib/Cargo.toml", import.meta.url), "utf8");
+
+  // 1. Read-only schedule visibility vs signed-in visibility
+  const sMine = L.fromModule({ id: 0, claimable: "100", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: true } });
+  const sOther = L.fromModule({ id: "addr1", claimable: "200", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: false } });
+  const sUnvested = L.fromModule({ id: "addr2", claimable: "0", claimed: "0", total: "1000", cancelled: false, mine: { beneficiary: false } });
+  check("0.11.0: visibleSchedules shows all chain schedules in read-only mode and only mine with a signer", [
+    L.visibleSchedules([sMine, sOther, sUnvested], "claimable", true).length,
+    L.visibleSchedules([sMine, sOther, sUnvested], "claimable", false).length,
+    L.visibleSchedules([sMine, sOther, sUnvested], "unvested", false).length,
+    L.visibleMenuItems([sMine, sOther, sUnvested], true)[0].count,
+    L.visibleMenuItems([sMine, sOther, sUnvested], false)[0].count,
+    L.visibleMenuItems([sMine, sOther, sUnvested], false)[1].count,
+  ], [1, 2, 1, 1, 2, 1]);
+
+  // 2. Signer banner states (no wallet, locked wallet folder, other zone, signed in)
+  check("0.11.0: signerBanner covers read-only, locked folder, other zone, and hides when signed in", [
+    L.signerBanner({ hasSigner: true, namesState: "connected" }),
+    L.signerBanner({ hasSigner: false, namesState: "choose" }),
+    L.signerBanner({ hasSigner: false, namesState: "missing" }).mode,
+    L.signerBanner({ hasSigner: false, walletFolderLocked: true, walletDir: "~/.lee/wallet", namesState: "missing" }).mode,
+    L.signerBanner({ hasSigner: false, walletFolderLocked: true, walletDir: "~/.lee/wallet", namesState: "missing" }).body.includes(L.WALLET_LOCKED_TEXT),
+    L.signerBanner({ hasSigner: false, namesState: "otherZone", networkName: "lez-testnet" }).mode,
+  ], [null, null, "readonly", "locked", true, "otherZone"]);
+
+  // 3. Plain one-sentence wallet-folder errors
+  check("0.11.0: walletFolderError maps missing folder, locked, wrong password, and wrong network to plain sentences", [
+    L.walletFolderError("no wallet at /tmp/nope"),
+    L.walletFolderError("the wallet is encrypted: give its password"),
+    L.walletFolderError("AEAD decrypt failed"),
+    L.walletFolderError("https://rpc serves zone aa, not bb"),
+    L.walletFolderError(""),
+  ], [
+    "No LEZ wallet folder found at that path.",
+    "This wallet folder is locked. Enter its password to open it.",
+    "Wrong password for this wallet folder.",
+    "This network does not match the expected chain or zone. Check Network settings.",
+    "Couldn't open the wallet folder.",
+  ]);
+
+  // 4. Read-only action notices
+  check("0.11.0: needsSignerLine explains each action and names both signers", [
+    L.needsSignerLine("claim"),
+    L.needsSignerLine("create"),
+    L.needsSignerLine("transfer"),
+    L.needsSignerLine("manage"),
+  ].every(t => t.includes("Names Wallet") && t.includes("LEZ wallet folder")), true);
+
+  // 5. Wallet-folder public claim fee summary
+  check("0.11.0: walletPublicFee formats simulated fee, covered, short, and reverts", [
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: true, fee_available_display: "10,000,000 LEZ" }, 0).ok,
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: false, short_by: "200000", short_by_display: "200,000 LEZ" }, 0).ok,
+    L.walletPublicFee({ claimable: "100", estimated_fee: "466192", estimated_fee_display: "466,192 LEZ", fee_simulated: true, fee_covered: false, short_by: "200000", short_by_display: "200,000 LEZ" }, 0).status.includes("200,000 LEZ"),
+    L.walletPublicFee({ claimable: "100", estimated_fee: "0", fee_simulated: true, revert_reason: "no token holding" }, 0).ok,
+    L.walletPublicFee({ claimable: "0", estimated_fee: "0", fee_simulated: false }, 0).ok,
+  ], [true, false, true, false, false]);
+
+  // 6. Wallet-folder private claim check (covered + short of gas + full disclosure)
+  const privDisc = "Privacy disclosure — claim to a private account\nNot traceable: Private/Dest";
+  const privCov = L.walletPrivateCheck({
+    claimable: "31333", estimated_fee: "5559408", estimated_fee_display: "5,559,408 LEZ",
+    fee_reserve: "5657976", fee_reserve_display: "5,657,976 LEZ",
+    fee_needed: "5657976", fee_needed_display: "5,657,976 LEZ",
+    fee_available: "28431410", fee_available_display: "28,431,410 LEZ",
+    short_by: "0", short_by_display: "0 LEZ",
+    fee_simulated: true, fee_covered: true, beneficiary: "11".repeat(32),
+    beneficiary_base58: L.base58Of("11".repeat(32)), disclosure: privDisc,
+  }, 0, { ["11".repeat(32)]: "alice" });
+  const privShort = L.walletPrivateCheck({
+    claimable: "31333", estimated_fee: "5559408", estimated_fee_display: "5,559,408 LEZ",
+    fee_reserve: "5657976", fee_reserve_display: "5,657,976 LEZ",
+    fee_needed: "5657976", fee_needed_display: "5,657,976 LEZ",
+    fee_available: "2000000", fee_available_display: "2,000,000 LEZ",
+    short_by: "3657976", short_by_display: "3,657,976 LEZ",
+    fee_simulated: true, fee_covered: false, beneficiary: "11".repeat(32),
+    beneficiary_base58: L.base58Of("11".repeat(32)), disclosure: privDisc,
+  }, 0, { ["11".repeat(32)]: "alice" });
+  check("0.11.0: walletPrivateCheck passes when covered, blocks with exact shortfall when short, and preserves disclosure", [
+    privCov.parsed.ok,
+    privCov.disclosure,
+    privShort.parsed.ok,
+    privShort.parsed.status.includes("3,657,976 LEZ"),
+    privShort.parsed.status.includes("2,000,000 LEZ"),
+    privShort.parsed.status.includes("5,657,976 LEZ"),
+  ], [true, privDisc, false, true, true, true]);
+
+  // 7. Proving progress wording + elapsed time
+  check("0.11.0: walletProvingLine shows required proving notice and elapsed time", [
+    L.walletProvingLine(1000, 1000),
+    L.walletProvingLine(1000, 43000),
+    L.walletProvingLine(1000, 136000),
+  ], [
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 0 s.",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 42 s.",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 2 min 15 s.",
+  ]);
+
+  // 8. Confirmation sheets for wallet-folder direct writes
+  const sampleSched = L.fromModule({ id: 2, beneficiary: "22".repeat(32), creator: "11".repeat(32), cancel_authority: "11".repeat(32), milestone_authority: "11".repeat(32), total: "1000", total_display: "1,000 LEZ", claimed: "0", claimed_display: "0 LEZ", locked: "1000", locked_display: "1,000 LEZ" });
+  const nameMap = { ["11".repeat(32)]: "alice", ["22".repeat(32)]: "bob" };
+  check("0.11.0: walletActionSheet states what will be sent and from which account for all 5 write kinds", [
+    L.walletActionSheet("create", { kind: "linear", amountDisplay: "1,000 LEZ", toLabel: "bob", creator: "11".repeat(32) }, nameMap).from.includes("alice"),
+    L.walletActionSheet("cancel", { schedule: sampleSched }, nameMap).from.includes("alice"),
+    L.walletActionSheet("irrevocable", { schedule: sampleSched }, nameMap).from.includes("alice"),
+    L.walletActionSheet("signal", { schedule: sampleSched, index: 0, amountDisplay: "400 LEZ" }, nameMap).what.includes("Milestone 1 (400 LEZ)"),
+    L.walletActionSheet("transfer", { schedule: sampleSched, targetLabel: "carol" }, nameMap).from.includes("bob"),
+  ], [true, true, true, true, true]);
+
+  // 9. QML & module wiring invariants (no startup wallet reset, no blocking card, masked password, exported module methods, wording rules, render scenarios, module Cargo versions)
+  check("0.11.0: Main.qml removes startup wallet reset and blocking card, masks password, wires sheets and proving poller", [
+    !qml.includes('Heading { text: "Vest needs Names Wallet" }'),
+    !qml.includes('if (r.signer === "wallet") {\n                call("configure", [JSON.stringify({ signer: "names" })]'),
+    qml.includes('objectName: "vest.signerBanner"'),
+    qml.includes('objectName: "vest.walletCreateSheet"'),
+    qml.includes('objectName: "vest.walletTransferSheet"'),
+    qml.includes('objectName: "vest.walletProvingLine"'),
+    qml.includes("Timer { id: walletPrivatePollTimer"),
+    fieldQml.includes("echoMode: field.secret ? TextInput.Password : TextInput.Normal"),
+    !/only you can see it/i.test(qml) && !/only you can see it/i.test(logicSrc),
+  ], [true, true, true, true, true, true, true, true, true]);
+
+  check("0.11.0: Rust module exports close_wallet, claim_private_start, claim_private_status with string params and 0.10.0 Cargo versions", [
+    rustLib.includes("fn close_wallet(&mut self) -> String;"),
+    rustLib.includes("fn claim_private_start(&mut self, id: String, target: String) -> String;"),
+    rustLib.includes("fn claim_private_status(&mut self, job_id: String) -> String;"),
+    coreCargo.includes('version = "0.10.0"'),
+    rustCargo.includes('version = "0.10.0"'),
+  ], [true, true, true, true, true]);
+
+  check("0.11.0: render.py includes all 7 new scenarios", [
+    '"readonly-no-wallet"',
+    '"wallet-folder-setup"',
+    '"wallet-folder-locked"',
+    '"wallet-folder-public-claim"',
+    '"wallet-folder-private-claim-covered"',
+    '"wallet-folder-private-claim-short"',
+    '"wallet-folder-proving"',
+  ].every(s => renderPy.includes(s)), true);
+
+  // ── 0.11.0 review fixes ────────────────────────────────────────────────────────
+  const idleLock = L.walletProvingLock(null);
+  const activeLock = L.walletProvingLock({ job: "pc-1", scheduleId: "0", startedAt: 1000 });
+  check("0.11.0 fix 1: walletProvingLock gates signer, folder open/close, and network save while proving", [
+    idleLock.proving,
+    idleLock.canChangeSigner,
+    idleLock.canCloseFolder,
+    idleLock.canOpenFolder,
+    idleLock.canSaveNetwork,
+    idleLock.reason,
+    activeLock.proving,
+    activeLock.canChangeSigner,
+    activeLock.canCloseFolder,
+    activeLock.canOpenFolder,
+    activeLock.canSaveNetwork,
+    activeLock.reason.includes("proving"),
+  ], [false, true, true, true, true, "", true, false, false, false, false, true]);
+
+  check("0.11.0 fix 3: walletFolderError leaves macbook.local and missing network-file errors alone", [
+    L.walletFolderError("could not reach http://macbook.local:8080: connection refused"),
+    L.walletFolderError("/tmp/missing-net.json: No such file or directory"),
+  ], [
+    "could not reach http://macbook.local:8080: connection refused",
+    "/tmp/missing-net.json: No such file or directory",
+  ]);
+
+  const badPwReply = {
+    ok: false,
+    error: "Wrong password for this wallet folder.",
+    connected: true,
+    signer: "wallet",
+    wallet_open: false,
+    wallet_locked: true,
+    settings: { wallet_dir: "~/.lee/wallet" },
+  };
+  const badPwOutcome = L.walletOpenOutcome(badPwReply);
+  const badPwBanner = L.signerBanner({
+    hasSigner: false,
+    walletFolderLocked: badPwOutcome.locked,
+    walletDir: badPwReply.settings.wallet_dir,
+    namesState: "missing",
+    chainOpen: badPwOutcome.keepReadOnly,
+  });
+  check("0.11.0 fix 4: failed wallet open keeps read-only view, locked banner password field, and plain error", [
+    badPwOutcome.ok,
+    badPwOutcome.keepReadOnly,
+    badPwOutcome.locked,
+    badPwOutcome.error,
+    badPwBanner && badPwBanner.mode,
+    L.walletOpenOutcome({ ok: false, proving: true, error: "A private claim is still proving." }).proving,
+  ], [false, true, true, "Wrong password for this wallet folder.", "locked", true]);
+
+  const timeoutReply = L.reply("");
+  check("0.11.0 fix 5: walletClaimPollAction retries on timeout/transient errors and ends only on done/failed/unknown", [
+    L.walletClaimPollAction({ ok: true, status: "running" }).action,
+    L.walletClaimPollAction(timeoutReply).action,
+    L.walletClaimPollAction(timeoutReply).note,
+    L.walletClaimPollAction({ ok: false, error: "temporary hiccup" }).action,
+    L.walletClaimPollAction({ ok: false, unknown: true, error: "Unknown private claim job." }).action,
+    L.walletClaimPollAction({ ok: true, status: "done" }).action,
+    L.walletClaimPollAction({ ok: true, status: "failed", error: "reverted" }).action,
+    L.walletProvingLine(1000, 43000, L.WALLET_POLL_RETRY_LINE),
+  ], [
+    "running",
+    "retry",
+    "Still proving; checking again…",
+    "retry",
+    "unknown",
+    "done",
+    "failed",
+    "Proving on this computer; this takes 5–10 minutes. Keep Vest open. Elapsed: 42 s. Still proving; checking again…",
+  ]);
+
+  check("0.11.0 fix 5: walletWriteUnclear detects timed-out or unclear replies vs explicit errors", [
+    L.walletWriteUnclear(timeoutReply),
+    L.walletWriteUnclear({ ok: false, error: "Request timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "" }),
+    L.walletWriteUnclear({ ok: false, error: "Not enough balance." }),
+    L.walletWriteUnclear({ ok: true }),
+  ], [true, true, true, false, false]);
+
+  check("0.11.0 fixes 1/4/5/7: QML proving locks, resume card, unclear write guard, and render.py lez() fixtures", [
+    qml.includes('objectName: "vest.settingsProvingLockLine"'),
+    qml.includes('objectName: "vest.networkProvingLockLine"'),
+    qml.includes('objectName: "vest.walletProvingCard"'),
+    qml.includes("maybeResumeWalletPrivateClaim()"),
+    qml.includes("Logic.walletOpenOutcome(r)"),
+    qml.includes("Logic.walletClaimPollAction(r,"),
+    qml.includes("Logic.WALLET_WRITE_UNCLEAR_LINE"),
+    !renderPy.includes('"31,333 LEZ"') && renderPy.includes('lez("31333")'),
+  ], [true, true, true, true, true, true, true, true]);
+
+  // ── 0.11.0 background wallet-folder sends + busy payee check ───────────────────
+  check("0.11.0 send: walletSendingLine formats elapsed time and optional poll retry note", [
+    L.walletSendingLine(1000, 1000),
+    L.walletSendingLine(1000, 81000),
+    L.walletSendingLine(1000, 81000, L.WALLET_SEND_POLL_RETRY_LINE),
+  ], [
+    "Preparing and signing… (about 30 s). Elapsed: 0 s.",
+    "Preparing and signing… (about 30 s). Elapsed: 1 min 20 s.",
+    "Preparing and signing… (about 30 s). Elapsed: 1 min 20 s. Still sending; checking again…",
+  ]);
+
+  const sendDone = { ok: true, state: "done", elapsed_ms: 82000, result: { ok: true, id: 4, tx: { hash: "ab".repeat(32) } } };
+  const sendFailed = { ok: true, state: "failed", elapsed_ms: 12000, result: { ok: false, error: "Not enough balance.", code: 1002 } };
+  const sendTimeout = { ok: false, error: "Basecamp refused the call (wallet_send_status): timeout." };
+  check("0.11.0 send: walletSendPollAction classifies running, done, failed, unknown, and poll failures", [
+    L.walletSendPollAction({ ok: true, state: "running", elapsed_ms: 5000 }).action,
+    L.walletSendPollAction(sendDone).action,
+    L.walletSendPollAction(sendDone).result.id,
+    L.walletSendPollAction(sendFailed).action,
+    L.walletSendPollAction(sendFailed).result.error,
+    L.walletSendPollAction({ ok: false, unknown: true, error: "Unknown send job." }).action,
+    L.walletSendPollAction({ ok: false, unknown: true, error: "Unknown send job." }).error,
+    L.walletSendPollAction(sendTimeout).action,
+    L.walletSendPollAction(sendTimeout).note,
+    L.walletSendPollAction(timeoutReply).action,
+    L.walletSendPollAction(timeoutReply).note,
+  ], [
+    "running",
+    "done",
+    4,
+    "failed",
+    "Not enough balance.",
+    "unknown",
+    "No answer yet. Check the list before sending again.",
+    "retry",
+    "Still sending; checking again…",
+    "retry",
+    "Still sending; checking again…",
+  ]);
+
+  const sendLock = L.walletProvingLock(null, { job: "ws-1", kind: "create", startedAt: 1000 });
+  check("0.11.0 send: walletProvingLock and walletOpenOutcome lock signer/folder/network while sending", [
+    sendLock.proving,
+    sendLock.sending,
+    sendLock.canChangeSigner,
+    sendLock.canCloseFolder,
+    sendLock.canOpenFolder,
+    sendLock.canSaveNetwork,
+    sendLock.reason.includes("still being sent"),
+    L.walletOpenOutcome({ ok: false, sending: true, error: "A transaction is still being sent." }).sending,
+  ], [true, true, false, false, false, false, true, true]);
+
+  const addr = "2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD";
+  const hexAddr = "11".repeat(32);
+  const addrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "wallet");
+  const hexNoAnswer = L.payeeLine(hexAddr, timeoutReply, "wallet");
+  const nameTimeout = L.payeeLine("alice", { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "wallet");
+  const nameNoAnswer = L.payeeLine("alice.lez", timeoutReply, "wallet");
+  check("0.11.0 send: wallet-mode payeeLine and payeeBlocksCreate handle module timeout/no-answer for addresses vs LNS names", [
+    addrTimeout.ok,
+    addrTimeout.proceed,
+    addrTimeout.text,
+    L.payeeBlocksCreate(addrTimeout, "wallet"),
+    hexNoAnswer.proceed,
+    hexNoAnswer.text,
+    L.payeeBlocksCreate(hexNoAnswer, "wallet"),
+    nameTimeout.ok,
+    nameTimeout.proceed,
+    nameTimeout.text,
+    L.payeeBlocksCreate(nameTimeout, "wallet"),
+    nameNoAnswer.proceed,
+    nameNoAnswer.text,
+    L.payeeBlocksCreate(nameNoAnswer, "wallet"),
+  ], [
+    false,
+    true,
+    "Couldn't check this just now. Vest will check again when you create.",
+    false,
+    true,
+    "Couldn't check this just now. Vest will check again when you create.",
+    false,
+    false,
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    true,
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    true,
+  ]);
+
+  // Item 5: Names Wallet mode keeps commit 9488047 payee/transfer words & blocking; wallet-mode transfer says "when you transfer".
+  const namesAddrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "names");
+  const namesAddrTimedOut = L.payeeLine(addr, { ok: false, error: "request timed out" }, "names");
+  const defaultAddrTimeout = L.payeeLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." });
+  const walletTransferAddr = L.transferToLine(addr, timeoutReply, "wallet");
+  const walletTransferName = L.transferToLine("alice", timeoutReply, "wallet");
+  const namesTransferAddr = L.transferToLine(addr, { ok: false, error: "Basecamp refused the call (resolve_name): timeout." }, "names");
+  check("0.11.0 send fix 5: Names mode matches 9488047 and wallet-mode transfer says 'when you transfer'", [
+    namesAddrTimeout.proceed,
+    namesAddrTimeout.text,
+    L.payeeBlocksCreate(namesAddrTimeout, "names"),
+    L.payeeBlocksCreate(addrTimeout, "names"),
+    namesAddrTimedOut.retry,
+    namesAddrTimedOut.text,
+    defaultAddrTimeout.text,
+    walletTransferAddr.proceed,
+    walletTransferAddr.text,
+    walletTransferName.proceed,
+    walletTransferName.text,
+    namesTransferAddr.proceed,
+    namesTransferAddr.text,
+  ], [
+    undefined,
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+    true,
+    true,
+    true,
+    "Couldn't check " + addr + " just now: request timed out",
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+    true,
+    "Couldn't check this just now. Vest will check again when you transfer.",
+    false,
+    "Couldn't look up this name just now. Try again in a moment.",
+    undefined,
+    "That isn't an address or an LNS name Vest can find: Basecamp refused the call (resolve_name): timeout.",
+  ]);
+
+  // Item 4: walletWriteUnclear covers real error strings from sdk/src/lez.rs and lib.rs.
+  check("0.11.0 send fix 4: walletWriteUnclear matches real lez.rs and lib.rs unclear failures vs explicit errors", [
+    L.walletWriteUnclear({ ok: false, error: "backend I/O error: deadbeef not included: timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "0123456789abcdef not included: sequencer busy" }),
+    L.walletWriteUnclear({ ok: false, error: "The transaction returned an unreadable reply." }),
+    L.walletWriteUnclear({ ok: false, error: "Sending the transaction stopped unexpectedly." }),
+    L.walletWriteUnclear({ ok: false, error: "The private claim returned an unreadable reply." }),
+    L.walletWriteUnclear({ ok: false, error: "Private claim proving stopped unexpectedly." }),
+    L.walletWriteUnclear({ ok: false, error: "RPC call failed: operation timed out" }),
+    L.walletWriteUnclear({ ok: false, error: "Not enough balance." }),
+    L.walletWriteUnclear({ ok: false, error: "schedule is not transferable" }),
+    L.walletWriteUnclear({ ok: false, error: "transaction reverted" }),
+  ], [true, true, true, true, true, true, true, false, false, false]);
+
+  // Item 2: walletSendStartPollAction recovers timed-out starts without dropping running jobs.
+  const t0 = 1_000_000;
+  const idleEarly = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: 1, failures: 0 }, t0 + 59_000);
+  const idleFirst = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: 0, failures: 3 }, t0 + 60_000);
+  const idleSecond = L.walletSendStartPollAction({ ok: true, state: "idle" }, { startSentAt: t0, idleHits: idleFirst.idleHits, failures: 0 }, t0 + 65_000);
+  const idleBrokenByFail = L.walletSendStartPollAction(sendTimeout, { startSentAt: t0, idleHits: 1, failures: 0 }, t0 + 65_000);
+  const recoveredRun = L.walletSendStartPollAction({ ok: true, state: "running", job: "ws-7", kind: "create", elapsed_ms: 12000 }, { startSentAt: t0, idleHits: 1, failures: 4 }, t0 + 70_000);
+  const recoveredDone = L.walletSendStartPollAction(sendDone, { startSentAt: t0, idleHits: 0, failures: 2 }, t0 + 75_000);
+  const recoveredFail = L.walletSendStartPollAction(sendFailed, { startSentAt: t0, idleHits: 0, failures: 2 }, t0 + 75_000);
+  const startMissing = L.walletSendStartPollAction({ ok: false, missing: true, error: "missing" }, { startSentAt: t0, idleHits: 0, failures: 0 }, t0 + 5_000);
+  const pendingLock = L.walletProvingLock(null, { job: "", pendingStart: true, kind: "create", startedAt: t0 });
+  check("0.11.0 send fix 2: walletSendStartPollAction recovers job/result or waits for 2 clean idles after 60 s", [
+    idleEarly.action,
+    idleEarly.idleHits,
+    idleFirst.action,
+    idleFirst.idleHits,
+    idleFirst.failures,
+    idleSecond.action,
+    idleSecond.error,
+    idleBrokenByFail.action,
+    idleBrokenByFail.idleHits,
+    idleBrokenByFail.failures,
+    recoveredRun.action,
+    recoveredRun.job,
+    recoveredDone.action,
+    recoveredDone.result.id,
+    recoveredFail.action,
+    recoveredFail.result.error,
+    startMissing.action,
+    pendingLock.sending,
+    pendingLock.canChangeSigner,
+  ], [
+    "retry", 0,
+    "retry", 1, 0,
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry", 0, 1,
+    "running", "ws-7",
+    "done", 4,
+    "failed", "Not enough balance.",
+    "giveup",
+    true, false,
+  ]);
+
+  // Item 7: pollers cap at 60 consecutive failures and stop immediately on missing: true.
+  const missingReply = { ok: false, missing: true, error: "The Vesting module isn't installed." };
+  check("0.11.0 send fix 7: walletSendPollAction and walletClaimPollAction stop on missing:true or 60 failed polls", [
+    L.walletSendPollAction(missingReply, 0).action,
+    L.walletSendPollAction(missingReply, 0).error,
+    L.walletSendPollAction(sendTimeout, 58).action,
+    L.walletSendPollAction(sendTimeout, 59).action,
+    L.walletSendPollAction(sendTimeout, 59).error,
+    L.walletClaimPollAction(missingReply, 0).action,
+    L.walletClaimPollAction(missingReply, 0).error,
+    L.walletClaimPollAction(timeoutReply, 58).action,
+    L.walletClaimPollAction(timeoutReply, 59).action,
+    L.walletClaimPollAction(timeoutReply, 59).error,
+  ], [
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry",
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+    "retry",
+    "giveup", L.WALLET_WRITE_UNCLEAR_LINE,
+  ]);
+
+  // Item 6: sameTranches compares sent milestone fields before clearing.
+  check("0.11.0 send fix 6: sameTranches matches identical tranche lists only", [
+    L.sameTranches(["400", "600"], ["400", "600"]),
+    L.sameTranches(["400", "600"], ["400", "700"]),
+    L.sameTranches(["400"], ["400", "600"]),
+    L.sameTranches(null, ["400"]),
+  ], [true, false, false, false]);
+
+  check("0.11.0 send: QML uses wallet_send_start/status (5 s poll), exports in rust-lib, and render scenes", [
+    qml.includes('call("wallet_send_start"'),
+    qml.includes('call("wallet_send_status"'),
+    qml.includes("Timer { id: walletSendPollTimer; interval: 3000") && qml.includes("Logic.walletSendPollInterval("),
+    qml.includes("Timer { id: walletSendResumeTimer; interval: 5000"),
+    qml.includes("Timer { id: walletProvingResumeTimer; interval: 5000"),
+    qml.includes("maybeResumeWalletSend()"),
+    qml.includes("refreshAfterWalletWrite()"),
+    qml.includes("Logic.payeeBlocksCreate(root.payee, root.activeSigner)"),
+    qml.includes("Logic.walletSendPollAction(r,"),
+    qml.includes("Logic.walletSendStartPollAction(r,"),
+    qml.includes("}, 120000)"),
+    qml.includes("Logic.sameTranches(cTranches, sv.tranches)"),
+    qml.includes("(root.isWalletSigner() && root.payee.proceed)"),
+    qml.includes("(root.isWalletSigner() && root.transferTo.proceed)"),
+    !qml.includes('call("claim_public"'),
+    !qml.includes('call("create",'),
+    !qml.includes('call("cancel",'),
+    !qml.includes('call("make_irrevocable",'),
+    !qml.includes('call("signal_milestone",'),
+    !qml.includes('call("transfer_beneficiary",'),
+    rustLib.includes("fn wallet_send_start(&mut self, kind: String, args_json: String) -> String;"),
+    rustLib.includes("fn wallet_send_status(&mut self, job: String) -> String;"),
+    renderPy.includes('"wallet-folder-sending"'),
+    renderPy.includes('"wallet-folder-send-poll-failed"'),
+  ], [
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true,
+  ]);
+}
+
+// ── U4: Names-mode public claim fee estimate & non-blocking fallback ───────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+
+  const cov = L.namesPublicFee({
+    claimable: "415",
+    estimated_fee: "473368",
+    estimated_fee_display: "473,368 LEZ",
+    fee_reserve: "590344",
+    fee_needed: "590344",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "29263768",
+    fee_available_display: "29,263,768 LEZ",
+  }, "alice", 0);
+  check("U4: namesPublicFee shows About fee + Names Wallet sentence + reserve-checked fee note", [
+    cov.fee,
+    cov.status,
+    cov.ok,
+    cov.alarm,
+  ], [
+    "About 473,368 LEZ. Names Wallet shows the exact fee before you approve.",
+    "Fee check: ok (holds 29,263,768 LEZ; Names Wallet may hold more than the fee while the call runs)",
+    true,
+    false,
+  ]);
+
+  const short = L.namesPublicFee({
+    claimable: "41",
+    estimated_fee: "473368",
+    estimated_fee_display: "473,368 LEZ",
+    fee_simulated: true,
+    fee_covered: false,
+    fee_available_display: "0 LEZ",
+    fee_needed_display: "583,400 LEZ",
+    short_by: "583400",
+    short_by_display: "583,400 LEZ",
+  }, "alice", 0);
+  check("U4: namesPublicFee shows exact shortfall in alarm style without blocking Names approval", [
+    short.fee.startsWith("About 473,368 LEZ. "),
+    short.fee.includes("Names Wallet shows the exact fee before you approve."),
+    short.status.includes("583,400 LEZ"),
+    short.status.includes("holds 0 LEZ"),
+    short.ok,
+    short.alarm,
+  ], [true, true, true, true, true, true]);
+
+  const failed = L.namesPublicFee(null, "alice", 0);
+  const unsim = L.namesPublicFee({ claimable: "415", estimated_fee: "0", fee_simulated: false }, "alice", 0);
+  check("U4: namesPublicFee falls back gracefully on failure/timeout and never blocks", [
+    failed.fee,
+    failed.status,
+    failed.ok,
+    failed.alarm,
+    unsim.fee,
+    unsim.ok,
+  ], [
+    "Couldn't estimate the fee just now. Names Wallet shows it before you approve.",
+    "",
+    true,
+    false,
+    "Couldn't estimate the fee just now. Names Wallet shows it before you approve.",
+    true,
+  ]);
+
+  check("U4: Main.qml quotes public claim fee in Names mode without blocking and render.py covers it", [
+    qml.includes('call("pre_claim_summary", [Logic.scheduleArg(s), payerArg]'),
+    qml.includes("Logic.namesPublicFee("),
+    qml.includes("root.confirm.feeText"),
+    qml.includes('objectName: "vest.feeCheckLine"'),
+    renderPy.includes('"claim-confirm-fee-estimate"'),
+  ], [true, true, true, true, true]);
+}
+
+// ── Job D: Add token, one account per token, payout shares token id ────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const rustLib = readFileSync(new URL("./module/rust-lib/src/lib.rs", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+
+  const ACCT_LEZ = "11".repeat(32);
+  const ACCT_TOK = "22".repeat(32);
+  const ACCT_OTHER = "33".repeat(32);
+  const TOK_ACME = "64".repeat(32);
+  const TOK_GOLD = "65".repeat(32);
+  const ACME_B58 = L.base58Of(TOK_ACME);
+  const GOLD_B58 = L.base58Of(TOK_GOLD);
+  const SCHED_B58 = L.base58Of("44".repeat(32));
+
+  // 1. Payout shares the token id: full "Token: <name> · <id>", share hint, and scheduleShareCode / parseScheduleCode.
+  const tokReceipt = L.receiptOf({
+    id: 7, amountDisplay: "5,000 base units of ACME", kind: "linear",
+    start: NOW, end: NOW + DAY, cancelable: true, transferable: false,
+    tokenAddr: ACME_B58, tokenName: "ACME",
+    fromAddr: L.base58Of(ACCT_TOK), toAddr: L.base58Of(ACCT_LEZ),
+    tx: "aa".repeat(32), code: SCHED_B58,
+  });
+  const lezReceipt = L.receiptOf({
+    id: 8, amountDisplay: "100 LEZ", kind: "linear",
+    start: NOW, end: NOW + DAY, cancelable: true, transferable: false,
+    fromAddr: L.base58Of(ACCT_LEZ), toAddr: L.base58Of(ACCT_OTHER),
+    tx: "bb".repeat(32), code: SCHED_B58,
+  });
+  check("Job D: token receipt shows full '<name> · <id>', payer share hint, and embeds token id in shareCode", [
+    tokReceipt.rows[1],
+    tokReceipt.share.includes(L.TOKEN_SHARE_HINT),
+    tokReceipt.shareCode,
+    lezReceipt.share.includes(L.TOKEN_SHARE_HINT),
+    lezReceipt.shareCode,
+    L.tokenDetailFullText({ token: TOK_ACME, token_base58: ACME_B58, token_name: "ACME" }),
+    L.tokenDetailFullText({ token: TOK_ACME, token_base58: ACME_B58, token_name: "LEZ" }),
+  ], [
+    { key: "Token", value: "ACME · " + ACME_B58, addr: ACME_B58, fullShown: true },
+    true,
+    SCHED_B58 + " token:" + ACME_B58,
+    false,
+    SCHED_B58,
+    "ACME · " + ACME_B58,
+    ACME_B58,
+  ]);
+
+  check("Job D: parseScheduleCode reads both new '<schedule> token:<id>' codes and old bare codes", [
+    L.parseScheduleCode(SCHED_B58),
+    L.parseScheduleCode(SCHED_B58 + " token:" + ACME_B58),
+    L.parseScheduleCode(SCHED_B58 + "\nTOKEN=" + ACME_B58),
+    L.parseScheduleCode("alice"),
+    L.parseScheduleCode("   ").ok,
+  ], [
+    { ok: true, account: SCHED_B58, token: "", error: "" },
+    { ok: true, account: SCHED_B58, token: ACME_B58, error: "" },
+    { ok: true, account: SCHED_B58, token: ACME_B58, error: "" },
+    { ok: true, account: "alice", token: "", error: "" },
+    false,
+  ]);
+
+  // 2. Paying out a token: What to pay lists tokens across all accounts + added tokens; paying account IS that token's account + LEZ create fee check.
+  const heldAcme = {
+    account: ACCT_TOK, account_base58: L.base58Of(ACCT_TOK),
+    definition: ACME_B58, definition_hex: TOK_ACME,
+    name: "ACME", symbol: null, decimals: 0, balance: "5000", balance_display: "5,000 base units of ACME",
+  };
+  const addedGold = {
+    definition: GOLD_B58, definition_hex: TOK_GOLD,
+    name: "GOLD", symbol: null, decimals: 0, total_supply: "1000000",
+    account: "",
+  };
+  const choices = L.payTokenChoices([heldAcme], [
+    { definition: ACME_B58, name: "ACME", total_supply: "50000000" }, // deduped with heldAcme
+    addedGold,
+  ]);
+  const accts = [
+    { id: ACCT_LEZ, base58: L.base58Of(ACCT_LEZ), private: false, balance: "10000000" },
+    { id: ACCT_TOK, base58: L.base58Of(ACCT_TOK), private: false, balance: "500000" }, // short for create fee!
+  ];
+  const tokPayer = L.tokenCreateAccount(choices[0], accts);
+  const feeShort = L.tokenCreateFeeCheck(tokPayer, "0", 0);
+  const feeOk = L.tokenCreateFeeCheck({ id: ACCT_TOK, base58: L.base58Of(ACCT_TOK), balance: "3000000" }, "0", 0);
+  const namesMissing = L.tokenPayerStatus(choices[1], "names", "100", [], null, "0", 0);
+  const walletMissing = L.tokenPayerStatus(choices[1], "wallet", "100", [], null, "0", 0);
+  const walletFeeShort = L.tokenPayerStatus(choices[0], "wallet", "100", [], tokPayer, "0", 0);
+  check("Job D: payTokenChoices lists tokens (deduped), resolves token's own account, checks LEZ create fee, and gives fixed-account payer line", [
+    choices.length,
+    choices[0].hasHolding,
+    choices[1].hasHolding,
+    tokPayer.id,
+    feeShort.ok,
+    feeShort.shortBy,
+    feeShort.line.includes("Move at least 1,425,000 LEZ to it first."),
+    feeOk.ok,
+    namesMissing.ok,
+    namesMissing.receiveAddressHint,
+    namesMissing.line === L.fixedAccountPayerLine("GOLD", "", "names"),
+    walletMissing.ok,
+    walletMissing.line.includes("ordinary public account"),
+    walletFeeShort.ok,
+    walletFeeShort.shortFee,
+  ], [
+    2, true, false, ACCT_TOK,
+    false, "1425000", true, true,
+    false, true, true,
+    false, true,
+    false, true,
+  ]);
+
+  // 3. Receiver: one fixed account per owner & token (same rule on ALL wallets, no account picker).
+  const tokSched = L.fromModule({
+    id: 9, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_OTHER, beneficiary: ACCT_LEZ, token: TOK_ACME, token_base58: ACME_B58, token_name: "ACME",
+    total: "5000", claimed: "0", claimable: "500", locked: "4500",
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const rxWalletHas = L.receiverTokenStatus(tokSched, [heldAcme], true, [], "wallet", false, {});
+  const rxWalletNone = L.receiverTokenStatus(tokSched, [], true, [], "wallet", false, {});
+  const rxNamesNone = L.receiverTokenStatus(tokSched, [], true, [], "names", false, {});
+  const rxNamesOther = L.receiverTokenStatus(tokSched, [{ account: ACCT_LEZ, account_base58: L.base58Of(ACCT_LEZ), definition: GOLD_B58, definition_hex: TOK_GOLD, name: "GOLD", balance: "1" }], true, [], "names", false, {});
+  check("Job D: receiverTokenStatus resolves existing token account or offers fixed-account set-up on both wallets without any account picker", [
+    rxWalletHas.ready, rxWalletHas.destAccount, rxWalletHas.needsSetup,
+    rxWalletNone.ready, rxWalletNone.needsSetup, rxWalletNone.buttonLabel,
+    rxNamesNone.ready, rxNamesNone.needsSetup, rxNamesNone.buttonLabel,
+    rxNamesOther.ready, rxNamesOther.blockedByOther, rxNamesOther.needsSetup,
+  ], [
+    true, L.base58Of(ACCT_TOK), false,
+    true, true, "Set up your account for ACME",
+    true, true, "Set up your account for ACME",
+    true, false, true,
+  ]);
+
+  // 4. Add token plan sheet view (single-step fixed ATA creation on both wallets) & background progress line.
+  const planOneStep = L.addTokenPlanView({
+    signer: "wallet", definition: ACME_B58, name: "ACME", total_supply_display: "50,000,000 base units of ACME",
+    ready: false, is_ata: true, account: L.base58Of(ACCT_TOK),
+    fee_payer: L.base58Of(ACCT_LEZ), fee_payer_balance_display: "5,000,000 LEZ",
+    setup_fee_display: "497,440 LEZ", setup_reserve_display: "620,440 LEZ",
+    covered: true, short_by_display: "0 LEZ",
+  }, 0);
+  const planReady = L.addTokenPlanView({
+    signer: "wallet", definition: ACME_B58, name: "ACME",
+    ready: true, account: L.base58Of(ACCT_TOK), already_added: false,
+  }, 0);
+  const planNames = L.addTokenPlanView({
+    signer: "names", definition: ACME_B58, name: "ACME", already_added: false,
+    ready: false, is_ata: true, account: L.base58Of(ACCT_TOK),
+    setup_fee_display: "497,440 LEZ", setup_reserve_display: "620,440 LEZ",
+  }, 0);
+  check("Job D: addTokenPlanView and walletSendingLine format single-step ATA fees, ready state, Names mode, and progress", [
+    planOneStep.title, planOneStep.canProceed, planOneStep.stepsLine.includes("1 transaction"), planOneStep.feeLine.includes("497,440 LEZ"),
+    planReady.title, planReady.alreadyReady, planReady.buttonLabel,
+    planNames.title, planNames.canProceed, planNames.stepsLine.includes("1 transaction"),
+    L.walletSendHeading("add_token"),
+    L.walletSendingLine(1000, 16000, "", "Setting up your ACME account…"),
+    L.walletSendPollAction({ ok: true, state: "running", step: 1, steps: 1, step_label: "Setting up your ACME account…" }, 0).stepLabel,
+  ], [
+    "Set up your account for ACME", true, true, true,
+    "ACME is ready", true, "Remember ACME",
+    "Set up your account for ACME", true, true,
+    "Adding token",
+    "Setting up your ACME account… Elapsed: 15 s.",
+    "Setting up your ACME account…",
+  ]);
+
+  // 5. QML wiring, Rust exports, read-only Paid from for tokens (no account picker), and render.py scenarios.
+  check("Job D: Main.qml, rust-lib, and render.py wire Add token, token id sharing, and all 4 new scenes", [
+    qml.includes('objectName: "vest.settingsTokensCard"'),
+    qml.includes('objectName: "vest.settingsAddTokenButton"'),
+    qml.includes('objectName: "vest.payAddTokenButton"'),
+    qml.includes('objectName: "vest.receiverAddTokenButton"'),
+    qml.includes('objectName: "vest.detailCopyTokenLink"'),
+    qml.includes('objectName: "vest.managedTokenShareHint-"'),
+    qml.includes('objectName: "vest.payTokenStatusLine"'),
+    qml.includes('objectName: "vest.walletCreateFeeLine"'),
+    !qml.includes("Choose the same paying account there"),
+    qml.includes('objectName: "vest.payFromTokenLine"'),
+    rustLib.includes("fn add_token(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn remove_token(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn token_setup_plan(&mut self, definition: String) -> String;"),
+    rustLib.includes("fn claim_public_to(&mut self, id: String, to: String) -> String;"),
+    renderPy.includes('"add-token-sheet"'),
+    renderPy.includes('"token-created-receipt"'),
+    renderPy.includes('"receiver-needs-holding"'),
+    renderPy.includes('"payer-token-receive-address"'),
+  ], [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]);
+}
+
+// ── Job F fix verification tests (+ Job G ATA updates for Findings 4, 6, 9, 11) ─────────
+{
+  const ACCT_EMPTY = "11".repeat(32);
+  const ACCT_FUNDED = "22".repeat(32);
+  const TOK_DEF = "64".repeat(32);
+  const DEF_B58 = L.base58Of(TOK_DEF);
+  const OTHER_DEF = "65".repeat(32);
+  const OTHER_B58 = L.base58Of(OTHER_DEF);
+  const TP_ACTIVE = L.base58Of("88".repeat(32));
+  const TP_OTHER = L.base58Of("99".repeat(32));
+
+  // Finding 4 + Finding 11.2 (both wallets): payTokenChoices picks the ordinary holding with the
+  // largest balance; receiverTokenStatus follows rule (a) beneficiary itself holding the token.
+  const twoHoldings = [
+    { account: ACCT_EMPTY, account_base58: L.base58Of(ACCT_EMPTY), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "0" },
+    { account: ACCT_FUNDED, account_base58: L.base58Of(ACCT_FUNDED), definition: DEF_B58, definition_hex: TOK_DEF, name: "ACME", balance: "1000" },
+  ];
+  const choicesWallet = L.payTokenChoices(twoHoldings, [], "wallet");
+  const choicesNames = L.payTokenChoices(twoHoldings, [], "names");
+  const schedTwo = L.fromModule({
+    id: 14, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxBeneficiaryHolds = L.receiverTokenStatus(schedTwo, twoHoldings, true, [], "wallet", false, {});
+  const schedOtherBen = L.fromModule({
+    id: 16, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: "33".repeat(32), token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxLegacyLarger = L.receiverTokenStatus(schedOtherBen, twoHoldings, true, [], "wallet", false, {});
+  check("Job F Finding 4 + Job G Finding 11.2: pay picks largest ordinary balance on both wallets; receive prefers beneficiary (rule a), else largest ordinary", [
+    choicesWallet.length,
+    choicesWallet[0].holdingAccount,
+    choicesWallet[0].balance,
+    choicesNames[0].holdingAccount,
+    rxBeneficiaryHolds.destHex,
+    rxLegacyLarger.destHex,
+  ], [1, ACCT_FUNDED, "1000", ACCT_FUNDED, ACCT_EMPTY, ACCT_FUNDED]);
+
+  // Finding 5: sponsor deposit helper uses native decimals, never the 18-decimal token's decimals.
+  const tknaChoice = {
+    definition: DEF_B58, definition_hex: TOK_DEF, name: "Token A", symbol: "TKNA", decimals: 18,
+    balance: "5000000000000000000", hasHolding: true, holdingAccount: ACCT_FUNDED, holdingAccountBase58: L.base58Of(ACCT_FUNDED),
+  };
+  const payer20M = { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: "20000000" };
+  const sponsorNative = L.sponsorDepositBase(true, "12000000", 0);
+  const sponsorOff = L.sponsorDepositBase(false, "12000000", 0);
+  const statusSponsored = L.tokenPayerStatus(tknaChoice, "wallet", "", [], payer20M, sponsorNative, 0);
+  check("Job F Finding 5: sponsorDepositBase scales by nativeDecimals, not activeTokenDecimals", [
+    sponsorNative,
+    sponsorOff,
+    statusSponsored.ok,
+    statusSponsored.feeCheck.need,
+  ], ["12000000", "0", true, "13995000"]);
+
+  // Finding 3 residue: 2026-12-13 constants & unread balance says "checking" in wallet mode (Names mode unchanged).
+  const unreadWallet = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0, "wallet");
+  const unreadNames = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0, "names");
+  const unreadStatusWallet = L.tokenPayerStatus(tknaChoice, "wallet", "", [], { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: null }, "0", 0);
+  const borderShort = L.tokenCreateFeeCheck({ id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), balance: "1700000" }, "0", 0, "wallet");
+  check("Job F Finding 3 residue: 2026-12-13 fee constants and unread-balance checking state (wallet only)", [
+    L.MEASURED_TOKEN_CREATE_FEE,
+    L.MEASURED_TOKEN_CREATE_RESERVE,
+    L.MEASURED_TOKEN_CREATE_SPONSOR_RESERVE,
+    L.MEASURED_NATIVE_CREATE_FEE,
+    L.MEASURED_NATIVE_CREATE_RESERVE,
+    borderShort.ok,
+    unreadWallet.ok,
+    unreadWallet.checking,
+    unreadWallet.line.toLowerCase().includes("checking"),
+    unreadStatusWallet.ok,
+    unreadStatusWallet.checking,
+    unreadNames.ok,
+    unreadNames.checking,
+  ], [
+    "1521856", "1925000", "1995000", "734968", "941000",
+    false,
+    false, true, true,
+    false, true,
+    true, false,
+  ]);
+
+  // Finding 9: addTokenPlanView with null fee_payer shows plain line and disables proceed.
+  const nullFunderView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF_B58,
+    name: "ACME",
+    ready: false,
+    is_ata: true,
+    fee_payer: null,
+    setup_reserve: "620440",
+    setup_reserve_display: "620,440 LEZ",
+    covered: false,
+  }, 0);
+  check("Job F Finding 9: addTokenPlanView handles null fee_payer cleanly", [
+    nullFunderView.canProceed,
+    nullFunderView.shortfallLine,
+    nullFunderView.feeLine,
+    nullFunderView.stepsLine.includes("from  for"),
+  ], [
+    false,
+    "No account in this wallet folder has enough LEZ for the set-up fee (620,440 LEZ).",
+    "",
+    false,
+  ]);
+
+  // Finding 10: walletProvingLock locks during start-in-flight.
+  const startLock = L.walletProvingLock(null, null, true);
+  check("Job F Finding 10: walletProvingLock locks while wallet send start is in flight", [
+    startLock.proving,
+    startLock.canChangeSigner,
+    startLock.canCloseFolder,
+    startLock.canSaveNetwork,
+  ], [true, false, false, false]);
+
+  // Finding 12: earlier-deployment token schedule with no holding in wallet mode does not offer Add token.
+  const earlierTokSched = L.fromModule({
+    id: 15, earlier: true, program: L.base58Of("aa".repeat(32)), token_program: TP_OTHER,
+    kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "VESTTEST",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const rxEarlier = L.receiverTokenStatus(earlierTokSched, [], true, [], "wallet", false, {});
+  check("Job F Finding 12: earlier-deployment token schedule in wallet mode does not offer Add token", [
+    rxEarlier.ready,
+    rxEarlier.needsAddToken,
+    rxEarlier.buttonLabel,
+    rxEarlier.line.toLowerCase().includes("privately"),
+  ], [false, false, "", true]);
+
+  // Finding 13: self-payment warning checks tokenPayerAccount for token creates, creatorAccount for native creates.
+  const acctCreator = { id: ACCT_EMPTY, base58: L.base58Of(ACCT_EMPTY) };
+  const acctToken = { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED) };
+  check("Job F Finding 13: isSelfPayment checks tokenPayerAccount for token creates", [
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_EMPTY) }, true, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_FUNDED) }, true, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_EMPTY) }, false, acctCreator, acctToken),
+    L.isSelfPayment({ ok: true, base58: L.base58Of(ACCT_FUNDED) }, false, acctCreator, acctToken),
+  ], [false, true, true, false]);
+
+  // Finding 15: filterAddedTokens filters by active network's token_program and omits hidden rows.
+  const filteredAdded = L.filterAddedTokens([
+    { definition: DEF_B58, token_program: TP_ACTIVE },
+    { definition: OTHER_B58, token_program: TP_OTHER },
+    { definition: DEF_B58, token_program: TP_ACTIVE, hidden: true },
+  ], TP_ACTIVE);
+  check("Job F Finding 15: filterAddedTokens filters by token_program and hides removed pending entries", [
+    filteredAdded.length,
+    filteredAdded[0].definition,
+  ], [1, DEF_B58]);
+
+  // Finding 1 (QML remove confirmation line): explains pending account holds LEZ and is reused on re-add.
+  const rmLine = L.removePendingTokenLine("ACME", L.base58Of(ACCT_EMPTY));
+  check("Job F Finding 1: removePendingTokenLine explains LEZ and reuse on re-add", [
+    rmLine.includes("LEZ"),
+    rmLine.includes("reused"),
+    rmLine.includes("ACME"),
+  ], [true, true, true]);
+
+  // Review E Finding 6 RESOLVED by Job G: Names Wallet mode uses fixed ATA (never blocks on
+  // beneficiary holding another token, and still never offers an account picker).
+  const sched = L.fromModule({
+    id: 12, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: ACCT_FUNDED, beneficiary: ACCT_EMPTY, token: TOK_DEF, token_base58: DEF_B58, token_name: "ACME",
+    total: "100", claimed: "0", claimable: "50", locked: "50",
+    mine: { beneficiary: true },
+  });
+  const holdings = [{ account: ACCT_EMPTY, account_base58: L.base58Of(ACCT_EMPTY), definition: OTHER_B58, definition_hex: OTHER_DEF, name: "OTHER", balance: "5" }];
+  const accounts = [
+    { id: ACCT_EMPTY, base58: L.base58Of(ACCT_EMPTY), private: false },
+    { id: ACCT_FUNDED, base58: L.base58Of(ACCT_FUNDED), private: false },
+  ];
+  const rx = L.receiverTokenStatus(sched, holdings, true, [], "names", false, {});
+  const dests = L.claimDestinations(sched, accounts, holdings, true, false, {});
+  check("Job G (resolves Review E Finding 6): Names Wallet mode routes public token claim to fixed ATA instead of blocking, with no account picker", [
+    rx.ready,
+    rx.blockedByOther,
+    rx.needsSetup,
+    dests.length,
+  ], [true, false, true, 0]);
+}
+
+// ── Job G: Fixed token account (ATA) helpers on ALL wallets ─────────────────────────────
+{
+  const BEN = "11".repeat(32);
+  const BEN_B58 = L.base58Of(BEN);
+  const ATA = "44".repeat(32);
+  const ATA_B58 = L.base58Of(ATA);
+  const OTHER = "22".repeat(32);
+  const OTHER_B58 = L.base58Of(OTHER);
+  const TOK = "66".repeat(32);
+  const TOK_B58 = L.base58Of(TOK);
+
+  // 1. ataSetupSheetOffer & namesAtaFallbackLine
+  const walletOffer = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+    feePayer: BEN_B58,
+    covered: true,
+  });
+  const walletShort = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+    feePayer: BEN_B58,
+    covered: false,
+    shortByDisplay: "500,000 LEZ",
+  });
+  const namesOffer = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    feeDisplay: "497,440 LEZ",
+    reserveDisplay: "620,440 LEZ",
+  });
+  const namesFallback = L.ataSetupSheetOffer({
+    tokenName: "ACME",
+    tokenBase58: TOK_B58,
+    ataAccount: ATA_B58,
+    fallbackReason: "Names Wallet refused the ATA create call.",
+  });
+  check("Job G: ataSetupSheetOffer formats title, fixed address, fee, shortfall, and exact Names fallback", [
+    walletOffer.title,
+    walletOffer.tokenId,
+    walletOffer.fixedAddress,
+    walletOffer.canProceed,
+    walletOffer.feeLine.includes("497,440 LEZ") && walletOffer.feeLine.includes(L.short(BEN_B58)),
+    walletShort.canProceed,
+    walletShort.shortfallLine.includes("500,000 LEZ"),
+    namesOffer.canProceed,
+    namesOffer.feeLine.includes("497,440 LEZ"),
+    namesFallback.canProceed,
+    namesFallback.fallbackLine,
+    L.namesAtaFallbackLine("ACME", TOK_B58),
+  ], [
+    "Set up your account for ACME",
+    TOK_B58,
+    ATA_B58,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    "Open Names Wallet > Tokens and add ACME once, then claim here",
+    "Open Names Wallet > Tokens and add ACME once, then claim here",
+  ]);
+
+  // 2. Payer side: ATA-only holding cannot pay Vest Create directly; paidFromTokenLine is read-only.
+  const ataOnlyHoldings = [
+    { account: ATA, account_base58: ATA_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "5000", is_ata: true, owner: BEN, owner_base58: BEN_B58 },
+  ];
+  const mixedHoldings = [
+    ...ataOnlyHoldings,
+    { account: OTHER, account_base58: OTHER_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "200", is_ata: false },
+  ];
+  const ataOnlyChoices = L.payTokenChoices(ataOnlyHoldings, [], "wallet");
+  const mixedChoices = L.payTokenChoices(mixedHoldings, [], "wallet");
+  const statusAtaOnlyWallet = L.tokenPayerStatus(ataOnlyChoices[0], "wallet", "100", [], null, "0", 0, true);
+  const statusAtaOnlyNames = L.tokenPayerStatus(ataOnlyChoices[0], "names", "100", [], null, "0", 0, true);
+  const statusMixedShort = L.tokenPayerStatus(mixedChoices[0], "wallet", "1000", [], { id: OTHER, base58: OTHER_B58, balance: "5000000" }, "0", 0, true);
+  check("Job G: payer side distinguishes ordinary holdings from fixed ATA holdings and tells user to move tokens first", [
+    ataOnlyChoices.length,
+    ataOnlyChoices[0].hasHolding,
+    ataOnlyChoices[0].hasAtaHolding,
+    ataOnlyChoices[0].ataAccountBase58,
+    ataOnlyChoices[0].ataBalance,
+    statusAtaOnlyWallet.ok,
+    statusAtaOnlyWallet.line === L.fixedAccountPayerLine("ACME", ATA_B58, "wallet"),
+    statusAtaOnlyNames.ok,
+    statusAtaOnlyNames.line === L.fixedAccountPayerLine("ACME", ATA_B58, "names"),
+    mixedChoices[0].hasHolding,
+    mixedChoices[0].holdingAccountBase58,
+    statusMixedShort.ok,
+    statusMixedShort.line === L.fixedAccountPayerLine("ACME", ATA_B58, "wallet"),
+  ], [
+    1, false, true, ATA_B58, "5000",
+    false, true,
+    false, true,
+    true, OTHER_B58,
+    false, true,
+  ]);
+
+  // 3. Findings 11.1 & 11.3 in Names Wallet mode + read-only paidFromTokenLine.
+  const namesUnread = L.tokenPayerStatus(ataOnlyChoices[0], "names", "100", [], null, "0", 0, false);
+  const namesLowLez = L.tokenCreateFeeCheck({ id: OTHER, base58: OTHER_B58, balance: "100000" }, "0", 0, "names");
+  const walletLowLez = L.tokenCreateFeeCheck({ id: OTHER, base58: OTHER_B58, balance: "100000" }, "0", 0, "wallet");
+  check("Job G (resolves Review E Finding 11.1 & 11.3): Names Wallet does not block before holdings load or on hardcoded create reserve; Paid from is read-only", [
+    namesUnread.ok,
+    namesLowLez.ok,
+    namesLowLez.line.includes("Names Wallet checks the exact fee"),
+    walletLowLez.ok,
+    L.paidFromTokenLine({ id: OTHER, base58: OTHER_B58, balance: "5000000" }, mixedChoices[0], "wallet", { [OTHER]: "alice" }, 0, true),
+    L.paidFromTokenLine(null, ataOnlyChoices[0], "wallet", {}, 0, true).includes("fixed account"),
+    L.paidFromTokenLine(null, null, "names", {}, 0, false).includes("Checked on chain"),
+  ], [
+    true, true, true, false,
+    "alice · " + L.short(OTHER_B58) + " · 5,000,000 LEZ",
+    true,
+    true,
+  ]);
+
+  // 4. Receiver lookup order: (a) beneficiary itself -> (b) fixed ATA -> (c) legacy ordinary holding.
+  const schedG = L.fromModule({
+    id: 21, kind: { type: "linear", start: NOW - DAY, end: NOW + DAY },
+    creator: OTHER, beneficiary: BEN, token: TOK, token_base58: TOK_B58, token_name: "ACME",
+    total: "1000", claimed: "0", claimable: "250", locked: "750",
+    mine: { beneficiary: true },
+  });
+  const hBen = { account: BEN, account_base58: BEN_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "1", is_ata: false };
+  const hAta = { account: ATA, account_base58: ATA_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "50", is_ata: true, owner: BEN, owner_base58: BEN_B58 };
+  const hOrd = { account: OTHER, account_base58: OTHER_B58, definition: TOK_B58, definition_hex: TOK, name: "ACME", balance: "999", is_ata: false };
+  check("Job G: findTokenHoldingForSchedule follows (a) beneficiary -> (b) fixed ATA -> (c) legacy ordinary holding", [
+    L.findTokenHoldingForSchedule(schedG, [hOrd, hAta, hBen]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, [hOrd, hAta]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, [hOrd]).account_base58,
+    L.findTokenHoldingForSchedule(schedG, []),
+  ], [BEN_B58, ATA_B58, OTHER_B58, null]);
+}
+
+// ── Job H: live app test fixes (logic through helpers, no string matching on QML) ────
+{
+  const DEF = "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk";
+  const ORD_ADDR = "DSW6CC11111111111111111111111111111111111111";
+  const ATA_ADDR = "A7UuounHuRTcZNxDJcieR1YqRMdFp1Qm3W5U3AX3zzQj";
+
+  // 1. Add token sheet labels ordinary holdings as "Your <token> account" + "Copy address",
+  //    and "Fixed address" + "Copy fixed address" only when it is the fixed account.
+  const ordView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: true,
+    is_ata: false,
+    account: ORD_ADDR,
+  }, 0);
+  const ataReadyView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: true,
+    is_ata: true,
+    account: ATA_ADDR,
+  }, 0);
+  const ataSetupView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    ready: false,
+    is_ata: true,
+    account: ATA_ADDR,
+    fee_payer: ORD_ADDR,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    setup_fee: "470960",
+    setup_reserve: "588700",
+    covered: true,
+  }, 0);
+  check("Job H #1: addTokenPlanView uses 'Your <token> account' + 'Copy address' for ordinary holdings and 'Fixed address' only for fixed accounts", [
+    ordView.isAta, ordView.addressLabel, ordView.copyAddressLabel, ordView.copiedAddressLabel,
+    ataReadyView.isAta, ataReadyView.addressLabel, ataReadyView.copyAddressLabel, ataReadyView.copiedAddressLabel,
+    ataSetupView.isAta, ataSetupView.addressLabel, ataSetupView.copyAddressLabel, ataSetupView.copiedAddressLabel,
+  ], [
+    false, "Your Names account", "Copy address", "Address",
+    true, "Fixed address", "Copy fixed address", "Fixed address",
+    true, "Fixed address", "Copy fixed address", "Fixed address",
+  ]);
+
+  // 4. Claim result stays on the schedule acted on, scrolls into view, and never prints at the bottom of Settings.
+  const sClaimedOut = L.fromModule({
+    id: 7, kind: { type: "linear", start: 1000, end: 2000 },
+    total: "300", claimed: "300", claimable: "0", locked: "0",
+    mine: { beneficiary: true },
+  });
+  const sOtherClaimable = L.fromModule({
+    id: 8, kind: { type: "linear", start: 1000, end: 2000 },
+    total: "500", claimed: "0", claimable: "500", locked: "0",
+    mine: { beneficiary: true },
+  });
+  check("Job H #4: postClaimTab stays on current page (updated in Job M #6), scrollTargetY brings off-screen result into view, and pageResultActive never prints claim result in Settings", [
+    L.postClaimTab([sClaimedOut, sOtherClaimable], "7", "claimable", true),
+    L.postClaimTab([sClaimedOut, sOtherClaimable], "8", "claimable", true),
+    L.scrollTargetY(900, 960, 0, 600, 1200),
+    L.scrollTargetY(100, 160, 0, 600, 1200),
+    L.scrollTargetY(50, 110, 200, 600, 1200),
+    L.pageResultActive({ tab: "settings", resultAt: "claim", resultFor: "7", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "settings", resultAt: "create", resultFor: "", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "settings", resultAt: "", resultFor: "", receiving: false, selectedId: "" }),
+    L.pageResultActive({ tab: "unvested", resultAt: "claim", resultFor: "7", receiving: true, selectedId: "7" }),
+    L.pageResultActive({ tab: "unvested", resultAt: "claim", resultFor: "7", receiving: true, selectedId: "8" }),
+  ], [
+    "claimable",
+    "claimable",
+    384,
+    null,
+    26,
+    false,
+    false,
+    true,
+    false,
+    true,
+  ]);
+
+  // 5. Background list timeout retries quietly; shows small plain "Still loading your schedules…" only if empty/stale; never red error.
+  const listTimeout = { ok: false, error: "Basecamp refused the call (list): timeout." };
+  const bgFresh = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: true, hasSchedules: true, listStale: false, retries: 0 });
+  const bgEmpty = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: true, hasSchedules: false, listStale: false, retries: 0 });
+  const bgStale = L.listRefreshOutcome(listTimeout, { background: true, scanRunning: false, hasSchedules: true, listStale: true, retries: 1 });
+  const hardErr = L.listRefreshOutcome({ ok: false, error: "The Vesting module isn't installed." }, { background: true, scanRunning: true, hasSchedules: false, listStale: false, retries: 0 });
+  check("Job H #5: listRefreshOutcome suppresses red timeout errors during background/scan refreshes and shows quiet loading line only when empty or stale", [
+    L.isListTimeoutError(listTimeout),
+    bgFresh.showRedError, bgFresh.retry, bgFresh.quietLine,
+    bgEmpty.showRedError, bgEmpty.retry, bgEmpty.quietLine,
+    bgStale.showRedError, bgStale.retry, bgStale.quietLine,
+    hardErr.showRedError, hardErr.retry,
+  ], [
+    true,
+    false, true, "",
+    false, true, L.LIST_STILL_LOADING_LINE,
+    false, true, L.LIST_STILL_LOADING_LINE,
+    true, false,
+  ]);
+
+  // 6. Immediate wallet send job shows "Preparing and signing… (about 30 s)" at once.
+  const immJob = L.initialWalletSendJob(1, "claim", { workingOn: "claim", resultAt: "claim", resultFor: "7", scheduleId: "7" }, 5000);
+  check("Job H #6: initialWalletSendJob starts immediately with pendingStart so walletSendingLine shows right away", [
+    immJob.pendingStart,
+    immJob.kind,
+    immJob.scheduleId,
+    L.walletProvingLock(null, immJob, false).sending,
+    L.walletSendingLine(immJob.startedAt, 5000, immJob.pollNote).startsWith("Preparing and signing… (about 30 s)"),
+  ], [true, "claim", "7", true, true]);
+
+  // 7. "Opening…" until accounts are read; never flashes "Open (0 accounts)".
+  check("Job H #7: walletFolderStatusLine shows Opening… until accounts load, then real account count", [
+    L.walletFolderStatusLine(false, false, 0),
+    L.walletFolderStatusLine(true, false, 0),
+    L.walletFolderStatusLine(true, true, 1),
+    L.walletFolderStatusLine(true, true, 5),
+    L.walletFolderStatusLine(true, true, 0),
+  ], [
+    "",
+    "Opening…",
+    "Open (1 account)",
+    "Open (5 accounts)",
+    "Open (0 accounts)",
+  ]);
+
+  // 8. One amount helper: applies known decimals ("300 Names", "15.5 Names", "1.5 TKNA"); keeps "base units" only when decimals are unknown.
+  check("Job H #8: formatAmount / tokenAmountOf shows '300 Names' when decimals are known and 'base units' only when unknown", [
+    L.formatAmount("300", { name: "Names", decimals: 0 }),
+    L.formatAmount("1550", { name: "Names", decimals: 2 }),
+    L.formatAmount("1500000000000000000", { symbol: "TKNA", name: "Token A", decimals: 18 }),
+    L.formatAmount("300", { name: "Names", decimals: null }),
+    L.formatAmount("300", { name: "Names" }),
+    L.formatAmount("300", {}),
+    L.formatAmount("300", { token: "LEZ" }, 0),
+    L.tokenAmountOf("300", { name: "Names", decimals: 0 }),
+    L.tokenUnit(L.tokenInfo({ name: "Names", decimals: 0 })),
+    L.tokenUnit(L.tokenInfo({ name: "Names", decimals: null })),
+  ], [
+    "300 Names",
+    "15.5 Names",
+    "1.5 TKNA",
+    "300 base units of Names",
+    "300 base units of Names",
+    "300 base units",
+    "300 LEZ",
+    "300 Names",
+    "Names",
+    "base units of Names",
+  ]);
+
+  // 9. Holdings refresh guard drops stale older in-flight responses.
+  check("Job H #9: holdingsRefreshCurrent accepts only the latest holdings read for the active signer", [
+    L.holdingsRefreshCurrent(3, 3, 2, 2, true),
+    L.holdingsRefreshCurrent(2, 3, 2, 2, true),
+    L.holdingsRefreshCurrent(3, 3, 1, 2, true),
+    L.holdingsRefreshCurrent(3, 3, 2, 2, false),
+  ], [true, false, false, false]);
+
+  // 10. Scan yields to user-requested reads and opening a wallet folder does not restart a scan on the same network.
+  const netA = { rpc: "https://testnet.lez.logos.co", chain_id: "04", zone_id: "52", program: "Ag79c" };
+  const netB = { rpc: "https://other.lez.logos.co", chain_id: "04", zone_id: "52", program: "Ag79c" };
+  check("Job H #10: shouldPauseScan yields to user reads/writes, isUserReadMethod flags interactive reads, and shouldResetScanOnOpen keeps an existing scan on the same network", [
+    L.shouldPauseScan(false, 0),
+    L.shouldPauseScan(false, 1),
+    L.shouldPauseScan(true, 0),
+    L.isUserReadMethod("pre_claim_summary"),
+    L.isUserReadMethod("import_schedule"),
+    L.isUserReadMethod("check_token"),
+    L.isUserReadMethod("discover"),
+    L.shouldResetScanOnOpen(netA, netA, true),
+    L.shouldResetScanOnOpen(netA, netA, false),
+    L.shouldResetScanOnOpen(netA, netB, true),
+  ], [false, true, true, true, true, true, false, false, false, true]);
+
+  // ── Job I: Slow-network send survival, sheet states, and UX helpers ────────────
+
+  // A & B: Submitted send shows short tx id immediately with plain slow-network waiting line,
+  // backs off polling to 15 s, and NEVER gives up with "No answer yet" once submitted.
+  const subHash = "abcdef0123456789abcdef0123456789abcdef01";
+  const sentLine = L.walletSendingLine(1000, 13000, "", "Setting up your Names account…", subHash);
+  check("Job I A/B: walletSendingLine shows short tx id and plain slow-network waiting copy once submitted", [
+    sentLine.includes("Sent · transaction " + L.short(subHash)),
+    sentLine.includes("waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking."),
+    sentLine.includes("Elapsed: 12 s."),
+  ], [true, true, true]);
+
+  check("Job I B: walletSendPollInterval backs off to 15 s steady state", [
+    L.walletSendPollInterval(0),
+    L.walletSendPollInterval(25000),
+    L.walletSendPollInterval(45000),
+    L.walletSendPollInterval(120000),
+    L.walletSendPollInterval(200000),
+    L.walletSendPollInterval(900000),
+  ], [3000, 3000, 5000, 10000, 15000, 15000]);
+
+  const transientErr = { ok: false, error: "timeout" };
+  check("Job I B: walletSendPollAction never gives up once submitted; only unsubmitted sends may give up", [
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, true).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES + 100, true).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, false).action,
+    L.walletSendPollAction(transientErr, L.WALLET_POLL_MAX_FAILURES, false).error,
+    L.walletSendPollAction({ ok: true, state: "running", tx_hash: subHash, signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME", nonce: 0, submitted_at: 5000 }, 0, false).txHash,
+    L.walletSendPollAction({ ok: true, state: "running", tx_hash: subHash, signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME", nonce: 0, submitted_at: 5000 }, 0, false).nonce,
+  ], ["retry", "retry", "giveup", L.WALLET_WRITE_UNCLEAR_LINE, subHash, 0]);
+
+  // C: "nonce … already pending" is never shown raw; mapped cleanly in parseAlreadyPendingError and poll action.
+  const rawNonceErr = "Backend I/O error: Sequencer client error: Refused by the mempool: Account 4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME nonce 0 is already pending.";
+  const parsedPending = L.parseAlreadyPendingError(rawNonceErr);
+  const pollPendingFail = L.walletSendPollAction({ ok: true, state: "failed", result: { ok: false, error: rawNonceErr } }, 0, false);
+  check("Job I C: raw nonce-already-pending is mapped cleanly and never shown raw", [
+    parsedPending !== null,
+    parsedPending.account,
+    parsedPending.nonce,
+    parsedPending.message,
+    pollPendingFail.alreadyPending,
+    pollPendingFail.error,
+    L.parseAlreadyPendingError("insufficient funds"),
+  ], [
+    true,
+    "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    0,
+    "An earlier transaction from 4AfzbX…C6ME is still waiting for the network. Vest will continue when it lands.",
+    true,
+    "An earlier transaction from 4AfzbX…C6ME is still waiting for the network. Vest will continue when it lands.",
+    null,
+  ]);
+
+  // B & D: Sheet states — no resend button while pending for same account; Close replaces Don't claim;
+  // heading becomes "Your Names account is set up. Claim 250 Names?" once fixed account exists.
+  const setupConfirm = {
+    id: "3", walletSigner: true, needsHolding: true, needsAtaSetup: true,
+    feePayer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    ownerBase58: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    offer: { title: "Set up your account for Names" },
+    pendingAlreadyLine: "",
+  };
+  const pendingSetupJob = L.initialWalletSendJob(1, "add_token", {
+    signer: "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME",
+    txHash: subHash,
+    scheduleId: "3",
+  }, 1000);
+  const setupIdleActions = L.ataSetupSheetActionState(setupConfirm, null);
+  const setupRunningActions = L.ataSetupSheetActionState(setupConfirm, pendingSetupJob);
+  const setupAlreadyPendingActions = L.ataSetupSheetActionState(
+    Object.assign({}, setupConfirm, { pendingAlreadyLine: parsedPending.message }),
+    null,
+  );
+  const afterSetupConfirm = {
+    id: "3", walletSigner: true, isPrivate: false, needsHolding: false,
+    amountDisplay: "250 Names",
+    tokenName: "Names",
+    setupJustDone: { label: "Names", tx: subHash, account: "ATA123" },
+  };
+  check("Job I B/D: sheet hides send-again button while pending, offers Close instead of Don't claim, and transitions heading after set-up", [
+    setupIdleActions.showSetupButton,
+    setupIdleActions.showCloseButton,
+    setupIdleActions.showDontClaimButton,
+    setupRunningActions.showSetupButton,
+    setupRunningActions.showCloseButton,
+    setupRunningActions.showDontClaimButton,
+    setupRunningActions.hasSubmittedTx,
+    setupAlreadyPendingActions.showSetupButton,
+    setupAlreadyPendingActions.showCloseButton,
+    L.claimSheetHeading(setupConfirm),
+    L.claimSheetHeading(afterSetupConfirm),
+    L.claimSheetHeading({ id: "3", isPrivate: false, needsHolding: false, amountDisplay: "250 Names" }),
+  ], [
+    true, false, true,
+    false, true, false, true,
+    false, true,
+    "Set up your account for Names",
+    "Your Names account is set up. Claim 250 Names?",
+    "Claim 250 Names?",
+  ]);
+
+  // E: "Nothing was sent." only when nothing was sent; if set-up was sent, names tx id and says claim was not sent.
+  check("Job I E: cancelClaimResultLine says Nothing was sent only when set-up was not sent", [
+    L.cancelClaimResultLine({ setupSent: false, hadRequest: false }),
+    L.cancelClaimResultLine({ setupSent: false, hadRequest: true }),
+    L.cancelClaimResultLine({ setupSent: true, tokenLabel: "Names", setupTx: subHash }),
+  ], [
+    "Nothing was sent.",
+    "Nothing was sent. The request in Names Wallet was withdrawn.",
+    "Your Names account was set up (transaction " + L.short(subHash) + "). The claim was not sent.",
+  ]);
+
+  // F: Check claim elapsed counter line.
+  check("Job I F: checkClaimWaitLine shows what Check claim is doing and elapsed time", [
+    L.checkClaimWaitLine(1000, 1000, "Checking the fee on the network…"),
+    L.checkClaimWaitLine(1000, 79000, "Checking the fee on the network…"),
+    L.checkClaimWaitLine(1000, 15000, ""),
+  ], [
+    "Checking the fee on the network… Elapsed: 0 s.",
+    "Checking the fee on the network… Elapsed: 1 min 18 s.",
+    "Checking the fee on the network… Elapsed: 14 s.",
+  ]);
+
+  // G: Wallet status shows "Opening…" while opening or unlocking an encrypted folder before accounts load.
+  check("Job I G: walletFolderStatusFromState stays Opening… until accounts are loaded", [
+    L.walletFolderStatusFromState(true, false, false, 0),
+    L.walletFolderStatusFromState(false, true, false, 0),
+    L.walletFolderStatusFromState(false, true, true, 5),
+    L.walletFolderStatusFromState(false, false, false, 0),
+  ], [
+    "Opening…",
+    "Opening…",
+    "Open (5 accounts)",
+    "",
+  ]);
+
+  // H: Immediate schedule update on claim + "New: N schedule" banner cleared once fully claimed.
+  const schedBefore = {
+    id: 4,
+    address: "aa".repeat(32),
+    token: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    token_name: "Names",
+    decimals: 0,
+    total: "250",
+    claimed: "0",
+    claimed_display: "0 Names",
+    claimable: "250",
+    claimable_display: "250 Names",
+    status: "active",
+    cancelled: false,
+    mine: { beneficiary: true },
+  };
+  const afterClaimSchedules = L.applyClaimResultToSchedules(
+    [schedBefore],
+    "4",
+    { amount: "250", claimed_total: "250", claimed_total_display: "250 Names" },
+    0,
+  );
+  const newBannerBefore = [{ id: 4, address: "aa".repeat(32), creator: "11".repeat(32) }];
+  check("Job I H: applyClaimResultToSchedules updates row at once and pruneNewFound clears New banner once fully claimed", [
+    afterClaimSchedules[0].claimed,
+    afterClaimSchedules[0].claimed_display,
+    afterClaimSchedules[0].claimable,
+    L.isFullyClaimed(afterClaimSchedules[0]),
+    L.postClaimTab(afterClaimSchedules, "4", "claimable", true),
+    L.pruneNewFound(newBannerBefore, [schedBefore]).length,
+    L.pruneNewFound(newBannerBefore, afterClaimSchedules).length,
+    L.newLine(L.pruneNewFound(newBannerBefore, afterClaimSchedules), {}),
+  ], [
+    "250",
+    "250 Names",
+    "0",
+    true,
+    "claimable",
+    1,
+    0,
+    "",
+  ]);
+
+  // I: "Acting for …" names the account that receives/pays for the selected schedule first.
+  const emptyAcct = { id: "11".repeat(32), base58: L.base58Of("11".repeat(32)), private: false, balance: "0" };
+  const activeAcct = { id: "22".repeat(32), base58: L.base58Of("22".repeat(32)), private: false, balance: "5000000" };
+  check("Job I I: actingForLine names the preferred receiving/paying account first instead of an empty account", [
+    L.actingForLine([emptyAcct, activeAcct], {}),
+    L.actingForLine([emptyAcct, activeAcct], {}, [activeAcct.id]),
+    L.actingForLine([emptyAcct, activeAcct], {}, [activeAcct.base58]),
+  ], [
+    "Acting for " + L.short(emptyAcct.base58) + " and 1 more",
+    "Acting for " + L.short(activeAcct.base58) + " and 1 more",
+    "Acting for " + L.short(activeAcct.base58) + " and 1 more",
+  ]);
+
+  // ── Job J: scan progress, -32008 suppression, check token elapsed, scroll anchor, instant claim/import, holdings & intro ──
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (start, end) => qml.slice(qml.indexOf(start), qml.indexOf(end));
+  // 1b: Never show a red line for -32008 / "Response is too big"; only after > 60 s unreachable.
+  check("Job J #1b: isResponseTooBigError and shouldShowScanProblem gate red errors cleanly", [
+    L.isResponseTooBigError("getBlockRange: RPC error -32008: Response is too big"),
+    L.isResponseTooBigError("The network's answer was too large."),
+    L.isResponseTooBigError("Can't reach the network right now."),
+    L.shouldShowScanProblem("getBlockRange: RPC error -32008: Response is too big", 1000, 120000),
+    L.shouldShowScanProblem("Can't reach the network right now.", 1000, 30000),
+    L.shouldShowScanProblem("Can't reach the network right now.", 1000, 61000),
+    qml.includes("Logic.isResponseTooBigError(r.error)"),
+    qml.includes("Logic.shouldShowScanProblem("),
+  ], [true, true, false, false, false, true, true, true]);
+
+  // 1d & 8: Progress line shows "Up to block N of M · K found, P still loading" and keeps numbers after "Stop using this folder".
+  const savedScan = { to_block: 16242, tip: 16452, known: 14, pending: 38, done: false };
+  check("Job J #1d/#8: scanLine and scanStatusLine show real progress and preserve numbers after Stop using this folder", [
+    L.scanLine(savedScan),
+    L.scanLine({ to_block: 16452, tip: 16452, known: 14, pending: 12, done: false }),
+    L.scanStatusLine(null, savedScan, true, false),
+    L.scanStatusLine(null, savedScan, false, false),
+    L.scanStatusLine(null, null, true, false),
+    L.scanStatusLine({ to_block: 16452, tip: 16452, known: 14, pending: 0, done: true }, savedScan, false, true),
+    qml.includes("readonly property string scanText: Logic.scanStatusLine(scan, scanSeen, scanBusy, scanDone)"),
+  ], [
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Up to block 16,452 of 16,452 · 14 found, 12 still loading",
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Looking for schedules on the chain…",
+    "",
+    true,
+  ]);
+
+  // 2: token_setup_plan is a user read (pauses scan) and AddTokenSheet shows a live elapsed counter.
+  check("Job J #2: token_setup_plan is a user read and AddTokenSheet shows an elapsed wait line", [
+    L.isUserReadMethod("token_setup_plan"),
+    L.checkTokenWaitLine(1000, 9000),
+    qml.includes('objectName: ats.visible ? "vest.addTokenCheckWaitLine" : ""'),
+    qml.includes("Logic.checkTokenWaitLine(root.addTokenSheet.checkStartedAt, root.tick)"),
+  ], [true, "Checking the token on the network… Elapsed: 8 s.", true, true]);
+
+  // 3: Scroll position stays anchored when rows grow above an open schedule sheet.
+  check("Job J #3: anchoredScrollY keeps an open claim sheet stationary when rows insert above it", [
+    L.anchoredScrollY(200, 104, 600, 1204),
+    L.anchoredScrollY(0, 104, 600, 1204),
+    L.anchoredScrollY(550, 104, 600, 1204),
+    L.anchoredScrollY(200, 0, 600, 1200),
+    qml.includes("id: receiveDetailCard"),
+    qml.includes("Logic.anchoredScrollY(page.contentY, delta, page.height, page.contentHeight)"),
+  ], [304, 104, 604, null, true, true]);
+
+  // 4: Wallet-folder public claim applies result immediately (including explicit claimable/locked or fallbackAmount)
+  //    and readChain guards against older pre-claim list responses with listGen.
+  const sched120 = {
+    id: 9,
+    address: "bb".repeat(32),
+    token: "00".repeat(32),
+    total: "120",
+    total_display: "120 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "120",
+    claimable_display: "120 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    mine: { beneficiary: true },
+  };
+  const updatedDirect = L.applyClaimResultToSchedules([sched120], "9", {
+    amount: "120",
+    claimed_total: "120",
+    claimed_total_display: "120 LEZ",
+    claimable: "0",
+    claimable_display: "0 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+  }, 0);
+  const updatedResumed = L.applyClaimResultToSchedules([sched120], "9", {
+    resumed: true,
+    fallbackAmount: "120",
+  }, 0);
+  check("Job J #4: applyClaimResultToSchedules updates immediately and readChain drops stale list replies via listGen", [
+    updatedDirect[0].claimed,
+    updatedDirect[0].claimable,
+    updatedDirect[0].locked,
+    L.receiveCategory(updatedDirect[0]),
+    updatedResumed[0].claimed,
+    updatedResumed[0].claimable,
+    qml.includes("property int listGen: 0"),
+    qml.includes("if (lGen !== root.listGen) return"),
+    between("function applyImmediateClaimUpdate(", "function startWalletSend(").includes("listGen += 1"),
+  ], ["120", "0", "0", "closed", "120", "0", true, true, true]);
+
+  // 5: upsertScheduleRow inserts the imported schedule immediately BEFORE say() in doImport.
+  const importedRaw = {
+    id: 12,
+    address: "cc".repeat(32),
+    address_base58: L.base58Of("cc".repeat(32)),
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    token: "00".repeat(32),
+    total: "500",
+    total_display: "500 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "500",
+    claimable_display: "500 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    kind: { type: "linear", start: 0, end: 100 },
+    mine: { beneficiary: true },
+  };
+  const afterUpsert = L.upsertScheduleRow([sched120], importedRaw);
+  const afterReplace = L.upsertScheduleRow(afterUpsert, Object.assign({}, importedRaw, { claimed: "500", claimable: "0" }));
+  const doImportFn = between("function doImport()", "// ── Claiming");
+  check("Job J #5: upsertScheduleRow inserts immediately and doImport inserts before say()", [
+    afterUpsert.length,
+    afterUpsert[1].id,
+    afterUpsert[1].kind,
+    afterReplace.length,
+    afterReplace[1].claimed,
+    doImportFn.indexOf("applyImportedSchedule(r)") >= 0 && doImportFn.indexOf("applyImportedSchedule(r)") < doImportFn.indexOf("say(Logic.importResultLine("),
+  ], [2, 12, "linear", 2, "500", true]);
+
+  // 6: Pay-page token holdings show last known holdings + small "Updating…" note on refresh.
+  check("Job J #6: tokenHoldingsStatusLine shows Updating… over known holdings and Reading… only initially", [
+    L.tokenHoldingsStatusLine(true, false, ""),
+    L.tokenHoldingsStatusLine(true, true, ""),
+    L.tokenHoldingsStatusLine(false, true, ""),
+    L.tokenHoldingsStatusLine(false, true, "timeout"),
+    qml.includes("Logic.tokenHoldingsStatusLine(root.tokenHoldingsLoading, root.tokenHoldingsLoaded, root.tokenHoldingsError)"),
+  ], ["Reading tokens held by your accounts…", "Updating…", "", "Couldn't read token holdings: timeout", true]);
+
+  // 7: Add token sheet intro hides the 1-transaction set-up text once an existing account is found.
+  check("Job J #7: addTokenIntroLine keeps pre-check copy and hides it once alreadyReady is true", [
+    L.addTokenIntroLine(null).includes("sets up your fixed receive account for it in 1 transaction"),
+    L.addTokenIntroLine({ alreadyReady: false }).includes("sets up your fixed receive account for it in 1 transaction"),
+    L.addTokenIntroLine({ alreadyReady: true }),
+    qml.includes("Logic.addTokenIntroLine(ats.view)"),
+  ], [true, true, "", true]);
+}
+
+// ── Job K: Multi-owner fixed accounts, Tokens list, pending note, timing, stale line, Add by code ─
+{
+  const OWNER_D = "d1".repeat(32);
+  const OWNER_R = "e2".repeat(32);
+  const ORD_O = "f3".repeat(32);
+  const ATA_D = "a1".repeat(32);
+  const ATA_R = "b2".repeat(32);
+  const TOK_NAMES = "c4".repeat(32);
+  const OWNER_D_B58 = L.base58Of(OWNER_D);
+  const OWNER_R_B58 = L.base58Of(OWNER_R);
+  const ORD_O_B58 = L.base58Of(ORD_O);
+  const ATA_D_B58 = L.base58Of(ATA_D);
+  const ATA_R_B58 = L.base58Of(ATA_R);
+  const TOK_NAMES_B58 = L.base58Of(TOK_NAMES);
+  const TX_SETUP = "9f8e7d6c5b4a39281716151413121110fedcba98";
+
+  const schedR = L.fromModule({
+    id: 42,
+    kind: { type: "linear", start: 0, end: 1000 },
+    creator: OWNER_D,
+    beneficiary: OWNER_R,
+    token: TOK_NAMES,
+    token_base58: TOK_NAMES_B58,
+    token_name: "Names",
+    total: "180",
+    claimed: "0",
+    claimable: "180",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+  const schedD = L.fromModule({
+    id: 43,
+    kind: { type: "linear", start: 0, end: 1000 },
+    creator: OWNER_R,
+    beneficiary: OWNER_D,
+    token: TOK_NAMES,
+    token_base58: TOK_NAMES_B58,
+    token_name: "Names",
+    total: "250",
+    claimed: "0",
+    claimable: "250",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+
+  const holdingAtaD = {
+    account: ATA_D,
+    account_base58: ATA_D_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "250",
+    balance_display: "250 Names",
+    is_ata: true,
+    owner: OWNER_D,
+    owner_base58: OWNER_D_B58,
+  };
+  const holdingAtaRZero = {
+    account: ATA_R,
+    account_base58: ATA_R_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "0",
+    balance_display: "0 Names",
+    is_ata: true,
+    owner: OWNER_R,
+    owner_base58: OWNER_R_B58,
+  };
+  const holdingAtaR180 = Object.assign({}, holdingAtaRZero, {
+    balance: "180",
+    balance_display: "180 Names",
+  });
+  const holdingOrd = {
+    account: ORD_O,
+    account_base58: ORD_O_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "50",
+    balance_display: "50 Names",
+    is_ata: false,
+  };
+  const ownerlessAta = Object.assign({}, holdingAtaD, { owner: "", owner_base58: "" });
+
+  const pendingSetupR = {
+    job: "ws-9",
+    pendingStart: false,
+    kind: "add_token",
+    scheduleId: "42",
+    definition: TOK_NAMES_B58,
+    owner: OWNER_R_B58,
+    account: ATA_R_B58,
+    txHash: TX_SETUP,
+  };
+  const pendingSetupRNoTx = Object.assign({}, pendingSetupR, { txHash: "" });
+
+  // 1: Two owners in one wallet — D's fixed account is NEVER shown or chosen for R; while R's
+  // set-up is pending, shows "Your Names account (<R's ATA>) is being set up · transaction <short>."
+  const statusRBefore = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, null);
+  const statusRPending = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupR);
+  const statusRPendingNoTx = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupRNoTx);
+  const statusDWhileRPending = L.receiverTokenStatus(schedD, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupR);
+  const detailRPending = L.ownDestinationDetail(schedR, [holdingAtaD], true, false, {}, [], "wallet", true, pendingSetupR);
+  const detailRAfterZero = L.ownDestinationDetail(schedR, [holdingAtaD, holdingAtaRZero], true, false, {}, [], "wallet", true, null);
+  const detailRAfter180 = L.ownDestinationDetail(schedR, [holdingAtaD, holdingAtaR180], true, false, {}, [], "wallet", true, null);
+
+  check("Job K #1: another owner's fixed account is never shown/used for R; pending set-up shows R's fixed account and tx", [
+    L.findTokenHoldingForSchedule(schedR, [holdingAtaD]),
+    L.findTokenHoldingForSchedule(schedR, [ownerlessAta]),
+    L.findTokenHoldingForSchedule(schedD, [holdingAtaD]).account_base58,
+    L.findTokenHoldingForSchedule(schedR, [holdingAtaD, holdingOrd]).account_base58,
+    statusRBefore.needsSetup,
+    statusRBefore.destAccount,
+    statusRPending.setupPending,
+    statusRPending.ready,
+    statusRPending.line,
+    statusRPendingNoTx.line,
+    statusDWhileRPending.destAccount,
+    statusDWhileRPending.line,
+    detailRPending,
+    detailRAfterZero,
+    detailRAfter180,
+  ], [
+    null,
+    null,
+    ATA_D_B58,
+    ORD_O_B58,
+    true,
+    "",
+    true,
+    false,
+    "Your Names account (" + L.short(ATA_R_B58) + ") is being set up · transaction " + L.short(TX_SETUP) + ".",
+    "Your Names account (" + L.short(ATA_R_B58) + ") is being set up…",
+    ATA_D_B58,
+    "Public claims go to your Names account (" + L.short(ATA_D_B58) + ").",
+    L.short(ATA_R_B58) + " · being set up · transaction " + L.short(TX_SETUP),
+    L.short(ATA_R_B58) + " · set up, empty",
+    L.short(ATA_R_B58) + " · holds 180 Names",
+  ]);
+
+  // 2: Settings -> Tokens lists EVERY fixed account (with its owner) + ordinary accounts, shows
+  // real balances, and says "set up, empty" (never "holds" / "held") at 0.
+  const twoOwnersChoices = L.payTokenChoices([holdingAtaD, holdingAtaR180, holdingOrd], [], "wallet");
+  const twoOwnersLines = L.settingsTokenAccountLines(twoOwnersChoices[0], {});
+  const withZeroChoices = L.payTokenChoices([holdingAtaD, holdingAtaRZero], [], "wallet");
+  const withZeroLines = L.settingsTokenAccountLines(withZeroChoices[0], {});
+  const emptyAddedChoices = L.payTokenChoices([], [{ definition: TOK_NAMES_B58, name: "Names", symbol: "Names", decimals: 0 }], "wallet");
+  check("Job K #2: Settings -> Tokens lists every owner's fixed account and ordinary accounts; never says holds at 0", [
+    twoOwnersChoices.length,
+    twoOwnersLines,
+    withZeroLines,
+    L.settingsTokenAccountLines(emptyAddedChoices[0], {}),
+    L.payTokenChoiceDetail(withZeroChoices[0]),
+    L.payTokenChoiceDetail(L.payTokenChoices([holdingAtaRZero], [], "wallet")[0]),
+    L.holdingBalanceClause(holdingAtaRZero),
+    L.holdingBalanceClause(holdingAtaR180),
+  ], [
+    1,
+    [
+      "Names · held by " + L.short(OWNER_D_B58) + ": 250 (fixed account " + L.short(ATA_D_B58) + ")",
+      "held by " + L.short(OWNER_R_B58) + ": 180 (fixed account " + L.short(ATA_R_B58) + ")",
+      "held by " + L.short(ORD_O_B58) + ": 50 (ordinary account)",
+    ],
+    [
+      "Names · held by " + L.short(OWNER_D_B58) + ": 250 (fixed account " + L.short(ATA_D_B58) + ")",
+      L.short(OWNER_R_B58) + ": set up, empty (fixed account " + L.short(ATA_R_B58) + ")",
+    ],
+    ["Not set up yet"],
+    "Fixed account · 250 Names",
+    "Fixed account · set up, empty",
+    "set up, empty",
+    "holds 180 Names",
+  ]);
+
+  // 3: One-line note on the schedule next to the greyed button while any send is pending.
+  check("Job K #3: schedulePendingSendNote explains why the button is greyed for set-up, claim, transfer, and private proof", [
+    L.schedulePendingSendNote(schedR, pendingSetupR, null),
+    L.schedulePendingSendNote(schedR, pendingSetupRNoTx, null),
+    L.schedulePendingSendNote(schedR, { job: "ws-10", kind: "claim", txHash: TX_SETUP }, null),
+    L.schedulePendingSendNote(schedR, { job: "ws-11", kind: "transfer", txHash: TX_SETUP }, null),
+    L.schedulePendingSendNote(schedR, null, { job: "pc-1", txHash: "" }),
+    L.schedulePendingSendNote(schedR, null, { job: "pc-1", txHash: TX_SETUP }),
+    L.schedulePendingSendNote(schedR, null, null),
+  ], [
+    "Set-up sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Set-up in progress · preparing and signing… Vest continues by itself.",
+    "Claim sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Transfer sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Private claim proving on this computer… Vest continues by itself.",
+    "Private claim sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "",
+  ]);
+
+  // 4: "Preparing and signing… (about 30 s)" from second 0, then "Sent · transaction …" with one
+  // consistent "10+ minutes on this network" wording everywhere.
+  const prepLine = L.walletSendingLine(1000, 1000, "", "", "");
+  const sentWaitLine = L.walletSendingLine(1000, 35000, "", "", TX_SETUP);
+  const namesSentProg = L.writeProgress({ state: "sent", tx: TX_SETUP }, "the claim");
+  const guideRecv = L.guideSteps("receive", 4);
+  check("Job K #4: Preparing and signing from second 0, then Sent with consistent '10+ minutes on this network' wording", [
+    prepLine,
+    sentWaitLine.includes("Sent · transaction " + L.short(TX_SETUP)),
+    sentWaitLine.includes(L.NETWORK_WAIT_TIME),
+    namesSentProg.line.includes(L.NETWORK_WAIT_TIME),
+    guideRecv[4].detail.includes(L.NETWORK_WAIT_TIME),
+    !prepLine.includes("few minutes"),
+  ], [
+    "Preparing and signing… (about 30 s). Elapsed: 0 s.",
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // 5: Stale "…Checking the claim…" line is cleared once the check finishes.
+  check("Job K #5: shouldClearClaimCheckStatus clears stale 'Checking the claim…' lines and errors, keeps completed receipts", [
+    L.shouldClearClaimCheckStatus("Set up your Names account (EZ66…1234) · transaction abcd…9876. Checking the claim…", false),
+    L.shouldClearClaimCheckStatus("Your fixed Names account is set up. Checking the claim…", false),
+    L.shouldClearClaimCheckStatus("Some error", true),
+    L.shouldClearClaimCheckStatus("Claimed 180 Names · transaction abcd…9876.", false),
+    L.shouldClearClaimCheckStatus("", false),
+  ], [true, true, true, false, false]);
+
+  // 6: "Add a schedule by code" shown on every list page (Claimable, Unvested, Paying out), never Settings or when chain closed.
+  check("Job K #6: addScheduleByCodeShown is true on Claimable, Unvested, and Paying out when chain is open", [
+    L.addScheduleByCodeShown("claimable", true),
+    L.addScheduleByCodeShown("unvested", true),
+    L.addScheduleByCodeShown("pay", true),
+    L.addScheduleByCodeShown("settings", true),
+    L.addScheduleByCodeShown("claimable", false),
+    L.addScheduleByCodeShown("unvested", false),
+  ], [true, true, true, false, false, false]);
+}
+
+// ── Job L: Large-wallet responsiveness, no blanking on wallet open, 60 s user-read timeout,
+//           separate earlier scan line, long row wrapping, stable "Acting for …" ─────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (start, end) => qml.slice(qml.indexOf(start), qml.indexOf(end));
+
+  // Item 1 (JS side): list and show are interactive user reads alongside token_setup_plan and pre_claim_summary.
+  check("Job L #1: isUserReadMethod prioritizes token_setup_plan, pre_claim_summary, list, show, and token_holdings over discover", [
+    L.isUserReadMethod("token_setup_plan"),
+    L.isUserReadMethod("pre_claim_summary"),
+    L.isUserReadMethod("list"),
+    L.isUserReadMethod("show"),
+    L.isUserReadMethod("token_holdings"),
+    L.isUserReadMethod("discover"),
+  ], [true, true, true, true, true, false]);
+
+  // Item 2: Opening a wallet on top of read-only schedules keeps them visible while accounts load
+  // and immediately re-labels / filters them when wallet accounts arrive (never blanking to []).
+  const W1 = "11".repeat(32);
+  const W2 = "22".repeat(32);
+  const OTHER = "99".repeat(32);
+  const SADDR1 = "FTCR7N11111111111111111111111111111111111CCa";
+  const SADDR2 = "GUDR8P22222222222222222222222222222222222DDb";
+  const roMine = L.fromModule({
+    id: SADDR1,
+    address: "aa".repeat(32),
+    address_base58: SADDR1,
+    read_only: true,
+    creator: OTHER,
+    beneficiary: W1,
+    cancel_authority: OTHER,
+    milestone_authority: OTHER,
+    token: "00".repeat(32),
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const roOther = L.fromModule({
+    id: SADDR2,
+    address: "bb".repeat(32),
+    address_base58: SADDR2,
+    read_only: true,
+    creator: OTHER,
+    beneficiary: OTHER,
+    cancel_authority: OTHER,
+    milestone_authority: OTHER,
+    token: "00".repeat(32),
+    total: "200",
+    claimed: "0",
+    claimable: "200",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const roList = [roMine, roOther];
+  const relabeled = L.relabelSchedulesForWallet(roList, [{ id: W1, base58: L.base58Of(W1), private: false }]);
+  const walletList = [Object.assign({}, relabeled[0], { id: 7, read_only: false })];
+  check("Job L #2: opening a wallet keeps read-only rows visible until accounts arrive, then re-labels and filters without blanking", [
+    L.visibleSchedules(roList, "claimable", false, false).length,
+    // Wallet just opened (hasSigner=true) before accounts loaded: list does NOT blank to 0!
+    L.visibleSchedules(roList, "claimable", true, false).length,
+    L.visibleRecipientSchedules(roList, true, false).length,
+    L.visibleMenuItems(roList, true, false)[0].count,
+    // Once wallet accounts arrive, relabelSchedulesForWallet marks mine and filters cleanly:
+    relabeled[0].mine.beneficiary,
+    relabeled[1].mine.beneficiary,
+    L.visibleSchedules(relabeled, "claimable", true, true).length,
+    L.visibleMenuItems(relabeled, true, true)[0].count,
+    // When list() replaces base58 read-only id with numeric id, selection follows by address_base58:
+    L.findScheduleMatch(walletList, SADDR1, SADDR1).id,
+    qml.includes("Logic.relabelSchedulesForWallet(schedules, accounts)"),
+    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded, pendingClaimState)"),
+  ], [2, 2, 2, 2, true, false, 1, 1, 7, true, true]);
+
+  // Item 3: 60 s timeout watchdog for user reads + receiverTokenStatus recovers from timeout with button enabled.
+  const pendingReads = {
+    "1": { id: "1", method: "token_holdings", startedAt: 1000, timeout: 60000 },
+    "2": { id: "2", method: "pre_claim_summary", startedAt: 20000, timeout: 60000 },
+    "3": { id: "3", method: "check_token", startedAt: 1000, timeout: 30000 },
+  };
+  const TOK_N = "c4".repeat(32);
+  const tokSched = L.fromModule({
+    id: 5,
+    beneficiary: W1,
+    token: TOK_N,
+    token_base58: L.base58Of(TOK_N),
+    token_name: "Names",
+    kind: { type: "linear", start: 0, end: 10 },
+    claimable: "100",
+    mine: { beneficiary: true },
+  });
+  const recvLoading = L.receiverTokenStatus(tokSched, [], false, [], "wallet", false, {}, true, null, "");
+  const recvTimedOut = L.receiverTokenStatus(tokSched, [], false, [], "wallet", false, {}, true, null, L.USER_READ_TIMEOUT_LINE);
+  check("Job L #3: 60 s user-read timer expires stalled reads and receiverTokenStatus stops endless Checking… with button enabled", [
+    L.USER_READ_TIMEOUT_MS,
+    L.USER_READ_TIMEOUT_LINE,
+    L.expiredUserReadIds(pendingReads, 30999),
+    L.expiredUserReadIds(pendingReads, 31000),
+    L.expiredUserReadIds(pendingReads, 60999),
+    L.expiredUserReadIds(pendingReads, 61000),
+    L.expiredUserReadIds(pendingReads, 80000),
+    L.userReadErrorText({ ok: false, timeout: true, error: "raw" }),
+    L.userReadErrorText({ ok: false, unclear: true, error: "No answer from module" }),
+    L.userReadErrorText({ ok: false, error: "timed out waiting" }),
+    recvLoading.loading,
+    recvLoading.ready,
+    recvLoading.line,
+    recvTimedOut.loading,
+    recvTimedOut.error,
+    recvTimedOut.ready,
+    recvTimedOut.line,
+    qml.includes("id: userReadTimeoutTimer"),
+    qml.includes("Logic.expiredUserReadIds(pendingUserReads, nowMs, Logic.USER_READ_TIMEOUT_MS)"),
+    qml.includes('objectName: "vest.receiverTokenRetryLink"'),
+  ], [
+    60000,
+    "The network did not answer. Try again.",
+    [],
+    ["3"],
+    ["3"],
+    ["1", "3"],
+    ["1", "2", "3"],
+    "The network did not answer. Try again.",
+    "The network did not answer. Try again.",
+    "The network did not answer. Try again.",
+    true,
+    false,
+    "Checking your wallet for a Names account…",
+    false,
+    true,
+    true,
+    "The network did not answer. Try again.",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Headline scan line is always the current deployment; earlier deployment is a second, smaller line only while scanning.
+  const scanCurAtTipEarlierBusy = {
+    done: false,
+    from_block: 16532,
+    to_block: 16532,
+    tip: 16532,
+    known: 204,
+    pending: 0,
+    own_done: true,
+    own_known: 204,
+    own_pending: 0,
+    earlier: [{ program: "H4", from_block: 2690, to_block: 5410, tip: 16532, done: false, known: 0, pending: 2 }],
+  };
+  const scanBothDone = Object.assign({}, scanCurAtTipEarlierBusy, {
+    done: true,
+    earlier: [{ program: "H4", from_block: 2690, to_block: 16532, done: true, known: 0, pending: 0 }],
+  });
+  check("Job L #4: headline scan line stays on current deployment; earlier deployment has its own smaller line only while scanning", [
+    L.scanLine(scanCurAtTipEarlierBusy),
+    L.scanLine(scanCurAtTipEarlierBusy).includes("earlier Vest"),
+    L.earlierScanLine(scanCurAtTipEarlierBusy),
+    L.earlierScanStatusLine(scanCurAtTipEarlierBusy, null, false),
+    L.earlierScanLine(scanBothDone),
+    L.earlierScanStatusLine(scanBothDone, scanCurAtTipEarlierBusy, true),
+    qml.includes('objectName: "vest.earlierScanStatus"'),
+    qml.includes("font.pixelSize: look.px(12)"),
+  ], [
+    "Up to block 16,532 of 16,532 · 204 found",
+    false,
+    "Earlier Vest: up to block 5,410 of 16,532 · 0 found, 2 still loading",
+    "Earlier Vest: up to block 5,410 of 16,532 · 0 found, 2 still loading",
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 5: Long schedule rows wrap cleanly without eliding amount/payer, and read-only rows don't duplicate a 44-char address.
+  const roLong = L.fromModule({
+    id: SADDR1,
+    address_base58: SADDR1,
+    read_only: true,
+    kind: { type: "linear", start: 0, end: 10 },
+    token: TOK_N,
+    token_base58: L.base58Of(TOK_N),
+    token_name: "Names",
+    total: "137",
+    total_display: "137 Names",
+    creator: W1,
+  });
+  const choiceBlock = between("component Choice: Rectangle", "component ChoiceInline");
+  check("Job L #5: Choice wraps long schedule labels without eliding and read-only rows shorten their address once", [
+    L.scheduleName(roLong),
+    L.scheduleHeading(roLong),
+    L.scheduleTitle(roLong),
+    choiceBlock.includes("wrapMode: Text.WrapAtWordBoundaryOrAnywhere"),
+    choiceBlock.includes("elide: Text.ElideNone"),
+    choiceBlock.includes("Text.ElideRight"),
+    choiceBlock.includes("maximumLineCount:"),
+  ], [
+    "Schedule FTCR7N…1CCa",
+    "Schedule FTCR7N…1CCa",
+    "Schedule FTCR7N…1CCa · evenly · 137 Names",
+    true,
+    true,
+    false,
+    false,
+  ]);
+
+  // Item 6: "Acting for …" stays pinned to the wallet's chosen/default account until the user changes it.
+  const acctA = { id: W1, base58: L.base58Of(W1), private: false, balance: "100" };
+  const acctB = { id: W2, base58: L.base58Of(W2), private: false, balance: "200" };
+  const acctC = { id: OTHER, base58: L.base58Of(OTHER), private: false, balance: "300" };
+  const refreshedShuffled = L.stabilizeAccountOrder([acctA, acctB], [acctB, acctC, Object.assign({}, acctA, { balance: "999" })]);
+  const actingForBlock = between("readonly property string actingForText:", "readonly property string newText:");
+  check("Job L #6: Acting for stays on wallet chosen/default account across selection changes and account refreshes", [
+    refreshedShuffled.map(a => a.id),
+    refreshedShuffled[0].balance,
+    L.actingForLine(refreshedShuffled, {}, [acctA.id]),
+    L.actingForLine(refreshedShuffled, {}, [acctB.id]),
+    actingForBlock.includes("selected.beneficiary"),
+    actingForBlock.includes("cCreator ? [cCreator] : []"),
+    qml.includes("accounts = Logic.stabilizeAccountOrder(accounts, list || [])"),
+  ], [
+    [W1, W2, OTHER],
+    "999",
+    "Acting for " + L.short(acctA.base58) + " and 2 more",
+    "Acting for " + L.short(acctB.base58) + " and 2 more",
+    false,
+    true,
+    true,
+  ]);
+}
+
+// ── Job M: round-6 fixes (tip-following with wallet open, per-beneficiary destination, Settings → Tokens,
+//    ordinary-account wording, stay on Claimable with Finished link, pending claim row status) ──
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (start, end) => qml.slice(qml.indexOf(start), qml.indexOf(end));
+  const TOK_N = "99".repeat(32);
+  const TOK_N_B58 = L.base58Of(TOK_N);
+  const OWNER_A = "11".repeat(32), OWNER_B = "22".repeat(32), OWNER_C = "33".repeat(32);
+  const ATA_A = "aa".repeat(32), ATA_B = "bb".repeat(32), ORD_A = "cc".repeat(32);
+
+  // Item 1: Tip-following keeps firing with a wallet open after scanDone; deferred ticks resume even when scanDone is true.
+  const scanTimerBlock = between("id: scanTimer", "id: scanRetryTimer");
+  check("Job M #1: tip-following timer repeats with wallet open and resumes deferred ticks after scanDone", [
+    L.SCAN_FOLLOW_INTERVAL_MS <= 30000,
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0 }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 1 }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: true, userReadsInFlight: 0 }),
+    L.scanTimerAction({ chainOpen: false, scanBusy: false, walletWriting: false, userReadsInFlight: 0 }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, scanDone: true, scanDeferred: true, walletWriting: false, userReadsInFlight: 0 }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, scanDone: true, scanDeferred: false, walletWriting: false, userReadsInFlight: 0 }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, scanDone: true, scanDeferred: true, walletWriting: false, userReadsInFlight: 1 }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, scanDone: false, scanDeferred: false, walletWriting: false, userReadsInFlight: 0 }),
+    scanTimerBlock.includes("interval: Logic.SCAN_FOLLOW_INTERVAL_MS"),
+    scanTimerBlock.includes("repeat: true"),
+    scanTimerBlock.includes("running: root.chainOpen && root.scanStarted && root.scanDone && !root.scanBusy && root.scanFailures === 0"),
+    scanTimerBlock.indexOf("root.discoverOnce()") >= 0 && scanTimerBlock.indexOf("root.discoverOnce()") < scanTimerBlock.indexOf("root.refreshBalances()"),
+  ], [
+    true,
+    { run: true, defer: false },
+    { run: false, defer: true },
+    { run: false, defer: true },
+    { run: false, defer: false },
+    "next",
+    "none",
+    "none",
+    "next",
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 2: Detail text reads per-beneficiary destination from token_setup_plan; never falsely says "no account" before chain answers.
+  const schedNames = L.fromModule({
+    id: 42,
+    beneficiary: OWNER_A,
+    creator: OWNER_B,
+    kind: { type: "linear", start: 0, end: 10 },
+    token: TOK_N,
+    token_base58: TOK_N_B58,
+    token_name: "Names",
+    total: "11",
+    claimed: "0",
+    claimable: "11",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+  const pendingPlan = { loaded: false, loading: true, ready: false, error: "" };
+  const readyOrdPlan = {
+    loaded: true,
+    loading: false,
+    ready: true,
+    error: "",
+    needs_setup: false,
+    account: L.base58Of(ORD_A),
+    account_hex: ORD_A,
+    owner: L.base58Of(OWNER_A),
+    owner_hex: OWNER_A,
+    is_ata: false,
+    balance: "391",
+    balance_display: "391 Names",
+  };
+  const missingPlan = {
+    loaded: true,
+    loading: false,
+    ready: false,
+    error: "",
+    needs_setup: true,
+    account: L.base58Of(ATA_A),
+    account_hex: ATA_A,
+    owner: L.base58Of(OWNER_A),
+    owner_hex: OWNER_A,
+    is_ata: true,
+  };
+  const errPlan = { loaded: false, loading: false, ready: false, error: "Could not reach the network." };
+  const stPending = L.receiverTokenStatus(
+    schedNames,
+    L.holdingsWithDestPlan(schedNames, [], pendingPlan),
+    L.isDestPlanLoaded(schedNames, pendingPlan, true),
+    [], "wallet", false, {}, true, null,
+    L.destPlanError(schedNames, pendingPlan, ""),
+  );
+  const stReady = L.receiverTokenStatus(
+    schedNames,
+    L.holdingsWithDestPlan(schedNames, [], readyOrdPlan),
+    L.isDestPlanLoaded(schedNames, readyOrdPlan, true),
+    [], "wallet", false, {}, true, null,
+    L.destPlanError(schedNames, readyOrdPlan, ""),
+  );
+  const stMissing = L.receiverTokenStatus(
+    schedNames,
+    L.holdingsWithDestPlan(schedNames, [], missingPlan),
+    L.isDestPlanLoaded(schedNames, missingPlan, true),
+    [], "wallet", false, {}, true, null,
+    L.destPlanError(schedNames, missingPlan, ""),
+  );
+  const stErr = L.receiverTokenStatus(
+    schedNames,
+    L.holdingsWithDestPlan(schedNames, [], errPlan),
+    L.isDestPlanLoaded(schedNames, errPlan, true),
+    [], "wallet", false, {}, true, null,
+    L.destPlanError(schedNames, errPlan, ""),
+  );
+  check("Job M #2: per-beneficiary destination waits for token_setup_plan and never falsely says 'no account'", [
+    L.receiverDestKey(schedNames),
+    stPending.ready,
+    stPending.line,
+    stPending.line.includes("don't have"),
+    stReady.ready,
+    stReady.needsAddToken,
+    stReady.line,
+    stMissing.ready,
+    stMissing.line,
+    stErr.error,
+    L.ownDestinationDetail(schedNames, L.holdingsWithDestPlan(schedNames, [], pendingPlan), L.isDestPlanLoaded(schedNames, pendingPlan, true), false, {}, [], "wallet", true, null),
+    L.ownDestinationDetail(schedNames, L.holdingsWithDestPlan(schedNames, [], readyOrdPlan), L.isDestPlanLoaded(schedNames, readyOrdPlan, true), false, {}, [], "wallet", true, null),
+    qml.includes("ensureReceiverDest(selected, false)"),
+    qml.includes("retryReceiverToken()"),
+  ], [
+    L.base58Of(OWNER_A) + ":" + TOK_N_B58,
+    false,
+    "Checking your wallet for a Names account…",
+    false,
+    true,
+    false,
+    "Public claims go to your Names account (" + L.short(L.base58Of(ORD_A)) + ").",
+    true,
+    "You don't have a Names account yet. Press Check claim to set up your fixed Names account (one approval), then claim.",
+    true,
+    "Checking…",
+    L.short(L.base58Of(ORD_A)) + " · holds 391 Names",
+    true,
+    true,
+  ]);
+
+  // Items 3 & 4: Settings → Tokens shows every owner's accounts (even through QML QVariantList where Array.isArray === false),
+  // never shows "unknown owner", and keeps Settings and detail balances in sync after a claim.
+  const holdingOrd = {
+    account: ORD_A,
+    account_base58: L.base58Of(ORD_A),
+    definition: TOK_N_B58,
+    definition_hex: TOK_N,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "391",
+    balance_display: "391 Names",
+    is_ata: false,
+  };
+  const holdingAtaA = {
+    account: ATA_A,
+    account_base58: L.base58Of(ATA_A),
+    owner: OWNER_A,
+    owner_base58: L.base58Of(OWNER_A),
+    definition: TOK_N_B58,
+    definition_hex: TOK_N,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "261",
+    balance_display: "261 Names",
+    is_ata: true,
+  };
+  const holdingAtaB = {
+    account: ATA_B,
+    account_base58: L.base58Of(ATA_B),
+    owner: OWNER_B,
+    owner_base58: L.base58Of(OWNER_B),
+    definition: TOK_N_B58,
+    definition_hex: TOK_N,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "180",
+    balance_display: "180 Names",
+    is_ata: true,
+  };
+  const twoOwnersChoices = L.payTokenChoices([holdingAtaA, holdingAtaB], [], null);
+  // Simulate Qt/QML QVariantList where Array.isArray(list) === false.
+  const qmlRowTwoOwners = Object.assign({}, twoOwnersChoices[0], {
+    ataHoldings: { 0: holdingAtaA, 1: holdingAtaB, length: 2 },
+    ordinaryHoldings: { length: 0 },
+  });
+  const linesTwoOwners = L.settingsTokenAccountLines(qmlRowTwoOwners, {});
+  const bigWalletChoices = L.payTokenChoices([holdingOrd, holdingAtaA], [], null);
+  const qmlRowBigWallet = Object.assign({}, bigWalletChoices[0], {
+    // Even if QML drops nested arrays completely, passing allHoldings OR using ataOwner fallback recovers every owner!
+    ataHoldings: null,
+    ordinaryHoldings: null,
+  });
+  const linesBigWallet = L.settingsTokenAccountLines(qmlRowBigWallet, {}, [holdingOrd, holdingAtaA]);
+  const linesBigWalletFallback = L.settingsTokenAccountLines(qmlRowBigWallet, {});
+  // Balance sync after claim: token_setup_plan returns 402 Names -> merged into holdings AND holdings update syncs destCache.
+  const mergedAfterPlan = L.mergeResolvedHolding(
+    [holdingOrd, holdingAtaA],
+    Object.assign({}, readyOrdPlan, { definition_hex: TOK_N, definition: TOK_N_B58, token_name: "Names", balance: "402", balance_display: "402 Names" }),
+  );
+  const syncedCache = L.syncDestCacheFromHoldings(
+    { [L.base58Of(OWNER_A) + ":" + TOK_N_B58]: readyOrdPlan },
+    [Object.assign({}, holdingOrd, { balance: "413", balance_display: "413 Names" })],
+  );
+  check("Job M #3 & #4: Settings → Tokens lists every owner without 'unknown owner' and keeps balances fresh and in sync", [
+    linesTwoOwners.length,
+    linesTwoOwners[0].includes("261") && linesTwoOwners[1].includes("180"),
+    linesTwoOwners.every((l) => !l.includes("unknown owner")),
+    linesBigWallet.length,
+    linesBigWallet[0].includes(L.short(L.base58Of(OWNER_A))) && linesBigWallet[0].includes("fixed account"),
+    linesBigWallet[1].includes(L.short(L.base58Of(ORD_A))) && linesBigWallet[1].includes("ordinary account"),
+    linesBigWallet.every((l) => !l.includes("unknown owner")),
+    linesBigWalletFallback.every((l) => !l.includes("unknown owner")),
+    mergedAfterPlan.find((h) => h.account === ORD_A).balance,
+    syncedCache[L.base58Of(OWNER_A) + ":" + TOK_N_B58].balance,
+    qml.includes("Logic.settingsTokenAccountLines(tokRow.modelData, root.names, root.tokenHoldings)"),
+  ], [
+    2,
+    true,
+    true,
+    2,
+    true,
+    true,
+    true,
+    true,
+    "402",
+    "413",
+    true,
+  ]);
+
+  // Item 5: Confirm sheet & result line explain when claiming to another ordinary account that already holds the token.
+  const ordShort = L.short(L.base58Of(ORD_A));
+  const ataShort = L.short(L.base58Of(ATA_A));
+  const ownerShort = L.short(L.base58Of(OWNER_A));
+  const confirmOrdOther = {
+    isPrivate: false,
+    isToken: true,
+    isAta: false,
+    tokenName: "Names",
+    signer: L.base58Of(OWNER_A),
+    destAccount: L.base58Of(ORD_A),
+    to: "",
+  };
+  const confirmAtaOther = {
+    isPrivate: false,
+    isToken: true,
+    isAta: true,
+    tokenName: "Names",
+    signer: L.base58Of(OWNER_A),
+    destAccount: L.base58Of(ATA_A),
+    to: "",
+  };
+  const confirmSelf = {
+    isPrivate: false,
+    isToken: true,
+    isAta: false,
+    tokenName: "Names",
+    signer: L.base58Of(OWNER_A),
+    destAccount: L.base58Of(OWNER_A),
+    to: "",
+  };
+  const confirmPriv = {
+    isPrivate: true,
+    isToken: true,
+    isAta: false,
+    tokenName: "Names",
+    signer: L.base58Of(OWNER_A),
+    destAccount: L.base58Of(OWNER_C),
+    to: "",
+  };
+  check("Job M #5: confirm sheet & result line name ordinary holding account when different from beneficiary", [
+    L.claimSheetReceivesValue(confirmOrdOther, {}),
+    L.claimSheetReceivesValue(confirmAtaOther, {}),
+    L.claimSheetReceivesValue(confirmSelf, {}),
+    L.claimSheetReceivesValue(confirmPriv, {}),
+    L.claimResultToLabel(confirmOrdOther, {}),
+    L.claimResultToLabel(confirmSelf, {}),
+    L.nextLine("claim", { toLabel: L.claimResultToLabel(confirmOrdOther, {}), allClaimed: true }),
+    qml.includes("value: Logic.claimSheetReceivesValue(root.confirm, root.names)"),
+    qml.includes("toLabel: Logic.claimResultToLabel(c, root.names)"),
+  ], [
+    ordShort + ": the account in this wallet that already holds Names",
+    ataShort + " (public)",
+    ownerShort + " (public)",
+    L.short(L.base58Of(OWNER_C)) + " (private)",
+    ordShort,
+    "",
+    "The tokens are in " + ordShort + ". Everything is claimed.",
+    true,
+    true,
+  ]);
+
+  // Item 6: After a claim lands, stay on the current page and offer "See it under Finished".
+  const claimedDone = L.fromModule({
+    id: 42,
+    beneficiary: OWNER_A,
+    kind: { type: "linear", start: 0, end: 10 },
+    total: "11",
+    claimed: "11",
+    claimable: "0",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+  check("Job M #6: stay on current page after claim and offer 'See it under Finished' link", [
+    L.postClaimTab([claimedDone], "42", "claimable", true),
+    L.showSeeInFinishedLink("claim", "42", false, true, "claimable", [claimedDone], true, true),
+    L.showSeeInFinishedLink("claim", "42", false, true, "unvested", [claimedDone], true, true),
+    L.showSeeInFinishedLink("claim", "42", true, true, "claimable", [claimedDone], true, true),
+    L.showSeeInFinishedLink("claim", "42", false, false, "claimable", [claimedDone], true, true),
+    qml.includes('objectName: rl.active ? "vest.resultSeeFinishedLink" : ""'),
+    qml.includes('text: "See it under Finished"'),
+    qml.includes("function goToFinishedSchedule(sid)"),
+  ], [
+    "claimable",
+    true,
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 7 (refined by Job N #5): pending claim row matches the sheet — "preparing the claim"
+  // before a tx id exists, then "claim sent, waiting for the network" once txHash exists.
+  const schedNamesClaimable = Object.assign({}, schedNames, { claimable_display: "11 Names" });
+  const otherSched = L.fromModule({
+    id: 43,
+    beneficiary: OWNER_A,
+    kind: { type: "linear", start: 0, end: 10 },
+    token: TOK_N,
+    token_base58: TOK_N_B58,
+    token_name: "Names",
+    total: "50",
+    claimed: "0",
+    claimable: "50",
+    claimable_display: "50 Names",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+  check("Job M #7 + Job N #5: pending claim row shows 'preparing the claim' until txHash, then 'claim sent, waiting for the network'", [
+    L.rowState(schedNamesClaimable),
+    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", pendingStart: true } }),
+    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "" } }),
+    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "a09ad2801065b847" } }),
+    L.rowState(otherSched, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "a09ad2801065b847" } }),
+    L.rowState(schedNamesClaimable, { walletPrivateJob: { scheduleId: "42", job: "p1", txHash: "" } }),
+    L.rowState(schedNamesClaimable, { walletPrivateJob: { scheduleId: "42", job: "p1", txHash: "b10be3912176c958" } }),
+    L.rowState(schedNamesClaimable, { pendingAction: { kind: "claim", scheduleId: "42", tx: "c21cf4023287d069" } }),
+    L.rowState(schedNamesClaimable, { claimRequest: { state: "sent" }, confirm: { id: "42" } }),
+    L.rowState(schedNamesClaimable, { claimRequest: { state: "pending" }, confirm: { id: "42" } }),
+    qml.includes("walletSendJob: root.walletSendJob,"),
+    qml.includes("walletPrivateJob: root.walletPrivateJob,"),
+  ], [
+    "11 Names to claim",
+    "preparing the claim",
+    "preparing the claim",
+    "claim sent, waiting for the network",
+    "50 Names to claim",
+    "preparing the claim",
+    "claim sent, waiting for the network",
+    "claim sent, waiting for the network",
+    "claim sent, waiting for the network",
+    "11 Names to claim",
+    true,
+    true,
+  ]);
+
+  // Item 8: Static audit of Main.qml and logic.mjs.
+  // (a) Every `Logic.<name>` in Main.qml exists as an export of logic.mjs.
+  const logicRefs = [...new Set([...qml.matchAll(/\bLogic\.([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((m) => m[1]))];
+  const missingLogicExports = logicRefs.filter((name) => !(name in L));
+
+  // (b) Every `root.<name>` in Main.qml is a declared root property, function, signal, or Item built-in.
+  const qtItemBuiltins = new Set([
+    "width", "height", "visible", "enabled", "opacity", "x", "y", "z", "scale", "rotation",
+    "objectName", "parent", "anchors", "children", "implicitWidth", "implicitHeight",
+    "focus", "activeFocus", "clip", "smooth", "antialiasing", "state", "states", "transitions",
+  ]);
+  const rootDecls = new Set(qtItemBuiltins);
+  const qmlLines = qml.split(/\r?\n/);
+  const rootHandlers = [];
+  for (let i = 0; i < qmlLines.length; i++) {
+    const line = qmlLines[i];
+    // Top-level members of root are indented by exactly 4 spaces in Main.qml.
+    const propM = line.match(/^    (?:readonly\s+|default\s+|required\s+)?property\s+[A-Za-z0-9_<>.]+\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*:/);
+    if (propM) rootDecls.add(propM[1]);
+    const fnM = line.match(/^    function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/);
+    if (fnM) rootDecls.add(fnM[1]);
+    const sigM = line.match(/^    signal\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    if (sigM) rootDecls.add(sigM[1]);
+    const handlerM = line.match(/^    (on[A-Z][A-Za-z0-9_$]*)\s*:/);
+    if (handlerM) rootHandlers.push(handlerM[1]);
+  }
+  const rootRefs = [...new Set([...qml.matchAll(/\broot\.([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((m) => m[1]))];
+  const missingRootMembers = rootRefs.filter((name) => !rootDecls.has(name));
+  const dupRootHandlers = rootHandlers.filter((h, idx) => rootHandlers.indexOf(h) !== idx);
+
+  // (c) Every module-level `const` in logic.mjs is declared before its first module-level (top-level) use.
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const logicLines = logicSrc.split(/\r?\n/);
+  const constDecls = [];
+  let braceDepth = 0;
+  const topLevelLines = [];
+  for (let i = 0; i < logicLines.length; i++) {
+    const raw = logicLines[i];
+    // Strip single-line comments and string literals for brace/identifier scanning.
+    const cleanLine = raw
+      .replace(/\/\/.*$/, "")
+      .replace(/"(?:\\.|[^"\\])*"/g, '""')
+      .replace(/'(?:\\.|[^'\\])*'/g, "''");
+    if (braceDepth === 0) {
+      const cm = cleanLine.match(/^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+      if (cm) constDecls.push({ name: cm[1], line: i + 1 });
+      topLevelLines.push({ line: i + 1, text: cleanLine });
+    }
+    for (let ch = 0; ch < cleanLine.length; ch++) {
+      if (cleanLine[ch] === "{") braceDepth += 1;
+      else if (cleanLine[ch] === "}") braceDepth = Math.max(0, braceDepth - 1);
+    }
+  }
+  const tdzConsts = [];
+  for (const decl of constDecls) {
+    const re = new RegExp("\\b" + decl.name + "\\b");
+    for (const tl of topLevelLines) {
+      if (tl.line >= decl.line) break;
+      if (re.test(tl.text)) {
+        tdzConsts.push({ name: decl.name, usedAt: tl.line, declaredAt: decl.line });
+        break;
+      }
+    }
+  }
+  check("Job M #8: static QML/JS audit (Logic exports, root members, duplicate handlers, top-level const order)", [
+    missingLogicExports,
+    missingRootMembers,
+    dupRootHandlers,
+    tdzConsts,
+  ], [
+    [],
+    [],
+    [],
+    [],
+  ]);
+}
+
+// ── Job N: live round 7 fixes ───────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ACCT_A = "11".repeat(32);
+  const ACCT_B = "22".repeat(32);
+  const ACCT_C = "33".repeat(32);
+  const ADDR_1 = "aa".repeat(32);
+  const ADDR_2 = "bb".repeat(32);
+  const ADDR_3 = "cc".repeat(32);
+  const b = (h) => L.base58Of(h);
+
+  const mkRow = (id, addrHex, benHex, claimable, claimed, total) => L.fromModule({
+    id,
+    address: addrHex,
+    address_base58: b(addrHex),
+    beneficiary: benHex,
+    creator: ACCT_C,
+    kind: { type: "linear", start: 0, end: 10 },
+    total: String(total),
+    claimed: String(claimed),
+    claimable: String(claimable),
+    locked: String(Math.max(0, total - claimed - claimable)),
+    mine: { beneficiary: benHex === ACCT_A },
+  });
+
+  // Item 1: Rescan / partial list reply must never drop rows already on screen; only
+  // explicit chain removal (`removed`/`hidden`) or `walletChanged: true` removes rows.
+  const rows191 = [];
+  for (let i = 0; i < 191; i++) {
+    const hex = i.toString(16).padStart(64, "0");
+    rows191.push(mkRow(i, hex, ACCT_A, 10, 0, 10));
+  }
+  const partial10 = rows191.slice(0, 10).map((r, i) => Object.assign({}, r, { claimed: i === 0 ? "5" : "0", claimable: i === 0 ? "5" : "10" }));
+  const mergedPartial = L.mergeScheduleList(rows191, partial10, { walletChanged: false, removed: [], hidden: [] });
+  const mergedWithRemoved = L.mergeScheduleList(rows191.slice(0, 3), [rows191[0]], {
+    walletChanged: false,
+    removed: [rows191[1].address_base58],
+    hidden: [],
+  });
+  const mergedWalletChanged = L.mergeScheduleList(rows191, partial10, { walletChanged: true });
+  check("Job N #1: mergeScheduleList preserves rows across rescans, updates in place, removes only on chain removal or wallet change", [
+    mergedPartial.length,
+    mergedPartial[0].claimed,
+    mergedPartial[190].id,
+    mergedWithRemoved.map((r) => String(r.id)),
+    mergedWalletChanged.length,
+    qml.includes("schedules = Logic.mergeScheduleList(schedules, incomingRows,"),
+    qml.includes("walletChanged: switched && !l.partial"),
+  ], [
+    191,
+    "5",
+    190,
+    ["0", "2"],
+    10,
+    true,
+    true,
+  ]);
+
+  // Item 2: Switching wallets immediately shows matching schedules already found on chain.
+  const sForA = mkRow(10, ADDR_1, ACCT_A, 50, 0, 50);
+  const sForB = mkRow(11, ADDR_2, ACCT_B, 75, 0, 75);
+  const sForOther = mkRow(12, ADDR_3, ACCT_C, 20, 0, 20);
+  const acctsB = [{ id: ACCT_B, base58: b(ACCT_B), "private": false }];
+  const switchedFromScan = L.schedulesForWalletSwitch([sForA, sForB, sForOther], acctsB, []);
+  const switchedFromCached = L.schedulesForWalletSwitch([], acctsB, [{
+    id: 11,
+    address: ADDR_2,
+    address_base58: b(ADDR_2),
+    beneficiary: ACCT_B,
+    creator: ACCT_C,
+    kind: { type: "linear", start: 0, end: 10 },
+    total: "75",
+    claimed: "0",
+    claimable: "75",
+    locked: "0",
+    mine: { beneficiary: true },
+  }]);
+  check("Job N #2: schedulesForWalletSwitch immediately shows matching schedules for new wallet without stale rows", [
+    switchedFromScan.map((r) => String(r.id)),
+    switchedFromScan[0].mine.beneficiary,
+    switchedFromCached.map((r) => String(r.id)),
+    switchedFromCached[0].mine.beneficiary,
+    L.schedulesForWalletSwitch([sForA], acctsB, []).length,
+    qml.includes("Logic.schedulesForWalletSwitch(allScannedSchedules, accounts, r.cached_schedules)"),
+  ], [
+    ["11"],
+    true,
+    ["11"],
+    true,
+    0,
+    true,
+  ]);
+
+  // Item 3: Pending send (background worker) does NOT pause chain scan; user reads, pending poll,
+  // and one scan chunk take turns cleanly.
+  const sendRunning = { kind: "claim", scheduleId: "10", pendingStart: false, job: "j1", txHash: "a09ad280" };
+  const sendStarting = { kind: "claim", scheduleId: "10", pendingStart: true, job: "", txHash: "" };
+  const privRunning = { scheduleId: "10", job: "p1", txHash: "" };
+  check("Job N #3: background pending send does not block chain scan; strict turn-taking priority works", [
+    L.isBlockingWalletWrite(true, "wallet", sendRunning, null),
+    L.isBlockingWalletWrite(true, "wallet", null, privRunning),
+    L.isBlockingWalletWrite(true, "wallet", sendStarting, null),
+    L.isBlockingWalletWrite(true, "wallet", null, null),
+    L.shouldPauseScan(false, 0, false),
+    L.shouldPauseScan(false, 1, false),
+    L.shouldPauseScan(false, 0, true),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 1, pendingPollInFlight: false, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: true, scanDeferred: true }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: true, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: true, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: true, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: false }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: true }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: false, scanDone: true, scanDeferred: true }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: true, scanDone: false, scanDeferred: true }),
+    qml.includes("readonly property bool walletWriting: Logic.isBlockingWalletWrite(busy, activeSigner, walletSendJob, walletPrivateJob)"),
+    qml.includes("function runNextBackgroundTurn()"),
+    qml.includes("function requestPendingPoll(kind)"),
+  ], [
+    false,
+    false,
+    true,
+    true,
+    false,
+    true,
+    true,
+    "wait",
+    "poll",
+    "scan",
+    "scan",
+    "idle",
+    "wait",
+    "wait",
+    { run: true, defer: false },
+    { run: false, defer: true },
+    "next",
+    "none",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 5: Pending claim row matches sheet state ("preparing the claim" until txHash, then "claim sent, waiting for the network").
+  check("Job N #5: pendingClaimRowPhase distinguishes preparing vs sent for public and private claims", [
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", pendingStart: true } }),
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", phase: "preparing", txHash: "" } }),
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", phase: "waiting", txHash: "deadbeef1234" } }),
+    L.pendingClaimRowPhase(sForA, { walletPrivateJob: { scheduleId: "10", job: "p1", phase: "proving", txHash: "" } }),
+    L.pendingClaimRowPhase(sForA, { walletPrivateJob: { scheduleId: "10", job: "p1", phase: "waiting", txHash: "feedface5678" } }),
+    L.pendingClaimRowPhase(sForB, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", txHash: "deadbeef1234" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "running", phase: "prove" }, confirm: { id: "10" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "running", phase: "confirm" }, confirm: { id: "10" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "sent" }, confirm: { id: "10" } }),
+  ], [
+    "preparing",
+    "preparing",
+    "sent",
+    "preparing",
+    "sent",
+    "",
+    "preparing",
+    "sent",
+    "sent",
+  ]);
+
+  // Item 6: After a claim lands, keep selection on the claimed schedule (shown as finished) with
+  // no other schedule's Check claim button beside it, until the user picks another schedule.
+  const claimedFinished = mkRow(10, ADDR_1, ACCT_A, 0, 50, 50);
+  const otherClaimable = mkRow(20, ADDR_2, ACCT_A, 30, 0, 30);
+  const stillSelected = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 10, "claim", "10");
+  const afterPickingOther = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 20, "claim", "10");
+  const afterClosingResult = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 10, "", "");
+  check("Job N #6: resolveSelectedSchedule keeps claimed finished schedule selected with no Check claim button until user moves on", [
+    stillSelected ? String(stillSelected.id) : "",
+    stillSelected ? L.isClosed(stillSelected) : false,
+    stillSelected ? L.above(stillSelected.claimable, "0") : true,
+    afterPickingOther ? String(afterPickingOther.id) : "",
+    afterClosingResult ? String(afterClosingResult.id) : "",
+    qml.includes("readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor, hasSigner)"),
+  ], [
+    "10",
+    true,
+    false,
+    "20",
+    "20",
+    true,
+  ]);
+
+  // Item 7: After "Stop using this folder", immediately return to read-only list of all schedules
+  // with no leftover wallet filter and without resetting the same-network scan.
+  const roFromAll = L.readOnlySchedulesFromCache([sForA, sForB, sForOther], []);
+  const closeBlock = qml.slice(qml.indexOf("function closeWalletFolder()"), qml.indexOf("function chooseConnectNames()"));
+  check("Job N #7: Stop using this folder returns immediately to full read-only list with no wallet filter", [
+    roFromAll.length,
+    roFromAll.every((r) => r.read_only === true && r.mine_labeled === false && !r.mine.beneficiary && !r.mine.creator),
+    closeBlock.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)"),
+    closeBlock.includes("readChain(true)"),
+    closeBlock.includes("resetScan()"),
+  ], [
+    3,
+    true,
+    true,
+    true,
+    false,
+  ]);
+}
+
+// ── Job O: Live round 8 fixes (Vest 0.11.0) ───────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const txHash = "deadbeef0123456789deadbeef0123456789deadbeef0123456789deadbeef01";
+  const shortTx = L.short(txHash);
+  const sched = {
+    id: 10,
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    claimable_display: "100 Names",
+    token: "22".repeat(32),
+  };
+
+  // Item 1: Un-done block finality text & transitions (included -> gone -> included again).
+  const lineWaiting = L.walletSendingLine(1_000, 16_000, "", "", txHash, 0, 0, 6);
+  const lineIncluded = L.walletSendingLine(1_000, 31_000, "", "", txHash, 16812, 2, 6);
+  const lineBackToWaiting = L.walletSendingLine(1_000, 91_000, "", "", txHash, 0, 0, 6);
+  const lineReIncluded = L.walletSendingLine(1_000, 121_000, "", "", txHash, 16827, 5, 6);
+  const jobIncluded = { kind: "claim", scheduleId: "10", job: "ws-1", txHash, includedBlock: 16812, confirmations: 2, finalityDepth: 6 };
+  const jobReorged = { kind: "claim", scheduleId: "10", job: "ws-1", txHash, includedBlock: 0, confirmations: 0, finalityDepth: 6, reorgedFrom: 16812 };
+  const pollInc = L.walletSendPollAction({ ok: true, state: "running", tx_hash: txHash, included_block: 16812, confirmations: 2, finality_depth: 6 }, 0, true);
+  const pollReorg = L.walletSendPollAction({ ok: true, state: "running", tx_hash: txHash, included_block: null, confirmations: null, finality_depth: 6, reorged_from: 16812, refresh_needed: true }, 0, true);
+
+  check("Job O #1: un-done block shows included (not final yet), then returns to Sent · waiting for the network without failing", [
+    lineWaiting.includes("Sent · transaction " + shortTx + " · waiting for the network"),
+    lineIncluded.includes("Included in block 16,812 (not final yet · 2 of 6 blocks)"),
+    lineIncluded.includes("transaction " + shortTx),
+    lineBackToWaiting.includes("Sent · transaction " + shortTx + " · waiting for the network"),
+    !lineBackToWaiting.toLowerCase().includes("failed"),
+    lineReIncluded.includes("Included in block 16,827 (not final yet · 5 of 6 blocks)"),
+    L.pendingClaimRowPhase(sched, { walletSendJob: jobIncluded }),
+    L.rowState(sched, { walletSendJob: jobIncluded }),
+    L.pendingClaimRowPhase(sched, { walletSendJob: jobReorged }),
+    L.rowState(sched, { walletSendJob: jobReorged }),
+    L.schedulePendingSendNote(sched, jobIncluded, null).includes("included in block 16,812 (not final yet)"),
+    L.schedulePendingSendNote(sched, jobReorged, null).includes("sent · transaction " + shortTx + " · waiting for the network"),
+    pollInc.action,
+    pollInc.includedBlock,
+    pollInc.confirmations,
+    pollReorg.action,
+    pollReorg.includedBlock,
+    pollReorg.reorgedFrom,
+    pollReorg.refreshNeeded,
+    qml.includes("if (next.refreshNeeded || (prevBlk > 0 && nextBlk === 0))"),
+  ], [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    "included",
+    "included in block 16,812 (not final yet)",
+    "sent",
+    "claim sent, waiting for the network",
+    true,
+    true,
+    "running",
+    16812,
+    2,
+    "running",
+    0,
+    16812,
+    true,
+    true,
+  ]);
+
+  // Item 2: Set-up sheet omits "About" when fee is exact (fee_simulated: true), keeps "About" when approximate.
+  const DEF_N = "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk";
+  const ATA_N = "6uZKYX11111111111111111111111111111111111111";
+  const PAYER_N = "EeQRYT111111111111111111111111111111111173AM";
+  const exactSetupOffer = L.ataSetupSheetOffer({
+    name: "Names",
+    definition: DEF_N,
+    account: ATA_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_payer: PAYER_N,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    fee_simulated: true,
+    covered: true,
+  });
+  const approxSetupOffer = L.ataSetupSheetOffer({
+    name: "Names",
+    definition: DEF_N,
+    account: ATA_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_payer: PAYER_N,
+    fee_simulated: false,
+    covered: true,
+  });
+  const exactAddView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF_N,
+    name: "Names",
+    ready: false,
+    account: ATA_N,
+    fee_payer: PAYER_N,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: true,
+    covered: true,
+  }, 0);
+  const approxAddView = L.addTokenPlanView({
+    signer: "names",
+    definition: DEF_N,
+    name: "Names",
+    ready: false,
+    account: ATA_N,
+    fee_payer: PAYER_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: false,
+    covered: true,
+  }, 0);
+  check("Job O #2: set-up fee quote is exact when simulated and keeps 'About' when estimated", [
+    exactSetupOffer.feeLine.startsWith("471,224 LEZ now (at most 587,672 LEZ if the network fee rises before it is included)"),
+    exactSetupOffer.feeLine.toLowerCase().includes("about"),
+    approxSetupOffer.feeLine.startsWith("About 471,224 LEZ (reserves 587,672 LEZ)"),
+    exactAddView.feeLine.startsWith("Network fee: 471,224 LEZ now (at most 587,672 LEZ if the network fee rises before it is included)"),
+    exactAddView.feeLine.toLowerCase().includes("about"),
+    approxAddView.feeLine.includes("about 471,224 LEZ"),
+    qml.includes('JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })'),
+    qml.includes('JSON.stringify({ definition: t, simulate: true })'),
+  ], [true, false, true, true, false, true, true, true]);
+
+  // Item 3: "New: N schedules from …" clears on every signer change, never shows in read-only, and counts only schedules involving the open wallet.
+  const WALLET_A = "11".repeat(32);
+  const WALLET_B = "22".repeat(32);
+  const CREATOR_X = "33".repeat(32);
+  const SCHED_A = L.fromModule({
+    id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)),
+    creator: CREATOR_X, beneficiary: WALLET_A,
+    total: "100", claimed: "0", claimable: "100", locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const SCHED_B = L.fromModule({
+    id: 2, address: "bb".repeat(32), address_base58: L.base58Of("bb".repeat(32)),
+    creator: CREATOR_X, beneficiary: WALLET_B,
+    total: "100", claimed: "0", claimable: "100", locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const foundMixed = [
+    { id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_A },
+    { id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_A },
+    { id: 2, address: "bb".repeat(32), address_base58: L.base58Of("bb".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_B },
+  ];
+  const acctsA = [{ id: WALLET_A, base58: L.base58Of(WALLET_A), private: false }];
+  const acctsB = [{ id: WALLET_B, base58: L.base58Of(WALLET_B), private: false }];
+  const openBlock = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const closeBlock3 = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  const chooseNamesBlock = qml.slice(qml.indexOf("function chooseConnectNames("), qml.indexOf("function refresh("));
+  const namesReadBlock = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  check("Job O #3: New banner clears on every signer change, hides in read-only, and counts only open wallet's schedules", [
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], false, []).length,
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsA).map((x) => x.id),
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsB).map((x) => x.id),
+    L.pruneNewFound(foundMixed, [], true, acctsA).map((x) => x.id),
+    L.newLine(L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsA), { [CREATOR_X]: "alice" }),
+    qml.includes("onActiveSignerChanged: newFound = []"),
+    openBlock.includes("newFound = []"),
+    closeBlock3.includes("newFound = []"),
+    chooseNamesBlock.includes("newFound = []"),
+    namesReadBlock.includes("newFound = []"),
+    qml.includes('if (cGen === connGen && hasSigner && r["new"] && r["new"].length)'),
+  ], [
+    0,
+    [1],
+    [2],
+    [1],
+    "New: 1 schedule from alice",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Destination line during claim check after set-up shows fixed account or "Checking…", NEVER the owner address.
+  const OWNER_O4 = "44".repeat(32);
+  const ATA_O4 = "55".repeat(32);
+  const TOK_O4 = "66".repeat(32);
+  const schedO4 = L.fromModule({
+    id: 50,
+    beneficiary: OWNER_O4,
+    token: TOK_O4,
+    token_base58: L.base58Of(TOK_O4),
+    token_name: "Names",
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true },
+  });
+  const ownerShortO4 = L.short(L.base58Of(OWNER_O4));
+  const ataB58O4 = L.base58Of(ATA_O4);
+  const ataShortO4 = L.short(ataB58O4);
+  check("Job O #4: ownDestinationDetail shows fixed account or 'Checking…' while loading after set-up, never the owner address", [
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ""),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ataB58O4),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, L.base58Of(OWNER_O4)),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, "").includes(ownerShortO4),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ataB58O4).includes(ownerShortO4),
+    L.ownDestinationDetail(L.fromModule({ id: 51, beneficiary: OWNER_O4, token: "LEZ" }), [], false, false, {}, [], "wallet", true, null, ""),
+    qml.includes("readonly property string selectedDestAccountHint:"),
+  ], [
+    "Checking…",
+    ataShortO4,
+    "Checking…",
+    false,
+    false,
+    ownerShortO4,
+    true,
+  ]);
+}
+
+// ── Job P: Names Wallet round-9 fixes ──────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+
+  // Item 2: Names mode claim sheet "Receives" line shows the real destination (fixed account or
+  // ordinary account that holds the token), never the owner when the call pays another account.
+  const OWNER_P2 = "71".repeat(32);
+  const ATA_P2 = "72".repeat(32);
+  const ORD_P2 = "73".repeat(32);
+  const ownerB58 = L.base58Of(OWNER_P2);
+  const ataB58 = L.base58Of(ATA_P2);
+  const ordB58 = L.base58Of(ORD_P2);
+  const ataReply = {
+    ok: true,
+    is_token: true,
+    token_name: "Names",
+    caller_hex: OWNER_P2,
+    to: "Public/" + ataB58,
+    to_hex: ATA_P2,
+    ata_account: ataB58,
+    ata_account_hex: ATA_P2,
+  };
+  const ordReply = {
+    ok: true,
+    is_token: true,
+    token_name: "Names",
+    caller_hex: OWNER_P2,
+    to: "Public/" + ordB58,
+    to_hex: ORD_P2,
+  };
+  const resolvedAta = L.namesClaimDestination(ataReply, "", OWNER_P2, null);
+  const resolvedOrd = L.namesClaimDestination(ordReply, "", OWNER_P2, null);
+  const ataConfirm = {
+    isPrivate: false,
+    isToken: true,
+    isAta: resolvedAta.isAta,
+    tokenName: "Names",
+    destAccount: resolvedAta.destAccount,
+    feePayer: OWNER_P2,
+    to: "",
+  };
+  const ordConfirm = {
+    isPrivate: false,
+    isToken: true,
+    isAta: resolvedOrd.isAta,
+    tokenName: "Names",
+    destAccount: resolvedOrd.destAccount,
+    feePayer: OWNER_P2,
+    to: "",
+  };
+  const beginClaimBlock = qml.slice(qml.indexOf("function beginClaim()"), qml.indexOf("function beginPrivateClaim("));
+  check("Job P #2: Names mode claim sheet Receives shows the real destination (fixed account or ordinary holding), never the owner", [
+    resolvedAta.destAccount,
+    resolvedAta.isAta,
+    L.claimSheetReceivesValue(ataConfirm, {}),
+    L.claimSheetReceivesValue(ataConfirm, {}).includes(L.short(ownerB58)),
+    resolvedOrd.destAccount,
+    resolvedOrd.isAta,
+    L.claimSheetReceivesValue(ordConfirm, {}),
+    L.claimSheetReceivesValue(ordConfirm, {}).includes(L.short(ownerB58)),
+    L.claimResultToLabel(ataConfirm, {}),
+    beginClaimBlock.includes("Logic.namesClaimDestination(r, to, s.beneficiary, receiverToken)"),
+    beginClaimBlock.includes('to = "Public/" + receiverToken.destAccount'),
+  ], [
+    ATA_P2,
+    true,
+    L.short(ataB58) + " (public)",
+    false,
+    ORD_P2,
+    false,
+    L.short(ordB58) + ": the account in this wallet that already holds Names",
+    false,
+    L.short(ataB58),
+    true,
+    false,
+  ]);
+
+  // Item 3: Cold-start list reply is never dropped before async settings() sets chainOpen,
+  // and a completed disk scan (known > 0, changed: false) triggers a list reload if the view
+  // has not loaded yet (without looping once listLoadedOnce is true).
+  const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("Timer { id: listRetryTimer"));
+  const stillCurrentIdx = readChainBlock.indexOf("var stillCurrent = Logic.listAnswerCurrent");
+  const loadingFalseIdx = readChainBlock.indexOf("loading = false");
+  const readNamesBlock = qml.slice(qml.indexOf("function readNames()"), qml.indexOf("property bool namesCheckPending"));
+  const discoverBlock = qml.slice(qml.indexOf("function discoverOnce()"), qml.indexOf("Timer {\n        id: scanTimer"));
+  const completeDiskScan = { ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] };
+  const completeDiskScanWallet = { ok: true, done: true, known: 263, incoming: 12, changed: false, found: [] };
+  check("Job P #3: cold-start list reply accepted before settings() opens chainOpen; complete disk scan reloads empty unloaded view without looping", [
+    // Cold start with no signer (canReadChain=false, wasLoading=true): accepted!
+    L.listAnswerCurrent(0, 0, false, true, { ok: true, schedules: [{}] }),
+    // Cold start where loading was already cleared by an earlier read, reply ok=true, same connGen: accepted!
+    L.listAnswerCurrent(0, 0, false, false, { ok: true, schedules: [{}] }),
+    // Stale reply from before a disconnect / wallet switch (connGen bumped): dropped!
+    L.listAnswerCurrent(0, 1, true, true, { ok: true, schedules: [{}] }),
+    // Failed reply while disconnected and not loading: dropped.
+    L.listAnswerCurrent(0, 0, false, false, { ok: false, error: "offline" }),
+    // Main.qml captures stillCurrent BEFORE setting loading = false.
+    stillCurrentIdx >= 0 && loadingFalseIdx > stillCurrentIdx,
+    // Complete disk scan (259 known, changed: false) with 0 rows and listLoadedOnce=false -> reloads!
+    L.scanNeedsListReload(completeDiskScan, 0, false, false),
+    L.scanNeedsListReload(completeDiskScanWallet, 0, true, false),
+    // Once listLoadedOnce=true (even if wallet legitimately has 0 matching rows) -> does NOT loop!
+    L.scanNeedsListReload(completeDiskScan, 0, true, true),
+    L.scanNeedsListReload(completeDiskScan, 259, false, true),
+    // Actual scan changes always trigger reload even when listLoadedOnce=true.
+    L.scanNeedsListReload({ ok: true, done: true, known: 260, changed: true, found: ["abc"] }, 259, false, true),
+    // Main.qml wiring for readNames and discoverOnce.
+    readNamesBlock.includes("if (earlyChainRead && chainOpen && listLoadedOnce)"),
+    discoverBlock.includes("Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)"),
+  ], [
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Once a private claim is sent (txHash present), the button must not say "Proving…"
+  // (it hides the button and shows Close, and walletPrivateClaimBusyLabel returns "Sent").
+  const privConf = { id: "7", walletSigner: true, isPrivate: true, needsHolding: false, fee: { ok: true } };
+  const privJobProving = { job: "pc-1", scheduleId: "7", txHash: "" };
+  const privJobSent = { job: "pc-1", scheduleId: "7", txHash: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" };
+  const stateProving = L.ataSetupSheetActionState(privConf, null, privJobProving);
+  const stateSent = L.ataSetupSheetActionState(privConf, null, privJobSent);
+  check("Job P #4: private claim button stops saying Proving… once sent (hides button, shows Close, busyLabel is Sent)", [
+    L.walletPrivateClaimBusyLabel(null),
+    L.walletPrivateClaimBusyLabel(privJobProving),
+    L.walletPrivateClaimBusyLabel(privJobSent),
+    L.privateBusyLabel({ state: "running", tx: privJobSent.txHash }),
+    stateProving.showConfirmClaimButton,
+    stateProving.showCloseButton,
+    stateSent.showConfirmClaimButton,
+    stateSent.showCloseButton,
+    stateSent.privateSent,
+    qml.includes("Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)"),
+    qml.includes("Logic.walletPrivateClaimBusyLabel(root.walletPrivateJob)"),
+  ], [
+    "Starting…",
+    "Proving…",
+    "Sent",
+    "Sent",
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 5: Names Wallet sends use the same sent-waiting wording and the same 6-block finality
+  // wait ("Included in block N (not final yet)", back to waiting if the block is un-done).
+  const TX_NAMES = "c6d0f1abcdef0123456789abcdef0123456789abcdef0123456789abcdef3e3a";
+  const paStart = { kind: "claim", scheduleId: "42", at: "claim", tx: TX_NAMES, includedBlock: 0, confirmations: 0, finalityDepth: 6 };
+  const outPend0 = L.namesPendingTxOutcome(paStart, { ok: true, state: "pending", included_block: null, confirmations: 0, finality_depth: 6, final: false });
+  const outInc1 = L.namesPendingTxOutcome(paStart, { ok: true, state: "included", included_block: 16812, confirmations: 0, finality_depth: 6, final: false });
+  const paInc1 = Object.assign({}, paStart, { includedBlock: outInc1.block, confirmations: outInc1.confirmations });
+  const outReorg = L.namesPendingTxOutcome(paInc1, { ok: true, state: "pending", included_block: null, confirmations: 0, finality_depth: 6, final: false });
+  const paReorg = Object.assign({}, paInc1, { includedBlock: 0, confirmations: 0 });
+  const outInc2 = L.namesPendingTxOutcome(paReorg, { ok: true, state: "included", included_block: 16827, confirmations: 5, finality_depth: 6, final: false });
+  const paInc2 = Object.assign({}, paReorg, { includedBlock: outInc2.block, confirmations: outInc2.confirmations });
+  const outFinal = L.namesPendingTxOutcome(paInc2, { ok: true, state: "final", included_block: 16827, confirmations: 6, finality_depth: 6, final: true });
+  const outRev = L.namesPendingTxOutcome(paInc2, { ok: true, state: "reverted", included_block: 16827, confirmations: 6, finality_depth: 6, final: true, reverted: true });
+  const sched42 = { id: 42, token: "00".repeat(32), claimable: "100", claimable_display: "100 LEZ", claimed: "0", total: "1000" };
+  const pollBlock = qml.slice(qml.indexOf("function pollPendingAction()"), qml.indexOf("Timer { id: pendingPollTimer"));
+  check("Job P #5: Names Wallet sends match wallet-folder sent wording and wait 6 blocks for finality (with reorg recovery)", [
+    L.sentWaitingLine({ tx: TX_NAMES }),
+    L.namesPendingStatusLine(paStart),
+    L.namesPendingStatusLine(paInc1),
+    L.namesPendingStatusLine(paReorg),
+    L.namesPendingStatusLine(paInc2),
+    outPend0.action,
+    outPend0.reorged,
+    outInc1.action,
+    outInc1.block,
+    outReorg.action,
+    outReorg.reorged,
+    outInc2.action,
+    outInc2.confirmations,
+    outFinal.action,
+    outRev.action,
+    L.rowState(sched42, { pendingAction: paStart }),
+    L.rowState(sched42, { pendingAction: paInc1 }),
+    L.rowState(sched42, { pendingAction: paReorg }),
+    pollBlock.includes('call("wallet_send_status", ["tx:" + txHash]'),
+    pollBlock.includes("Logic.namesPendingTxOutcome("),
+    pollBlock.includes("Logic.namesPendingStatusLine("),
+    qml.includes("if (pendingAction !== null && pendingAction.snapshot && !pendingAction.tx)"),
+  ], [
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Included in block 16,812 (not final yet · 0 of 6 blocks) · transaction c6d0f1…3e3a.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Included in block 16,827 (not final yet · 5 of 6 blocks) · transaction c6d0f1…3e3a.",
+    "pending",
+    false,
+    "included",
+    16812,
+    "pending",
+    true,
+    "included",
+    5,
+    "final",
+    "reverted",
+    "claim sent, waiting for the network",
+    "included in block 16,812 (not final yet)",
+    "claim sent, waiting for the network",
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 6: Names-mode set-up fee always keeps "About"/"about" (never presented as exact;
+  // Names Wallet shows the exact figure before approval).
+  const namesSetupOffer = L.ataSetupSheetOffer({
+    signer: "names",
+    tokenName: "Names",
+    tokenBase58: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    ataAccount: ataB58,
+    feeDisplay: "471,224 LEZ",
+    reserveDisplay: "587,672 LEZ",
+    fee_simulated: true, // even if true were passed accidentally, Names mode still keeps "About"
+    feePayer: ownerB58,
+    covered: true,
+  });
+  const namesAddView = L.addTokenPlanView({
+    signer: "names",
+    definition: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    name: "Names",
+    symbol: "Names",
+    ready: false,
+    is_ata: true,
+    account: ataB58,
+    fee_payer: ownerB58,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: true,
+    covered: true,
+  }, 0);
+  check("Job P #6: Names-mode set-up fee always shows About/about and never presents the estimate as exact", [
+    namesSetupOffer.feeLine.startsWith("About 471,224 LEZ"),
+    namesAddView.feeLine.includes("about 471,224 LEZ"),
+    namesAddView.feeLine.includes("confirmed in Names Wallet"),
+    beginClaimBlock.includes('signer: "names"'),
+    beginClaimBlock.includes("fee_simulated: false"),
+    beginClaimBlock.includes("Names Wallet confirms the exact network fee before you approve."),
+  ], [true, true, true, true, true, true]);
+}
+
+// ── Job Q: live round 10 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ACCT_ME = "11".repeat(32);
+  const ACCT_OTHER = "22".repeat(32);
+  const CREATOR = "33".repeat(32);
+  const ADDR_KNOWN = "a1".repeat(32);
+  const ADDR_NEW = "a2".repeat(32);
+  const myAccts = [{ id: ACCT_ME, base58: L.base58Of(ACCT_ME), private: false }];
+
+  const mkSched = (id, addrHex, benHex, claimable, claimed, total, extra) => Object.assign(L.fromModule({
+    id,
+    address: addrHex,
+    address_base58: L.base58Of(addrHex),
+    creator: CREATOR,
+    beneficiary: benHex,
+    total: String(total),
+    claimed: String(claimed),
+    claimable: String(claimable),
+    locked: String(Math.max(0, total - claimed - claimable)),
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: benHex === ACCT_ME, creator: false, cancel_authority: false, milestone_authority: false },
+  }), extra || {});
+
+  // Item 1: No false "New:" banners on signer open / switch / restart; real new schedule after load shows 1.
+  const knownRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100);
+  const incomingKnown = [{ id: 1, address: ADDR_KNOWN, address_base58: L.base58Of(ADDR_KNOWN), creator: CREATOR, beneficiary: ACCT_ME }];
+  const incomingFresh = [{ id: 2, address: ADDR_NEW, address_base58: L.base58Of(ADDR_NEW), creator: CREATOR, beneficiary: ACCT_ME }];
+  const namesReadBlockQ = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  const discoverBlockQ = qml.slice(qml.indexOf("function discoverOnce()"), qml.indexOf("Timer {\n        id: scanTimer"));
+  const applyClaimBlockQ = qml.slice(qml.indexOf("function applyImmediateClaimUpdate("), qml.indexOf("function startWalletSend("));
+  check("Job Q #1: mergeNewFound suppresses false New banners on open/restart and announces a schedule created after load", [
+    // Opening signer before initial list loads -> no banner.
+    L.mergeNewFound([], incomingFresh, [], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: false, activeSignerAccounts: myAccts }).length,
+    // Stale discover from earlier connection generation -> no banner.
+    L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: true, cGen: 1, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }).length,
+    // Read-only mode -> no banner.
+    L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: false, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: [] }).length,
+    // Schedule already present in loaded list (e.g. restart with complete scan on disk) -> no banner.
+    L.mergeNewFound([], incomingKnown, [knownRow], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }).length,
+    // Brand-new schedule created after load -> banner with 1!
+    L.newLine(
+      L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }),
+      { [CREATOR]: "alice" }
+    ),
+    namesReadBlockQ.includes("connGen += 1"),
+    discoverBlockQ.includes("Logic.mergeNewFound("),
+    applyClaimBlockQ.includes("Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts)"),
+  ], [
+    0,
+    0,
+    0,
+    0,
+    "New: 1 schedule from alice",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 2: "Fully claimed." must NOT appear while a claim is waiting for 6-block finality
+  // (tested for BOTH wallet-folder sends and Names Wallet sends, including block inclusion & reorg).
+  const includedOnChain = mkSched(42, ADDR_KNOWN, ACCT_ME, 0, 100, 100);
+  const TX_Q2 = "d00d0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+  const pendWalletInc = { walletSendJob: { kind: "claim", scheduleId: "42", job: "ws-1", txHash: TX_Q2, includedBlock: 17053, confirmations: 1, finalityDepth: 6 } };
+  const pendWalletReorg = { walletSendJob: { kind: "claim", scheduleId: "42", job: "ws-1", txHash: TX_Q2, includedBlock: 0, confirmations: 0, finalityDepth: 6, reorgedFrom: 17053 } };
+  const pendPrivateInc = { walletPrivateJob: { scheduleId: "42", job: "pc-1", txHash: TX_Q2, includedBlock: 17053, confirmations: 2, finalityDepth: 6 } };
+  const pendNamesInc = { pendingAction: { kind: "claim", scheduleId: "42", tx: TX_Q2, includedBlock: 17053, confirmations: 0, finalityDepth: 6 } };
+  const pendNamesReorg = { pendingAction: { kind: "claim", scheduleId: "42", tx: TX_Q2, includedBlock: 0, confirmations: 0, finalityDepth: 6 } };
+  const pendNone = { walletSendJob: null, walletPrivateJob: null, pendingAction: null, claimRequest: null, confirm: null };
+
+  check("Job Q #2: schedule stays Claimable and never shows 'Fully claimed.' until 6-block finality (wallet-folder & Names Wallet)", [
+    // Wallet-folder public claim included in block 17053 (1 of 6):
+    L.receiveCategory(includedOnChain, pendWalletInc),
+    L.visibleSchedules([includedOnChain], "claimable", true, true, pendWalletInc).length,
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendWalletInc).length,
+    L.rowState(includedOnChain, pendWalletInc),
+    L.statusLine(includedOnChain, pendWalletInc),
+    L.showSeeInFinishedLink("claim", "42", false, true, "claimable", [includedOnChain], true, true, pendWalletInc),
+    // Wallet-folder public claim reorged back to waiting:
+    L.receiveCategory(includedOnChain, pendWalletReorg),
+    L.statusLine(includedOnChain, pendWalletReorg),
+    // Wallet-folder private claim included in block 17053 (2 of 6):
+    L.receiveCategory(includedOnChain, pendPrivateInc),
+    L.statusLine(includedOnChain, pendPrivateInc),
+    // Names Wallet claim included in block 17053 (0 of 6):
+    L.receiveCategory(includedOnChain, pendNamesInc),
+    L.visibleSchedules([includedOnChain], "claimable", true, true, pendNamesInc).length,
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendNamesInc).length,
+    L.rowState(includedOnChain, pendNamesInc),
+    L.statusLine(includedOnChain, pendNamesInc),
+    // Names Wallet claim reorged back to waiting:
+    L.receiveCategory(includedOnChain, pendNamesReorg),
+    L.statusLine(includedOnChain, pendNamesReorg),
+    // Once final (pending cleared): moves to Finished and shows "Fully claimed."
+    L.receiveCategory(includedOnChain, pendNone),
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendNone).length,
+    L.rowState(includedOnChain, pendNone),
+    L.statusLine(includedOnChain, pendNone),
+    // Main.qml wiring:
+    qml.includes("readonly property var pendingClaimState:"),
+    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded, pendingClaimState)"),
+    qml.includes("Logic.statusLine(root.selected, root.pendingClaimState)"),
+    qml.includes("Logic.hasPendingClaimForSchedule(managed.modelData, root.pendingClaimState)"),
+  ], [
+    "claimable",
+    1,
+    0,
+    "included in block 17,053 (not final yet)",
+    "Claim included in block 17,053, not final yet.",
+    false,
+    "claimable",
+    "Claim sent, waiting for the network.",
+    "claimable",
+    "Claim included in block 17,053, not final yet.",
+    "claimable",
+    1,
+    0,
+    "included in block 17,053 (not final yet)",
+    "Claim included in block 17,053, not final yet.",
+    "claimable",
+    "Claim sent, waiting for the network.",
+    "closed",
+    1,
+    "Fully claimed",
+    "Fully claimed.",
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Every signer change (disconnect Names, connect Names, open folder, stop using folder,
+  // restart where wallet folder reopens after first list reply) reloads / preserves schedules cleanly.
+  const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
+  const readChainBlockQ = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("Timer { id: listRetryTimer"));
+  const openBlockQ = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const closeBlockQ = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  const connectBlockQ = qml.slice(qml.indexOf("function connectNames("), qml.indexOf("function openWalletSetup("));
+  const roRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100, { read_only: true });
+  const walletRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100, { read_only: false });
+  check("Job Q #4: Disconnect Names Wallet and every signer change (including restart auto-reopen) reloads schedules without staying empty", [
+    // 1. Disconnect Names Wallet: restores read-only rows, calls readChain(true) after set_accounts("[]"), never resets scan.
+    discBlock.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, [])"),
+    discBlock.includes("readChain(true)"),
+    discBlock.includes("if (chainOpen && !scanStarted) startScan()"),
+    discBlock.includes("resetScan()"),
+    // 2. Connect Names Wallet: populates matching schedules immediately and calls readChain(); reloads on cancel/fail if empty.
+    namesReadBlockQ.includes("Logic.schedulesForWalletSwitch("),
+    namesReadBlockQ.includes("readChain()"),
+    connectBlockQ.includes("if (!root.hasSigner && root.schedules.length === 0) readChain(true)"),
+    // 3. Open wallet folder: populates matching schedules immediately and calls readChain.
+    openBlockQ.includes("Logic.schedulesForWalletSwitch(allScannedSchedules, accounts, r.cached_schedules)"),
+    openBlockQ.includes("readChain(false, gotWalletAccounts)"),
+    // 4. Stop using folder: restores read-only rows and calls readChain(true).
+    closeBlockQ.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)"),
+    closeBlockQ.includes("readChain(true)"),
+    // 5. Restart where wallet folder reopens by itself after the first list reply:
+    L.signerRestoredNeedsListReload([], true),
+    L.signerRestoredNeedsListReload([roRow], true),
+    L.signerRestoredNeedsListReload([walletRow], false),
+    L.signerRestoredNeedsListReload([walletRow], true),
+    readChainBlockQ.includes("if (Logic.signerRestoredNeedsListReload(root.schedules, root.listLoadedOnce))"),
+    readChainBlockQ.includes("readChain(true, gotAccounts)"),
+    // 6. scanNeedsListReload catches 0-row view when disk scan has matching rows (even if listLoadedOnce=true), without looping at incoming=0.
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 12, changed: false, found: [] }, 0, true, true),
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] }, 0, false, true),
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] }, 0, true, true),
+  ], [
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    false,
+  ]);
+}
+
+// ── Job R: live round 11 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const TX_FULL = "c056f40123456789abcdef0123456789abcdef0123456789abcdef01234513f4";
+  const wantWait = "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.";
+  const namesConfirm = { id: "769", isPrivate: false, needsHolding: false, fee: { ok: true } };
+  const namesSetupConfirm = { id: "769", isPrivate: false, needsHolding: true, needsAtaSetup: true, fee: { ok: true } };
+  const sentReq = { request: "req-1", state: "sent", tx: TX_FULL, scheduleId: "769" };
+  const pendingReq = { request: "req-1", state: "pending", scheduleId: "769" };
+  const actSent = L.ataSetupSheetActionState(namesConfirm, null, null, sentReq);
+  const actSetupSent = L.ataSetupSheetActionState(namesSetupConfirm, null, null, sentReq);
+  const actPending = L.ataSetupSheetActionState(namesConfirm, null, null, pendingReq);
+  const sched769 = { id: 769, token: "00".repeat(32), claimable: "3", claimable_display: "3 Names", claimed: "0", total: "3" };
+  check("Job R #1: Names-mode sent waiting text matches wallet-folder mode from the moment of sending everywhere", [
+    L.requestLine(sentReq, "the claim"),
+    L.requestLine(sentReq, "the holding set-up"),
+    L.requestLine(sentReq, "the account set-up"),
+    L.privatePhaseLine(sentReq, Date.now(), true),
+    L.privatePhaseLine({ state: "running", phase: "confirm", tx: TX_FULL }, Date.now(), true),
+    L.privateBusyLabel(sentReq),
+    L.privateBusyLabel({ state: "running", phase: "confirm", tx: TX_FULL }),
+    L.writeProgress(sentReq, "the cancel").line,
+    actSent.showConfirmClaimButton,
+    actSent.showCloseButton,
+    actSent.showDontClaimButton,
+    actSetupSent.showSetupButton,
+    actSetupSent.showCloseButton,
+    actPending.showConfirmClaimButton,
+    actPending.showCloseButton,
+    // Even after closing the sheet (confirm === null), schedule row still tracks the sent Names claim.
+    L.rowState(sched769, { claimRequest: sentReq, confirm: null }),
+    // Neither Main.qml nor logic.mjs shows the old "Waiting for its block…" / "Sent; waiting for a block…" text.
+    qml.includes("Waiting for its block"),
+    logicSrc.includes("Waiting for its block"),
+    logicSrc.includes("Sent; waiting for a block"),
+    qml.includes('objectName: "vest.claimStatusCopyTx"'),
+    qml.includes('objectName: ats.visible ? "vest.addTokenNamesStatusLine" : ""'),
+  ], [
+    wantWait,
+    wantWait,
+    wantWait,
+    wantWait,
+    wantWait,
+    "Sent",
+    "Sent",
+    wantWait,
+    false,
+    true,
+    false,
+    false,
+    true,
+    true,
+    false,
+    "claim sent, waiting for the network",
+    false,
+    false,
+    false,
+    true,
+    true,
+  ]);
+
+  // Item 2: Wallet-folder simulated fee wording explains base-fee movement with reserve cap,
+  // and txFeeSuffix appends the fee actually charged on chain when the module read it.
+  const wfFeeWithReserve = L.walletPublicFee({
+    claimable: "3",
+    estimated_fee: "770480",
+    estimated_fee_display: "770,480 LEZ",
+    fee_reserve: "961552",
+    fee_reserve_display: "961,552 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available_display: "5,000,000 LEZ",
+  }, 0);
+  const wfFeeNoReserve = L.walletPublicFee({
+    claimable: "3",
+    estimated_fee: "770480",
+    estimated_fee_display: "770,480 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available_display: "5,000,000 LEZ",
+  }, 0);
+  check("Job R #2: wallet-folder fee sheet states base-fee movement + reserve cap and landed result shows fee charged", [
+    wfFeeWithReserve.fee,
+    wfFeeNoReserve.fee,
+    L.txFeeSuffix({ tx: { hash: TX_FULL, fee_charged: "866016", fee_charged_display: "866,016 LEZ" } }, 0),
+    L.txFeeSuffix({ tx: { hash: TX_FULL, fee_charged: "866016" } }, 0),
+    L.txFeeSuffix({ tx: { hash: TX_FULL } }, 0),
+    L.txFeeSuffix(null, 0),
+    qml.includes("Logic.txFeeSuffix(r, root.nativeDecimals)"),
+    qml.includes("Logic.txFeeSuffix(res, root.nativeDecimals)"),
+  ], [
+    "770,480 LEZ now (at most 961,552 LEZ if the network fee rises before it is included)",
+    "770,480 LEZ now (may change if the network fee moves before it is included)",
+    " · fee 866,016 LEZ",
+    " · fee 866,016 LEZ",
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 3: Names-mode fee line says "About … Names Wallet shows the exact fee before you approve."
+  // and fee check notes Names Wallet may hold more, without printing bare "ok" unless Vest's reserve is covered.
+  const namesEstWithReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "4757832",
+    fee_available_display: "4,757,832 LEZ",
+  }, "4Afz", 0);
+  const namesEstNoReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "4757832",
+    fee_available_display: "4,757,832 LEZ",
+  }, "4Afz", 0);
+  const namesEstBelowReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_needed_display: "977,280 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "800000",
+    fee_available_display: "800,000 LEZ",
+    short_by: "177280",
+    short_by_display: "177,280 LEZ",
+  }, "4Afz", 0);
+  const namesEstNoBalance = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_simulated: true,
+    fee_covered: null,
+  }, "4Afz", 0);
+  check("Job R #3: Names-mode fee line says About and fee check warns Names Wallet may hold more (no bare ok without reserve)", [
+    namesEstWithReserve.fee,
+    namesEstWithReserve.status,
+    namesEstWithReserve.ok,
+    namesEstWithReserve.alarm,
+    namesEstNoReserve.status,
+    namesEstNoReserve.status.includes("ok"),
+    namesEstBelowReserve.alarm,
+    namesEstBelowReserve.ok,
+    namesEstBelowReserve.status.includes("ok"),
+    namesEstNoBalance.status,
+    namesEstNoBalance.status.includes("ok"),
+  ], [
+    "About 783,040 LEZ. Names Wallet shows the exact fee before you approve.",
+    "Fee check: ok (holds 4,757,832 LEZ; Names Wallet may hold more than the fee while the call runs)",
+    true,
+    false,
+    "Fee check: holds 4,757,832 LEZ; Names Wallet may hold more than the fee while the call runs",
+    false,
+    true,
+    true,
+    false,
+    "Names Wallet may hold more than the fee while the call runs.",
+    false,
+  ]);
+
+  // Item 4: Names Wallet requests persist across a Vest restart and resume with watch + withdraw.
+  const savedClaimJson = L.serializePendingNamesRequest("claim", { request: "req-99", state: "pending" }, {
+    id: "769",
+    amount: "3",
+    amountDisplay: "3 Names",
+    destAccount: "DSW6CC1111111111111111111111111111111111111",
+    feePayer: "4Afz1111111111111111111111111111111111111111",
+    isToken: true,
+    isAta: false,
+    tokenName: "Names",
+    allClaimed: true,
+  });
+  const parsedClaim = L.parsePendingNamesRequest(savedClaimJson);
+  const resumedConfirm = L.resumedNamesConfirm(parsedClaim, null);
+  const resumedReqPending = { request: parsedClaim.request, state: parsedClaim.state, scheduleId: parsedClaim.id };
+  const resumedReqSent = { request: parsedClaim.request, state: "sent", tx: TX_FULL, scheduleId: parsedClaim.id };
+  const resumedSentActions = L.ataSetupSheetActionState(resumedConfirm, null, null, resumedReqSent);
+  const savedSetupJson = L.serializePendingNamesRequest("setup", { request: "req-100", state: "pending" }, {
+    id: "42",
+    tokenName: "Names",
+    needsAtaSetup: true,
+    ataAccount: "ATA11111111111111111111111111111111111111111",
+  });
+  const parsedSetup = L.parsePendingNamesRequest(savedSetupJson);
+  const resumedSetupConfirm = L.resumedNamesConfirm(parsedSetup, null);
+  check("Job R #4: Names Wallet requests serialize/parse/resume with Waiting + Withdraw across restart", [
+    parsedClaim.kind,
+    parsedClaim.request,
+    parsedClaim.id,
+    parsedClaim.amountDisplay,
+    resumedConfirm.resumed,
+    resumedConfirm.id,
+    resumedConfirm.amountDisplay,
+    L.requestLine(resumedReqPending, L.resumedNamesWhat(parsedClaim)),
+    L.claimWithdrawShown("claim", resumedReqPending, false),
+    L.claimCancelShown("claim", resumedReqPending),
+    L.requestLine(resumedReqSent, L.resumedNamesWhat(parsedClaim)),
+    resumedSentActions.showConfirmClaimButton,
+    resumedSentActions.showCloseButton,
+    L.claimWithdrawShown("claim", resumedReqSent, false),
+    resumedSetupConfirm.needsHolding,
+    resumedSetupConfirm.needsAtaSetup,
+    L.resumedNamesWhat(parsedSetup),
+    L.resumedNamesWhat({ kind: "write", actionKind: "cancel" }),
+    L.resumedNamesWhat({ kind: "add_token", label: "Names" }),
+    L.isUnknownNamesRequestError("unknown request: req-99"),
+    L.isUnknownNamesRequestError("request not found"),
+    L.isUnknownNamesRequestError("Names Wallet is locked"),
+    L.parsePendingNamesRequest(""),
+    L.parsePendingNamesRequest("{not json"),
+    L.serializePendingNamesRequest("claim", {}, {}),
+    qml.includes("function savePendingNamesRequest("),
+    qml.includes("function clearPendingNamesRequest("),
+    qml.includes("function maybeResumeNamesRequest("),
+    qml.includes("function withdrawResumedNamesRequest("),
+    qml.includes('objectName: "vest.resumedNamesRequestCard"'),
+    qml.includes('objectName: "vest.resumedNamesWithdrawLink"'),
+    qml.includes("pending_names_request"),
+  ], [
+    "claim",
+    "req-99",
+    "769",
+    "3 Names",
+    true,
+    "769",
+    "3 Names",
+    "Waiting for you to approve the claim in Names Wallet.",
+    true,
+    false,
+    "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    false,
+    true,
+    false,
+    true,
+    true,
+    "the holding set-up",
+    "the cancel",
+    "setting up your Names account",
+    true,
+    true,
+    false,
+    null,
+    null,
+    "",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+}
+
+// ── Job T: live round 12 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const BEN_HEX = "11".repeat(32);
+  const DEST_HEX = "22".repeat(32);
+  const TOK_HEX = "33".repeat(32);
+  const ATA_B58 = L.base58Of("44".repeat(32));
+  const TOK_B58 = L.base58Of(TOK_HEX);
+  const BEN_B58 = L.base58Of(BEN_HEX);
+  const DEST_B58 = L.base58Of(DEST_HEX);
+  const schedTok = {
+    id: 769,
+    kind: "linear",
+    token: TOK_HEX,
+    token_base58: TOK_B58,
+    tokenLabel: "Names",
+    beneficiary: BEN_HEX,
+    creator: "55".repeat(32),
+    total: "3",
+    claimed: "0",
+    claimable: "3",
+    claimable_display: "3 Names",
+    locked: "0",
+  };
+
+  // Item 1a: Wallet-folder public claim sheet before and after dry-run fee arrives.
+  const fastPublic = {
+    schedule: 769,
+    claimable: "3",
+    claimable_display: "3 Names",
+    is_token: true,
+    token_name: "Names",
+    destination: "Public/" + DEST_B58,
+    destination_is_ata: false,
+    fee_simulated: false,
+    fee_pending: true,
+  };
+  const beforePublic = L.walletPublicConfirmBeforeFee(schedTok, fastPublic, {
+    toArg: "",
+    tokDest: DEST_B58,
+    setupJustDone: null,
+    receiverToken: null,
+  });
+  const afterPublicOk = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      estimated_fee: "770480",
+      estimated_fee_display: "770,480 LEZ",
+      fee_reserve: "961552",
+      fee_reserve_display: "961,552 LEZ",
+      fee_simulated: true,
+      fee_covered: true,
+      fee_available_display: "5,000,000 LEZ",
+    },
+  }, 0, BEN_HEX);
+  const afterPublicShort = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      estimated_fee: "770480",
+      estimated_fee_display: "770,480 LEZ",
+      fee_reserve: "961552",
+      fee_reserve_display: "961,552 LEZ",
+      fee_simulated: true,
+      fee_covered: false,
+      fee_available_display: "100,000 LEZ",
+      short_by: "861552",
+      short_by_display: "861,552 LEZ",
+    },
+  }, 0, BEN_HEX);
+  const afterPublicErr = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: false,
+    error: "RPC unavailable",
+  }, 0, BEN_HEX);
+  const zeroPublic = L.walletPublicConfirmBeforeFee(schedTok, {
+    claimable: "0",
+    claimable_display: "0 Names",
+    destination: "Public/" + DEST_B58,
+  }, {});
+
+  // Item 1b: Wallet-folder ATA set-up sheet before and after dry-run fee arrives.
+  const fastAtaPlan = {
+    signer: "wallet",
+    definition: TOK_B58,
+    symbol: "Names",
+    ready: false,
+    is_ata: true,
+    owner: BEN_B58,
+    account: ATA_B58,
+    fee_payer: BEN_B58,
+    fee_payer_balance_display: "5,000,000 LEZ",
+    setup_fee: "450000",
+    setup_fee_display: "450,000 LEZ",
+    setup_reserve: "560000",
+    setup_reserve_display: "560,000 LEZ",
+    fee_simulated: false,
+    covered: true,
+  };
+  const beforeAta = L.walletAtaSetupConfirmBeforeFee(schedTok, fastAtaPlan, {
+    tokB58: TOK_B58,
+    ownerB58: BEN_B58,
+  });
+  const afterAtaOk = L.walletAtaSetupConfirmAfterFee(beforeAta, Object.assign({}, fastAtaPlan, {
+    ok: true,
+    fee_simulated: true,
+    setup_fee: "465192",
+    setup_fee_display: "465,192 LEZ",
+    setup_reserve: "580000",
+    setup_reserve_display: "580,000 LEZ",
+    covered: true,
+  }), BEN_B58);
+  const afterAtaShort = L.walletAtaSetupConfirmAfterFee(beforeAta, Object.assign({}, fastAtaPlan, {
+    ok: true,
+    fee_simulated: true,
+    covered: false,
+    short_by: "200000",
+    short_by_display: "200,000 LEZ",
+  }), BEN_B58);
+
+  // Item 1c: Wallet-folder private claim sheet before and after dry-run fee arrives.
+  const beforePriv = L.walletPrivateConfirmBeforeFee(schedTok, {
+    claimable: "3",
+    claimable_display: "3 Names",
+    is_token: true,
+    destination: "Private/" + DEST_B58,
+    disclosure: "Privacy disclosure\nParagraph 1.",
+  }, "Private/" + DEST_B58);
+  const afterPrivOk = L.walletPrivateConfirmAfterFee(beforePriv, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      beneficiary: BEN_HEX,
+      beneficiary_base58: BEN_B58,
+      estimated_fee: "5967500",
+      estimated_fee_display: "5,967,500 LEZ",
+      fee_reserve: "6200000",
+      fee_reserve_display: "6,200,000 LEZ",
+      fee_needed: "6200000",
+      fee_needed_display: "6,200,000 LEZ",
+      fee_available: "10000000",
+      fee_available_display: "10,000,000 LEZ",
+      fee_simulated: true,
+      fee_covered: true,
+      disclosure: "Privacy disclosure\nParagraph 1.",
+    },
+  }, 0, {}, BEN_HEX);
+
+  const beginWalletBlockT = qml.slice(qml.indexOf("function beginWalletPublicClaim("), qml.indexOf("function recheckOpenAtaSheet("));
+  const ataDoneBlockT = qml.slice(qml.indexOf("function confirmWalletAtaSetup("), qml.indexOf("function beginWalletPrivateClaim("));
+  check("Job T #1: wallet-folder claim and set-up sheets open immediately with 'Estimating the fee…' and Claim disabled until dry run answers", [
+    // Public claim before fee: amount + destination shown, fee says "Estimating the fee…", Claim disabled.
+    beforePublic.amountDisplay,
+    beforePublic.destAccount,
+    beforePublic.checkingFee,
+    beforePublic.feeText,
+    beforePublic.fee.ok,
+    L.confirmClaimButtonEnabled(beforePublic, null, null, null),
+    // Public claim after fee (ok): simulated fee filled in, Claim enabled.
+    afterPublicOk.checkingFee,
+    afterPublicOk.feeText,
+    afterPublicOk.fee.ok,
+    L.confirmClaimButtonEnabled(afterPublicOk, null, null, null),
+    // Public claim after fee (shortfall / error / zero): Claim stays disabled.
+    afterPublicShort.checkingFee,
+    L.confirmClaimButtonEnabled(afterPublicShort, null, null, null),
+    afterPublicErr.checkingFee,
+    afterPublicErr.feeText,
+    L.confirmClaimButtonEnabled(afterPublicErr, null, null, null),
+    zeroPublic.checkingFee,
+    L.confirmClaimButtonEnabled(zeroPublic, null, null, null),
+    // Set-up sheet before fee: fixed address known, fee says "Estimating the fee…", Set-up button disabled.
+    beforeAta.ataAccount,
+    beforeAta.checkingFee,
+    beforeAta.feeText,
+    L.setupHoldingButtonEnabled(beforeAta, null),
+    // Set-up sheet after fee (ok / shortfall): Set-up button enables only when covered.
+    afterAtaOk.checkingFee,
+    afterAtaOk.feeText.includes("465,192 LEZ now (at most 580,000 LEZ"),
+    L.setupHoldingButtonEnabled(afterAtaOk, null),
+    afterAtaShort.checkingFee,
+    L.setupHoldingButtonEnabled(afterAtaShort, null),
+    // Private claim before & after fee: disabled while estimating, enabled once covered.
+    beforePriv.checkingFee,
+    beforePriv.feeText,
+    L.confirmClaimButtonEnabled(beforePriv, null, null, null),
+    afterPrivOk.checkingFee,
+    L.confirmClaimButtonEnabled(afterPrivOk, null, null, null),
+    // Main.qml fast-sheet wiring & post-setup ordering (startWalletPublicClaimSummary before readAccounts/readTokenHoldings).
+    beginWalletBlockT.includes("simulate: false"),
+    beginWalletBlockT.includes("Logic.walletAtaSetupConfirmBeforeFee("),
+    beginWalletBlockT.includes("Logic.walletAtaSetupConfirmAfterFee("),
+    beginWalletBlockT.includes("Logic.walletPublicConfirmBeforeFee("),
+    beginWalletBlockT.includes("Logic.walletPublicConfirmAfterFee("),
+    ataDoneBlockT.indexOf("startWalletPublicClaimSummary(") < ataDoneBlockT.indexOf("readAccounts()"),
+    qml.includes("Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)"),
+    qml.includes("Logic.setupHoldingButtonEnabled(root.confirm, root.walletSendJob)"),
+  ], [
+    "3 Names",
+    DEST_B58,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    false,
+    "770,480 LEZ now (at most 961,552 LEZ if the network fee rises before it is included)",
+    true,
+    true,
+    false,
+    false,
+    false,
+    "Couldn't check the fee",
+    false,
+    false,
+    false,
+    ATA_B58,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    true,
+    true,
+    false,
+    false,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 2: "Stop using this folder" while Names Wallet is also connected goes straight to
+  // Names Wallet's rows without flashing the 196 read-only rows.
+  const NAMES_A = "aa".repeat(32);
+  const NAMES_B = "bb".repeat(32);
+  const OTHER_ACCT = "cc".repeat(32);
+  const pool196 = [];
+  for (let i = 0; i < 196; i++) {
+    const ben = i < 2 ? (i === 0 ? NAMES_A : NAMES_B) : OTHER_ACCT;
+    pool196.push({
+      id: "sched-" + i,
+      address: (i < 16 ? "0" : "") + i.toString(16) + "00".repeat(31),
+      address_base58: L.base58Of((i < 16 ? "0" : "") + i.toString(16) + "00".repeat(31)),
+      beneficiary: ben,
+      creator: OTHER_ACCT,
+      cancel_authority: OTHER_ACCT,
+      milestone_authority: OTHER_ACCT,
+      total: "100",
+      claimed: "0",
+      claimable: "100",
+      locked: "0",
+      read_only: true,
+      mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+    });
+  }
+  const namesGranted = L.grantedRows([
+    { account: "Public/" + L.base58Of(NAMES_A), account_kind: "public" },
+    { account: "Public/" + L.base58Of(NAMES_B), account_kind: "public" },
+  ]);
+  const closeWithNames = L.schedulesAfterCloseWallet(pool196, [], true, namesGranted);
+  const closeWithoutNames = L.schedulesAfterCloseWallet(pool196, [], false, []);
+  const closeBlockT = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  check("Job T #2: Stop using this folder with Names Wallet connected goes straight to Names Wallet's rows (no 196-row read-only flash)", [
+    closeWithNames.mode,
+    closeWithNames.rows.length,
+    closeWithNames.accountsLoaded,
+    closeWithNames.readChainNow,
+    closeWithNames.pool.length,
+    L.visibleSchedules(closeWithNames.rows, "claimable", true, closeWithNames.accountsLoaded).length,
+    L.visibleRecipientSchedules(closeWithNames.rows, true, closeWithNames.accountsLoaded).length,
+    closeWithoutNames.mode,
+    closeWithoutNames.rows.length,
+    closeWithoutNames.readChainNow,
+    L.visibleSchedules(closeWithoutNames.rows, "claimable", false, false).length,
+    closeBlockT.includes("Logic.schedulesAfterCloseWallet("),
+    closeBlockT.includes("if (nextAfterClose.readChainNow) readChain(true)"),
+  ], [
+    "names",
+    2,
+    true,
+    false,
+    196,
+    2,
+    2,
+    "readonly",
+    196,
+    true,
+    196,
+    true,
+    true,
+  ]);
+
+  // Item 3: Settings shows the Names Wallet panel with "Disconnect Names Wallet" right after
+  // stopping the wallet folder when Names Wallet is the connected signer.
+  const panelNamesAfterStop = L.settingsSignerPanelState(false, false, "connected");
+  const panelWalletOpen = L.settingsSignerPanelState(true, false, "connected");
+  const panelUserExpandedWallet = L.settingsSignerPanelState(false, true, "connected");
+  const panelReadOnly = L.settingsSignerPanelState(false, false, "disconnected");
+  const openBlockT = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const namesReadBlockT = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  check("Job T #3: Settings shows Names Wallet panel with 'Disconnect Names Wallet' when Names Wallet is the connected signer", [
+    panelNamesAfterStop.namesChosen,
+    panelNamesAfterStop.walletChosen,
+    panelNamesAfterStop.showNamesPanel,
+    panelNamesAfterStop.showWalletPanel,
+    panelNamesAfterStop.showDisconnectNames,
+    panelWalletOpen.namesChosen,
+    panelWalletOpen.walletChosen,
+    panelWalletOpen.showNamesPanel,
+    panelWalletOpen.showWalletPanel,
+    panelWalletOpen.showDisconnectNames,
+    panelUserExpandedWallet.walletChosen,
+    panelUserExpandedWallet.showWalletPanel,
+    panelReadOnly.namesChosen,
+    panelReadOnly.showNamesPanel,
+    panelReadOnly.showDisconnectNames,
+    closeBlockT.includes("settingsWalletExpanded = false"),
+    openBlockT.includes("settingsWalletExpanded = false"),
+    namesReadBlockT.includes("settingsWalletExpanded = false"),
+    qml.includes("Logic.settingsSignerPanelState(root.walletFolderMode, root.settingsWalletExpanded, root.namesState)"),
+  ], [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 7: Fast missing-Names-Wallet detection, distinct not-installed vs installed-but-slow
+  // messages, zero retries when not installed, no "Open Names Wallet" button when not installed,
+  // and bounded <= 20s wait when installed but slow.
+  const pkgsOnlyVest = JSON.stringify([
+    { name: "vesting", type: "core", category: "finance" },
+    { name: "vesting_ui", type: "ui_qml", category: "finance" },
+  ]);
+  const pkgsWithNames = JSON.stringify([
+    { name: "vesting", type: "core", category: "finance" },
+    { name: "names", type: "core", category: "wallet", displayName: "Names" },
+  ]);
+  const parsedOnlyVest = L.parseInstalledPackages(pkgsOnlyVest);
+  const parsedDoubleEncoded = L.parseInstalledPackages(JSON.stringify(pkgsOnlyVest));
+  const parsedWithNames = L.parseInstalledPackages(pkgsWithNames);
+  const parsedUnavailable = L.parseInstalledPackages("");
+  const parsedEmpty = L.parseInstalledPackages("[]");
+
+  let ipcCallsWhenNotInstalled = 0;
+  let stateWhenNotInstalled = "";
+  const sdkNone = SDK.create({
+    wallets: parsedOnlyVest.packages,
+    call: () => { ipcCallsWhenNotInstalled += 1; return true; },
+    later: (f) => f(),
+  });
+  sdkNone.check({}, (w) => { stateWhenNotInstalled = w.state; });
+
+  const notInstFromPkg = L.classifyNamesConnectFailure({ none: true }, "not_installed", "none");
+  const notInstFromProbe = L.classifyNamesConnectFailure({ timedOut: true }, "unknown", "missing");
+  const slowWhenInstalled = L.classifyNamesConnectFailure({ timedOut: true }, "installed", "checking");
+  const unclearWhenInstalled = L.classifyNamesConnectFailure({ unclear: true, error: SDK.WORDS.restarting }, "installed", "disconnected");
+  const namesWalletQml = readFileSync(new URL("./qml/NamesWallet.qml", import.meta.url), "utf8");
+  check("Job T #7: missing Names Wallet detected immediately with distinct message, no Open Names Wallet button, and <=20s slow cap", [
+    parsedOnlyVest.known,
+    parsedOnlyVest.hasWallet,
+    parsedDoubleEncoded.known && !parsedDoubleEncoded.hasWallet,
+    parsedWithNames.known,
+    parsedWithNames.hasWallet,
+    parsedUnavailable.known,
+    parsedEmpty.known,
+    stateWhenNotInstalled,
+    ipcCallsWhenNotInstalled,
+    notInstFromPkg.kind,
+    notInstFromPkg.text,
+    notInstFromPkg.showOpenNames,
+    notInstFromPkg.showUseWalletFolder,
+    notInstFromProbe.kind,
+    notInstFromProbe.text === L.NAMES_NOT_INSTALLED_LINE,
+    notInstFromProbe.showOpenNames,
+    slowWhenInstalled.kind,
+    slowWhenInstalled.text !== notInstFromPkg.text,
+    slowWhenInstalled.showCheckAgain,
+    slowWhenInstalled.showOpenNames,
+    unclearWhenInstalled.kind,
+    L.NAMES_PROBE_TIMEOUT_MS <= 5000,
+    L.NAMES_SLOW_TIMEOUT_MS <= 20000,
+    L.showOpenNamesOnConnectError("not_installed", "not_installed", "none"),
+    L.showOpenNamesOnConnectError("not_installed", "unknown", "missing"),
+    L.showOpenNamesOnConnectError("slow", "installed", "disconnected"),
+    qml.includes('callModuleAsync("package_manager", "getInstalledPackages"'),
+    qml.includes("vest.settingsConnectError"),
+    qml.includes("vest.settingsConnectUseWalletLink"),
+    qml.includes("vest.bannerConnectError"),
+    qml.includes("Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState)"),
+    namesWalletQml.includes("property var installedPackages: null"),
+    namesWalletQml.includes("property bool fastProbe: false"),
+    namesWalletQml.includes("function cancelProbe()"),
+  ], [
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false,
+    "none",
+    0,
+    "not_installed",
+    "Names Wallet isn't installed in this Basecamp. Install it from the package manager, or use a LEZ wallet folder.",
+    false,
+    true,
+    "not_installed",
+    true,
+    false,
+    "slow",
+    true,
+    true,
+    true,
+    "slow",
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 8: Add by code on an already-listed schedule changes nothing except selecting it,
+  // says "It's already in your list.", and a schedule with no number never displays as "Schedule 0".
+  const roAddr = "7VZTQDz6P5Z2a6Q5r7P3n8M2k4J9h6G1f5D8c2B4EDaM";
+  const roRow = {
+    id: roAddr,
+    address: "aa".repeat(32),
+    address_base58: roAddr,
+    read_only: true,
+    kind: "linear",
+    total_display: "100 LEZ",
+    claimable: "100",
+    claimable_display: "100 LEZ",
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  };
+  const roRowBrokenId0 = { ...roRow, id: 0 };
+  const unnumberedRow = { id: "", address_base58: roAddr, kind: "linear", total_display: "100 LEZ" };
+  const listBefore = [
+    { id: "Other111111111111111111111111111111111111111", address_base58: "Other111111111111111111111111111111111111111", read_only: true },
+    roRow,
+  ];
+  const foundExisting = L.findScheduleByCode(listBefore, roAddr);
+  const foundWithTokenHint = L.findScheduleByCode(listBefore, roAddr + " token:FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y");
+  const afterUpsertAlready = L.upsertScheduleRow(listBefore, { ...roRowBrokenId0, already_in_list: true });
+  const afterUpsertBogus0 = L.upsertScheduleRow(listBefore, roRowBrokenId0);
+  const doImportBlock = qml.slice(qml.indexOf("function doImport("), qml.indexOf("// ── Claiming"));
+  check("Job T #8: adding an existing schedule keeps its order/label and unnumbered schedules never show as Schedule 0", [
+    foundExisting !== null && foundExisting.id === roAddr,
+    foundWithTokenHint !== null && foundWithTokenHint.id === roAddr,
+    L.scheduleName(roRow),
+    L.scheduleHeading(roRow),
+    L.scheduleName(roRowBrokenId0),
+    L.scheduleHeading(roRowBrokenId0),
+    L.scheduleName(unnumberedRow),
+    L.scheduleHeading(unnumberedRow),
+    afterUpsertAlready.length,
+    afterUpsertAlready[1].id,
+    afterUpsertBogus0[1].id,
+    doImportBlock.includes("Logic.findScheduleByCode(schedules, importField.text)"),
+    doImportBlock.includes("It's already in your list."),
+    doImportBlock.includes("r.already_in_list === true"),
+  ], [
+    true,
+    true,
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    2,
+    roAddr,
+    roAddr,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 9: Clicking a schedule row in a long list (e.g. 211 rows, detail ~11,000 px below)
+  // scrolls the detail card into view; no-ops if detail is already fully in the viewport.
+  const scrollDownToDetail = L.scrollDetailTargetY(11200, 11700, 120, 720, 12100);
+  const scrollAlreadyVisible = L.scrollDetailTargetY(200, 600, 100, 720, 1200);
+  const scrollClampedMax = L.scrollDetailTargetY(11800, 12050, 0, 720, 12100);
+  check("Job T #9: choosing a row scrolls schedule detail card into view", [
+    scrollDownToDetail,
+    scrollAlreadyVisible,
+    scrollClampedMax,
+    qml.includes("function selectRecipientRow(id)"),
+    qml.includes("function scrollDetailIntoView()"),
+    qml.includes("Logic.scrollDetailTargetY("),
+    (qml.match(/onPressed: root\.selectRecipientRow\(modelData\.id\)/g) || []).length,
+    qml.includes('objectName: "vest.backToListLink"'),
+  ], [
+    11176,
+    null,
+    11380,
+    true,
+    true,
+    true,
+    3,
+    true,
+  ]);
+
+  // Item 10: With no signer, Settings → Tokens / AddTokenSheet disables "Set up your account for …",
+  // shows the plain no-signer line, and never shows a "0 LEZ" fee estimate.
+  const noSignerPlan = {
+    signer: "names",
+    no_signer: true,
+    definition: "5H5sQ1f2W3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8L9m",
+    name: "Names",
+    symbol: "Names",
+    ready: false,
+    owner: null,
+    account: null,
+    fee_payer: null,
+    covered: false,
+  };
+  const viewNoSignerExplicit = L.addTokenPlanView(noSignerPlan, 0, false);
+  const viewNoSignerInferred = L.addTokenPlanView({ ...noSignerPlan, no_signer: undefined }, 0);
+  const viewZeroFeeNames = L.addTokenPlanView({
+    signer: "names",
+    definition: noSignerPlan.definition,
+    name: "Names",
+    ready: false,
+    owner: "Owner111111111111111111111111111111111111111",
+    account: "Ata11111111111111111111111111111111111111111",
+    setup: { program: "P" },
+    setup_fee: "0",
+    setup_reserve: "0",
+  }, 0, true);
+  check("Job T #10: no-signer token setup disables button, shows no-signer line, and never shows 0 LEZ fee", [
+    viewNoSignerExplicit.canProceed,
+    viewNoSignerExplicit.stepsLine,
+    viewNoSignerExplicit.feeLine,
+    viewNoSignerInferred.canProceed,
+    viewNoSignerInferred.stepsLine === L.NO_SIGNER_TOKEN_SETUP_LINE,
+    viewNoSignerInferred.feeLine,
+    viewZeroFeeNames.feeLine,
+    qml.includes("Logic.addTokenPlanView(root.addTokenSheet.plan, root.nativeDecimals, root.hasSigner)"),
+    qml.includes("if (!hasSigner) return"),
+  ], [
+    false,
+    "A signer is needed to set up a token account. Connect Names Wallet or use a LEZ wallet folder.",
+    "",
+    false,
+    true,
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 11: "Stop using this folder" shows ONLY when a wallet folder is actually open
+  // (never after a failed wallet-folder open).
+  check("Job T #11: 'Stop using this folder' shows only when a wallet folder is actually open", [
+    L.showStopFolderControl(false),
+    L.showStopFolderControl(true),
+    L.showStopFolderControl(null),
+    qml.includes("visible: Logic.showStopFolderControl(root.walletFolderOpen)"),
+    !qml.includes("visible: !root.walletFolderOpen && root.walletFolderMode"),
+  ], [
+    false,
+    true,
+    false,
+    true,
+    true,
+  ]);
+
+  // Item 12: Read-only Unvested tab subtitle & top read-only line when no signer is connected.
+  check("Job T #12: read-only mode shows neutral Unvested subtitle and top read-only line", [
+    L.unvestedSubtitle(false),
+    L.unvestedSubtitle(true),
+    L.readOnlyTopLine(false),
+    L.readOnlyTopLine(true),
+    qml.includes('objectName: "vest.readOnlyTopLine"'),
+    qml.includes("Logic.readOnlyTopLine(root.hasSigner)"),
+    qml.includes("Logic.unvestedSubtitle(root.hasSigner)"),
+  ], [
+    "Schedules on the chain that have not fully unlocked yet.",
+    "These pay you later: nothing to claim yet.",
+    "Read-only view: connect a signer to claim or create.",
+    "",
+    true,
+    true,
+    true,
+  ]);
+}
+
+// ── Job V (Extra Items 15–19): clean-copy no-wallet / no-Names-Wallet fixes ────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+
+  // Item 15: Add by code for a schedule NOT yet in the scan never shows "Schedule 0" in the row,
+  // detail heading, or result line when its number is not known yet (read-only / no signer).
+  const NEW_ADDR_B58 = "Epwu5K11111111111111111111111111111111112Mnj";
+  const NEW_ADDR_HEX = "ab".repeat(32);
+  const rawImportedNotListed = {
+    id: 0,
+    address: NEW_ADDR_HEX,
+    address_base58: NEW_ADDR_B58,
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    token: "00".repeat(32),
+    total: "100",
+    total_display: "100 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "100",
+    claimable_display: "100 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  };
+  const roNorm = L.normalizeRowForSigner(rawImportedNotListed, false);
+  const afterUpsertNoSigner = L.upsertScheduleRow([], rawImportedNotListed, false);
+  const importReplyNoSigner = { ok: true, id: 0, address_base58: NEW_ADDR_B58, schedule: rawImportedNotListed };
+  const signedRow = L.normalizeRowForSigner({ ...rawImportedNotListed, id: 7 }, true);
+  const earlierReply = { ok: true, id: 1000000002, number: 2, earlier: true, address_base58: NEW_ADDR_B58 };
+  const doImportBlockV = qml.slice(qml.indexOf("function doImport("), qml.indexOf("// ── Claiming"));
+  check("Job V #15: Add by code for an unlisted schedule never shows Schedule 0 in row, heading, or result line", [
+    roNorm.read_only,
+    roNorm.id,
+    L.scheduleName(roNorm),
+    L.scheduleHeading(roNorm),
+    L.scheduleTitle(roNorm),
+    afterUpsertNoSigner.length,
+    afterUpsertNoSigner[0].read_only,
+    afterUpsertNoSigner[0].id,
+    L.importResultLine(importReplyNoSigner, afterUpsertNoSigner[0], NEW_ADDR_B58, false),
+    L.importResultLine({ ok: true, id: 7, address_base58: NEW_ADDR_B58 }, signedRow, NEW_ADDR_B58, true),
+    L.importResultLine(earlierReply, null, NEW_ADDR_B58, true),
+    doImportBlockV.includes("Logic.importResultLine(r, inserted, a.account, root.hasSigner)"),
+    qml.includes("Logic.normalizeRowForSigner(row, root.hasSigner)"),
+    qml.includes("Logic.upsertScheduleRow(schedules, r.schedule, root.hasSigner)"),
+  ], [
+    true,
+    NEW_ADDR_B58,
+    "Schedule Epwu5K…2Mnj",
+    "Schedule Epwu5K…2Mnj",
+    "Schedule Epwu5K…2Mnj · evenly · 100 LEZ",
+    1,
+    true,
+    NEW_ADDR_B58,
+    "Added schedule Epwu5K…2Mnj.",
+    "Added schedule 7 · Epwu5K…2Mnj.",
+    "Added schedule 2 · Epwu5K…2Mnj · Earlier Vest.",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 16: Detail's SignerNeeded "Connect Names Wallet" button shows "Checking Names Wallet…"
+  // while checking (including on a second press) and shows the status/error line directly under its buttons.
+  const stChecking = L.signerConnectStatus({ connecting: true, namesState: "none", connectError: "", connectErrorKind: "", namesInstallState: "not_installed" });
+  const stNotInst = L.signerConnectStatus({ connecting: false, namesState: "none", connectError: L.NAMES_NOT_INSTALLED_LINE, connectErrorKind: "not_installed", namesInstallState: "not_installed" });
+  const stSlow = L.signerConnectStatus({ connecting: false, namesState: "disconnected", connectError: L.NAMES_SLOW_LINE, connectErrorKind: "slow", namesInstallState: "installed" });
+  const stAsking = L.signerConnectStatus({ connecting: false, namesState: "asking", connectError: "", connectErrorKind: "", namesInstallState: "installed" });
+  const stIdle = L.signerConnectStatus({ connecting: false, namesState: "disconnected", connectError: "", connectErrorKind: "", namesInstallState: "unknown" });
+  const signerNeededBlock = qml.slice(qml.indexOf("component SignerNeeded:"), qml.indexOf("component ResultLines:"));
+  const connectBlockV = qml.slice(qml.indexOf("function connectNames("), qml.indexOf("function openWalletSetup("));
+  check("Job V #16: SignerNeeded shows inline status line under buttons and 'Checking Names Wallet…' on every press", [
+    stChecking.working,
+    stChecking.busyLabel,
+    stChecking.line,
+    stChecking.alarm,
+    stNotInst.working,
+    stNotInst.line,
+    stNotInst.alarm,
+    stNotInst.showOpenNames,
+    stNotInst.showCheckAgain,
+    stSlow.line,
+    stSlow.alarm,
+    stSlow.showOpenNames,
+    stSlow.showCheckAgain,
+    stAsking.working,
+    stAsking.line.includes("Names Wallet is open with the request"),
+    stAsking.showCheckAgain,
+    stIdle.working,
+    stIdle.line,
+    logicSrc.indexOf("export const CHECKING_NAMES_LABEL") < logicSrc.indexOf("export function signerConnectStatus("),
+    signerNeededBlock.includes("Logic.signerConnectStatus("),
+    signerNeededBlock.includes('sn.objectName + "Status"'),
+    signerNeededBlock.includes("busyLabel: sn.connectStatus.busyLabel"),
+    signerNeededBlock.includes("working: sn.connectStatus.working"),
+    connectBlockV.includes("namesRecheckTimer"),
+    connectBlockV.includes("connecting = true"),
+  ], [
+    true,
+    "Checking Names Wallet…",
+    "Checking Names Wallet…",
+    false,
+    false,
+    L.NAMES_NOT_INSTALLED_LINE,
+    true,
+    false,
+    false,
+    L.NAMES_SLOW_LINE,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    "",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 17: "Use a LEZ wallet folder" in SignerNeeded opens Settings on the wallet-folder panel
+  // with the path field focused (same helper used by guide & settings links).
+  const openWalletSettingsBlock = qml.slice(qml.indexOf("function openWalletFolderSettings("), qml.indexOf("function openWalletFolder("));
+  check("Job V #17: 'Use a LEZ wallet folder' in detail opens Settings wallet-folder panel with path field focused", [
+    signerNeededBlock.includes("onPressed: root.openWalletFolderSettings()"),
+    openWalletSettingsBlock.includes("settingsWalletExpanded = true"),
+    openWalletSettingsBlock.includes('tab = "settings"'),
+    openWalletSettingsBlock.includes("Qt.callLater(root.focusSettingsWalletDir)"),
+    openWalletSettingsBlock.includes("function focusSettingsWalletDir()"),
+    openWalletSettingsBlock.includes("settingsWalletDir"),
+    openWalletSettingsBlock.includes("forceActiveFocus()"),
+    qml.includes('objectName: "vest.guideUseWalletFolderLink"'),
+    qml.includes('objectName: "vest.settingsConnectUseWalletLink"'),
+  ], [true, true, true, true, true, true, true, true, true]);
+
+  // Item 18: Tab switch scrolls to the top and never auto-selects a schedule when no signer is connected.
+  const schedA = { id: "AddrA111111111111111111111111111111111111111", address_base58: "AddrA111111111111111111111111111111111111111", read_only: true };
+  const schedB = { id: "AddrB111111111111111111111111111111111111111", address_base58: "AddrB111111111111111111111111111111111111111", read_only: true };
+  const onTabChangedBlock = qml.slice(qml.indexOf("onTabChanged: {"), qml.indexOf("function closeResult()"));
+  const readChainTail = qml.slice(qml.indexOf("var keptSelected = Logic.findScheduleMatch"), qml.indexOf("Timer { id: listRetryTimer"));
+  check("Job V #18: tab switch lands at top of page and never auto-selects a schedule without a signer", [
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], null, "", "", false),
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], "", "", "", false),
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], schedB.id, "", "", false)?.id,
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], null, "", "", true)?.id,
+    onTabChangedBlock.includes("if (!autoTabSwitching)"),
+    onTabChangedBlock.includes("page.contentY = 0"),
+    onTabChangedBlock.includes("if (!hasSigner)"),
+    onTabChangedBlock.includes("recipientId = null"),
+    readChainTail.includes("(hasSigner && recipientSchedules.length) ? recipientSchedules[0].id : null"),
+  ], [
+    null,
+    null,
+    schedB.id,
+    schedA.id,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 19: Keep scroll anchored to open detail while scan inserts rows above it, and keep list
+  // order stable across restarts using a single fixed sort key (claimable first, then number, then code).
+  // 19a: Detail at y=110 (in viewport 0..720) shifts to y=3990 (+3880) -> anchors contentY to 3880.
+  const shouldAnchorInView = L.shouldAnchorDetailScroll(150, 550, 0, 720, false);
+  const anchoredAfterScan = L.anchoredScrollY(0, 3990 - 110, 720, 4600);
+  // Detail off-screen below viewport (user clicked "Back to list" -> contentY=0 while detail is at 4040) -> no hijack.
+  const shouldAnchorOffScreen = L.shouldAnchorDetailScroll(4040, 4440, 0, 720, false);
+  // Sheet open even if partially scrolled -> still anchors.
+  const shouldAnchorSheet = L.shouldAnchorDetailScroll(4040, 4440, 0, 720, true);
+
+  // 19b: Stable sort across permutations (restarts) for both read-only and signed-in lists.
+  const sClaim2 = { id: 2, address_base58: "B2222222222222222222222222222222222222222222", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClaim10 = { id: 10, address_base58: "A1111111111111111111111111111111111111111111", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sUnvest1 = { id: 1, address_base58: "C3333333333333333333333333333333333333333333", claimable: "0", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClosed0 = { id: 0, address_base58: "D4444444444444444444444444444444444444444444", claimable: "0", claimed: "100", total: "100", mine: { beneficiary: true, creator: true } };
+  const roZ = { id: "Z9999999999999999999999999999999999999999999", address_base58: "Z9999999999999999999999999999999999999999999", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const roA = { id: "A1111111111111111111111111111111111111111111", address_base58: "A1111111111111111111111111111111111111111111", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const roM = { id: "M5555555555555555555555555555555555555555555", address_base58: "M5555555555555555555555555555555555555555555", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const perm1 = L.visibleMySchedules([sClosed0, sClaim10, sUnvest1, sClaim2], true, true).map((s) => s.id);
+  const perm2 = L.visibleMySchedules([sUnvest1, sClaim2, sClosed0, sClaim10], true, true).map((s) => s.id);
+  const roPerm1 = L.visibleSchedules([roZ, roM, roA], "claimable", false, false).map((s) => s.id);
+  const roPerm2 = L.visibleSchedules([roM, roA, roZ], "claimable", false, false).map((s) => s.id);
+  const detailAnchorBlock = qml.slice(qml.indexOf("id: receiveDetailCard"), qml.indexOf('objectName: "vest.backToListLink"'));
+  check("Job V #19: open detail scroll anchors when rows arrive above it and schedule lists sort deterministically across restarts", [
+    shouldAnchorInView,
+    anchoredAfterScan,
+    shouldAnchorOffScreen,
+    shouldAnchorSheet,
+    perm1,
+    perm2,
+    roPerm1,
+    roPerm2,
+    detailAnchorBlock.includes("Logic.shouldAnchorDetailScroll("),
+    detailAnchorBlock.includes("function resetAnchor()"),
+    detailAnchorBlock.includes("function syncAnchor()"),
+    detailAnchorBlock.includes("function flushDetailAnchor()"),
+    onTabChangedBlock.includes("receiveDetailCard.resetAnchor()"),
+  ], [
+    true,
+    3880,
+    false,
+    true,
+    [2, 10, 1, 0],
+    [2, 10, 1, 0],
+    [roA.id, roM.id, roZ.id],
+    [roA.id, roM.id, roZ.id],
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
 }

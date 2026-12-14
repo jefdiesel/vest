@@ -4,11 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Checks idl/vesting.json (SPEL IDL v2) against the vesting program's own Borsh encoding"
+description = "Checks SPEL IDL v2 files (hand-written idl/vesting.json and generated idl/vesting.spel.json) against the vesting program's Borsh encoding"
 
 [dependencies]
-
-[dev-dependencies]
 vesting-program = { path = "../program" }
 vesting-core = { path = "../core" }
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }

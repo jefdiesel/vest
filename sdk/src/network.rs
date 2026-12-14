@@ -28,6 +28,7 @@ pub struct NetworkProfile {
     pub zone_id: String,
     pub vesting: Option<AccountId>,
     pub token: Option<AccountId>,
+    pub ata: Option<AccountId>,
     pub lns_registry: Option<AccountId>,
     pub nft: Option<AccountId>,
     pub vesting_floor: Option<u64>,
@@ -246,6 +247,7 @@ pub fn parse_profile(text: &str, source: &str) -> Result<NetworkProfile, String>
         zone_id,
         vesting,
         token: parse_program_entry(&file, "token")?,
+        ata: parse_program_entry(&file, "ata")?,
         lns_registry,
         nft: parse_program_entry(&file, "nft")?,
         vesting_floor: file
@@ -620,6 +622,16 @@ mod tests {
             )
             .unwrap(),
             Some(rogue)
+        );
+    }
+
+    #[test]
+    fn default_profile_pins_ata_program() {
+        let def = default_profile();
+        let ata = def.ata.expect("built-in testnet profile sets programs.ata");
+        assert_eq!(
+            crate::names::base58(&ata),
+            "CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ"
         );
     }
 }

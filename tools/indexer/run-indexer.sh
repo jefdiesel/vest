@@ -8,7 +8,8 @@
 #   ./run-indexer.sh status    indexer getStatus + last finalized LEZ block + node LIB
 #   ./run-indexer.sh wait N [DEADLINE]  block until the indexer has finalized LEZ block N, or until
 #                              DEADLINE (unix seconds) passes; returns 2 on deadline, 3 on a stall
-#   ./run-indexer.sh query     run getEvents for the Vest program and each live tx -> getevents-vest.log
+#   ./run-indexer.sh query [tx_list.tsv ...]  run getEvents for the Vest program and live txs
+#                              (default: txs-ag79c-20261213.tsv + txs-ag79c-20261214.tsv) -> getevents-vest.log
 #   ./run-indexer.sh stop      stop the indexer started here
 #   ./run-indexer.sh all [N] [DEADLINE]  config + start + wait N (default 7869) + query + stop
 #                              (query runs on the deadline too, so the log shows what was final)
@@ -81,7 +82,15 @@ cmd_wait() {
   done
 }
 
-cmd_query() { python3 "$DIR/query-vest-events.py" "$URL" "$DIR/vest-txs.tsv" | tee "$DIR/getevents-vest.log"; }
+cmd_query() {
+  if [ "$#" -gt 0 ]; then
+    python3 "$DIR/query-vest-events.py" "$URL" "$@" | tee "$DIR/getevents-vest.log"
+  else
+    python3 "$DIR/query-vest-events.py" "$URL" \
+      "$DIR/txs-ag79c-20261213.tsv" \
+      "$DIR/txs-ag79c-20261214.tsv" | tee "$DIR/getevents-vest.log"
+  fi
+}
 
 cmd_stop() {
   [ -f indexer.pid ] || { echo "no indexer.pid"; return; }
@@ -94,7 +103,7 @@ case "${1:-}" in
   start) cmd_start ;;
   status) cmd_status ;;
   wait) cmd_wait "${2:-7869}" "${3:-0}" ;;
-  query) cmd_query ;;
+  query) shift; cmd_query "$@" ;;
   stop) cmd_stop ;;
   all) cmd_config; cmd_start; rc=0; cmd_wait "${2:-7869}" "${3:-0}" || rc=$?
        cmd_query || true; cmd_stop ;;

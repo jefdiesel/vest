@@ -17,14 +17,15 @@ pub type TokenId = [u8; 32];
 /// signalled bitmap in the state stays small.
 pub const MAX_TRANCHES: usize = 32;
 
-/// The most schedules one create transaction may carry. Measured on LEZ v0.4.0-rc3 (2026-11-20,
-/// docs/COSTS.md): the binding limit is the 10,000,000-cycle execution cap of a public
-/// transaction, not its size (146 native schedules simulate in 9.94M cycles and 44 KB; 148 exceed
-/// the cap). 140 leaves a margin for heavier kinds. Token schedules cost about twice as much, so a
-/// token batch tops out near 74; the wallet's simulation refuses a larger one before sending it.
-/// Above about 29 native (14 token) schedules, send with a gas limit above the wallet's 2,000,000
+/// The most schedules one create transaction may carry. Measured on the official LEZ v0.4.1
+/// testnet (`Ag79c…`, 2026-12-13, `docs/COSTS.md`): the binding limit is the 10,000,000-cycle
+/// execution cap of a public transaction, not its size (129 native schedules simulate in
+/// 9,939,042 cycles and 39,146 bytes; 130 exceed the cap). 120 leaves a margin under 129 for
+/// heavier kinds. Token schedules cost about twice as much (the exact token batch ceiling is
+/// measured in the live round); the LEZ backend simulates every batch and refuses a reverting
+/// one before sending anything. Larger batches need a gas limit above the wallet's 2,000,000
 /// default (`--gas-limit 10000000`).
-pub const MAX_BATCH: usize = 140;
+pub const MAX_BATCH: usize = 120;
 
 /// Current borsh layout version of [`Schedule`].
 pub const STATE_VERSION: u8 = 1;

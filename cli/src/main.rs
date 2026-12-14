@@ -21,6 +21,20 @@ use vesting_sdk::network::{self as net_profile, NetworkProfile};
 use vesting_sdk::LezBackend;
 use vesting_sdk::{AccountRef, PreClaimSummary};
 
+fn exit_code_for_error(message: &str) -> i32 {
+    if message.starts_with("not confirmed yet: transaction ")
+        || message.contains("It may still be included.")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn format_backend_error(error: &vesting_sdk::BackendError) -> String {
+    vesting_sdk::lez::format_timeout_submit_error(error).unwrap_or_else(|| error.to_string())
+}
+
 fn main() {
     let cli = Cli::parse();
     match execute(&cli) {
@@ -31,7 +45,7 @@ fn main() {
         }
         Err(message) => {
             eprintln!("{}", message);
-            std::process::exit(1);
+            std::process::exit(exit_code_for_error(&message));
         }
     }
 }
@@ -152,21 +166,37 @@ fn parse_address(text: &str) -> Result<vesting_core::AccountId, String> {
     names::parse_address(text).ok_or_else(|| format!("bad LNS program address '{}'", text))
 }
 
-/// The pre-claim summary (claimable, simulated fee, fee check) of a claim by `caller`.
+/// The pre-claim summary (claimable, simulated fee, fee check) of a claim by `caller` to `destination`.
 fn summary_of<B: Backend>(
     backend: &mut B,
     id: ScheduleId,
     caller: vesting_core::AccountId,
-    private_target: Option<vesting_core::AccountId>,
+    destination: AccountRef,
 ) -> Result<PreClaimSummary, String> {
-    let destination = match private_target {
-        Some(target) => AccountRef::private(target),
-        None => AccountRef::public(caller),
-    };
     vesting_sdk::pre_claim_summary(backend, id, caller, destination).map_err(|error| match error {
         vesting_sdk::SdkError::Core(error) => claim_failure(error),
         other => format!("error: {}", other.message()),
     })
+}
+
+/// Resolve the ATA program ID for the CLI: `--ata-program`, else `profile.ata`, else the built-in
+/// profile's `programs.ata` on the official testnet. Never hard-coded.
+fn resolve_ata_program_for_cli(
+    cli: &Cli,
+    profile: Option<&NetworkProfile>,
+    rpc: Option<&str>,
+    ctx: &mut NamesCtx,
+) -> Result<Option<vesting_core::AccountId>, String> {
+    if let Some(arg) = &cli.ata_program {
+        return Ok(Some(ctx.resolve(arg)?));
+    }
+    if let Some(id) = profile.and_then(|p| p.ata) {
+        return Ok(Some(id));
+    }
+    if rpc.is_some_and(net_profile::is_official_testnet_rpc) {
+        return Ok(net_profile::default_profile().ata);
+    }
+    Ok(None)
 }
 
 /// `--network` (or `--profile`) + `--wallet` select the LEZ backend; the JSON file stays default.
@@ -356,6 +386,59 @@ fn execute_with(
         .network
         .as_deref()
         .or_else(|| profile.map(|p| p.rpc.as_str()).filter(|s| !s.is_empty()));
+    if let Command::ShowTx { hash } = &cli.command {
+        let default_rpc;
+        let rpc = match network_url {
+            Some(url) => url,
+            None => {
+                default_rpc = net_profile::default_profile().rpc;
+                default_rpc.as_str()
+            }
+        };
+        if rpc.is_empty() {
+            return Err("show-tx needs --network <url> or --profile".into());
+        }
+        let Some(status) = vesting_sdk::lez::fetch_tx_status(rpc, hash)? else {
+            return Err(format!(
+                "not confirmed yet: transaction {}; check again with `vesting show-tx {}`",
+                hash.trim(),
+                hash.trim()
+            ));
+        };
+        let tip = vesting_sdk::lez::fetch_last_block_id(rpc).ok();
+        let is_final = tip.is_some_and(|t| vesting_sdk::lez::is_tx_final(status.block, t));
+        let status_text = if is_final {
+            match status.reverted {
+                Some(true) => "reverted".to_string(),
+                Some(false) => "applied".to_string(),
+                None => "included".to_string(),
+            }
+        } else {
+            match status.reverted {
+                Some(true) => format!("reverted in block {} (not final yet)", status.block),
+                _ => format!("included in block {} (not final yet)", status.block),
+            }
+        };
+        let mut lines = vec![
+            format!("transaction {}", status.hash),
+            format!("block {}", status.block),
+            format!("status: {}", status_text),
+        ];
+        if let Some(t) = tip {
+            let depth = vesting_sdk::lez::tx_confirmations(status.block, t);
+            lines.push(format!(
+                "confirmations: {depth} (tip block {t}; final at {})",
+                vesting_sdk::lez::TX_FINALITY_DEPTH
+            ));
+        }
+        if let Some(ts) = status.timestamp {
+            lines.push(format!("timestamp: {}", render::utc(ts)));
+        }
+        if !status.accounts.is_empty() {
+            lines.push(format!("accounts: {}", status.accounts.join(", ")));
+        }
+        return Ok(lines);
+    }
     if matches!(cli.command, Command::ShowConfig) && network_url.is_some() && cli.wallet.is_none() {
         #[cfg(feature = "lez")]
         {
@@ -375,6 +458,53 @@ fn execute_with(
             return Err(
                 "this CLI was built without the `lez` feature: rebuild with --features lez".into(),
             );
+        }
+    }
+    if let Command::TokenAccount {
+        definition,
+        owner,
+        create,
+        fee_payer: _,
+    } = &cli.command
+    {
+        if cli.wallet.is_none() {
+            if *create {
+                return Err(
+                    "token-account --create needs the LEZ backend (--network or --profile, and --wallet)"
+                        .into(),
+                );
+            }
+            let def = ctx.resolve(definition)?;
+            let owner = match owner {
+                Some(arg) => ctx.resolve_public_role(arg, "--owner")?,
+                None => {
+                    return Err(
+                        "pass --owner <account> (or pass --wallet to default to the wallet's first public account)"
+                            .into(),
+                    );
+                }
+            };
+            let prof_or_default = profile.cloned().or_else(|| {
+                (cli.token_program.is_none() && cli.ata_program.is_none())
+                    .then(net_profile::default_profile)
+            });
+            let tp = resolve_token_program_for_cli(
+                cli,
+                prof_or_default.as_ref(),
+                network_url,
+                ctx,
+                None,
+            )?
+            .ok_or("--token-program (or --profile) is required")?;
+            let ata_prog =
+                resolve_ata_program_for_cli(cli, prof_or_default.as_ref(), network_url, ctx)?
+                    .ok_or("--ata-program (or --profile with programs.ata) is required")?;
+            let (ata, seed) = vesting_sdk::lez::derive_token_account(ata_prog, tp, owner, def);
+            return Ok(vec![
+                format!("account {}", names::base58(&ata)),
+                format!("hex {}", hex::encode(ata)),
+                format!("seed {}", hex::encode(seed)),
+            ]);
         }
     }
     if network_url.is_some() || cli.wallet.is_some() {
@@ -399,6 +529,7 @@ fn execute_with(
             Command::Deploy { .. }
                 | Command::TokenNew { .. }
                 | Command::TokenInit { .. }
+                | Command::TokenAccount { .. }
                 | Command::Balance { .. }
         );
         let program = match &cli.program {
@@ -438,6 +569,10 @@ fn execute_with(
             if let Some(token_program) = token_program {
                 backend.set_token_program(token_program);
             }
+            let ata_program = resolve_ata_program_for_cli(cli, profile, Some(network), ctx)?;
+            if let Some(ata_program) = ata_program {
+                backend.set_ata_program(ata_program);
+            }
             if cli.sponsor_deposit > 0 {
                 backend.set_sponsor(cli.sponsor_deposit, cli.sponsor_per_claim);
             }
@@ -473,10 +608,15 @@ fn execute_with(
                     name,
                 } => {
                     let program = token_program.ok_or("--token-program is required")?;
-                    let definition = backend
-                        .token_new(program, ctx.resolve(holder)?, *supply, name)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![format!("definition {}", hex::encode(definition))]);
+                    match backend.token_new(program, ctx.resolve(holder)?, *supply, name) {
+                        Ok(definition) => {
+                            return Ok(vec![format!("definition {}", hex::encode(definition))]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 Command::TokenInit {
                     definition,
@@ -484,14 +624,88 @@ fn execute_with(
                 } => {
                     let program = token_program.ok_or("--token-program is required")?;
                     let (definition, account) = (ctx.resolve(definition)?, ctx.resolve(account)?);
-                    backend
-                        .token_init(program, definition, account)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![format!(
-                        "holding of {} on {}",
-                        hex::encode(definition),
-                        ctx.display(&account)
-                    )]);
+                    match backend.token_init(program, definition, account) {
+                        Ok(()) => {
+                            return Ok(vec![format!(
+                                "holding of {} on {}",
+                                hex::encode(definition),
+                                ctx.display(&account)
+                            )]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                Command::TokenAccount {
+                    definition,
+                    owner,
+                    create,
+                    fee_payer,
+                } => {
+                    let def = ctx.resolve(definition)?;
+                    let owner = match owner {
+                        Some(arg) => ctx.resolve_public_role(arg, "--owner")?,
+                        None => backend
+                            .wallet_accounts()
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|(_, is_private, _)| !*is_private)
+                            .map(|(id, _, _)| id)
+                            .ok_or("no public account in wallet; pass --owner <account>")?,
+                    };
+                    let ta = backend
+                        .token_account_for(owner, def)
+                        .map_err(|e| e.to_string())?;
+                    let mut lines = vec![
+                        format!("account {}", names::base58(&ta.account)),
+                        format!("hex {}", hex::encode(ta.account)),
+                        format!("exists {}", ta.exists),
+                        format!("balance {}", ta.balance),
+                    ];
+                    if *create {
+                        if ta.exists {
+                            lines.push("already exists".to_string());
+                            return Ok(lines);
+                        }
+                        let payer = match fee_payer {
+                            Some(arg) => ctx.resolve_public_role(arg, "--fee-payer")?,
+                            None => owner,
+                        };
+                        let fee = backend
+                            .estimate_create_token_account_fee(owner, def, payer)
+                            .map_err(|e| e.to_string())?;
+                        lines.push(format!(
+                            "estimated fee: {} LEZ (reserves {} LEZ, payer {})",
+                            fee.fee,
+                            fee.needed(),
+                            names::base58(&payer)
+                        ));
+                        if let Some(reason) = &fee.revert_reason {
+                            return Err(format!(
+                                "set-up simulation reverted ({reason}); refusing to send"
+                            ));
+                        }
+                        if fee.covered() == Some(false) {
+                            let have = fee.available.unwrap_or(0);
+                            return Err(format!(
+                                "not enough LEZ to create the fixed account: payer {} holds {} LEZ, needs {} LEZ",
+                                names::base58(&payer),
+                                have,
+                                fee.needed()
+                            ));
+                        }
+                        if cli.dry_run {
+                            lines.push("dry run: nothing was sent".to_string());
+                            return Ok(lines);
+                        }
+                        let created = backend
+                            .create_token_account(owner, def, payer)
+                            .map_err(|e| e.to_string())?;
+                        lines.push(format!("created {}", names::base58(&created)));
+                    }
+                    return Ok(lines);
                 }
                 Command::Balance { account } => {
                     let (native, token) = backend
@@ -530,17 +744,22 @@ fn execute_with(
                         Some(account) => Some(ctx.resolve(account)?),
                         None => None,
                     };
-                    let cfg = backend
-                        .init_config(tp, payer, as_account)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(vec![
-                        format!("config {}", hex::encode(cfg)),
-                        format!("token_program {}", hex::encode(tp)),
-                        format!(
-                            "canonical token program initialized to {}",
-                            names::base58(&tp)
-                        ),
-                    ]);
+                    match backend.init_config(tp, payer, as_account) {
+                        Ok(cfg) => {
+                            return Ok(vec![
+                                format!("config {}", hex::encode(cfg)),
+                                format!("token_program {}", hex::encode(tp)),
+                                format!(
+                                    "canonical token program initialized to {}",
+                                    names::base58(&tp)
+                                ),
+                            ]);
+                        }
+                        Err(vesting_sdk::BackendError::DryRun(report)) => {
+                            return Ok(dry_run_lines(report));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                 }
                 _ => {}
             }
@@ -591,6 +810,7 @@ fn execute_with(
                         Some(arg) => Some(ctx.resolve(arg)?),
                         None => None,
                     };
+                    backend.promote_pending();
                     let (valid, hidden) = backend.list_checked();
                     let mut lines = Vec::new();
                     for (id, state, asset) in valid {
@@ -652,18 +872,26 @@ fn load<B: Backend>(backend: &B, id: ScheduleId) -> Result<Schedule, String> {
     backend.load(id).map_err(|error| error.to_string())
 }
 
+fn dry_run_lines(report: String) -> Vec<String> {
+    vec!["dry run (nothing was sent):".to_string(), report]
+}
+
 fn save_result<B: Backend>(
     backend: &mut B,
     caller: vesting_core::AccountId,
     id: ScheduleId,
     state: &Schedule,
     event: &Event,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     backend.set_caller(caller);
     backend
         .store(id, state)
         .map_err(|error| error.to_string())?;
-    backend.submit(event).map_err(|error| error.to_string())
+    match backend.submit(event) {
+        Ok(()) => Ok(None),
+        Err(vesting_sdk::BackendError::DryRun(report)) => Ok(Some(report)),
+        Err(error) => Err(format_backend_error(&error)),
+    }
 }
 
 fn confirm(disclosure: &str) -> Result<bool, String> {
@@ -731,7 +959,9 @@ fn run<B: Backend>(
             };
             let (state, event) = create(params, now).map_err(core_error)?;
             let id = backend.next_id();
-            save_result(backend, state.creator, id, &state, &event)?;
+            if let Some(report) = save_result(backend, state.creator, id, &state, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             let state = load(backend, id).unwrap_or(state);
             Ok(vec![
                 format!("created schedule {}", id),
@@ -747,6 +977,7 @@ fn run<B: Backend>(
             for item in items {
                 params.push(item.into_params_with(&mut |text| ctx.resolve_text(text))?);
             }
+            vesting_sdk::check_token_batch_limit(&params).map_err(|e| e.message())?;
             let (states, events) = create_batch(params, now).map_err(core_error)?;
             let items: Vec<(ScheduleId, Schedule, Event)> = states
                 .into_iter()
@@ -757,9 +988,13 @@ fn run<B: Backend>(
                 backend.set_caller(first.creator);
             }
             // One transaction on LEZ (RFP Functionality 5).
-            backend
-                .submit_batch(&items)
-                .map_err(|error| error.to_string())?;
+            match backend.submit_batch(&items) {
+                Ok(()) => {}
+                Err(vesting_sdk::BackendError::DryRun(report)) => {
+                    return Ok(dry_run_lines(report));
+                }
+                Err(error) => return Err(format_backend_error(&error)),
+            }
             Ok(items
                 .iter()
                 .map(|(id, _, _)| format!("created schedule {}", id))
@@ -779,6 +1014,7 @@ fn run<B: Backend>(
 
         Command::Summary {
             schedule,
+            to,
             to_private,
             as_account,
         } => {
@@ -787,16 +1023,97 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
-            let target = match to_private {
-                Some(account) => Some(ctx.resolve(account)?),
-                None => None,
+            let destination = match (to_private, to) {
+                (Some(account), _) => AccountRef::private(ctx.resolve(account)?),
+                (None, Some(account)) => {
+                    AccountRef::public(ctx.resolve_public_role(account, "--to")?)
+                }
+                (None, None) => {
+                    if state.token != [0u8; 32] {
+                        if let Some(ta) = backend
+                            .token_account_for(caller, state.token)
+                            .map_err(|e| format!("error: {e}"))?
+                        {
+                            if !ta.exists {
+                                let mut lines = vec![
+                                    format!(
+                                        "claimable now: {} of {} (to a public account)",
+                                        state.claimable_at(now),
+                                        state.total
+                                    ),
+                                    format!(
+                                        "fixed token account {} does not exist yet",
+                                        names::base58(&ta.account)
+                                    ),
+                                    format!(
+                                        "set-up command: vesting token-account {} --owner {} --create",
+                                        names::base58(&state.token),
+                                        names::base58(&caller)
+                                    ),
+                                ];
+                                match backend.estimate_create_token_account_fee(
+                                    caller,
+                                    state.token,
+                                    caller,
+                                ) {
+                                    Ok(Some(fee)) => {
+                                        if let Some(reason) = &fee.revert_reason {
+                                            lines.push(format!(
+                                                "the simulated set-up REVERTS: {}",
+                                                reason
+                                            ));
+                                        } else {
+                                            lines.push(format!(
+                                                "estimated set-up fee: {} native LEZ, paid by the claiming public account (reserve {})",
+                                                fee.fee, fee.reserve
+                                            ));
+                                            if let Some(have) = fee.available {
+                                                let need = fee.needed();
+                                                lines.push(if have >= need {
+                                                    format!(
+                                                        "set-up fee check: ok (the payer will have {})",
+                                                        have
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "set-up fee check: NOT ENOUGH: the payer will have {}, {} short",
+                                                        have,
+                                                        need - have
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        lines.push(
+                                            "estimated set-up fee: 0 (local ledger: no fees)"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        lines.push(format!(
+                                            "estimated set-up fee: unavailable ({e})"
+                                        ));
+                                    }
+                                }
+                                lines.push(render::next_unlock_line(&state, now));
+                                return Ok(lines);
+                            }
+                            AccountRef::public(ta.account)
+                        } else {
+                            AccountRef::public(caller)
+                        }
+                    } else {
+                        AccountRef::public(caller)
+                    }
+                }
             };
-            let summary = summary_of(backend, *schedule, caller, target)?;
+            let summary = summary_of(backend, *schedule, caller, destination)?;
             let mut lines = vec![format!(
                 "claimable now: {} of {} (to a {} account)",
                 summary.claimable,
                 state.total,
-                if target.is_some() {
+                if to_private.is_some() {
                     "private"
                 } else {
                     "public"
@@ -809,6 +1126,7 @@ fn run<B: Backend>(
 
         Command::Claim {
             schedule,
+            to,
             to_private,
             yes,
             as_account,
@@ -818,15 +1136,16 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
-            let (to_private, destination) = match to_private {
-                Some(account) => {
+            let (is_private, destination) = match (to_private, to) {
+                (Some(account), _) => {
                     // The LEZ backend asks the wallet whether this account is private; a flag
                     // cannot make an account private. This only names the destination.
                     let target = ctx.resolve(account)?;
                     // The private path's fee check (RFP Usability 4): simulate the claim first
                     // and refuse one whose fee payer could not pay its fee.
                     if state.claimable_at(now) > 0 {
-                        let summary = summary_of(backend, *schedule, caller, Some(target))?;
+                        let summary =
+                            summary_of(backend, *schedule, caller, AccountRef::private(target))?;
                         for line in render::fee_lines(&summary) {
                             println!("{}", line);
                         }
@@ -837,12 +1156,50 @@ fn run<B: Backend>(
                             );
                         }
                     }
+                    backend.clear_public_claim_target();
                     backend.set_claim_target(target);
                     (true, ctx.display(&target))
                 }
-                None => (false, "(public account)".to_string()),
+                (None, Some(account)) => {
+                    let dest = ctx.resolve_public_role(account, "--to")?;
+                    if dest != caller {
+                        backend.set_public_claim_target(dest);
+                    } else {
+                        backend.clear_public_claim_target();
+                    }
+                    (false, ctx.display(&dest))
+                }
+                (None, None) => {
+                    if state.token != [0u8; 32] {
+                        if let Some(ta) = backend
+                            .token_account_for(caller, state.token)
+                            .map_err(|e| format!("error: {e}"))?
+                        {
+                            if !ta.exists && !cli.dry_run {
+                                return Err(format!(
+                                    "error: fixed token account {} does not exist yet; create it first with: vesting token-account {} --owner {} --create",
+                                    names::base58(&ta.account),
+                                    names::base58(&state.token),
+                                    names::base58(&caller),
+                                ));
+                            }
+                            if ta.account != caller {
+                                backend.set_public_claim_target(ta.account);
+                            } else {
+                                backend.clear_public_claim_target();
+                            }
+                            (false, ctx.display(&ta.account))
+                        } else {
+                            backend.clear_public_claim_target();
+                            (false, String::new())
+                        }
+                    } else {
+                        backend.clear_public_claim_target();
+                        (false, String::new())
+                    }
+                }
             };
-            if to_private {
+            if is_private {
                 let disclosure = render::privacy_disclosure(
                     state.claimable_at(now),
                     &ctx.display(&state.beneficiary),
@@ -857,17 +1214,21 @@ fn run<B: Backend>(
                 }
             }
             let (next, _local, event) =
-                claim(&state, caller, now, to_private).map_err(claim_failure)?;
+                claim(&state, caller, now, is_private).map_err(claim_failure)?;
             backend.set_claim_as_of(now);
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             // What the ledger (on LEZ, the chain) recorded, not the local estimate.
             let next = load(backend, *schedule)?;
             let amount = next.claimed.saturating_sub(state.claimed);
             Ok(vec![
                 format!("claimed {}", amount),
                 format!("claimed in total: {}", next.claimed),
-                if to_private {
+                if is_private {
                     format!("destination: {} (private)", destination)
+                } else if !destination.is_empty() {
+                    format!("destination: {} (public)", destination)
                 } else {
                     "destination: public account".to_string()
                 },
@@ -884,7 +1245,9 @@ fn run<B: Backend>(
                 None => state.cancel_authority,
             };
             let (next, _local, event) = cancel(&state, caller, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             let next = load(backend, *schedule)?;
             let refund = next.cancelled.as_ref().map_or(0, |record| {
                 state.total.saturating_sub(record.vested_at_cancel)
@@ -909,7 +1272,9 @@ fn run<B: Backend>(
                 None => state.cancel_authority,
             };
             let (next, event) = make_irrevocable(&state, caller, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!("schedule {} is now irrevocable", schedule)])
         }
 
@@ -925,7 +1290,9 @@ fn run<B: Backend>(
             };
             let (next, amount, event) =
                 signal_milestone(&state, caller, *index, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!(
                 "signalled milestone {}: unlocked {}",
                 index, amount
@@ -945,7 +1312,9 @@ fn run<B: Backend>(
             let new_beneficiary = ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
             let (next, event) =
                 transfer_beneficiary(&state, caller, new_beneficiary, now).map_err(core_error)?;
-            save_result(backend, caller, *schedule, &next, &event)?;
+            if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
+                return Ok(dry_run_lines(report));
+            }
             Ok(vec![format!(
                 "beneficiary of schedule {} is now {}",
                 schedule,
@@ -956,11 +1325,13 @@ fn run<B: Backend>(
         Command::Import { .. }
         | Command::InitConfig { .. }
         | Command::ShowConfig
+        | Command::ShowTx { .. }
         | Command::ImageId { .. }
         | Command::Deploy { .. }
         | Command::Wallet { .. }
         | Command::TokenNew { .. }
         | Command::TokenInit { .. }
+        | Command::TokenAccount { .. }
         | Command::Balance { .. }
         | Command::Address { .. } => {
             Err("this command needs the LEZ backend (--network, --wallet)".into())
@@ -1021,6 +1392,7 @@ mod tests {
             zone_id: "ab".repeat(32),
             vesting: None,
             token: None,
+            ata: None,
             lns_registry: None,
             nft: None,
             vesting_floor: None,
@@ -1449,5 +1821,864 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, Some([0x55u8; 32]));
+    }
+
+    #[test]
+    fn create_batch_refuses_token_batch_over_60_and_allows_60_or_61_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = hex::encode([0x11u8; 32]);
+        let beneficiary = hex::encode([0x22u8; 32]);
+        let token = hex::encode([0x55u8; 32]);
+
+        let write_batch = |name: &str, count: usize, tok: &str| {
+            let rows: Vec<serde_json::Value> = (0..count)
+                .map(|_| {
+                    serde_json::json!({
+                        "creator": creator,
+                        "beneficiary": beneficiary,
+                        "token": tok,
+                        "total": "1000",
+                        "kind": { "type": "linear", "start": 1000, "end": 2000 },
+                        "cancelable": true,
+                        "transferable": false,
+                    })
+                })
+                .collect();
+            let path = dir.path().join(name);
+            fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+            path
+        };
+
+        let tok_61 = write_batch("tok61.json", 61, &token);
+        let cli_61 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            tok_61.to_str().unwrap(),
+        ]);
+        let err = execute(&cli_61).unwrap_err();
+        assert_eq!(
+            err,
+            "A token batch carries at most 60 schedules (the chain fits 63). Split the batch."
+        );
+
+        let tok_60 = write_batch("tok60.json", 60, &token);
+        let cli_60 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            tok_60.to_str().unwrap(),
+        ]);
+        assert_eq!(execute(&cli_60).unwrap().len(), 60);
+
+        let native = hex::encode([0u8; 32]);
+        let nat_61 = write_batch("nat61.json", 61, &native);
+        let cli_nat_61 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1000",
+            "create-batch",
+            nat_61.to_str().unwrap(),
+        ]);
+        assert_eq!(execute(&cli_nat_61).unwrap().len(), 61);
+    }
+
+    #[test]
+    fn cli_token_account_derives_fixed_address_and_refuses_create_without_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let owner = "C9AWKV37TC5Nq9LJp961Yv31qY6qBxhyZQsbutsa7aQm";
+        let def = "HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb";
+
+        let cli = Cli::parse_from([
+            "vesting",
+            "--profile",
+            "lez-testnet",
+            "--names",
+            names_path.to_str().unwrap(),
+            "token-account",
+            def,
+            "--owner",
+            owner,
+        ]);
+        let lines = execute(&cli).unwrap();
+        let prof = net_profile::default_profile();
+        let (expected_ata, expected_seed) = vesting_sdk::lez::derive_token_account(
+            prof.ata.unwrap(),
+            prof.token.unwrap(),
+            names::parse_address(owner).unwrap(),
+            names::parse_address(def).unwrap(),
+        );
+        assert_eq!(
+            lines[0],
+            format!("account {}", names::base58(&expected_ata))
+        );
+        assert_eq!(lines[1], format!("hex {}", hex::encode(expected_ata)));
+        assert_eq!(lines[2], format!("seed {}", hex::encode(expected_seed)));
+
+        // `--create` without `--wallet` fails clearly.
+        let cli_create = Cli::parse_from([
+            "vesting",
+            "--profile",
+            "lez-testnet",
+            "--names",
+            names_path.to_str().unwrap(),
+            "token-account",
+            def,
+            "--owner",
+            owner,
+            "--create",
+        ]);
+        let err = execute(&cli_create).unwrap_err();
+        assert!(err.contains("--wallet"), "{err}");
+    }
+
+    #[test]
+    fn cli_claim_to_and_default_token_claim_route_to_token_account_for() {
+        use vesting_sdk::{BackendError, ScheduleId, TokenAccount};
+
+        struct CliAtaBackend {
+            inner: JsonFileBackend,
+            ata: [u8; 32],
+            ata_exists: bool,
+            last_public_target: Option<[u8; 32]>,
+            queued_public_target: Option<[u8; 32]>,
+        }
+        impl Backend for CliAtaBackend {
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn load(&self, id: ScheduleId) -> Result<vesting_core::Schedule, BackendError> {
+                self.inner.load(id)
+            }
+            fn store(
+                &mut self,
+                id: ScheduleId,
+                schedule: &vesting_core::Schedule,
+            ) -> Result<(), BackendError> {
+                self.inner.store(id, schedule)
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                self.inner.next_id()
+            }
+            fn list(&self) -> Vec<(ScheduleId, vesting_core::Schedule)> {
+                self.inner.list()
+            }
+            fn set_public_claim_target(&mut self, target: [u8; 32]) {
+                self.queued_public_target = Some(target);
+            }
+            fn clear_public_claim_target(&mut self) {
+                self.queued_public_target = None;
+            }
+            fn submit(&mut self, event: &vesting_core::Event) -> Result<(), BackendError> {
+                self.last_public_target = self.queued_public_target.take();
+                self.inner.submit(event)
+            }
+            fn token_account_for(
+                &self,
+                _owner: [u8; 32],
+                _definition: [u8; 32],
+            ) -> Result<Option<TokenAccount>, BackendError> {
+                Ok(Some(TokenAccount {
+                    account: self.ata,
+                    exists: self.ata_exists,
+                    balance: 0,
+                    is_ata: true,
+                }))
+            }
+            fn estimate_create_token_account_fee(
+                &mut self,
+                _owner: [u8; 32],
+                _definition: [u8; 32],
+                _fee_payer: [u8; 32],
+            ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+                Ok(Some(vesting_sdk::FeeEstimate {
+                    fee: 470_960,
+                    reserve: 588_700,
+                    payer: vesting_sdk::FeePayer::Caller,
+                    available: Some(10_000_000),
+                    revert_reason: None,
+                }))
+            }
+            fn estimate_fee(
+                &mut self,
+                _id: ScheduleId,
+                _state: &vesting_core::Schedule,
+                _event: &vesting_core::Event,
+            ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+                if !self.ata_exists && self.queued_public_target == Some(self.ata) {
+                    return Ok(Some(vesting_sdk::FeeEstimate {
+                        fee: 80_006_192,
+                        reserve: 80_006_192,
+                        payer: vesting_sdk::FeePayer::Caller,
+                        available: Some(100_000_000),
+                        revert_reason: Some("missing target holding".into()),
+                    }));
+                }
+                Ok(Some(vesting_sdk::FeeEstimate {
+                    fee: 770_480,
+                    reserve: 963_100,
+                    payer: vesting_sdk::FeePayer::Caller,
+                    available: Some(10_000_000),
+                    revert_reason: None,
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = [0x11u8; 32];
+        let ben = [0x22u8; 32];
+        let tok = [0x55u8; 32];
+        let ata = [0x77u8; 32];
+        let explicit_to = [0x88u8; 32];
+
+        let mut backend = CliAtaBackend {
+            inner: JsonFileBackend::open(&state_path, Some(1_500)).unwrap(),
+            ata,
+            ata_exists: false,
+            last_public_target: None,
+            queued_public_target: None,
+        };
+        let (sched, ev) = vesting_core::create(
+            CreateParams {
+                creator,
+                beneficiary: ben,
+                token: tok,
+                total: 1_000,
+                kind: ScheduleKind::Linear {
+                    start: 1_000,
+                    end: 2_000,
+                },
+                cancelable: Some(true),
+                transferable: Some(false),
+                cancel_authority: None,
+                milestone_authority: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        let id = backend.next_id();
+        backend.store(id, &sched).unwrap();
+        backend.submit(&ev).unwrap();
+
+        let cli_default = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1500",
+            "claim",
+            "0",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli_default, None).unwrap();
+
+        // 0. Summary when fixed token account does not exist yet: never prints a reverting fee
+        //    (80,006,192); instead says the fixed account does not exist and prints the set-up
+        //    command and its fee (470,960).
+        let cli_summary = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "1500",
+            "summary",
+            "0",
+        ]);
+        let sum_missing = run(&mut backend, &cli_summary, 1_500, &mut ctx).unwrap();
+        let sum_missing_text = sum_missing.join("\n");
+        assert!(
+            sum_missing_text.contains("does not exist yet")
+                && sum_missing_text.contains("vesting token-account")
+                && sum_missing_text.contains("--create")
+                && sum_missing_text.contains("470960"),
+            "{sum_missing_text}"
+        );
+        assert!(
+            !sum_missing_text.contains("80006192") && !sum_missing_text.contains("REVERTS"),
+            "{sum_missing_text}"
+        );
+
+        // 1. Default token claim refuses clearly when fixed account does not exist yet.
+        let err = run(&mut backend, &cli_default, 1_500, &mut ctx).unwrap_err();
+        assert!(
+            err.contains("token-account") && err.contains("--create"),
+            "{err}"
+        );
+
+        // 2. Once token account exists, summary estimates the real claim fee (770,480) and
+        //    default token claim routes to `token_account_for`.
+        backend.ata_exists = true;
+        let sum_ready = run(&mut backend, &cli_summary, 1_500, &mut ctx).unwrap();
+        let sum_ready_text = sum_ready.join("\n");
+        assert!(
+            sum_ready_text.contains("770480") && !sum_ready_text.contains("REVERTS"),
+            "{sum_ready_text}"
+        );
+        let out = run(&mut backend, &cli_default, 1_500, &mut ctx).unwrap();
+        assert_eq!(backend.last_public_target, Some(ata));
+        assert!(
+            out.iter()
+                .any(|l| l.contains(&hex::encode(ata)) || l.contains(&names::base58(&ata))),
+            "{out:?}"
+        );
+
+        // 3. Explicit `--to <public account>` overrides the destination.
+        let cli_to = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            "2000",
+            "claim",
+            "0",
+            "--to",
+            &names::base58(&explicit_to),
+        ]);
+        let out = run(&mut backend, &cli_to, 2_000, &mut ctx).unwrap();
+        assert_eq!(backend.last_public_target, Some(explicit_to));
+        assert!(out.iter().any(|l| l.contains("(public)")), "{out:?}");
+    }
+
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[end..]).to_string()
+    }
+
+    #[test]
+    fn show_tx_and_not_confirmed_exit_code_2() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+
+        let msg = vesting_sdk::BackendError::NotConfirmed {
+            hash: "deadbeef".into(),
+        }
+        .to_string();
+        assert_eq!(
+            msg,
+            "not confirmed yet: transaction deadbeef; check again with `vesting show-tx deadbeef`"
+        );
+        assert_eq!(exit_code_for_error(&msg), 2);
+        assert_eq!(exit_code_for_error("error: something else"), 1);
+
+        // Spin up a tiny one-shot mock JSON-RPC server for two `show-tx` calls:
+        // first null (unconfirmed -> exit 2), second [tx, 16311] + tip 16320 (included -> exit 0).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16311]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16320}"#,
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut stream);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let url = format!("http://{addr}");
+        // Its own names file: the shared default one may be mid-write by another test.
+        let names_dir = tempfile::tempdir().unwrap();
+        let names_path = names_dir.path().join("names.json");
+        let names_arg = names_path.to_str().unwrap();
+        let cli_missing = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_arg,
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
+        let err = execute(&cli_missing).unwrap_err();
+        assert_eq!(exit_code_for_error(&err), 2);
+        assert!(
+            err.contains("not confirmed yet: transaction abc123"),
+            "{err}"
+        );
+
+        let cli_found = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_arg,
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
+        let lines = execute(&cli_found).unwrap();
+        let text = lines.join("\n");
+        assert!(
+            text.contains("transaction abc123") && text.contains("block 16311"),
+            "{text}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn show_tx_says_not_final_yet_until_6_blocks_deep() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // 3 `show-tx` calls (each makes getTransaction + getLastBlockId):
+            // 1) block 16812, tip 16812 (0 deep -> not final yet)
+            // 2) block 16812, tip 16817 (5 deep -> not final yet)
+            // 3) block 16812, tip 16818 (6 deep -> final)
+            let responses = [
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16812}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16817}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16818}"#,
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut stream);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let url = format!("http://{addr}");
+        // Its own names file: the shared default one may be mid-write by another test.
+        let names_dir = tempfile::tempdir().unwrap();
+        let names_path = names_dir.path().join("names.json");
+        let cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
+
+        let out_0 = execute(&cli).unwrap().join("\n");
+        assert!(
+            out_0.contains("included in block 16812 (not final yet)"),
+            "expected not final yet at depth 0: {out_0}"
+        );
+
+        let out_5 = execute(&cli).unwrap().join("\n");
+        assert!(
+            out_5.contains("included in block 16812 (not final yet)"),
+            "expected not final yet at depth 5: {out_5}"
+        );
+
+        let out_6 = execute(&cli).unwrap().join("\n");
+        assert!(
+            !out_6.contains("(not final yet)") && out_6.contains("block 16812"),
+            "expected final at depth 6: {out_6}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_create_prints_normal_report_and_returns_ok() {
+        use vesting_sdk::BackendError;
+
+        struct DryRunBackend;
+        impl Backend for DryRunBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                Err(BackendError::DryRun(
+                    "cycles: 61500\nbytes: 680\nfee: 497440".into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let cli = Cli::parse_from([
+            "vesting",
+            "--dry-run",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = DryRunBackend;
+        let lines = run(&mut backend, &cli, 1_000, &mut ctx)
+            .expect("--dry-run create must succeed with exit 0");
+        let joined = lines.join("\n");
+        assert!(joined.contains("dry run (nothing was sent):"), "{joined}");
+        assert!(joined.contains("cycles: 61500"), "{joined}");
+        assert!(
+            !joined.to_ascii_lowercase().contains("backend i/o error"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn dry_run_batch_flags_fee_reserve_shortfall_instead_of_saying_applies() {
+        use vesting_sdk::{BackendError, FeeEstimate, FeePayer};
+
+        struct ReserveShortDryRunBackend;
+        impl Backend for ReserveShortDryRunBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                unreachable!()
+            }
+            fn submit_batch(
+                &mut self,
+                _items: &[(ScheduleId, Schedule, Event)],
+            ) -> Result<(), BackendError> {
+                let raw = "metered cycles: 5699894\nfee at head: 45780760\nreserve at head: 57180552\naction: applies";
+                let est = FeeEstimate {
+                    fee: 45_780_760,
+                    reserve: 57_180_552,
+                    payer: FeePayer::Caller,
+                    available: Some(46_642_631),
+                    revert_reason: None,
+                };
+                Err(BackendError::DryRun(
+                    vesting_sdk::lez::annotate_dry_run_report(raw, &est),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let batch_path = dir.path().join("batch.json");
+        let creator = hex::encode([0x11u8; 32]);
+        let beneficiary = hex::encode([0x22u8; 32]);
+        let native = hex::encode([0u8; 32]);
+        fs::write(
+            &batch_path,
+            serde_json::json!([{
+                "creator": creator,
+                "beneficiary": beneficiary,
+                "token": native,
+                "total": "100",
+                "kind": { "type": "linear", "start": 0, "end": 2000 },
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let cli = Cli::parse_from([
+            "vesting",
+            "--dry-run",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create-batch",
+            batch_path.to_str().unwrap(),
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = ReserveShortDryRunBackend;
+        let lines = run(&mut backend, &cli, 1_000, &mut ctx).unwrap();
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains("action: applies"),
+            "CLI dry run must not say applies when reserve is short:\n{joined}"
+        );
+        assert!(joined.contains("10537921 LEZ short"), "{joined}");
+        assert!(joined.contains("fee reserve"), "{joined}");
+    }
+
+    #[test]
+    fn create_for_existing_on_chain_schedule_refuses_with_import_hint_and_refusal_exit_code() {
+        use vesting_sdk::BackendError;
+
+        const EXISTING: &str = "9HVNt1zShUwxMutJArTowr2d9Z1NLrfJmsjLD9v9g62q";
+
+        struct AlreadyExistsBackend;
+        impl Backend for AlreadyExistsBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                Err(BackendError::AlreadyExists {
+                    address: EXISTING.into(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = AlreadyExistsBackend;
+        let err = run(&mut backend, &cli, 1_000, &mut ctx).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {EXISTING}` to add it to your list."
+            )
+        );
+        assert_eq!(exit_code_for_error(&err), 1);
+    }
+
+    #[test]
+    fn create_timeout_prints_tx_id_and_show_tx_hint_and_pending_schedule_is_listed_once_on_chain() {
+        use vesting_sdk::BackendError;
+
+        const TX_ID: &str = "de0fdd4937709cdaf7d077fedee4a40dd87538f5e3c9768ef94666d18a6a20ce";
+
+        struct TimeoutThenLandBackend {
+            tracker: vesting_sdk::lez::PendingScheduleTracker,
+            stored: Option<(ScheduleId, Schedule)>,
+            schedules_on_chain: std::collections::BTreeMap<String, Schedule>,
+            landed: bool,
+        }
+        impl Backend for TimeoutThenLandBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                let addr = self
+                    .tracker
+                    .ids
+                    .get(&id)
+                    .or_else(|| self.tracker.pending.get(&id))
+                    .ok_or(BackendError::NotFound(id))?;
+                if !self.landed {
+                    return Err(BackendError::NotFound(id));
+                }
+                self.schedules_on_chain
+                    .get(addr)
+                    .cloned()
+                    .ok_or(BackendError::NotFound(id))
+            }
+            fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+                self.stored = Some((id, schedule.clone()));
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                let id = self.tracker.next;
+                self.tracker.next += 1;
+                id
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                let mut ids: Vec<ScheduleId> = self.tracker.ids.keys().copied().collect();
+                for &id in self.tracker.pending.keys() {
+                    if !self.tracker.ids.contains_key(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids.sort_unstable();
+                ids.into_iter()
+                    .filter_map(|id| self.load(id).ok().map(|s| (id, s)))
+                    .collect()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                let (id, state) = self.stored.take().unwrap();
+                let addr_hex = hex::encode([0x42u8; 32]);
+                self.schedules_on_chain.insert(addr_hex.clone(), state);
+                self.tracker.record_pending(&[(id, addr_hex)]);
+                Err(BackendError::Io(format!(
+                    "{TX_ID} not included: Transaction not found in preconfigured amount of blocks"
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let create_cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&create_cli, None).unwrap();
+        let mut backend = TimeoutThenLandBackend {
+            tracker: Default::default(),
+            stored: None,
+            schedules_on_chain: Default::default(),
+            landed: false,
+        };
+        let err = run(&mut backend, &create_cli, 1_000, &mut ctx).unwrap_err();
+        assert!(
+            err.contains("not included: Transaction not found in preconfigured amount of blocks"),
+            "{err}"
+        );
+        assert!(err.contains(TX_ID), "{err}");
+        assert!(
+            err.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {TX_ID}` before sending again."
+            )),
+            "{err}"
+        );
+        assert_eq!(exit_code_for_error(&err), 2);
+
+        // Before the transaction lands, `list` shows no schedules.
+        let list_cli =
+            Cli::parse_from(["vesting", "--names", names_path.to_str().unwrap(), "list"]);
+        let before = run(&mut backend, &list_cli, 1_000, &mut ctx).unwrap();
+        assert_eq!(before, vec!["no schedules".to_string()]);
+
+        // Once the transaction lands on chain, `list` picks up the pending schedule id 0.
+        backend.landed = true;
+        let after = run(&mut backend, &list_cli, 1_000, &mut ctx).unwrap();
+        assert!(
+            after.iter().any(|l| l.contains("schedule 0")),
+            "expected pending schedule 0 to appear in list once on chain: {after:?}"
+        );
     }
 }

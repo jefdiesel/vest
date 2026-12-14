@@ -368,6 +368,13 @@ impl Client {
         })
     }
 
+    /// Send a batch without falling back to individual calls, so callers with their own time
+    /// budget or per-item error handling can fall back incrementally.
+    pub fn try_batch(&self, method: &str, params: &[Value]) -> Result<Vec<Value>, RpcError> {
+        self.take_token();
+        self.transport.call_batch(method, params)
+    }
+
     /// Send a batch, falling back to one call per item when the endpoint
     /// refuses batches (registry SDK behaviour).
     pub fn batch(&self, method: &str, params: &[Value]) -> Result<Vec<Value>, RpcError> {
@@ -386,9 +393,13 @@ impl Client {
         self.call("getAccount", json!([account]))
     }
 
-    pub fn get_account_view(&self, account: &str) -> Result<Vec<u8>, RpcError> {
-        let value = self.call("getAccountView", json!([account]))?;
-        decode_bytes(&value, "getAccountView")
+    /// Read an actor's account view from LEZ v0.4.1 (`getAccountView` takes an `Actor` struct
+    /// `{ "account_id", "program_account_id" }`, never a bare account string).
+    pub fn get_account_view(&self, account: &str, program: &str) -> Result<Value, RpcError> {
+        self.call(
+            "getAccountView",
+            json!([{ "account_id": account, "program_account_id": program }]),
+        )
     }
 
     pub fn get_balance(&self, account: &str) -> Result<u128, RpcError> {
@@ -408,24 +419,8 @@ impl Client {
     /// Read one program's actor state from an account. This is the shape LNS
     /// uses: `getAccountView` with both the account and the program id.
     pub fn get_actor_state(&self, account: &str, program: &str) -> Result<Vec<u8>, RpcError> {
-        let value = self.call(
-            "getAccountView",
-            json!([{ "account_id": account, "program_account_id": program }]),
-        )?;
-        // An account nothing ever wrote to (e.g. an LNS name nobody registered) comes back as
-        // `null`: it has no state for any program.
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        let states = value
-            .get("data")
-            .and_then(|data| data.get("actor_states"))
-            .and_then(Value::as_object)
-            .ok_or_else(|| RpcError::Parse("getAccountView has no actor_states".into()))?;
-        let bytes = states
-            .get(program)
-            .ok_or_else(|| RpcError::Parse("getAccountView has no state for the program".into()))?;
-        decode_bytes(bytes, "actor state")
+        let value = self.get_account_view(account, program)?;
+        decode_actor_state_value(&value, program)
     }
 
     pub fn get_fee_state(&self) -> Result<Value, RpcError> {
@@ -444,6 +439,24 @@ impl Client {
             .map(str::to_string)
             .ok_or_else(|| RpcError::Parse("sendTransaction did not return a hash".into()))
     }
+}
+
+/// Decode one program's actor state bytes from a `getAccountView` result value.
+pub fn decode_actor_state_value(value: &Value, program: &str) -> Result<Vec<u8>, RpcError> {
+    // An account nothing ever wrote to (e.g. an LNS name nobody registered) comes back as
+    // `null`: it has no state for any program.
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let states = value
+        .get("data")
+        .and_then(|data| data.get("actor_states"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::Parse("getAccountView has no actor_states".into()))?;
+    let bytes = states
+        .get(program)
+        .ok_or_else(|| RpcError::Parse("getAccountView has no state for the program".into()))?;
+    decode_bytes(bytes, "actor state")
 }
 
 fn decode_bytes(value: &Value, field: &str) -> Result<Vec<u8>, RpcError> {
@@ -507,6 +520,74 @@ impl Transport for HttpTransport {
             .get("result")
             .cloned()
             .ok_or_else(|| RpcError::Parse("response has no result".into()))
+    }
+
+    fn call_batch(&self, method: &str, params: &[Value]) -> Result<Vec<Value>, RpcError> {
+        if params.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch: Vec<Value> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": method,
+                    "params": p,
+                })
+            })
+            .collect();
+        let body = Value::Array(batch).to_string();
+        let response = ureq::post(&self.url)
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .map_err(|error| match error {
+                ureq::Error::Status(400 | 405 | 415 | 501, _) => RpcError::BatchUnsupported,
+                other => RpcError::Transport(other.to_string()),
+            })?;
+        let value: Value = response
+            .into_string()
+            .map_err(|error| RpcError::Parse(error.to_string()))
+            .and_then(|text| {
+                serde_json::from_str(&text).map_err(|e| RpcError::Parse(e.to_string()))
+            })?;
+        let Some(items) = value.as_array() else {
+            return Err(RpcError::BatchRejected);
+        };
+        if items.len() != params.len() {
+            return Err(RpcError::BatchRejected);
+        }
+        let mut by_id: HashMap<usize, Value> = HashMap::with_capacity(items.len());
+        for item in items {
+            if let Some(error) = item.get("error") {
+                let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+                if code == -32600 || code == -32601 {
+                    return Err(RpcError::BatchUnsupported);
+                }
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .to_string();
+                return Err(RpcError::from_server(code, message));
+            }
+            let Some(id) = item.get("id").and_then(Value::as_u64).map(|n| n as usize) else {
+                return Err(RpcError::BatchRejected);
+            };
+            let Some(result) = item.get("result").cloned() else {
+                return Err(RpcError::BatchRejected);
+            };
+            by_id.insert(id, result);
+        }
+        let mut ordered = Vec::with_capacity(params.len());
+        for i in 0..params.len() {
+            let Some(res) = by_id.remove(&(i + 1)) else {
+                return Err(RpcError::BatchRejected);
+            };
+            ordered.push(res);
+        }
+        Ok(ordered)
     }
 }
 
@@ -641,5 +722,46 @@ mod tests {
         client.call("ping", json!([])).unwrap();
         assert!(sleep.waits() >= 1, "the second call should be paced");
         assert!(clock.now_ms() >= 1_000, "the clock should be advanced");
+    }
+
+    #[test]
+    fn get_account_view_and_actor_state_send_actor_struct_not_bare_string() {
+        let rpc = Arc::new(MockRpc::new());
+        let account = "3AZ2rjYYexampleAccount";
+        let program = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+        rpc.push_ok("getAccountView", json!(null));
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program: [1, 2, 3] } } }),
+        );
+        let client = Client::new(rpc.clone());
+
+        assert_eq!(
+            client.get_account_view(account, program).unwrap(),
+            json!(null)
+        );
+        assert_eq!(
+            client.get_actor_state(account, program).unwrap(),
+            vec![1, 2, 3]
+        );
+
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.method, "getAccountView");
+            let arr = call.params.as_array().expect("params must be an array");
+            assert_eq!(arr.len(), 1);
+            assert!(
+                !arr[0].is_string(),
+                "getAccountView must not send a bare string account param"
+            );
+            assert_eq!(
+                arr[0],
+                json!({
+                    "account_id": account,
+                    "program_account_id": program,
+                })
+            );
+        }
     }
 }

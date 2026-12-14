@@ -28,13 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use vesting_core::{AccountId, Event, Schedule, Timestamp};
+use vesting_core::{AccountId, Event, Schedule, ScheduleKind, Timestamp};
 use vesting_program::{
     clock, config_address, schedule_seed, Asset, ConfigState, Instruction, NewSchedule,
     ScheduleState, Sponsor, CONFIG_STATE_TAG, CONFIG_VERSION,
 };
 use vesting_sdk::names::{base58, RpcClient};
-use vesting_sdk::{Backend, BackendError, ScheduleId};
+use vesting_sdk::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
 
 /// What the module's direct writes answer with Names Wallet as the signer: those go through
 /// Names Wallet as `propose_call`s (`create_call`, `claim_call`, `cancel_call`, ...), which the
@@ -61,6 +61,41 @@ pub fn holding_setup_call(token_program: &AccountId, definition: &AccountId) -> 
         "program": base58(token_program),
         "accounts_json": json!([base58(definition)]).to_string(),
         "instruction_hex": hex::encode(initialize_holding_message(definition)),
+    })
+}
+
+/// The Names Wallet `propose_call` arguments that create the fixed token account (ATA PDA) for
+/// `(owner, definition)` under `token_program` via `ata_program` (`ata_core::Message::Create`).
+/// Uses the same `call_reaches_tokens` PDA shape (`{account, seed, program}`) that `create_call`
+/// uses for schedule holdings.
+pub fn ata_create_call(
+    ata_program: &AccountId,
+    token_program: &AccountId,
+    owner: &AccountId,
+    definition: &AccountId,
+) -> Value {
+    let (ata, seed) =
+        vesting_sdk::lez::derive_token_account(*ata_program, *token_program, *owner, *definition);
+    let message = vesting_sdk::lez::encode_ata_create(*token_program, *owner, *definition);
+    let tok_prog = base58(token_program);
+    let ata_b58 = base58(&ata);
+    let accounts = json!([
+        {
+            "account": ata_b58,
+            "seed": hex::encode(seed),
+            "program": tok_prog,
+        },
+        {
+            "account": base58(definition),
+            "program": tok_prog,
+        },
+    ]);
+    json!({
+        "program": base58(ata_program),
+        "accounts_json": accounts.to_string(),
+        "instruction_hex": hex::encode(message),
+        "ata_account": ata_b58,
+        "ata_account_hex": hex::encode(ata),
     })
 }
 
@@ -193,7 +228,7 @@ impl BorshDeserialize for TokenState {
     }
 }
 
-/// One token holding of a shared public account, with its definition's name when readable.
+/// One token holding of a public account (ordinary or fixed ATA), with its definition's name when readable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountTokenHolding {
     pub account: AccountId,
@@ -201,6 +236,449 @@ pub struct AccountTokenHolding {
     pub name: Option<String>,
     pub balance: u128,
     pub total_supply: Option<u128>,
+    /// True when this holding sits at the deterministic fixed ATA address for `(owner, definition)`
+    /// rather than directly on an ordinary public account.
+    pub is_ata: bool,
+    /// For fixed ATA holdings (`is_ata == true`), the public owner account the ATA belongs to.
+    pub owner: Option<AccountId>,
+}
+
+/// Raw actor state bytes for `(account, program)` via `rpc`, returning empty bytes when none.
+pub fn actor_state_rpc(
+    rpc: &RpcClient,
+    account: &AccountId,
+    program: &AccountId,
+) -> Result<Vec<u8>, BackendError> {
+    match rpc.get_actor_state(&base58(account), &base58(program)) {
+        Ok(bytes) => Ok(bytes),
+        // An account with nothing for this program.
+        Err(error) if error.to_string().contains("no state for the program") => Ok(Vec::new()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// Native LEZ balance of `account`, read directly from the chain's native token actor via `rpc`
+/// (zero wallet syncs).
+pub fn native_balance_rpc(rpc: &RpcClient, account: &AccountId) -> Result<u128, String> {
+    let native_prog = lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value();
+    let bytes = actor_state_rpc(rpc, account, &native_prog).map_err(|e| e.to_string())?;
+    lee_core::native_token::decode_balance(&bytes)
+        .map_err(|e| format!("could not read native LEZ balance: {e}"))
+}
+
+/// Read the vesting program's write-once config PDA `(C, V)` directly via `rpc`.
+pub fn read_on_chain_config_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+) -> Result<Option<ConfigState>, String> {
+    let cfg_addr = config_address(&lee(*program)).into_value();
+    let bytes = actor_state_rpc(rpc, &cfg_addr, program).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let cfg: ConfigState =
+        borsh::from_slice(&bytes).map_err(|e| format!("could not decode vesting config: {e}"))?;
+    if cfg.tag != CONFIG_STATE_TAG || cfg.version != CONFIG_VERSION {
+        return Err(format!(
+            "unexpected vesting config (tag={}, version={})",
+            cfg.tag, cfg.version
+        ));
+    }
+    Ok(Some(cfg))
+}
+
+/// Return the canonical token program pinned in `(C, V)` via `rpc`, cross-checked against
+/// `configured` when set. Fails closed when `(C, V)` is uninitialized or disagrees.
+pub fn canonical_token_program_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    configured: Option<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    let cfg = read_on_chain_config_rpc(rpc, program)?
+        .ok_or_else(|| CONFIG_NOT_INITIALIZED_MSG.to_string())?;
+    let on_chain = cfg.token_program.into_value();
+    if let Some(configured) = configured {
+        if configured != on_chain {
+            return Err(format!(
+                "{NON_CANONICAL_TOKEN_MSG} (on-chain config is {}, network profile is {})",
+                base58(&on_chain),
+                base58(&configured)
+            ));
+        }
+    }
+    Ok(on_chain)
+}
+
+/// The token program's state on `account` (a definition or a holding) via `rpc`, or `None`.
+pub fn token_state_rpc(
+    rpc: &RpcClient,
+    account: &AccountId,
+    token_program: &AccountId,
+) -> Result<Option<TokenState>, BackendError> {
+    let bytes = actor_state_rpc(rpc, account, token_program)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    borsh::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| BackendError::Decode(format!("not a token state: {e}")))
+}
+
+/// The token definition at `definition` under `token_program` via `rpc`, if any.
+pub fn token_definition_rpc(
+    rpc: &RpcClient,
+    token_program: &AccountId,
+    definition: &AccountId,
+) -> Result<Option<TokenDefinition>, String> {
+    match token_state_rpc(rpc, definition, token_program).map_err(|e| e.to_string())? {
+        Some(TokenState::Definition(def)) => Ok(Some(def)),
+        _ => Ok(None),
+    }
+}
+
+/// Maximum `getAccountView` requests combined into a single JSON-RPC batch call when reading
+/// ordinary or fixed (ATA) token holdings.
+pub const TOKEN_VIEW_BATCH_SIZE: usize = 10;
+
+/// Batch-read `token_state_rpc` for `accounts` under `token_program`, combining up to
+/// [`TOKEN_VIEW_BATCH_SIZE`] `getAccountView` calls per JSON-RPC batch when the endpoint supports
+/// batching, and falling back cleanly to single reads when batches are unsupported/rejected.
+pub(crate) fn token_states_batch_rpc(
+    rpc: &RpcClient,
+    accounts: &[AccountId],
+    token_program: &AccountId,
+) -> Result<Vec<Option<TokenState>>, BackendError> {
+    if accounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tp_b58 = base58(token_program);
+    let mut out = Vec::with_capacity(accounts.len());
+    let mut batch_ok = accounts.len() > 1;
+    for chunk in accounts.chunks(TOKEN_VIEW_BATCH_SIZE) {
+        if batch_ok && chunk.len() > 1 {
+            let params: Vec<Value> = chunk
+                .iter()
+                .map(|a| json!([{ "account_id": base58(a), "program_account_id": tp_b58 }]))
+                .collect();
+            match rpc.try_batch("getAccountView", &params) {
+                Ok(values) if values.len() == chunk.len() => {
+                    for value in &values {
+                        let bytes =
+                            match vesting_sdk::names::decode_actor_state_value(value, &tp_b58) {
+                                Ok(b) => b,
+                                Err(e) if e.to_string().contains("no state for the program") => {
+                                    Vec::new()
+                                }
+                                Err(e) => return Err(io(e)),
+                            };
+                        if bytes.is_empty() {
+                            out.push(None);
+                        } else {
+                            out.push(borsh::from_slice::<TokenState>(&bytes).map(Some).map_err(
+                                |e| BackendError::Decode(format!("not a token state: {e}")),
+                            )?);
+                        }
+                    }
+                    continue;
+                }
+                Ok(_)
+                | Err(
+                    vesting_sdk::names::RpcError::BatchUnsupported
+                    | vesting_sdk::names::RpcError::BatchRejected,
+                ) => {
+                    batch_ok = false;
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        for acct in chunk {
+            out.push(token_state_rpc(rpc, acct, token_program)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Token holdings of every public account in `accounts` under the canonical token program via `rpc`.
+pub fn token_holdings_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    token_program: Option<[u8; 32]>,
+    accounts: &[WalletAccount],
+) -> Result<Vec<AccountTokenHolding>, String> {
+    let Some(tp) = token_program else {
+        return Ok(Vec::new());
+    };
+    let _canonical = canonical_token_program_rpc(rpc, program, token_program)?;
+    let pub_accounts: Vec<AccountId> = accounts
+        .iter()
+        .filter(|a| !a.private)
+        .map(|a| a.id)
+        .collect();
+    let states = token_states_batch_rpc(rpc, &pub_accounts, &tp).map_err(|e| e.to_string())?;
+    let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (account_id, state) in pub_accounts.into_iter().zip(states.into_iter()) {
+        let holding = match state {
+            Some(TokenState::Holding(holding)) => holding,
+            _ => continue,
+        };
+        let definition = *holding.definition_id.value();
+        let def = if let Some(cached) = defs.get(&definition) {
+            cached.clone()
+        } else {
+            let fetched = token_definition_rpc(rpc, &tp, &definition).ok().flatten();
+            defs.insert(definition, fetched.clone());
+            fetched
+        };
+        let name = def
+            .as_ref()
+            .and_then(|d| crate::display::clean_token_name(&d.name));
+        out.push(AccountTokenHolding {
+            account: account_id,
+            definition,
+            name,
+            balance: holding.balance,
+            total_supply: def.as_ref().map(|d| d.total_supply),
+            is_ata: false,
+            owner: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolve `token_account_for(owner, definition)` over JSON-RPC via the single SDK rule:
+/// (a) `owner` itself if it holds `definition`,
+/// (b) the fixed ATA account under `ata_program` if it exists on chain,
+/// (c) any other ordinary wallet account in `other_accounts` holding `definition`,
+/// (d) else the fixed ATA account with `exists = false`.
+pub fn token_account_for_rpc(
+    rpc: &RpcClient,
+    ata_program: Option<&AccountId>,
+    token_program: &AccountId,
+    owner: &AccountId,
+    definition: &AccountId,
+) -> Result<Option<vesting_sdk::TokenAccount>, String> {
+    let owner_holding =
+        match token_state_rpc(rpc, owner, token_program).map_err(|e| e.to_string())? {
+            Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
+            _ => None,
+        };
+    let Some(ata_prog) = ata_program else {
+        return Ok(owner_holding.and_then(|(def, bal)| {
+            (def == *definition).then_some(vesting_sdk::TokenAccount {
+                account: *owner,
+                exists: true,
+                balance: bal,
+                is_ata: false,
+            })
+        }));
+    };
+    let (ata, _seed) =
+        vesting_sdk::lez::derive_token_account(*ata_prog, *token_program, *owner, *definition);
+    if owner_holding.is_some_and(|(def, _)| def == *definition) {
+        return Ok(Some(vesting_sdk::resolve_token_account(
+            *owner,
+            *definition,
+            owner_holding,
+            ata,
+            None,
+            &[],
+        )));
+    }
+    let ata_holding = match token_state_rpc(rpc, &ata, token_program).map_err(|e| e.to_string())? {
+        Some(TokenState::Holding(h)) => Some((*h.definition_id.value(), h.balance)),
+        _ => None,
+    };
+    Ok(Some(vesting_sdk::resolve_token_account(
+        *owner,
+        *definition,
+        owner_holding,
+        ata,
+        ata_holding,
+        &[],
+    )))
+}
+
+/// Read existing fixed ATA holdings for each `(owner, definition)` pair under `(ata_program,
+/// token_program)`. Only ATAs that actually exist on chain are returned (`is_ata: true`).
+/// Uses JSON-RPC batching when supported so checking multiple owners × tokens stays fast.
+pub fn ata_holdings_rpc(
+    rpc: &RpcClient,
+    ata_program: &AccountId,
+    token_program: &AccountId,
+    owners: &[AccountId],
+    definitions: &[AccountId],
+) -> Result<Vec<AccountTokenHolding>, String> {
+    let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut candidates: Vec<(AccountId, AccountId, AccountId)> = Vec::new();
+    let mut seen_atas: Vec<AccountId> = Vec::new();
+    for owner in owners {
+        for definition in definitions {
+            let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+                *ata_program,
+                *token_program,
+                *owner,
+                *definition,
+            );
+            if seen_atas.contains(&ata) {
+                continue;
+            }
+            seen_atas.push(ata);
+            candidates.push((ata, *owner, *definition));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    let ata_ids: Vec<AccountId> = candidates.iter().map(|(ata, _, _)| *ata).collect();
+    let states = match token_states_batch_rpc(rpc, &ata_ids, token_program) {
+        Ok(states) => states,
+        Err(_) => ata_ids
+            .iter()
+            .map(|ata| token_state_rpc(rpc, ata, token_program).ok().flatten())
+            .collect(),
+    };
+    for ((ata, owner, definition), state) in candidates.into_iter().zip(states.into_iter()) {
+        let holding = match state {
+            Some(TokenState::Holding(h)) if *h.definition_id.value() == definition => h,
+            _ => continue,
+        };
+        let def = if let Some(cached) = defs.get(&definition) {
+            cached.clone()
+        } else {
+            let fetched = token_definition_rpc(rpc, token_program, &definition)
+                .ok()
+                .flatten();
+            defs.insert(definition, fetched.clone());
+            fetched
+        };
+        let name = def
+            .as_ref()
+            .and_then(|d| crate::display::clean_token_name(&d.name));
+        out.push(AccountTokenHolding {
+            account: ata,
+            definition,
+            name,
+            balance: holding.balance,
+            total_supply: def.as_ref().map(|d| d.total_supply),
+            is_ata: true,
+            owner: Some(owner),
+        });
+    }
+    Ok(out)
+}
+
+/// Read the chain's clock (last block timestamp) directly via `rpc`, without opening a wallet.
+#[allow(dead_code)]
+pub fn clock_rpc(rpc: &RpcClient) -> Result<Timestamp, String> {
+    let clock_account = clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value();
+    let clock_program = clock::clock_account_id().into_value();
+    let bytes = rpc
+        .get_actor_state(&base58(&clock_account), &base58(&clock_program))
+        .map_err(|e| format!("could not read the chain's clock: {e}"))?;
+    let (_, timestamp): (u64, u64) =
+        borsh::from_slice(&bytes).map_err(|e| format!("could not read the chain's clock: {e}"))?;
+    if timestamp == 0 {
+        return Err("could not read the chain's clock".into());
+    }
+    Ok(timestamp)
+}
+
+/// Read `(local_id, account)` pairs from an id map JSON file on disk (0 RPCs).
+#[allow(dead_code)]
+pub fn load_id_map_entries(map_path: &Path) -> Vec<(ScheduleId, AccountId)> {
+    let map: IdMap = match std::fs::read(map_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => return Vec::new(),
+    };
+    map.ids
+        .iter()
+        .filter_map(|(&id, hex_addr)| {
+            let addr: AccountId = hex::decode(hex_addr).ok()?.try_into().ok()?;
+            Some((id, addr))
+        })
+        .collect()
+}
+
+/// List known schedules from `map_path` directly via `rpc`, without opening a wallet.
+/// Used while a background wallet job owns `storage.json` so `list()` keeps working.
+/// Uses JSON-RPC batching when the endpoint supports it.
+#[allow(dead_code)]
+pub fn list_checked_rpc(
+    rpc: &RpcClient,
+    program: &[u8; 32],
+    token_program: Option<[u8; 32]>,
+    map_path: &Path,
+) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+    let entries = load_id_map_entries(map_path);
+    let mut valid = Vec::new();
+    let mut hidden = Vec::new();
+    let mut cached_canonical: Option<Result<[u8; 32], String>> = None;
+    let mut batch_ok = entries.len() > 1;
+    for chunk in entries.chunks(10) {
+        let states: Vec<Option<ScheduleState>> = if batch_ok && chunk.len() > 1 {
+            let ids: Vec<AccountId> = chunk.iter().map(|(_, a)| *a).collect();
+            match crate::discover::try_read_states_batch(rpc, &ids, program) {
+                Ok(Some(views)) if views.len() == chunk.len() => views,
+                _ => {
+                    batch_ok = false;
+                    chunk
+                        .iter()
+                        .map(|(_, a)| {
+                            actor_state_rpc(rpc, a, program)
+                                .ok()
+                                .filter(|b| !b.is_empty())
+                                .and_then(|b| borsh::from_slice::<ScheduleState>(&b).ok())
+                        })
+                        .collect()
+                }
+            }
+        } else {
+            chunk
+                .iter()
+                .map(|(_, a)| {
+                    actor_state_rpc(rpc, a, program)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .and_then(|b| borsh::from_slice::<ScheduleState>(&b).ok())
+                })
+                .collect()
+        };
+        for (&(id, address), state) in chunk.iter().zip(states.into_iter()) {
+            let Some(state) = state else {
+                continue;
+            };
+            let Some(schedule) = state.schedule else {
+                continue;
+            };
+            if let Asset::Token {
+                program: tok_prog, ..
+            } = state.asset
+            {
+                let canonical_res = cached_canonical.get_or_insert_with(|| {
+                    canonical_token_program_rpc(rpc, program, token_program)
+                });
+                let reason = match canonical_res {
+                    Ok(canonical) if *tok_prog.value() == *canonical => None,
+                    Ok(_) => Some(NON_CANONICAL_TOKEN_MSG.to_string()),
+                    Err(err) => Some(err.clone()),
+                };
+                if let Some(reason) = reason {
+                    hidden.push(json!({
+                        "id": id,
+                        "address": hex::encode(address),
+                        "address_base58": base58(&address),
+                        "token_program": base58(tok_prog.value()),
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+            }
+            valid.push((id, schedule, Some(address)));
+        }
+    }
+    (valid, hidden)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -214,12 +692,160 @@ pub struct NamesBackend {
     rpc: RpcClient,
     program: [u8; 32],
     token_program: Option<[u8; 32]>,
+    ata_program: Option<[u8; 32]>,
     /// Cached canonical token program read once from the write-once config PDA `(C, V)`.
     /// Only an initialized value is cached; uninitialized config always re-checks and fails closed.
     canonical_token_cache: std::sync::Mutex<Option<[u8; 32]>>,
     map_path: PathBuf,
     map: IdMap,
     accounts: Vec<WalletAccount>,
+    /// Caller set by `Backend::set_caller` before `estimate_fee` (the paying account).
+    caller: Option<AccountId>,
+}
+
+/// Extract `(base_fee_exec, base_fee_stor)` from a LEZ `getFeeState` RPC reply.
+pub(crate) fn parse_fee_state(value: &Value) -> Result<(u128, u128), String> {
+    let root = value
+        .get("fee_state")
+        .or_else(|| value.get("base_fees"))
+        .unwrap_or(value);
+    let pick = |keys: &[&str]| -> Option<u128> {
+        for key in keys {
+            if let Some(v) = root.get(*key) {
+                match v {
+                    Value::Number(n) => {
+                        if let Some(u) = n.as_u64() {
+                            return Some(u128::from(u));
+                        }
+                    }
+                    Value::String(s) => {
+                        if let Ok(u) = s.trim().parse::<u128>() {
+                            return Some(u);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    };
+    let exec = pick(&[
+        "base_fee_exec",
+        "exec_base_fee",
+        "execution_base_fee",
+        "exec",
+    ])
+    .ok_or_else(|| "getFeeState answer has no execution base fee".to_string())?;
+    let stor = pick(&["base_fee_stor", "stor_base_fee", "storage_base_fee", "stor"])
+        .ok_or_else(|| "getFeeState answer has no storage base fee".to_string())?;
+    Ok((exec, stor))
+}
+
+/// Estimate `(fee_at_head, reserve_at_head)` for a public `ClaimAsOf` on LEZ v0.4.1 using the
+/// chain's head base fees and the measured cycle/wire profile (25% declared-gas headroom).
+pub(crate) fn estimate_public_claim_fee(
+    asset: &Asset,
+    has_float: bool,
+    is_milestone: bool,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let (cycles, wire_bytes): (u128, u128) = match asset {
+        Asset::Native => {
+            let c = if is_milestone { 57_417 } else { 58_462 };
+            (c, 709)
+        }
+        Asset::Token { .. } => {
+            let c = if has_float { 109_000 } else { 97_000 };
+            let b = if has_float { 950 } else { 880 };
+            (c, b)
+        }
+    };
+    let declared_gas = cycles.saturating_add(cycles.div_ceil(4));
+    let stor_cost = wire_bytes.saturating_mul(base_fee_stor);
+    let fee = cycles
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    let reserve = declared_gas
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    (fee, reserve)
+}
+
+/// Measured LEZ v0.4.1 testnet base fees (fallback when `getFeeState` is unavailable).
+pub(crate) const MEASURED_BASE_FEE_EXEC: u128 = 8;
+pub(crate) const MEASURED_BASE_FEE_STOR: u128 = 8;
+
+/// Read `(base_fee_exec, base_fee_stor)` from head `getFeeState`, falling back to measured defaults.
+pub(crate) fn head_base_fees_rpc(rpc: &RpcClient) -> (u128, u128) {
+    rpc.get_fee_state()
+        .ok()
+        .and_then(|v| parse_fee_state(&v).ok())
+        .unwrap_or((MEASURED_BASE_FEE_EXEC, MEASURED_BASE_FEE_STOR))
+}
+
+fn fee_and_reserve(
+    cycles: u128,
+    wire_bytes: u128,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let declared_gas = cycles.saturating_add(cycles.div_ceil(4));
+    let stor_cost = wire_bytes.saturating_mul(base_fee_stor);
+    let fee = cycles
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    let reserve = declared_gas
+        .saturating_mul(base_fee_exec)
+        .saturating_add(stor_cost);
+    (fee, reserve)
+}
+
+/// Estimated `(fee, reserve)` for `token_core::Message::InitializeHolding`.
+/// Measured 2026-12-13 on LEZ v0.4.1 testnet at base fee 8: ~336,000 LEZ fee, ~418,000 reserve.
+#[allow(dead_code)]
+pub(crate) fn estimate_holding_setup_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
+    fee_and_reserve(41_500, 500, base_fee_exec, base_fee_stor)
+}
+
+/// Estimated `(fee, reserve)` for `ata_core::Message::Create` (creates the fixed token account
+/// PDA and chains to `token_core::Message::InitializeHolding`).
+/// In wallet-folder mode, `token_setup_plan` with `simulate: true` runs a live dry run via
+/// `LezBackend::estimate_create_token_account_fee` for the exact fee. This head-base-fee estimate
+/// (~471,000–472,000 LEZ at base fee 8; observed live charges vary per call, e.g. 471,224 LEZ in
+/// round 8 and 471,744 LEZ in round 9) is ONLY an approximate estimate used when no local wallet
+/// dry run is available (Names Wallet mode or fallback). Never treat it as an exact constant:
+/// callers must keep `fee_simulated: false` so the UI shows "About …" while Names Wallet shows
+/// the exact fee before approval.
+pub(crate) fn estimate_ata_create_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
+    fee_and_reserve(58_223, 680, base_fee_exec, base_fee_stor)
+}
+
+/// Estimated `(fee, reserve)` for a public native LEZ transfer (`native_token::Message::Transfer`).
+#[allow(dead_code)]
+pub(crate) fn estimate_native_transfer_fee(
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    fee_and_reserve(15_000, 400, base_fee_exec, base_fee_stor)
+}
+
+/// Estimated `(fee, reserve)` for creating one token schedule (`docs/COSTS.md`).
+/// Measured 2026-12-13 on current program `Ag79c…` at base fee 8: 189,164 cycles / 1,068 bytes
+/// (linear, fee 1,521,856), 191,554 cycles / 1,104 bytes (3 milestones, fee 1,541,264);
+/// sponsorship adds ~6,810 cycles and ~162 bytes.
+#[allow(dead_code)]
+pub(crate) fn estimate_token_create_fee(
+    sponsored: bool,
+    base_fee_exec: u128,
+    base_fee_stor: u128,
+) -> (u128, u128) {
+    let (cycles, wire_bytes) = if sponsored {
+        (198_364, 1_266)
+    } else {
+        (191_554, 1_104)
+    };
+    fee_and_reserve(cycles, wire_bytes, base_fee_exec, base_fee_stor)
 }
 
 fn io(error: impl ToString) -> BackendError {
@@ -249,11 +875,22 @@ impl NamesBackend {
             rpc,
             program,
             token_program,
+            ata_program: None,
             canonical_token_cache: std::sync::Mutex::new(None),
             map_path: map_path.to_path_buf(),
             map,
             accounts,
+            caller: None,
         })
+    }
+
+    pub fn set_ata_program(&mut self, ata_program: Option<[u8; 32]>) {
+        self.ata_program = ata_program;
+    }
+
+    #[allow(dead_code)]
+    pub fn ata_program(&self) -> Option<[u8; 32]> {
+        self.ata_program
     }
 
     pub fn token_program(&self) -> Option<[u8; 32]> {
@@ -333,32 +970,57 @@ impl NamesBackend {
 
     /// List known schedules, separating valid schedules from token schedules hidden because their
     /// token program is not canonical or `(C, V)` is uninitialized (never a silent drop).
+    /// Uses JSON-RPC batching when the endpoint supports it.
     pub fn list_checked(&self) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+        let entries: Vec<(ScheduleId, AccountId)> = self
+            .map
+            .ids
+            .keys()
+            .filter_map(|&id| self.address(id).ok().map(|addr| (id, addr)))
+            .collect();
         let mut valid = Vec::new();
         let mut hidden = Vec::new();
-        for (&id, _) in &self.map.ids {
-            let Ok(address) = self.address(id) else {
-                continue;
-            };
-            let Ok(Some(state)) = self.state_of(&address) else {
-                continue;
-            };
-            let Some(schedule) = state.schedule else {
-                continue;
-            };
-            if let Asset::Token { program, .. } = state.asset {
-                if let Err(reason) = self.verify_asset(&state.asset) {
-                    hidden.push(json!({
-                        "id": id,
-                        "address": hex::encode(address),
-                        "address_base58": base58(&address),
-                        "token_program": base58(program.value()),
-                        "reason": reason,
-                    }));
-                    continue;
+        let mut batch_ok = entries.len() > 1;
+        for chunk in entries.chunks(10) {
+            let states: Vec<Option<ScheduleState>> = if batch_ok && chunk.len() > 1 {
+                let ids: Vec<AccountId> = chunk.iter().map(|(_, a)| *a).collect();
+                match crate::discover::try_read_states_batch(&self.rpc, &ids, &self.program) {
+                    Ok(Some(views)) if views.len() == chunk.len() => views,
+                    _ => {
+                        batch_ok = false;
+                        chunk
+                            .iter()
+                            .map(|(_, a)| self.state_of(a).ok().flatten())
+                            .collect()
+                    }
                 }
+            } else {
+                chunk
+                    .iter()
+                    .map(|(_, a)| self.state_of(a).ok().flatten())
+                    .collect()
+            };
+            for (&(id, address), state) in chunk.iter().zip(states.into_iter()) {
+                let Some(state) = state else {
+                    continue;
+                };
+                let Some(schedule) = state.schedule else {
+                    continue;
+                };
+                if let Asset::Token { program, .. } = state.asset {
+                    if let Err(reason) = self.verify_asset(&state.asset) {
+                        hidden.push(json!({
+                            "id": id,
+                            "address": hex::encode(address),
+                            "address_base58": base58(&address),
+                            "token_program": base58(program.value()),
+                            "reason": reason,
+                        }));
+                        continue;
+                    }
+                }
+                valid.push((id, schedule, Some(address)));
             }
-            valid.push((id, schedule, Some(address)));
         }
         (valid, hidden)
     }
@@ -369,6 +1031,29 @@ impl NamesBackend {
 
     pub fn rpc(&self) -> &RpcClient {
         &self.rpc
+    }
+
+    /// Remove any id-map entries whose lowercase hex address is in `remove_hex`, persisting when
+    /// changed (used to repair read-only schedules that were mistakenly assigned numeric id 0).
+    pub fn prune_accounts(
+        &mut self,
+        remove_hex: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, BackendError> {
+        if remove_hex.is_empty() || self.map.ids.is_empty() {
+            return Ok(0);
+        }
+        let before = self.map.ids.len();
+        self.map
+            .ids
+            .retain(|_, addr_hex| !remove_hex.contains(addr_hex));
+        let removed = before.saturating_sub(self.map.ids.len());
+        if removed > 0 {
+            if self.map.ids.is_empty() {
+                self.map.next = 0;
+            }
+            self.persist()?;
+        }
+        Ok(removed)
     }
 
     fn persist(&self) -> Result<(), BackendError> {
@@ -475,15 +1160,24 @@ impl NamesBackend {
     /// with each token definition's name (when readable). Fails closed if `(C, V)` is uninitialized
     /// or disagrees with the network profile.
     pub fn token_holdings(&self) -> Result<Vec<AccountTokenHolding>, String> {
-        if self.token_program.is_none() {
+        let Some(tp) = self.token_program else {
             return Ok(Vec::new());
-        }
+        };
         let _canonical = self.canonical_token_program()?;
+        let pub_accounts: Vec<AccountId> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.private)
+            .map(|a| a.id)
+            .collect();
+        let states =
+            token_states_batch_rpc(&self.rpc, &pub_accounts, &tp).map_err(|e| e.to_string())?;
         let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
         let mut out = Vec::new();
-        for account in self.accounts.iter().filter(|a| !a.private) {
-            let Some(holding) = self.token_holding_of(&account.id)? else {
-                continue;
+        for (account_id, state) in pub_accounts.into_iter().zip(states.into_iter()) {
+            let holding = match state {
+                Some(TokenState::Holding(holding)) => holding,
+                _ => continue,
             };
             let definition = *holding.definition_id.value();
             let def = if let Some(cached) = defs.get(&definition) {
@@ -497,11 +1191,13 @@ impl NamesBackend {
                 .as_ref()
                 .and_then(|d| crate::display::clean_token_name(&d.name));
             out.push(AccountTokenHolding {
-                account: account.id,
+                account: account_id,
                 definition,
                 name,
                 balance: holding.balance,
                 total_supply: def.as_ref().map(|d| d.total_supply),
+                is_ata: false,
+                owner: None,
             });
         }
         Ok(out)
@@ -534,12 +1230,6 @@ impl NamesBackend {
         caller: AccountId,
         to: AccountId,
     ) -> Result<Value, String> {
-        // The destination's own entry: the signer when it claims to itself, else its address.
-        let dest = if to == caller {
-            "signer".to_string()
-        } else {
-            base58(&to)
-        };
         let address = self.address(id).map_err(|e| e.to_string())?;
         let state = self
             .state_of(&address)
@@ -552,25 +1242,15 @@ impl NamesBackend {
         let now = self.try_now().map_err(|e| e.to_string())?;
         let (_, amount, _event) =
             vesting_core::claim(&schedule, caller, now, false).map_err(|e| e.message())?;
-        // Pass raw chain clock `now` (not `event.at = max(now, last_time)`): the program applies
-        // `state.effective_time(as_of)` on chain, while `.timestamp_window(now..)` stays valid
-        // even if canonical time steps backwards below `schedule.last_time`.
-        let instruction = Instruction::ClaimAsOf {
-            schedule: lee(address),
-            to: lee(to),
-            to_private: false,
-            as_of: now,
-        };
-        let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
         let s = base58(&address);
+        let mut effective_to = to;
         let mut answer = json!({
             "program": base58(&self.program),
-            "instruction_hex": hex::encode(message),
             "amount": amount.to_string(),
             "caller": format!("Public/{}", base58(&caller)),
             "caller_hex": hex::encode(caller),
-            "to": format!("Public/{}", base58(&to)),
-            "to_hex": hex::encode(to),
+            "to": format!("Public/{}", base58(&effective_to)),
+            "to_hex": hex::encode(effective_to),
             "schedule_address": hex::encode(address),
             "schedule_address_base58": s,
             "as_of": now,
@@ -578,6 +1258,11 @@ impl NamesBackend {
         });
         let accounts = match state.asset {
             Asset::Native => {
+                let dest = if effective_to == caller {
+                    "signer".to_string()
+                } else {
+                    base58(&effective_to)
+                };
                 json!([s, { "account": s, "balance": true }, { "account": dest, "balance": true }])
             }
             Asset::Token {
@@ -589,31 +1274,166 @@ impl NamesBackend {
                 answer["token"] = json!(hex::encode(definition.value()));
                 answer["token_base58"] = json!(base58(definition.value()));
                 answer["token_program"] = json!(tok_prog);
-                // The claim lands in the destination's holding of this token: set it up first if
-                // there is none (the chain refuses with "recipient has no token holding").
-                match self
-                    .token_state_of(&to, program.value())
-                    .map_err(|e| e.to_string())?
-                {
-                    None => {
-                        answer["needs_holding"] = json!(true);
-                        answer["setup"] = holding_setup_call(program.value(), definition.value());
-                        if let Some(fields) = answer.as_object_mut() {
-                            fields.remove("instruction_hex");
+                let def_id = *definition.value();
+                let tp_id = *program.value();
+                // Resolve destination under the one-account-per-token rule:
+                // (a) `to` itself if it already holds `definition`,
+                // (b) when claiming without an alternate receiver (`to == caller`) or directly to
+                //     the beneficiary's fixed account (`to == ata`), apply the shared SDK rule
+                //     (`resolve_token_account`): existing fixed ATA, else any other shared
+                //     ordinary public account holding `definition`, else one-approval ATA Create.
+                let derived_ata = self.ata_program.map(|ata_prog| {
+                    vesting_sdk::lez::derive_token_account(ata_prog, tp_id, caller, def_id).0
+                });
+                let to_state = self
+                    .token_state_of(&to, &tp_id)
+                    .map_err(|e| e.to_string())?;
+                let to_holds_it = matches!(
+                    to_state,
+                    Some(TokenState::Holding(ref h)) if h.definition_id == definition
+                );
+                if to_holds_it {
+                    if derived_ata.is_some_and(|ata| to == ata) {
+                        answer["ata_account"] = json!(base58(&to));
+                        answer["ata_account_hex"] = json!(hex::encode(to));
+                    }
+                } else if let (Some(ata_prog), Some(ata)) = (self.ata_program, derived_ata) {
+                    if to == caller || to == ata {
+                        let owner_holding = if to == caller {
+                            match to_state {
+                                Some(TokenState::Holding(ref h)) => {
+                                    Some((*h.definition_id.value(), h.balance))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let ata_state = if to == ata {
+                            to_state
+                        } else {
+                            self.token_state_of(&ata, &tp_id)
+                                .map_err(|e| e.to_string())?
+                        };
+                        let ata_holding = match ata_state {
+                            Some(TokenState::Holding(ref h)) => {
+                                Some((*h.definition_id.value(), h.balance))
+                            }
+                            _ => None,
+                        };
+                        let resolved = if to == ata {
+                            vesting_sdk::resolve_token_account(
+                                caller,
+                                def_id,
+                                None,
+                                ata,
+                                ata_holding,
+                                &[],
+                            )
+                        } else if ata_holding.is_some_and(|(d, _)| d == def_id) {
+                            vesting_sdk::resolve_token_account(
+                                caller,
+                                def_id,
+                                owner_holding,
+                                ata,
+                                ata_holding,
+                                &[],
+                            )
+                        } else {
+                            let other_pub: Vec<AccountId> = self
+                                .accounts
+                                .iter()
+                                .filter(|a| !a.private && a.id != caller && a.id != ata)
+                                .map(|a| a.id)
+                                .collect();
+                            let other_states = if other_pub.is_empty() {
+                                Vec::new()
+                            } else {
+                                token_states_batch_rpc(&self.rpc, &other_pub, &tp_id)
+                                    .unwrap_or_default()
+                            };
+                            let mut wallet_holdings = Vec::new();
+                            for (acct, st) in other_pub.into_iter().zip(other_states.into_iter()) {
+                                if let Some(TokenState::Holding(h)) = st {
+                                    wallet_holdings.push((
+                                        acct,
+                                        *h.definition_id.value(),
+                                        h.balance,
+                                    ));
+                                }
+                            }
+                            vesting_sdk::resolve_token_account(
+                                caller,
+                                def_id,
+                                owner_holding,
+                                ata,
+                                ata_holding,
+                                &wallet_holdings,
+                            )
+                        };
+                        effective_to = resolved.account;
+                        answer["to"] = json!(format!("Public/{}", base58(&effective_to)));
+                        answer["to_hex"] = json!(hex::encode(effective_to));
+                        if resolved.is_ata {
+                            answer["ata_account"] = json!(base58(&ata));
+                            answer["ata_account_hex"] = json!(hex::encode(ata));
                         }
-                        return Ok(answer);
+                        if !resolved.exists {
+                            let (base_exec, base_stor) = head_base_fees_rpc(&self.rpc);
+                            let (setup_fee, setup_reserve) =
+                                estimate_ata_create_fee(base_exec, base_stor);
+                            answer["needs_holding"] = json!(true);
+                            answer["needs_ata"] = json!(true);
+                            answer["setup"] = ata_create_call(&ata_prog, &tp_id, &caller, &def_id);
+                            answer["setup_fee"] = json!(setup_fee.to_string());
+                            answer["setup_fee_display"] = json!(crate::display::amount(setup_fee));
+                            answer["setup_reserve"] = json!(setup_reserve.to_string());
+                            answer["setup_reserve_display"] =
+                                json!(crate::display::amount(setup_reserve));
+                            answer["fee_simulated"] = json!(false);
+                            return Ok(answer);
+                        }
+                    } else {
+                        match to_state {
+                            None => {
+                                answer["needs_holding"] = json!(true);
+                                answer["setup"] = holding_setup_call(&tp_id, &def_id);
+                                return Ok(answer);
+                            }
+                            Some(TokenState::Holding(holding)) => {
+                                return Err(format!(
+                                    "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
+                                    base58(holding.definition_id.value())
+                                ));
+                            }
+                            Some(TokenState::Definition(_)) => {
+                                return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                            }
+                        }
                     }
-                    Some(TokenState::Holding(holding)) if holding.definition_id == definition => {}
-                    Some(TokenState::Holding(holding)) => {
-                        return Err(format!(
-                            "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
-                            base58(holding.definition_id.value())
-                        ));
-                    }
-                    Some(TokenState::Definition(_)) => {
-                        return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                } else {
+                    match to_state {
+                        None => {
+                            answer["needs_holding"] = json!(true);
+                            answer["setup"] = holding_setup_call(&tp_id, &def_id);
+                            return Ok(answer);
+                        }
+                        Some(TokenState::Holding(holding)) => {
+                            return Err(format!(
+                                "this account holds another token ({}) of the network's token program, and an account holds one token at a time, so it can't receive this schedule's token publicly; claim it to a private account instead",
+                                base58(holding.definition_id.value())
+                            ));
+                        }
+                        Some(TokenState::Definition(_)) => {
+                            return Err("this account is a token's definition, so it can't receive tokens; claim to a private account instead".into());
+                        }
                     }
                 }
+                let dest = if effective_to == caller {
+                    "signer".to_string()
+                } else {
+                    base58(&effective_to)
+                };
                 let cfg_b58 = base58(&config_address(&lee(self.program)).into_value());
                 // Exact actor order of sdk/src/lez.rs::send_op for a public claim (the root actor
                 // (caller, vesting) is prepended by Names Wallet's propose_call).
@@ -634,6 +1454,17 @@ impl NamesBackend {
                 Value::Array(accounts)
             }
         };
+        // Pass raw chain clock `now` (not `event.at = max(now, last_time)`): the program applies
+        // `state.effective_time(as_of)` on chain, while `.timestamp_window(now..)` stays valid
+        // even if canonical time steps backwards below `schedule.last_time`.
+        let instruction = Instruction::ClaimAsOf {
+            schedule: lee(address),
+            to: lee(effective_to),
+            to_private: false,
+            as_of: now,
+        };
+        let message = borsh::to_vec(&instruction).map_err(|e| e.to_string())?;
+        answer["instruction_hex"] = json!(hex::encode(message));
         answer["accounts_json"] = json!(accounts.to_string());
         Ok(answer)
     }
@@ -1155,11 +1986,77 @@ impl Backend for NamesBackend {
         Err(io(NOT_YET))
     }
 
+    fn set_caller(&mut self, caller: [u8; 32]) {
+        self.caller = Some(caller);
+    }
+
+    /// Quote a public claim's fee without a local signer using the chain's head `getFeeState`
+    /// and the paying account's native LEZ balance. Private claims in Names mode are quoted
+    /// directly by Names Wallet (`proposePrivateCall`).
+    fn estimate_fee(
+        &mut self,
+        id: ScheduleId,
+        state: &Schedule,
+        event: &Event,
+    ) -> Result<Option<FeeEstimate>, BackendError> {
+        let payer = self.caller.take().unwrap_or(state.beneficiary);
+        let Event::Claimed {
+            to_private: false, ..
+        } = event
+        else {
+            return Ok(None);
+        };
+        let address = self.address(id)?;
+        let chain = self.state_of(&address)?.ok_or(BackendError::NotFound(id))?;
+        self.verify_asset(&chain.asset).map_err(io)?;
+        let fee_state = self.rpc.get_fee_state().map_err(io)?;
+        let (base_fee_exec, base_fee_stor) = parse_fee_state(&fee_state).map_err(io)?;
+        let is_milestone = matches!(state.kind, ScheduleKind::Milestone { .. });
+        let (fee, reserve) = estimate_public_claim_fee(
+            &chain.asset,
+            chain.float > 0,
+            is_milestone,
+            base_fee_exec,
+            base_fee_stor,
+        );
+        let known_lez = self
+            .accounts
+            .iter()
+            .find(|a| !a.private && a.id == payer)
+            .and_then(|a| a.balance);
+        let available = self.native_balance_of(&payer).ok().or(known_lez);
+        Ok(Some(FeeEstimate {
+            fee,
+            reserve,
+            payer: FeePayer::Caller,
+            available,
+            revert_reason: None,
+        }))
+    }
+
     fn submit_batch(
         &mut self,
         _items: &[(ScheduleId, Schedule, Event)],
     ) -> Result<(), BackendError> {
         Err(io(NOT_YET))
+    }
+
+    fn token_account_for(
+        &self,
+        owner: AccountId,
+        definition: AccountId,
+    ) -> Result<Option<vesting_sdk::TokenAccount>, BackendError> {
+        let Some(tp) = self.token_program else {
+            return Ok(None);
+        };
+        token_account_for_rpc(
+            &self.rpc,
+            self.ata_program.as_ref(),
+            &tp,
+            &owner,
+            &definition,
+        )
+        .map_err(io)
     }
 }
 
@@ -1169,13 +2066,21 @@ impl ModuleBackend for NamesBackend {
     }
 
     fn import_account(&mut self, account: AccountId) -> Result<ScheduleId, String> {
+        self.import_account_with_state(account).map(|(id, _)| id)
+    }
+
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
         let hex = hex::encode(account);
         if let Some((id, _)) = self.map.ids.iter().find(|(_, known)| **known == hex) {
-            return Ok(*id);
+            return Ok((*id, None));
         }
-        match self.state_of(&account).map_err(|e| e.to_string())? {
+        let schedule = match self.state_of(&account).map_err(|e| e.to_string())? {
             Some(state) if state.schedule.is_some() => {
                 self.verify_asset(&state.asset)?;
+                state.schedule
             }
             _ => {
                 return Err(format!(
@@ -1183,11 +2088,35 @@ impl ModuleBackend for NamesBackend {
                     base58(&account)
                 ))
             }
-        }
+        };
         let id = self.next_id();
         self.map.ids.insert(id, hex);
         self.persist().map_err(|e| e.to_string())?;
-        Ok(id)
+        Ok((id, schedule))
+    }
+
+    fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+        let mut added = 0usize;
+        for account in accounts {
+            if self.knows(account) {
+                continue;
+            }
+            let id = self.next_id();
+            self.map.ids.insert(id, hex::encode(account));
+            added += 1;
+        }
+        if added > 0 {
+            self.persist().map_err(|e| e.to_string())?;
+        }
+        Ok(added)
+    }
+
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        self.map
+            .ids
+            .keys()
+            .filter_map(|&id| self.address(id).ok().map(|addr| (id, addr)))
+            .collect()
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {

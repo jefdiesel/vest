@@ -248,7 +248,7 @@ test('both Vest deployments are read: the current one first, the earlier one on 
 test('Vest 0.10.3: listed tokens show in whole tokens with their symbol, the same as the app', () => {
   const profile = JSON.parse(readFileSync(new URL('../network.json', import.meta.url), 'utf8'));
   const tokens = tokensOf(profile);
-  assert.deepEqual(tokens.map((t) => [t.symbol, t.decimals]), [['TKNA', 18], ['TKNB', 18], ['COLLATERAL', 18], ['VESTTEST', 0]]);
+  assert.deepEqual(tokens.map((t) => [t.symbol, t.decimals]), [['TKNA', 18], ['TKNB', 18], ['COLLATERAL', 18], ['VESTTEST', 0], ['Names', 0]]);
   // TKNA HmECYn… as a schedule names it (hex).
   const TKNA = '044b4d1cae0af8fc3ab2adf709be6159f40e01bd2ebb04ffd6befb509fc537a8';
   assert.equal(tokens[0].definition, TKNA);

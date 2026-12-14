@@ -6,6 +6,8 @@
 
 pub mod backend;
 pub mod client;
+/// Helpers for composing with Vest (`Instruction::Create`) from launchpads and other programs.
+pub mod compose;
 pub mod error;
 /// LEZ v0.4.1 backend. The `wire` mirror and its offline tests build with no chain dependencies;
 /// `LezBackend` itself needs the `lez` feature.
@@ -24,8 +26,15 @@ pub mod time_window;
 /// Shared plain-words fee lines and privacy disclosure.
 pub mod words;
 
-pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
-pub use client::{pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary};
+pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
+pub use client::{
+    check_token_batch_limit, pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary,
+    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_TOKEN_BATCH, MAX_TOKEN_BATCH_MSG, MEASURED_NATIVE_BATCH_CHAIN_MAX,
+    MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE, MEASURED_NATIVE_MAX_BATCH_FEE,
+    MEASURED_NATIVE_MAX_BATCH_RESERVE, MEASURED_TOKEN_BATCH_CHAIN_MAX,
+    MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE,
+};
 pub use error::SdkError;
 #[cfg(feature = "lez")]
 pub use lez::LezBackend;
+pub use lez::{resolve_token_account, SubmittedTx};

@@ -440,8 +440,13 @@ fn batch_reports_the_first_bad_index() {
     assert_eq!(states.len(), 2);
     assert_eq!(events.len(), 2);
     assert!(states.iter().all(|s| s.last_time == 7));
+    assert_eq!(MAX_BATCH, 120);
+    let at_limit = vec![good.clone(); MAX_BATCH];
+    assert_eq!(create_batch(at_limit, 0).unwrap().0.len(), 120);
     let too_many = vec![good; MAX_BATCH + 1];
-    assert_eq!(create_batch(too_many, 0).unwrap_err().code(), 7);
+    let err = create_batch(too_many, 0).unwrap_err();
+    assert_eq!(err.code(), 7);
+    assert!(err.message().contains("120"));
 }
 
 #[test]

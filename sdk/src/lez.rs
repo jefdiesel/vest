@@ -88,55 +88,27 @@ pub fn config_account(program: [u8; 32]) -> [u8; 32] {
     vesting_program::config_address(&lee_core::account::AccountId::new(program)).into_value()
 }
 
-/// Read-only RPC query for the vesting program's write-once config PDA `(C, V)` without opening a
-/// wallet. Returns `Ok(None)` when `(C, V)` is uninitialized.
+/// Read the vesting program's write-once config PDA `(C, V)` through a `logos_rpc::Client`,
+/// using the same `getAccountView` `Actor` request (`{ account_id, program_account_id }`) and
+/// decoding path as the Basecamp module (`miniapp/module/core/src/names_backend.rs`).
+///
+/// Returns `Ok(None)` when `(C, V)` is uninitialized; fails closed on RPC, decode, or tag/version
+/// errors.
 #[cfg(all(feature = "lez", feature = "guard"))]
-pub fn fetch_on_chain_config(
-    rpc: &str,
+pub fn fetch_on_chain_config_with_client(
+    client: &logos_rpc::Client,
     program: [u8; 32],
 ) -> Result<Option<vesting_program::ConfigState>, String> {
     let program_id = lee_core::account::AccountId::new(program);
     let cfg_id = vesting_program::config_address(&program_id);
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getAccountView",
-        "params": [cfg_id.to_string()]
-    });
-    let text = ureq::post(rpc)
-        .set("Content-Type", "application/json")
-        .send_string(&request.to_string())
-        .map_err(|e| format!("getAccountView: {e}"))?
-        .into_string()
-        .map_err(|e| format!("getAccountView: {e}"))?;
-    let answer: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("getAccountView: {e}"))?;
-    if let Some(error) = answer.get("error") {
-        return Err(format!("getAccountView: {error}"));
-    }
-    let Some(result) = answer.get("result") else {
-        return Ok(None);
+    let bytes = match client.get_actor_state(&cfg_id.to_string(), &program_id.to_string()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.to_string().contains("no state for the program") => Vec::new(),
+        Err(error) => return Err(format!("getAccountView: {error}")),
     };
-    if result.is_null() {
+    if bytes.is_empty() {
         return Ok(None);
     }
-    let Some(raw) = result
-        .pointer(&format!("/data/actor_states/{program_id}"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let bytes: Vec<u8> = raw
-        .iter()
-        .map(|item| {
-            item.as_u64()
-                .and_then(|b| u8::try_from(b).ok())
-                .ok_or_else(|| "getAccountView: bad byte in config state".to_string())
-        })
-        .collect::<Result<Vec<u8>, String>>()?;
     let cfg: vesting_program::ConfigState = borsh::from_slice(&bytes)
         .map_err(|e| format!("could not decode on-chain config state: {e}"))?;
     if cfg.tag != vesting_program::CONFIG_STATE_TAG
@@ -148,6 +120,17 @@ pub fn fetch_on_chain_config(
         ));
     }
     Ok(Some(cfg))
+}
+
+/// Read-only RPC query for the vesting program's write-once config PDA `(C, V)` without opening a
+/// wallet. Returns `Ok(None)` when `(C, V)` is uninitialized.
+#[cfg(all(feature = "lez", feature = "guard"))]
+pub fn fetch_on_chain_config(
+    rpc: &str,
+    program: [u8; 32],
+) -> Result<Option<vesting_program::ConfigState>, String> {
+    let client = logos_rpc::Client::new(std::sync::Arc::new(logos_rpc::HttpTransport::new(rpc)));
+    fetch_on_chain_config_with_client(&client, program)
 }
 
 /// For the RPC relay (`rpc_guard`): the hash of a `sendTransaction`'s transaction, as
@@ -179,6 +162,724 @@ pub fn image_id(elf: &[u8]) -> Result<(String, usize), String> {
     Ok((id.to_string(), user_elf.div_ceil(MAX_SEGMENT_DATA_LEN)))
 }
 
+/// Decide whether a simulated batch create may proceed to on-chain submission.
+///
+/// Refuses with a clear message when the dry-run/simulation reverted (for example, when a batch
+/// exceeds the 10,000,000-cycle execution budget on LEZ v0.4.1, where a reverted transaction
+/// would still burn its fee). Nothing is sent when this returns `Err`.
+#[allow(dead_code)]
+pub(crate) fn check_batch_simulation_revert(
+    batch_len: usize,
+    revert_reason: Option<&str>,
+) -> Result<(), crate::BackendError> {
+    if let Some(reason) = revert_reason {
+        let reason = reason.trim();
+        let detail = if reason.is_empty() {
+            "simulation reverted"
+        } else {
+            reason
+        };
+        return Err(crate::BackendError::Io(format!(
+            "batch of {batch_len} schedule(s) reverted in simulation ({detail}); refusing to send (nothing was submitted). Split the batch or pass a higher --gas-limit."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a simulated transaction whose fee payer cannot cover the fee **reserve** (not only the
+/// fee), explaining in plain words how much native LEZ is short. Nothing is sent on `Err`.
+pub fn check_fee_reserve(estimate: &crate::FeeEstimate) -> Result<(), crate::BackendError> {
+    if let Some(short) = estimate.shortfall() {
+        let have = estimate.available.unwrap_or(0);
+        let need = estimate.needed();
+        return Err(crate::BackendError::Io(format!(
+            "not enough LEZ for the fee reserve: payer holds {have} LEZ, but the fee reserve is {need} LEZ ({short} LEZ short); refusing to send (nothing was submitted)"
+        )));
+    }
+    Ok(())
+}
+
+/// Check every target schedule address before simulating or sending a `Create` transaction.
+/// If a schedule already exists on chain (e.g. an earlier timed-out send landed), refuse with
+/// [`crate::BackendError::AlreadyExists`] before simulating so the program's raw panic is never hit.
+pub fn check_create_schedules_not_on_chain<F>(
+    addresses: &[String],
+    mut exists_on_chain: F,
+) -> Result<(), crate::BackendError>
+where
+    F: FnMut(&str) -> Result<bool, crate::BackendError>,
+{
+    for addr in addresses {
+        if exists_on_chain(addr)? {
+            return Err(crate::BackendError::AlreadyExists {
+                address: addr.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Annotate a wallet dry-run report with the SDK's fee-reserve check so `--dry-run` never reports
+/// `action: applies` for a transaction the sequencer would refuse for the fee reserve.
+pub fn annotate_dry_run_report(raw_report: &str, estimate: &crate::FeeEstimate) -> String {
+    if estimate.revert_reason.is_some() {
+        return raw_report.to_string();
+    }
+    let Some(have) = estimate.available else {
+        return raw_report.to_string();
+    };
+    let need = estimate.needed();
+    if let Some(short) = estimate.shortfall() {
+        let mut out = Vec::new();
+        for line in raw_report.lines() {
+            let trimmed = line.trim();
+            if trimmed == "action: applies" {
+                let indent_len = line.len() - line.trim_start().len();
+                let indent = &line[..indent_len];
+                out.push(format!(
+                    "{indent}action: refused (payer holds {have} LEZ, fee reserve is {need} LEZ; {short} LEZ short)"
+                ));
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        out.push(format!(
+            "fee check: NOT ENOUGH: payer holds {have} LEZ, but the fee reserve is {need} LEZ ({short} LEZ short)"
+        ));
+        out.join("\n")
+    } else {
+        format!(
+            "{}\nfee check: ok (payer holds {have} LEZ; fee reserve is {need} LEZ)",
+            raw_report.trim_end_matches('\n')
+        )
+    }
+}
+
+/// Resolve the destination of a LEZ claim against the wallet's private accounts (RFP Privacy 3).
+///
+/// - Public claim (`to_private == false`): ignores any queued target and routes to `beneficiary`.
+/// - Private claim (`to_private == true`): picks `queued_target.unwrap_or(beneficiary)` and asks
+///   `resolve_private` whether that account is a private account of the wallet; rejects with
+///   `"the claim target is not a private account of this wallet"` if not.
+#[allow(dead_code)]
+pub(crate) fn resolve_claim_destination<Id: Copy, Priv>(
+    to_private: bool,
+    beneficiary: Id,
+    queued_target: Option<Id>,
+    resolve_private: impl FnOnce(Id) -> Option<Priv>,
+) -> Result<(Id, Option<Priv>), crate::BackendError> {
+    let target = match (to_private, queued_target) {
+        (true, Some(target)) => target,
+        _ => beneficiary,
+    };
+    if !to_private {
+        return Ok((target, None));
+    }
+    match resolve_private(target) {
+        Some(identity) => Ok((target, Some(identity))),
+        None => Err(crate::BackendError::Io(
+            "the claim target is not a private account of this wallet".into(),
+        )),
+    }
+}
+
+/// Derive the deterministic fixed token account (ATA PDA) and its 32-byte PDA seed for
+/// `(ata_program, token_program, owner, definition)`.
+#[cfg(any(feature = "names", feature = "lez"))]
+pub fn derive_token_account(
+    ata_program: [u8; 32],
+    token_program: [u8; 32],
+    owner: [u8; 32],
+    definition: [u8; 32],
+) -> ([u8; 32], [u8; 32]) {
+    let ata_id = lee_core::account::AccountId::new(ata_program);
+    let seed = ata_core::compute_ata_seed(
+        lee_core::account::AccountId::new(token_program),
+        lee_core::account::AccountId::new(owner),
+        lee_core::account::AccountId::new(definition),
+    );
+    let account = ata_core::get_associated_token_account_id(&ata_id, &seed);
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes.copy_from_slice(seed.as_ref());
+    (account.into_value(), seed_bytes)
+}
+
+/// Encode `ata_core::Message::Create { token_program_id, owner, definition }` as Borsh bytes.
+#[cfg(any(feature = "names", feature = "lez"))]
+pub fn encode_ata_create(
+    token_program: [u8; 32],
+    owner: [u8; 32],
+    definition: [u8; 32],
+) -> Vec<u8> {
+    borsh::to_vec(&ata_core::Message::Create {
+        token_program_id: lee_core::account::AccountId::new(token_program),
+        owner: lee_core::account::AccountId::new(owner),
+        definition: lee_core::account::AccountId::new(definition),
+    })
+    .expect("borsh")
+}
+
+/// Resolve the token-holding account for `(owner, definition)` under the single destination rule
+/// shared by the Basecamp module, CLI `summary`, and CLI `claim`:
+/// (a) `owner` itself if `owner_holding` holds `definition`,
+/// (b) `ata_account` (the beneficiary's fixed account) if `ata_holding` already exists on chain,
+/// (c) any other ordinary public account in the wallet (`wallet_holdings`) that already holds
+///     `definition` (picking the largest balance, tie-breaking deterministically),
+/// (d) else `ata_account` (the fixed account) with `exists = false, is_ata = true, balance = 0`.
+pub fn resolve_token_account(
+    owner: [u8; 32],
+    definition: [u8; 32],
+    owner_holding: Option<([u8; 32], u128)>,
+    ata_account: [u8; 32],
+    ata_holding: Option<([u8; 32], u128)>,
+    wallet_holdings: &[([u8; 32], [u8; 32], u128)],
+) -> crate::TokenAccount {
+    if let Some((def, balance)) = owner_holding {
+        if def == definition {
+            return crate::TokenAccount {
+                account: owner,
+                exists: true,
+                balance,
+                is_ata: false,
+            };
+        }
+    }
+    if let Some((def, balance)) = ata_holding {
+        if def == definition {
+            return crate::TokenAccount {
+                account: ata_account,
+                exists: true,
+                balance,
+                is_ata: true,
+            };
+        }
+    }
+    let mut best_other: Option<([u8; 32], u128)> = None;
+    for &(acct, def, balance) in wallet_holdings {
+        if acct == owner || acct == ata_account || def != definition {
+            continue;
+        }
+        if best_other.is_none_or(|(_, best_bal)| balance > best_bal) {
+            best_other = Some((acct, balance));
+        }
+    }
+    if let Some((account, balance)) = best_other {
+        return crate::TokenAccount {
+            account,
+            exists: true,
+            balance,
+            is_ata: false,
+        };
+    }
+    crate::TokenAccount {
+        account: ata_account,
+        exists: false,
+        balance: 0,
+        is_ata: true,
+    }
+}
+
+/// Extra polling window when `wallet.poll_transaction` times out waiting for block inclusion:
+/// poll every 15 seconds for up to 5 more minutes (20 attempts) before reporting unconfirmed.
+pub const TX_EXTRA_POLL_TIMEOUT_SECS: u64 = 300;
+pub const TX_EXTRA_POLL_INTERVAL_SECS: u64 = 15;
+pub const TX_EXTRA_POLL_ATTEMPTS: usize =
+    (TX_EXTRA_POLL_TIMEOUT_SECS / TX_EXTRA_POLL_INTERVAL_SECS) as usize;
+
+/// Whether a `poll_transaction` error means the transaction has not yet been found in a block
+/// (rather than a hard rejection), so extended polling should keep checking for it.
+pub fn is_inclusion_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found in preconfigured amount of blocks")
+        || lower.contains("transaction not found")
+}
+
+/// Extract the transaction id from a `"<tx_id> not included: ..."` error message, if present.
+pub fn extract_tx_id_from_not_included(err: &str) -> Option<&str> {
+    let trimmed = err
+        .trim()
+        .strip_prefix("backend I/O error:")
+        .map(str::trim)
+        .unwrap_or_else(|| err.trim());
+    let (prefix, _) = trimmed.split_once(" not included:")?;
+    let id = prefix.split_whitespace().last()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Format a plain-words follow-up message for a create/submit that timed out waiting for block
+/// inclusion ("not included: Transaction not found in preconfigured amount of blocks" or
+/// `BackendError::NotConfirmed`), printing the transaction id and advising `vesting show-tx <id>`.
+pub fn format_timeout_submit_error(error: &crate::BackendError) -> Option<String> {
+    match error {
+        crate::BackendError::NotConfirmed { hash } => Some(format!(
+            "not confirmed yet: transaction {hash}\n\
+             It may still be included. Check with `vesting show-tx {hash}` before sending again."
+        )),
+        crate::BackendError::Io(msg) if is_inclusion_timeout_error(msg) => {
+            if let Some(tx_id) = extract_tx_id_from_not_included(msg) {
+                Some(format!(
+                    "{msg}\n\
+                     transaction {tx_id}\n\
+                     It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+                ))
+            } else {
+                Some(format!(
+                    "{msg}\n\
+                     It may still be included. Check with `vesting show-tx <id>` before sending again."
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pure tracker for confirmed (`ids`) and timed-out (`pending`) local schedule ids.
+/// When a create times out before inclusion, its `(id, hex_address)` is stored in `pending`
+/// without rolling back `next`. A later `list` checks `pending` against the chain and promotes
+/// any schedule that now exists into `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingScheduleTracker {
+    pub next: crate::ScheduleId,
+    pub ids: std::collections::BTreeMap<crate::ScheduleId, String>,
+    pub pending: std::collections::BTreeMap<crate::ScheduleId, String>,
+}
+
+impl PendingScheduleTracker {
+    pub fn record_pending(&mut self, items: &[(crate::ScheduleId, String)]) {
+        for (id, hex_addr) in items {
+            if !self.ids.contains_key(id) {
+                self.pending.insert(*id, hex_addr.clone());
+            }
+            if *id >= self.next {
+                self.next = id.saturating_add(1);
+            }
+        }
+    }
+
+    /// Promote every pending entry for which `exists_on_chain(hex_addr)` is true into `ids`.
+    pub fn promote_existing<F>(
+        &mut self,
+        mut exists_on_chain: F,
+    ) -> Vec<(crate::ScheduleId, String)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut promoted = Vec::new();
+        let keys: Vec<crate::ScheduleId> = self.pending.keys().copied().collect();
+        for id in keys {
+            if let Some(addr) = self.pending.get(&id).cloned() {
+                if exists_on_chain(&addr) {
+                    self.pending.remove(&id);
+                    self.ids.insert(id, addr.clone());
+                    promoted.push((id, addr));
+                }
+            }
+        }
+        promoted
+    }
+}
+
+/// Metadata emitted immediately when a transaction is accepted by the sequencer mempool
+/// (before block inclusion), so callers can display the hash, log it, and persist it on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmittedTx {
+    pub hash: String,
+    pub signer: Option<[u8; 32]>,
+    pub nonce: Option<u64>,
+}
+
+/// Number of blocks deep a transaction must sit (`tip - block >= TX_FINALITY_DEPTH`) before
+/// Vest treats it as final and removes its pending-send record. Until then, an un-done block
+/// returns the send cleanly to waiting (never resending, never failing).
+pub const TX_FINALITY_DEPTH: u64 = 6;
+
+/// How many blocks have been built on top of `block` at chain `tip`.
+pub fn tx_confirmations(block: u64, tip: u64) -> u64 {
+    tip.saturating_sub(block)
+}
+
+/// Whether a transaction in `block` is final at chain `tip` (`TX_FINALITY_DEPTH` blocks deep).
+pub fn is_tx_final(block: u64, tip: u64) -> bool {
+    tx_confirmations(block, tip) >= TX_FINALITY_DEPTH
+}
+
+/// Compute the actual fee charged from the fee payer's native LEZ balance before and after
+/// inclusion, accounting for any known non-fee native LEZ delta (`expected_non_fee_delta`:
+/// positive when the payer received native LEZ such as a native claim to self, negative when the
+/// payer spent native LEZ such as a native create or sponsor float).
+/// Returns `None` when balances or non-fee delta aren't known cleanly, or when the delta isn't
+/// strictly positive (for example, if an unrelated incoming transfer landed in the same block).
+pub fn compute_fee_charged(
+    balance_before: Option<u128>,
+    balance_after: Option<u128>,
+    expected_non_fee_delta: Option<i128>,
+) -> Option<u128> {
+    let before = i128::try_from(balance_before?).ok()?;
+    let after = i128::try_from(balance_after?).ok()?;
+    let delta = expected_non_fee_delta?;
+    let expected_without_fee = before.checked_add(delta)?;
+    let charged = expected_without_fee.checked_sub(after)?;
+    if charged > 0 {
+        u128::try_from(charged).ok()
+    } else {
+        None
+    }
+}
+
+/// One observation of a submitted transaction against the chain tip while waiting for finality.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxChainObservation {
+    /// Not currently in any block (either still waiting for first inclusion, or its earlier block
+    /// was un-done by the network).
+    Pending,
+    /// Currently included in `block`, with `confirmations = tip.saturating_sub(block)`.
+    Included {
+        block: u64,
+        tip: u64,
+        confirmations: u64,
+        reverted: Option<bool>,
+    },
+}
+
+/// Outcome once a transaction remains included in a block at least `finality_depth` blocks deep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedTx {
+    pub block: u64,
+    pub tip: u64,
+    pub reverted: Option<bool>,
+}
+
+/// One check step for [`poll_for_tx_finality`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxCheckOutcome {
+    /// Clean chain answer: transaction is not in any block right now.
+    NotInBlock,
+    /// Clean chain answer: transaction is in `block` at chain `tip`.
+    InBlock {
+        block: u64,
+        tip: u64,
+        reverted: Option<bool>,
+    },
+    /// Transient RPC error: keep the previous observation unchanged and retry on the next tick.
+    TransientError,
+}
+
+/// Poll a submitted transaction until it is included in a block at least `finality_depth` blocks
+/// deep (`tip.saturating_sub(block) >= finality_depth`).
+///
+/// - Invokes `on_update` whenever the observed state changes (including when a transaction that
+///   was included disappears because its block was un-done, returning to `Pending`).
+/// - Never resends and never fails when a block is un-done; keeps polling until re-included and
+///   final.
+pub fn poll_for_tx_finality<E, F, U, S>(
+    finality_depth: u64,
+    mut check: F,
+    mut on_update: U,
+    mut sleep: S,
+) -> Result<FinalizedTx, E>
+where
+    F: FnMut() -> Result<TxCheckOutcome, E>,
+    U: FnMut(&TxChainObservation),
+    S: FnMut(u64),
+{
+    let mut last: Option<TxChainObservation> = None;
+    let mut attempt: usize = 0;
+    loop {
+        match check()? {
+            TxCheckOutcome::NotInBlock => {
+                let obs = TxChainObservation::Pending;
+                if last.as_ref() != Some(&obs) {
+                    on_update(&obs);
+                    last = Some(obs);
+                }
+            }
+            TxCheckOutcome::InBlock {
+                block,
+                tip,
+                reverted,
+            } => {
+                let confirmations = tx_confirmations(block, tip);
+                let obs = TxChainObservation::Included {
+                    block,
+                    tip,
+                    confirmations,
+                    reverted,
+                };
+                if last.as_ref() != Some(&obs) {
+                    on_update(&obs);
+                    last = Some(obs);
+                }
+                if confirmations >= finality_depth {
+                    return Ok(FinalizedTx {
+                        block,
+                        tip,
+                        reverted,
+                    });
+                }
+            }
+            TxCheckOutcome::TransientError => {}
+        }
+        sleep(poll_delay_secs(attempt));
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Polling backoff for waiting on a submitted transaction: 5 s, 10 s, then 15 s steady state.
+pub fn poll_delay_secs(attempt: usize) -> u64 {
+    match attempt {
+        0 => 5,
+        1 => 10,
+        _ => TX_EXTRA_POLL_INTERVAL_SECS,
+    }
+}
+
+/// Poll `check()` immediately and then indefinitely (backing off to every 15 s) until
+/// `Ok(Some(value))` or `Err(e)`. Used by background wallet-folder sends so a submitted
+/// transaction is never given up.
+pub fn poll_for_tx_forever<T, E, F, S>(mut check: F, mut sleep: S) -> Result<T, E>
+where
+    F: FnMut() -> Result<Option<T>, E>,
+    S: FnMut(u64),
+{
+    if let Some(found) = check()? {
+        return Ok(found);
+    }
+    let mut attempt: usize = 0;
+    loop {
+        sleep(poll_delay_secs(attempt));
+        attempt = attempt.saturating_add(1);
+        if let Some(found) = check()? {
+            return Ok(found);
+        }
+    }
+}
+
+/// Poll `check()` immediately and then up to `retries` more times, calling `sleep()` between
+/// attempts, returning the first `Ok(Some(value))`, or `Ok(None)` if still not found.
+pub fn poll_for_tx_until<T, E, F, S>(
+    retries: usize,
+    mut check: F,
+    mut sleep: S,
+) -> Result<Option<T>, E>
+where
+    F: FnMut() -> Result<Option<T>, E>,
+    S: FnMut(),
+{
+    if let Some(found) = check()? {
+        return Ok(Some(found));
+    }
+    for _ in 0..retries {
+        sleep();
+        if let Some(found) = check()? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Read-only transaction status returned by `getTransaction` (used by `vesting show-tx <hash>`).
+#[cfg(feature = "guard")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxStatus {
+    pub hash: String,
+    pub block: u64,
+    pub reverted: Option<bool>,
+    pub timestamp: Option<u64>,
+    pub accounts: Vec<String>,
+}
+
+/// Parse the JSON `result` of `getTransaction` (`[tx, block]` or `null`) into `(block, raw_tx)`.
+#[cfg(feature = "guard")]
+pub fn parse_get_transaction_result(
+    result: &serde_json::Value,
+) -> Result<Option<(serde_json::Value, u64)>, String> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let arr = result
+        .as_array()
+        .ok_or_else(|| format!("getTransaction: unexpected result shape: {result}"))?;
+    if arr.len() < 2 {
+        return Err(format!(
+            "getTransaction: expected [tx, block], got {result}"
+        ));
+    }
+    let block = arr[1]
+        .as_u64()
+        .ok_or_else(|| format!("getTransaction: expected integer block id, got {}", arr[1]))?;
+    Ok(Some((arr[0].clone(), block)))
+}
+
+/// Query `getLastBlockId` on `rpc` (read-only, no wallet needed).
+#[cfg(feature = "guard")]
+pub fn fetch_last_block_id(rpc: &str) -> Result<u64, String> {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLastBlockId",
+        "params": []
+    });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getLastBlockId: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getLastBlockId: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getLastBlockId: {e}"))?;
+    if let Some(err) = answer.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("getLastBlockId: {err}"));
+    }
+    answer
+        .get("result")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("getLastBlockId: expected block number, got {text:.200}"))
+}
+
+/// Query `getTransaction` on `rpc` (read-only, no wallet needed). Returns `Ok(None)` when the
+/// transaction is not yet found in any block.
+#[cfg(feature = "guard")]
+pub fn fetch_tx_status(rpc: &str, hash: &str) -> Result<Option<TxStatus>, String> {
+    let hash = hash.trim();
+    if hash.is_empty() {
+        return Err("transaction hash must not be empty".into());
+    }
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTransaction",
+        "params": [hash]
+    });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getTransaction: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getTransaction: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getTransaction: {e}"))?;
+    if let Some(err) = answer.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if msg.contains("not found") || msg.contains("unknown") {
+            return Ok(None);
+        }
+        return Err(format!("getTransaction: {err}"));
+    }
+    let result = answer
+        .get("result")
+        .ok_or_else(|| format!("getTransaction: no result: {text:.200}"))?;
+    let Some((_raw_tx, block)) = parse_get_transaction_result(result)? else {
+        return Ok(None);
+    };
+    #[allow(unused_mut)]
+    let mut reverted: Option<bool> = None;
+    #[allow(unused_mut)]
+    let mut timestamp: Option<u64> = None;
+    #[allow(unused_mut)]
+    let mut accounts: Vec<String> = Vec::new();
+    #[cfg(feature = "lez")]
+    {
+        if let Ok((tx, _)) =
+            serde_json::from_value::<(common::transaction::LeeTransaction, u64)>(result.clone())
+        {
+            let fmt_id = |id: lee_core::account::AccountId| {
+                #[cfg(feature = "names")]
+                {
+                    crate::names::base58(&id.into_value())
+                }
+                #[cfg(not(feature = "names"))]
+                {
+                    hex::encode(id.into_value())
+                }
+            };
+            accounts = match &tx {
+                common::transaction::LeeTransaction::Public(t) => t
+                    .affected_public_account_ids()
+                    .into_iter()
+                    .map(fmt_id)
+                    .collect(),
+                common::transaction::LeeTransaction::PrivacyPreserving(t) => t
+                    .affected_public_account_ids()
+                    .into_iter()
+                    .map(fmt_id)
+                    .collect(),
+            };
+            let tx_hash = tx.hash();
+            // Best-effort block lookup for timestamp and reverted bit.
+            let block_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getBlock",
+                "params": [block]
+            });
+            if let Ok(resp) = ureq::post(rpc)
+                .set("Content-Type", "application/json")
+                .send_string(&block_req.to_string())
+            {
+                if let Ok(btext) = resp.into_string() {
+                    if let Ok(bval) = serde_json::from_str::<serde_json::Value>(&btext) {
+                        if let Some(bres) = bval.get("result").filter(|v| !v.is_null()) {
+                            if let Ok(blk) =
+                                serde_json::from_value::<common::block::Block>(bres.clone())
+                            {
+                                timestamp = Some(blk.header.timestamp);
+                                let pos = blk
+                                    .body
+                                    .transactions
+                                    .iter()
+                                    .position(|t| t.hash() == tx_hash);
+                                reverted = Some(pos.is_some_and(|p| blk.body.is_reverted(p)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(TxStatus {
+        hash: hash.to_string(),
+        block,
+        reverted,
+        timestamp,
+        accounts,
+    }))
+}
+
+/// Duration for which a synced `WalletCore` handle may be reused by read-only dry-run fee
+/// estimates without repeating `WalletCore::new_update_chain`. Real writes always re-sync.
+pub const WALLET_SYNC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Stamp tracking whether a cached synced `WalletCore` is still fresh for a dry-run fee quote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletSyncStamp {
+    pub synced_at: std::time::Instant,
+    pub gas_limit: Option<u64>,
+    pub storage_len: Option<u64>,
+    pub storage_mtime: Option<std::time::SystemTime>,
+}
+
+impl WalletSyncStamp {
+    /// True when the cached sync is younger than `ttl` and neither `gas_limit` nor the wallet's
+    /// `storage.json` fingerprint changed on disk.
+    pub fn is_fresh(
+        &self,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+        gas_limit: Option<u64>,
+        storage_len: Option<u64>,
+        storage_mtime: Option<std::time::SystemTime>,
+    ) -> bool {
+        now.saturating_duration_since(self.synced_at) < ttl
+            && self.gas_limit == gas_limit
+            && self.storage_len == storage_len
+            && self.storage_mtime == storage_mtime
+    }
+}
+
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
 /// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
 /// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
@@ -189,8 +890,13 @@ pub const SEQ_POLL_MAX_RETRIES: u64 = 15;
 
 #[cfg(feature = "lez")]
 mod backend_impl {
-    use super::{SEQ_POLL_MAX_RETRIES, SEQ_TX_POLL_MAX_BLOCKS};
-    use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId};
+    use super::{
+        derive_token_account, encode_ata_create, is_inclusion_timeout_error, poll_for_tx_forever,
+        poll_for_tx_until, resolve_token_account, SubmittedTx, SEQ_POLL_MAX_RETRIES,
+        SEQ_TX_POLL_MAX_BLOCKS, TX_EXTRA_POLL_ATTEMPTS, TX_EXTRA_POLL_INTERVAL_SECS,
+        TX_EXTRA_POLL_TIMEOUT_SECS,
+    };
+    use crate::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
     use lee::privacy_preserving_transaction::circuit::ProgramCatalog;
     use lee::program::Program;
     use lee_core::account::{AccountId, Actor};
@@ -216,6 +922,10 @@ mod backend_impl {
         next: ScheduleId,
         /// Local SDK id -> on-chain schedule account, hex.
         ids: BTreeMap<ScheduleId, String>,
+        /// Schedules whose create timed out locally before confirmation; picked up by `list`
+        /// once they exist on chain and promoted into `ids`.
+        #[serde(default)]
+        pending: BTreeMap<ScheduleId, String>,
         /// The nonce tag of this map's schedules (random per map, so two maps of the same creator
         /// never collide).
         #[serde(default)]
@@ -228,6 +938,9 @@ mod backend_impl {
         pub hash: String,
         pub block: u64,
         pub timestamp: u64,
+        /// Actual network fee charged in base LEZ units when readable from the fee payer's
+        /// balance delta across inclusion; `None` when not cleanly readable.
+        pub fee_charged: Option<u128>,
     }
 
     /// A send's outcome: included on chain, or (dry run) the wallet's simulation report.
@@ -246,26 +959,44 @@ mod backend_impl {
         zone_id: Option<[u8; 32]>,
         program: AccountId,
         token_program: Option<AccountId>,
+        ata_program: Option<AccountId>,
         sponsor: Option<Sponsor>,
         clock_elf: Option<PathBuf>,
         map_path: PathBuf,
         map: IdMap,
         pending: Option<(ScheduleId, Schedule)>,
         claim_target: Option<AccountId>,
+        public_claim_target: Option<AccountId>,
         claim_as_of: Option<Timestamp>,
         caller: Option<[u8; 32]>,
         dry_run: bool,
         /// The report of the last dry-run send.
         dry_report: Option<Box<DryRunReport>>,
+        /// Cached fee estimate from the last dry-run send so `estimate_fee` reuses it with 0 extra RPCs.
+        dry_estimate: Option<FeeEstimate>,
         /// Deployed programs read for a transaction's catalog, kept 10 minutes: a claim summary
         /// and the claim after it would otherwise read every ELF segment twice.
         programs: std::sync::Mutex<BTreeMap<AccountId, (std::time::Instant, Program)>>,
         /// Schedule states read in the last 3 seconds (one refresh reads each once); forgotten
         /// after every transaction.
         reads: std::sync::Mutex<BTreeMap<AccountId, (std::time::Instant, Vec<u8>)>>,
+        /// Cached write-once on-chain config PDA `(C, V)`.
+        config_cache: std::sync::Mutex<Option<ConfigState>>,
+        /// Recently synced `WalletCore` handle reused by dry-run fee estimates within
+        /// `WALLET_SYNC_CACHE_TTL` so `Check claim` skips repeating `WalletCore::new_update_chain`
+        /// right after opening a wallet or another recent sync. Real writes always invalidate and
+        /// open a fresh synced wallet.
+        cached_wallet:
+            std::sync::Mutex<Option<(super::WalletSyncStamp, WalletCore<SequencerClient>)>>,
         caching: bool,
         gas_limit: Option<u64>,
         last: Option<LastTx>,
+        /// Optional callback invoked the moment the sequencer accepts a transaction (before
+        /// waiting for block inclusion).
+        on_submitted: Option<std::sync::Arc<dyn Fn(SubmittedTx) + Send + Sync>>,
+        /// When true (background app sends), poll indefinitely (backing off to 15 s) once a
+        /// transaction is submitted; when false (CLI), stop after the 5-minute extended window.
+        wait_forever: bool,
     }
 
     impl LezBackend {
@@ -345,30 +1076,52 @@ mod backend_impl {
                 zone_id: None,
                 program: AccountId::new(program),
                 token_program: None,
+                ata_program: None,
                 sponsor: None,
                 clock_elf,
                 map_path: map_path.to_path_buf(),
                 map,
                 pending: None,
                 claim_target: None,
+                public_claim_target: None,
                 claim_as_of: None,
                 caller: None,
                 dry_run: false,
                 dry_report: None,
+                dry_estimate: None,
                 programs: Default::default(),
                 reads: Default::default(),
+                config_cache: Default::default(),
+                cached_wallet: Default::default(),
                 caching: true,
                 gas_limit: None,
                 last: None,
+                on_submitted: None,
+                wait_forever: false,
             })
         }
 
-        /// Measurements: turn the read caches (program catalog, schedule states) off.
+        /// Whether the wallet folder's `storage.json` is encrypted (never prompts on stdin).
+        pub fn wallet_is_encrypted(wallet_dir: &Path) -> Result<bool, BackendError> {
+            let wallet_storage = wallet_dir.join("storage.json");
+            if !wallet_storage.exists() {
+                return Err(BackendError::Io(format!(
+                    "no wallet at {}",
+                    wallet_dir.display()
+                )));
+            }
+            wallet::storage::Storage::is_encrypted(&wallet_storage)
+                .map_err(|e| BackendError::Io(e.to_string()))
+        }
+
+        /// Measurements: turn the read caches (program catalog, schedule states, wallet sync) off.
         #[doc(hidden)]
         pub fn set_caching(&mut self, on: bool) {
             self.caching = on;
             self.programs.lock().map(|mut p| p.clear()).ok();
             self.reads.lock().map(|mut r| r.clear()).ok();
+            self.config_cache.lock().map(|mut c| *c = None).ok();
+            self.invalidate_wallet_cache();
         }
 
         /// Pin the LEZ v0.4.1 zone ID: passed to `WalletConfigOverrides.zone_id` for
@@ -403,9 +1156,52 @@ mod backend_impl {
             self.token_program = Some(AccountId::new(program));
         }
 
+        /// Logos's Associated Token Account (ATA) program (`programs.ata` in the network profile).
+        pub fn set_ata_program(&mut self, program: [u8; 32]) {
+            self.ata_program = Some(AccountId::new(program));
+        }
+
+        pub fn ata_program(&self) -> Option<[u8; 32]> {
+            self.ata_program.map(AccountId::into_value)
+        }
+
         /// Fee sponsorship of private claims for new token schedules.
         pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
             self.sponsor = Some(Sponsor { deposit, per_claim });
+        }
+
+        /// Clear any fee sponsorship set by [`Self::set_sponsor`].
+        pub fn clear_sponsor(&mut self) {
+            self.sponsor = None;
+        }
+
+        /// After a background worker writes to the wallet or id map: reload the id map from disk,
+        /// clear cached schedule reads, and clear any per-create sponsor override.
+        pub fn reload_after_external_write(&mut self) {
+            if let Ok(bytes) = std::fs::read(&self.map_path) {
+                if let Ok(map) = serde_json::from_slice::<IdMap>(&bytes) {
+                    self.map = map;
+                }
+            }
+            self.reads.lock().map(|mut r| r.clear()).ok();
+            self.config_cache.lock().map(|mut c| *c = None).ok();
+            self.invalidate_wallet_cache();
+            self.sponsor = None;
+        }
+
+        /// Register a callback invoked the instant a transaction is accepted by the sequencer
+        /// mempool (before waiting for block inclusion).
+        pub fn set_on_submitted(
+            &mut self,
+            hook: Option<std::sync::Arc<dyn Fn(SubmittedTx) + Send + Sync>>,
+        ) {
+            self.on_submitted = hook;
+        }
+
+        /// When `true`, once a transaction has been submitted, keep polling `getTransaction`
+        /// indefinitely (backing off to 15 s) instead of stopping after the 5-minute CLI window.
+        pub fn set_wait_forever(&mut self, on: bool) {
+            self.wait_forever = on;
         }
 
         /// Simulate writes only; each reports the wallet's dry-run (cycles, bytes, fee) as an error.
@@ -415,7 +1211,10 @@ mod backend_impl {
 
         /// The execution gas a public transaction declares at most (`None`: the wallet's default).
         pub fn set_gas_limit(&mut self, limit: Option<u64>) {
-            self.gas_limit = limit;
+            if self.gas_limit != limit {
+                self.gas_limit = limit;
+                self.invalidate_wallet_cache();
+            }
         }
 
         pub fn last_tx(&self) -> Option<&LastTx> {
@@ -437,21 +1236,53 @@ mod backend_impl {
             config_address(&self.program).into_value()
         }
 
-        /// Read the on-chain config PDA `(C, V)`. Returns `Ok(None)` when uninitialized.
-        pub fn on_chain_config(&self) -> Result<Option<ConfigState>, BackendError> {
-            let wallet = self.wallet()?;
-            self.read_on_chain_config(&wallet)
+        fn rpc_client(&self) -> logos_rpc::Client {
+            logos_rpc::Client::new(std::sync::Arc::new(logos_rpc::HttpTransport::new(
+                self.sequencer.as_str(),
+            )))
         }
 
-        fn read_on_chain_config(
+        fn public_state_rpc(
             &self,
-            wallet: &WalletCore<SequencerClient>,
-        ) -> Result<Option<ConfigState>, BackendError> {
-            let bytes = self.runtime.block_on(Self::public_state(
-                wallet,
-                config_address(&self.program),
-                self.program,
-            ))?;
+            account: AccountId,
+            program: AccountId,
+        ) -> Result<Vec<u8>, BackendError> {
+            let client = self.rpc_client();
+            match client.get_actor_state(&account.to_string(), &program.to_string()) {
+                Ok(bytes) => Ok(bytes),
+                Err(error) if error.to_string().contains("no state for the program") => {
+                    Ok(Vec::new())
+                }
+                Err(error) => Err(BackendError::Io(format!("getAccountView: {error}"))),
+            }
+        }
+
+        fn account_nonce_rpc(&self, account: AccountId) -> Option<u64> {
+            let client = self.rpc_client();
+            let value = client
+                .get_account_view(&account.to_string(), &NATIVE_TOKEN_PROGRAM_ID.to_string())
+                .ok()?;
+            if value.is_null() {
+                return Some(0);
+            }
+            value.get("nonce").and_then(serde_json::Value::as_u64)
+        }
+
+        /// Read the on-chain config PDA `(C, V)` directly via RPC without syncing `WalletCore`.
+        /// Returns `Ok(None)` when uninitialized.
+        pub fn on_chain_config(&self) -> Result<Option<ConfigState>, BackendError> {
+            self.read_on_chain_config_rpc()
+        }
+
+        fn read_on_chain_config_rpc(&self) -> Result<Option<ConfigState>, BackendError> {
+            if self.caching {
+                if let Ok(guard) = self.config_cache.lock() {
+                    if let Some(cfg) = *guard {
+                        return Ok(Some(cfg));
+                    }
+                }
+            }
+            let bytes = self.public_state_rpc(config_address(&self.program), self.program)?;
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -463,15 +1294,16 @@ mod backend_impl {
                     cfg.tag, cfg.version
                 )));
             }
+            if self.caching {
+                if let Ok(mut guard) = self.config_cache.lock() {
+                    *guard = Some(cfg);
+                }
+            }
             Ok(Some(cfg))
         }
 
-        fn verify_token_program(
-            &self,
-            wallet: &WalletCore<SequencerClient>,
-            token_program: AccountId,
-        ) -> Result<(), BackendError> {
-            let cfg = self.read_on_chain_config(wallet)?.ok_or_else(|| {
+        fn verify_token_program_rpc(&self, token_program: AccountId) -> Result<(), BackendError> {
+            let cfg = self.read_on_chain_config_rpc()?.ok_or_else(|| {
                 BackendError::Io(
                     "Vest only accepts tokens made with the network's token program (on-chain config is not initialized yet; run `vesting init-config`)."
                         .into(),
@@ -492,6 +1324,21 @@ mod backend_impl {
                 }
             }
             Ok(())
+        }
+
+        fn read_on_chain_config(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+        ) -> Result<Option<ConfigState>, BackendError> {
+            self.read_on_chain_config_rpc()
+        }
+
+        fn verify_token_program(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+            token_program: AccountId,
+        ) -> Result<(), BackendError> {
+            self.verify_token_program_rpc(token_program)
         }
         /// What InitConfig's signer should hold before it is sent: the fee reserve seen on LEZ v0.4.1 was
         /// 412,520, so this leaves room.
@@ -541,20 +1388,20 @@ mod backend_impl {
                 message,
                 vec![self.program],
                 payer.map(AccountId::new),
+                Some(0),
             )?;
             Ok(cfg.into_value())
         }
 
         /// Load a schedule and its asset, failing closed if a token schedule's token program is not
-        /// the canonical one pinned in `(C, V)`.
+        /// the canonical one pinned in `(C, V)`. Reads directly via RPC without syncing `WalletCore`.
         pub fn inspect_schedule(&self, id: ScheduleId) -> Result<(Schedule, Asset), BackendError> {
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state_rpc(address)?
                 .ok_or(BackendError::NotFound(id))?;
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
             let schedule = chain
                 .schedule
@@ -562,8 +1409,42 @@ mod backend_impl {
             Ok((schedule, chain.asset))
         }
 
+        /// Check any locally pending schedule ids (from earlier timed-out creates) against the
+        /// chain and promote any that now exist into `self.map.ids`, persisting the updated map.
+        pub fn promote_pending(&mut self) -> usize {
+            self.merge_disk_map();
+            if self.map.pending.is_empty() {
+                return 0;
+            }
+            let mut tracker = super::PendingScheduleTracker {
+                next: self.map.next,
+                ids: self.map.ids.clone(),
+                pending: self.map.pending.clone(),
+            };
+            let promoted = tracker.promote_existing(|hex_addr| {
+                let Ok(bytes) = hex::decode(hex_addr) else {
+                    return false;
+                };
+                let Ok(arr): Result<[u8; 32], _> = bytes.try_into() else {
+                    return false;
+                };
+                matches!(
+                    self.chain_state_rpc(AccountId::new(arr)),
+                    Ok(Some(chain)) if chain.schedule.is_some()
+                )
+            });
+            if !promoted.is_empty() {
+                self.map.next = tracker.next;
+                self.map.ids = tracker.ids;
+                self.map.pending = tracker.pending;
+                let _ = self.persist();
+            }
+            promoted.len()
+        }
+
         /// List known schedules, separating valid schedules from token schedules hidden because
         /// their token program is not canonical or `(C, V)` is uninitialized.
+        /// Reads directly via JSON-RPC (no wallet sync) and uses JSON-RPC batches when supported.
         pub fn list_checked(
             &self,
         ) -> (
@@ -572,15 +1453,72 @@ mod backend_impl {
         ) {
             let mut valid = Vec::new();
             let mut hidden = Vec::new();
-            let Ok(wallet) = self.wallet() else {
+            let mut all_ids: Vec<ScheduleId> = self.map.ids.keys().copied().collect();
+            for &id in self.map.pending.keys() {
+                if !self.map.ids.contains_key(&id) {
+                    all_ids.push(id);
+                }
+            }
+            all_ids.sort_unstable();
+            let entries: Vec<(ScheduleId, AccountId)> = all_ids
+                .into_iter()
+                .filter_map(|id| self.address_of(id).ok().map(|addr| (id, addr)))
+                .collect();
+            if entries.is_empty() {
                 return (valid, hidden);
-            };
+            }
+            // Prefetch uncached entries in JSON-RPC batches of 10 when the endpoint supports it.
+            let mut uncached: Vec<AccountId> = Vec::new();
+            for &(_, address) in &entries {
+                let fresh = self.reads.lock().ok().is_some_and(|reads| {
+                    reads
+                        .get(&address)
+                        .is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3))
+                });
+                if !fresh {
+                    uncached.push(address);
+                }
+            }
+            if uncached.len() > 1 {
+                let client = self.rpc_client();
+                let prog_str = self.program.to_string();
+                'batch: for chunk in uncached.chunks(10) {
+                    let params: Vec<serde_json::Value> = chunk
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!([{
+                                "account_id": a.to_string(),
+                                "program_account_id": prog_str
+                            }])
+                        })
+                        .collect();
+                    match client.try_batch("getAccountView", &params) {
+                        Ok(values) if values.len() == chunk.len() => {
+                            let now = std::time::Instant::now();
+                            for (addr, value) in chunk.iter().zip(values.iter()) {
+                                let bytes =
+                                    match logos_rpc::decode_actor_state_value(value, &prog_str) {
+                                        Ok(b) => b,
+                                        Err(e)
+                                            if e.to_string()
+                                                .contains("no state for the program") =>
+                                        {
+                                            Vec::new()
+                                        }
+                                        Err(_) => continue,
+                                    };
+                                if let (true, Ok(mut reads)) = (self.caching, self.reads.lock()) {
+                                    reads.insert(*addr, (now, bytes));
+                                }
+                            }
+                        }
+                        _ => break 'batch,
+                    }
+                }
+            }
             let mut cached_cfg: Option<Result<Option<ConfigState>, String>> = None;
-            for (&id, _) in &self.map.ids {
-                let Ok(address) = self.address_of(id) else {
-                    continue;
-                };
-                let Ok(Some(chain)) = self.chain_state(&wallet, address) else {
+            for (id, address) in entries {
+                let Ok(Some(chain)) = self.chain_state_rpc(address) else {
                     continue;
                 };
                 let Some(schedule) = chain.schedule else {
@@ -588,8 +1526,7 @@ mod backend_impl {
                 };
                 if let Asset::Token { program, .. } = chain.asset {
                     let cfg_res = cached_cfg.get_or_insert_with(|| {
-                        self.read_on_chain_config(&wallet)
-                            .map_err(|e| e.to_string())
+                        self.read_on_chain_config_rpc().map_err(|e| e.to_string())
                     });
                     match cfg_res {
                         Err(err) => {
@@ -641,43 +1578,153 @@ mod backend_impl {
             (valid, hidden)
         }
 
+        /// Snapshot of all `(local_id, account)` entries currently in this backend's id map (0 RPCs).
+        pub fn id_map_entries(&self) -> Vec<(ScheduleId, [u8; 32])> {
+            self.map
+                .ids
+                .keys()
+                .filter_map(|&id| self.address_of(id).ok().map(|a| (id, a.into_value())))
+                .collect()
+        }
+
+        /// Merge any externally persisted id-map entries from `self.map_path` into `self.map`
+        /// so concurrent updates (e.g. a background send worker plus foreground `discover`) never
+        /// lose entries.
+        fn merge_disk_map(&mut self) {
+            let Ok(bytes) = std::fs::read(&self.map_path) else {
+                return;
+            };
+            let Ok(disk) = serde_json::from_slice::<IdMap>(&bytes) else {
+                return;
+            };
+            if disk.next > self.map.next {
+                self.map.next = disk.next;
+            }
+            for (id, hex_addr) in disk.ids {
+                let already_known = self.map.ids.values().any(|v| v == &hex_addr);
+                if !already_known && !self.map.ids.contains_key(&id) {
+                    self.map.ids.insert(id, hex_addr.clone());
+                }
+                self.map.pending.remove(&id);
+            }
+            for (id, hex_addr) in disk.pending {
+                let already_confirmed = self.map.ids.values().any(|v| v == &hex_addr);
+                let already_pending = self.map.pending.values().any(|v| v == &hex_addr);
+                if !already_confirmed
+                    && !already_pending
+                    && !self.map.ids.contains_key(&id)
+                    && !self.map.pending.contains_key(&id)
+                {
+                    self.map.pending.insert(id, hex_addr);
+                }
+            }
+            let max_id = self
+                .map
+                .ids
+                .keys()
+                .chain(self.map.pending.keys())
+                .max()
+                .copied();
+            if let Some(max_id) = max_id {
+                if self.map.next <= max_id {
+                    self.map.next = max_id.saturating_add(1);
+                }
+            }
+        }
+
+        /// Assign local IDs to already-verified canonical schedule accounts from the chain scan
+        /// with zero network reads, persisting the id map once if anything changed.
+        pub fn register_known(&mut self, accounts: &[[u8; 32]]) -> Result<usize, BackendError> {
+            self.merge_disk_map();
+            let mut added = 0usize;
+            for account in accounts {
+                if self.id_of(account).is_some() {
+                    continue;
+                }
+                let id = self.next_id();
+                self.map.ids.insert(id, hex::encode(account));
+                added += 1;
+            }
+            if added > 0 {
+                self.persist()?;
+            }
+            Ok(added)
+        }
+
         /// Record an existing schedule account under a local id (a beneficiary on another machine).
         /// An account already imported keeps its id; one that holds no schedule of this program
         /// (or a token schedule from a non-canonical token program) is refused before it gets one.
+        /// Reads directly via JSON-RPC (no wallet sync).
         pub fn import(&mut self, account: [u8; 32]) -> Result<ScheduleId, BackendError> {
-            if let Some(id) = self.id_of(&account) {
-                return Ok(id);
+            self.import_with_state(account).map(|(id, _)| id)
+        }
+
+        /// Like [`Self::import`], also returning the decoded [`Schedule`] already read during
+        /// import (zero extra RPC calls) when newly imported.
+        pub fn import_with_state(
+            &mut self,
+            account: [u8; 32],
+        ) -> Result<(ScheduleId, Option<Schedule>), BackendError> {
+            self.merge_disk_map();
+            let hex_addr = hex::encode(account);
+            if let Some((&id, _)) = self.map.ids.iter().find(|(_, known)| **known == hex_addr) {
+                return Ok((id, None));
             }
-            let wallet = self.wallet()?;
-            let found = self.chain_state(&wallet, AccountId::new(account))?;
+            let found = self.chain_state_rpc(AccountId::new(account))?;
             let Some(chain) = found.filter(|chain| chain.schedule.is_some()) else {
-                drop(wallet);
                 return Err(BackendError::Io(format!(
                     "{} is not a schedule of this vesting program",
-                    hex::encode(account)
+                    hex_addr
                 )));
             };
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
-            drop(wallet);
-            let id = self.next_id();
-            self.map.ids.insert(id, hex::encode(account));
+            let id = if let Some((&pending_id, _)) = self
+                .map
+                .pending
+                .iter()
+                .find(|(_, known)| **known == hex_addr)
+            {
+                self.map.pending.remove(&pending_id);
+                pending_id
+            } else {
+                self.next_id()
+            };
+            self.map.ids.insert(id, hex_addr);
+            if id >= self.map.next {
+                self.map.next = id.saturating_add(1);
+            }
             self.persist()?;
-            Ok(id)
+            Ok((id, chain.schedule))
         }
 
-        /// The local id of an imported (or created) schedule account, when it has one.
+        /// The local id of an imported (or created, or pending) schedule account, when it has one.
         pub fn id_of(&self, account: &[u8; 32]) -> Option<ScheduleId> {
             let hex = hex::encode(account);
             self.map
                 .ids
                 .iter()
+                .chain(self.map.pending.iter())
                 .find(|(_, known)| **known == hex)
                 .map(|(id, _)| *id)
         }
 
+        fn storage_fingerprint(&self) -> (Option<u64>, Option<std::time::SystemTime>) {
+            match std::fs::metadata(&self.wallet_storage) {
+                Ok(meta) => (Some(meta.len()), meta.modified().ok()),
+                Err(_) => (None, None),
+            }
+        }
+
+        fn invalidate_wallet_cache(&self) {
+            if let Ok(mut slot) = self.cached_wallet.lock() {
+                *slot = None;
+            }
+        }
+
         fn wallet(&self) -> Result<WalletCore<SequencerClient>, BackendError> {
+            self.invalidate_wallet_cache();
             let overrides = WalletConfigOverrides {
                 sequencer: Some(SequencerConnectionData {
                     sequencer_addr: self.sequencer.clone(),
@@ -697,7 +1744,67 @@ mod backend_impl {
             )
             .map_err(|error| BackendError::Io(error.to_string()))?;
             wallet.set_dry_run(self.dry_run);
+            wallet.set_allow_revert(false);
             Ok(wallet)
+        }
+
+        /// Reuse a recently synced `WalletCore` handle for a read-only dry-run fee quote when the
+        /// wallet was synced within `WALLET_SYNC_CACHE_TTL` and `storage.json` has not changed on
+        /// disk; otherwise open and sync a fresh handle.
+        fn wallet_for_dry_run(
+            &self,
+        ) -> Result<(WalletCore<SequencerClient>, super::WalletSyncStamp), BackendError> {
+            let (len, mtime) = self.storage_fingerprint();
+            let now = std::time::Instant::now();
+            if self.caching {
+                if let Ok(mut slot) = self.cached_wallet.lock() {
+                    if let Some((stamp, mut wallet)) = slot.take() {
+                        if stamp.is_fresh(
+                            now,
+                            super::WALLET_SYNC_CACHE_TTL,
+                            self.gas_limit,
+                            len,
+                            mtime,
+                        ) {
+                            wallet.set_dry_run(self.dry_run);
+                            wallet.set_allow_revert(false);
+                            return Ok((wallet, stamp));
+                        }
+                    }
+                }
+            }
+            let wallet = self.wallet()?;
+            let (len_after, mtime_after) = self.storage_fingerprint();
+            let stamp = super::WalletSyncStamp {
+                synced_at: std::time::Instant::now(),
+                gas_limit: self.gas_limit,
+                storage_len: len_after,
+                storage_mtime: mtime_after,
+            };
+            Ok((wallet, stamp))
+        }
+
+        fn return_dry_run_wallet(
+            &self,
+            wallet: WalletCore<SequencerClient>,
+            stamp: super::WalletSyncStamp,
+        ) {
+            if !self.caching {
+                return;
+            }
+            let (len, mtime) = self.storage_fingerprint();
+            if !stamp.is_fresh(
+                std::time::Instant::now(),
+                super::WALLET_SYNC_CACHE_TTL,
+                self.gas_limit,
+                len,
+                mtime,
+            ) {
+                return;
+            }
+            if let Ok(mut slot) = self.cached_wallet.lock() {
+                *slot = Some((stamp, wallet));
+            }
         }
 
         fn persist(&self) -> Result<(), BackendError> {
@@ -706,7 +1813,16 @@ mod backend_impl {
             if let Some(parent) = self.map_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| BackendError::Io(e.to_string()))?;
             }
-            std::fs::write(&self.map_path, bytes).map_err(|e| BackendError::Io(e.to_string()))
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = self
+                .map_path
+                .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+            std::fs::write(&tmp, bytes).map_err(|e| BackendError::Io(e.to_string()))?;
+            std::fs::rename(&tmp, &self.map_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                BackendError::Io(e.to_string())
+            })
         }
 
         fn nonce(&self, id: ScheduleId) -> [u8; 32] {
@@ -719,7 +1835,12 @@ mod backend_impl {
         }
 
         fn address_of(&self, id: ScheduleId) -> Result<AccountId, BackendError> {
-            let hex = self.map.ids.get(&id).ok_or(BackendError::NotFound(id))?;
+            let hex = self
+                .map
+                .ids
+                .get(&id)
+                .or_else(|| self.map.pending.get(&id))
+                .ok_or(BackendError::NotFound(id))?;
             let bytes: [u8; 32] = hex::decode(hex)
                 .map_err(|e| BackendError::Decode(e.to_string()))?
                 .try_into()
@@ -786,9 +1907,24 @@ mod backend_impl {
             Ok(view.map_or_else(Vec::new, |found| found.data.actor_state(program).to_vec()))
         }
 
-        fn chain_state(
-            &self,
+        async fn public_native_balance(
             wallet: &WalletCore<SequencerClient>,
+            account: AccountId,
+        ) -> Option<u128> {
+            if wallet.get_account_private(account).is_some() {
+                return None;
+            }
+            let bytes = Self::public_state(wallet, account, NATIVE_TOKEN_PROGRAM_ID)
+                .await
+                .ok()?;
+            if bytes.is_empty() {
+                return Some(0);
+            }
+            lee_core::native_token::decode_balance(&bytes).ok()
+        }
+
+        fn chain_state_rpc(
+            &self,
             address: AccountId,
         ) -> Result<Option<ScheduleState>, BackendError> {
             let fresh = self.reads.lock().ok().and_then(|reads| {
@@ -800,9 +1936,7 @@ mod backend_impl {
             let bytes = match fresh {
                 Some(bytes) => bytes,
                 None => {
-                    let bytes =
-                        self.runtime
-                            .block_on(Self::public_state(wallet, address, self.program))?;
+                    let bytes = self.public_state_rpc(address, self.program)?;
                     if let (true, Ok(mut reads)) = (self.caching, self.reads.lock()) {
                         reads.insert(address, (std::time::Instant::now(), bytes.clone()));
                     }
@@ -817,22 +1951,58 @@ mod backend_impl {
                 .map_err(|e| BackendError::Decode(format!("not a vesting schedule: {e}")))
         }
 
+        fn chain_state(
+            &self,
+            _wallet: &WalletCore<SequencerClient>,
+            address: AccountId,
+        ) -> Result<Option<ScheduleState>, BackendError> {
+            self.chain_state_rpc(address)
+        }
+
+        /// Process-wide 10-minute cache of deployed program ELFs keyed by `(sequencer, program_id)`
+        /// so background send workers reuse ELFs already fetched by `pre_claim_summary` or earlier
+        /// calls instead of re-downloading every ELF segment over RPC.
+        fn shared_program_cache(
+        ) -> &'static std::sync::Mutex<BTreeMap<(String, AccountId), (std::time::Instant, Program)>>
+        {
+            static CACHE: std::sync::OnceLock<
+                std::sync::Mutex<BTreeMap<(String, AccountId), (std::time::Instant, Program)>>,
+            > = std::sync::OnceLock::new();
+            CACHE.get_or_init(Default::default)
+        }
+
         async fn catalog(
             &self,
             wallet: &WalletCore<SequencerClient>,
             programs: &[AccountId],
         ) -> Result<ProgramCatalog, BackendError> {
+            let seq_key = self.sequencer.to_string();
             let cached = |id: &AccountId| {
-                self.programs.lock().ok().and_then(|programs| {
+                let local = self.programs.lock().ok().and_then(|programs| {
                     programs
                         .get(id)
+                        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
+                        .map(|(_, program)| program.clone())
+                });
+                if local.is_some() || !self.caching {
+                    return local;
+                }
+                Self::shared_program_cache().lock().ok().and_then(|cache| {
+                    cache
+                        .get(&(seq_key.clone(), *id))
                         .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
                         .map(|(_, program)| program.clone())
                 })
             };
             let keep = |id: AccountId, program: &Program| {
-                if let (true, Ok(mut programs)) = (self.caching, self.programs.lock()) {
-                    programs.insert(id, (std::time::Instant::now(), program.clone()));
+                if self.caching {
+                    let now = std::time::Instant::now();
+                    if let Ok(mut programs) = self.programs.lock() {
+                        programs.insert(id, (now, program.clone()));
+                    }
+                    if let Ok(mut cache) = Self::shared_program_cache().lock() {
+                        cache.insert((seq_key.clone(), id), (now, program.clone()));
+                    }
                 }
             };
             let mut entries = Vec::new();
@@ -884,16 +2054,40 @@ mod backend_impl {
             Ok(entries.into_iter().collect())
         }
 
-        async fn send(
+        async fn send_with_wallet(
             &self,
+            wallet: &mut WalletCore<SequencerClient>,
             accounts: Vec<AccountMention>,
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
         ) -> Result<Sent, BackendError> {
             self.verify_zone()?;
-            let mut wallet = self.wallet()?;
-            let catalog = self.catalog(&wallet, &programs).await?;
+            wallet.set_dry_run(self.dry_run);
+            wallet.set_allow_revert(false);
+            let signer = accounts
+                .iter()
+                .find_map(|m| match m.identity {
+                    AccountIdentity::Public(id) => Some(id),
+                    _ => None,
+                })
+                .or(fee_payer);
+            let payer_for_fee = fee_payer.or(signer);
+            let balance_before = if !self.dry_run && expected_non_fee_delta.is_some() {
+                match payer_for_fee {
+                    Some(p) => Self::public_native_balance(wallet, p).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let nonce = if !self.dry_run {
+                signer.and_then(|s| self.account_nonce_rpc(s))
+            } else {
+                None
+            };
+            let catalog = self.catalog(wallet, &programs).await?;
             let sent = wallet
                 .send_tx_with_pre_check(
                     accounts,
@@ -911,10 +2105,70 @@ mod backend_impl {
                 Err(error) => return Err(BackendError::Io(error.to_string())),
                 Ok((hash, _)) => hash,
             };
-            let (transaction, block) = wallet
-                .poll_transaction(hash)
-                .await
-                .map_err(|e| BackendError::Io(format!("{hash} not included: {e}")))?;
+            let hash_str = hash.to_string();
+            eprintln!(
+                "lez: tx {hash_str} submitted (signer {}, nonce {:?})",
+                signer
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "private".into()),
+                nonce
+            );
+            if let Some(cb) = &self.on_submitted {
+                cb(SubmittedTx {
+                    hash: hash_str.clone(),
+                    signer: signer.map(AccountId::into_value),
+                    nonce,
+                });
+            }
+            let (transaction, block) = match wallet.poll_transaction(hash).await {
+                Ok(found) => found,
+                Err(_) if self.wait_forever => {
+                    let rpc_url = self.sequencer.to_string();
+                    let poll_hash = hash_str.clone();
+                    eprintln!(
+                        "lez: tx {hash_str} not yet included; polling indefinitely (backing off to every {}s)...",
+                        TX_EXTRA_POLL_INTERVAL_SECS
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        poll_for_tx_forever(
+                            || Self::fetch_tx_raw(&rpc_url, &poll_hash),
+                            |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                        )
+                    })
+                    .await
+                    .map_err(|err| BackendError::Io(format!("tx poll task failed: {err}")))?
+                    .map_err(BackendError::Io)?
+                }
+                Err(e) if is_inclusion_timeout_error(&e.to_string()) => {
+                    let rpc_url = self.sequencer.to_string();
+                    let poll_hash = hash_str.clone();
+                    eprintln!(
+                        "lez: tx {hash_str} not yet included; polling every {}s for up to {}s...",
+                        TX_EXTRA_POLL_INTERVAL_SECS, TX_EXTRA_POLL_TIMEOUT_SECS
+                    );
+                    let found = tokio::task::spawn_blocking(move || {
+                        poll_for_tx_until(
+                            TX_EXTRA_POLL_ATTEMPTS,
+                            || Self::fetch_tx_raw(&rpc_url, &poll_hash),
+                            || {
+                                std::thread::sleep(std::time::Duration::from_secs(
+                                    TX_EXTRA_POLL_INTERVAL_SECS,
+                                ))
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(|err| BackendError::Io(format!("tx poll task failed: {err}")))?
+                    .map_err(BackendError::Io)?;
+                    match found {
+                        Some(pair) => pair,
+                        None => {
+                            return Err(BackendError::NotConfirmed { hash: hash_str });
+                        }
+                    }
+                }
+                Err(e) => return Err(BackendError::Io(format!("{hash_str} not included: {e}"))),
+            };
             let block = wallet
                 .get_block(block)
                 .await
@@ -943,19 +2197,67 @@ mod backend_impl {
             }
             if reverted {
                 return Err(BackendError::Io(format!(
-                    "transaction {hash} was included in block {} but reverted",
+                    "transaction {hash_str} was included in block {} but reverted",
                     block.header.block_id
                 )));
             }
+            let balance_after = if balance_before.is_some() {
+                match payer_for_fee {
+                    Some(p) => Self::public_native_balance(wallet, p).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let fee_charged =
+                super::compute_fee_charged(balance_before, balance_after, expected_non_fee_delta);
             eprintln!(
-                "lez: tx {hash} applied in block {} (timestamp {})",
-                block.header.block_id, block.header.timestamp
+                "lez: tx {hash_str} applied in block {} (timestamp {}, fee_charged {:?})",
+                block.header.block_id, block.header.timestamp, fee_charged
             );
             Ok(Sent::Applied(LastTx {
-                hash: hash.to_string(),
+                hash: hash_str,
                 block: block.header.block_id,
                 timestamp: block.header.timestamp,
+                fee_charged,
             }))
+        }
+
+        /// Best-effort single `getTransaction` poll during the extended 5-minute inclusion wait.
+        /// Returns `Ok(None)` when not yet included (or on transient RPC error so polling keeps
+        /// trying until the window expires), and `Ok(Some((tx, block)))` once found in a block.
+        fn fetch_tx_raw(
+            rpc: &str,
+            hash: &str,
+        ) -> Result<Option<(common::transaction::LeeTransaction, u64)>, String> {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTransaction",
+                "params": [hash]
+            });
+            let resp = match ureq::post(rpc)
+                .set("Content-Type", "application/json")
+                .send_string(&request.to_string())
+            {
+                Ok(resp) => resp,
+                Err(_) => return Ok(None),
+            };
+            let Ok(text) = resp.into_string() else {
+                return Ok(None);
+            };
+            let Ok(answer) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Ok(None);
+            };
+            let Some(result) = answer.get("result").filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            match serde_json::from_value::<(common::transaction::LeeTransaction, u64)>(
+                result.clone(),
+            ) {
+                Ok(found) => Ok(Some(found)),
+                Err(e) => Err(format!("getTransaction decode: {e}")),
+            }
         }
 
         fn programs_for(&self, asset: Asset) -> Vec<AccountId> {
@@ -988,8 +2290,50 @@ mod backend_impl {
             })
         }
 
-        /// One Create transaction for every item (all from the same creator).
-        fn send_create(&mut self, items: &[(ScheduleId, Schedule)]) -> Result<(), BackendError> {
+        /// Simulate a transaction through an already-opened wallet (`dry_run = true`,
+        /// `allow_revert = false`) without ever submitting it, returning the wallet's
+        /// [`DryRunReport`].
+        async fn simulate_tx_with_wallet(
+            &self,
+            wallet: &mut WalletCore<SequencerClient>,
+            accounts: Vec<AccountMention>,
+            message: Vec<u8>,
+            programs: Vec<AccountId>,
+            fee_payer: Option<AccountId>,
+        ) -> Result<Box<DryRunReport>, BackendError> {
+            self.verify_zone()?;
+            wallet.set_dry_run(true);
+            wallet.set_allow_revert(false);
+            let catalog = self.catalog(wallet, &programs).await?;
+            let res = wallet
+                .send_tx_with_pre_check(
+                    accounts,
+                    0,
+                    message,
+                    &catalog,
+                    None,
+                    AsyncDelivery::default(),
+                    fee_payer,
+                    |_| Ok(()),
+                )
+                .await;
+            wallet.set_dry_run(self.dry_run);
+            match res {
+                Err(ExecutionFailureKind::DryRun(report)) => Ok(report),
+                Err(error) => Err(BackendError::Io(error.to_string())),
+                Ok(_) => Err(BackendError::Io(
+                    "simulation unexpectedly did not return a dry-run report".into(),
+                )),
+            }
+        }
+
+        /// Build the accounts, serialized instruction, and program list for a Create transaction
+        /// using an already-opened wallet handle.
+        fn build_create_tx_with_wallet(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+            items: &[(ScheduleId, Schedule)],
+        ) -> Result<(Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError> {
             let creator = AccountId::new(
                 items
                     .first()
@@ -997,29 +2341,24 @@ mod backend_impl {
                     .1
                     .creator,
             );
-            let wallet = self.wallet()?;
-            Self::ensure_public_role(&wallet, creator, "creator")?;
+            Self::ensure_public_role(wallet, creator, "creator")?;
             let mut schedules = Vec::new();
             let mut accounts =
-                vec![Self::identity(&wallet, creator).select_program_actor_state(self.program)];
+                vec![Self::identity(wallet, creator).select_program_actor_state(self.program)];
             let mut seen_escrows = Vec::new();
             let mut batch_token_program: Option<AccountId> = None;
             for (id, state) in items {
                 if AccountId::new(state.creator) != creator {
                     return Err(BackendError::Io("a batch has one creator".into()));
                 }
+                Self::ensure_public_role(wallet, AccountId::new(state.beneficiary), "beneficiary")?;
                 Self::ensure_public_role(
-                    &wallet,
-                    AccountId::new(state.beneficiary),
-                    "beneficiary",
-                )?;
-                Self::ensure_public_role(
-                    &wallet,
+                    wallet,
                     AccountId::new(state.cancel_authority),
                     "cancel_authority",
                 )?;
                 Self::ensure_public_role(
-                    &wallet,
+                    wallet,
                     AccountId::new(state.milestone_authority),
                     "milestone_authority",
                 )?;
@@ -1050,7 +2389,7 @@ mod backend_impl {
                 let escrow = Self::escrow_program(n.asset);
                 if !seen_escrows.contains(&n.asset) {
                     accounts
-                        .push(Self::identity(&wallet, creator).select_program_actor_state(escrow));
+                        .push(Self::identity(wallet, creator).select_program_actor_state(escrow));
                     if let Asset::Token {
                         program,
                         definition,
@@ -1059,7 +2398,7 @@ mod backend_impl {
                         accounts.push(Self::nosign(definition, program));
                         if n.sponsor.is_some() {
                             accounts.push(
-                                Self::identity(&wallet, creator)
+                                Self::identity(wallet, creator)
                                     .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                             );
                         }
@@ -1074,7 +2413,7 @@ mod backend_impl {
                 schedules.push(n);
             }
             if let Some(program) = batch_token_program {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program(wallet, program)?;
                 accounts.push(Self::nosign(config_address(&self.program), self.program));
             }
             accounts.push(Self::nosign(
@@ -1093,8 +2432,160 @@ mod backend_impl {
             // definitions of one token program its holding): the wallet refuses a repeated actor.
             dedup_mentions(&mut accounts);
             let message = borsh::to_vec(&Instruction::Create { schedules }).expect("borsh");
-            drop(wallet);
-            self.runtime_send(accounts, message, programs, None)?;
+            Ok((accounts, message, programs))
+        }
+
+        /// Roll back any in-memory `self.map.next` increments for schedule ids that were never
+        /// committed to `self.map.ids` (e.g., failed send, dry run, or unconfirmed timeout).
+        fn rollback_uncommitted_ids(&mut self, items: &[(ScheduleId, Schedule)]) {
+            if let Some(min_id) = items.iter().map(|(id, _)| *id).min() {
+                if items.iter().all(|(id, _)| {
+                    !self.map.ids.contains_key(id) && !self.map.pending.contains_key(id)
+                }) {
+                    let floor = self
+                        .map
+                        .ids
+                        .keys()
+                        .chain(self.map.pending.keys())
+                        .max()
+                        .map_or(0, |max| max + 1);
+                    self.map.next = self.map.next.min(min_id.max(floor));
+                }
+            }
+        }
+
+        /// One Create transaction for every item (all from the same creator).
+        ///
+        /// When `preflight_batch` is true and not in `--dry-run` mode, simulates the batch first
+        /// and refuses to send if the simulation reverts (preventing a ~80M fee burn on a reverted
+        /// public batch). Reuses a single opened `WalletCore` handle throughout.
+        fn send_create(
+            &mut self,
+            items: &[(ScheduleId, Schedule)],
+            preflight_batch: bool,
+        ) -> Result<(), BackendError> {
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
+            self.send_create_with_opt_wallet(items, preflight_batch, &mut wallet_opt)
+        }
+
+        fn send_create_with_opt_wallet(
+            &mut self,
+            items: &[(ScheduleId, Schedule)],
+            preflight_batch: bool,
+            wallet_slot: &mut Option<WalletCore<SequencerClient>>,
+        ) -> Result<(), BackendError> {
+            let result = (|| -> Result<(), BackendError> {
+                if items.len() > crate::MAX_TOKEN_BATCH
+                    && items.iter().any(|(_, s)| s.token != [0u8; 32])
+                {
+                    return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
+                }
+                // Catch an already-existing schedule on chain before simulating so a re-sent
+                // create (after a timed-out send that landed) never triggers a raw program panic.
+                let target_addrs: Vec<(AccountId, String)> = items
+                    .iter()
+                    .map(|(id, state)| {
+                        let addr = schedule_address(
+                            &self.program,
+                            &AccountId::new(state.creator),
+                            &self.nonce(*id),
+                        );
+                        (addr, addr.to_string())
+                    })
+                    .collect();
+                let addr_strings: Vec<String> =
+                    target_addrs.iter().map(|(_, s)| s.clone()).collect();
+                let mut idx = 0usize;
+                super::check_create_schedules_not_on_chain(&addr_strings, |_| {
+                    let (addr, _) = target_addrs[idx];
+                    idx += 1;
+                    let bytes = self.public_state_rpc(addr, self.program)?;
+                    Ok(!bytes.is_empty())
+                })?;
+                if wallet_slot.is_none() {
+                    *wallet_slot = Some(self.wallet()?);
+                }
+                let wallet = wallet_slot.as_mut().expect("wallet initialized above");
+                if preflight_batch && !self.dry_run {
+                    let (sim_accounts, sim_message, sim_programs) =
+                        self.build_create_tx_with_wallet(wallet, items)?;
+                    let report = self.runtime.block_on(self.simulate_tx_with_wallet(
+                        wallet,
+                        sim_accounts,
+                        sim_message,
+                        sim_programs,
+                        None,
+                    ))?;
+                    let revert_reason = match report.as_ref() {
+                        DryRunReport::Public { revert_reason, .. } => revert_reason.as_deref(),
+                        DryRunReport::Private { .. } => None,
+                    };
+                    super::check_batch_simulation_revert(items.len(), revert_reason)?;
+                    let estimate = self.fee_estimate_with_wallet(wallet, &report)?;
+                    super::check_fee_reserve(&estimate)?;
+                }
+                let (accounts, message, programs) =
+                    self.build_create_tx_with_wallet(wallet, items)?;
+                let mut native_spent: u128 = 0;
+                let mut overflow = false;
+                for (_, s) in items {
+                    let add = if s.token == [0u8; 32] {
+                        s.total
+                    } else {
+                        self.sponsor.map_or(0, |sp| sp.deposit)
+                    };
+                    match native_spent.checked_add(add) {
+                        Some(v) => native_spent = v,
+                        None => overflow = true,
+                    }
+                }
+                let non_fee_delta = if overflow {
+                    None
+                } else {
+                    i128::try_from(native_spent).ok().map(|v| -v)
+                };
+                self.runtime_send_with_wallet(
+                    wallet,
+                    accounts,
+                    message,
+                    programs,
+                    None,
+                    non_fee_delta,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let timed_out = matches!(err, BackendError::NotConfirmed { .. })
+                    || super::is_inclusion_timeout_error(&err.to_string());
+                if timed_out && !self.dry_run {
+                    // The transaction was submitted and may still land on chain: record the
+                    // schedule id(s) locally as pending so a later `list` picks them up once they
+                    // exist and a subsequent `create` never reuses their nonce.
+                    let pending_entries: Vec<(ScheduleId, String)> = items
+                        .iter()
+                        .map(|(id, state)| {
+                            let address = schedule_address(
+                                &self.program,
+                                &AccountId::new(state.creator),
+                                &self.nonce(*id),
+                            );
+                            (*id, hex::encode(address.value()))
+                        })
+                        .collect();
+                    let mut tracker = super::PendingScheduleTracker {
+                        next: self.map.next,
+                        ids: self.map.ids.clone(),
+                        pending: self.map.pending.clone(),
+                    };
+                    tracker.record_pending(&pending_entries);
+                    self.map.next = tracker.next;
+                    self.map.pending = tracker.pending;
+                    let _ = self.persist();
+                } else {
+                    self.rollback_uncommitted_ids(items);
+                }
+                return Err(err);
+            }
             if !self.dry_run {
                 for (id, state) in items {
                     let address = schedule_address(
@@ -1103,8 +2594,13 @@ mod backend_impl {
                         &self.nonce(*id),
                     );
                     self.map.ids.insert(*id, hex::encode(address.value()));
+                    if *id >= self.map.next {
+                        self.map.next = id.saturating_add(1);
+                    }
                 }
                 self.persist()?;
+            } else {
+                self.rollback_uncommitted_ids(items);
             }
             Ok(())
         }
@@ -1115,29 +2611,69 @@ mod backend_impl {
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
         ) -> Result<(), BackendError> {
-            match self
-                .runtime
-                .block_on(self.send(accounts, message, programs, fee_payer))?
-            {
+            let mut wallet = self.wallet()?;
+            self.runtime_send_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                expected_non_fee_delta,
+            )
+        }
+
+        fn runtime_send_with_wallet(
+            &mut self,
+            wallet: &mut WalletCore<SequencerClient>,
+            accounts: Vec<AccountMention>,
+            message: Vec<u8>,
+            programs: Vec<AccountId>,
+            fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
+        ) -> Result<(), BackendError> {
+            let sent = self.runtime.block_on(self.send_with_wallet(
+                wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                expected_non_fee_delta,
+            ))?;
+            match sent {
                 Sent::Applied(last) => {
                     self.last = Some(last);
+                    self.invalidate_wallet_cache();
                     if let Ok(mut reads) = self.reads.lock() {
                         reads.clear();
                     }
                     Ok(())
                 }
-                // A dry run is not a write: the caller (the CLI's --dry-run) shows the report.
+                // A dry run is not a write: return `BackendError::DryRun` so the CLI prints it
+                // as a normal report (exit 0) instead of under "backend I/O error: dry run:".
+                // Compare the payer's balance with the fee reserve so `--dry-run` never says
+                // `action: applies` when the sequencer would refuse the transaction for its reserve.
                 Sent::DryRun(report) => {
-                    let text = format!("dry run:\n{report}");
+                    let estimate = self.fee_estimate_with_wallet(wallet, &report).ok();
+                    let text = match &estimate {
+                        Some(est) => super::annotate_dry_run_report(&report.to_string(), est),
+                        None => report.to_string(),
+                    };
+                    self.dry_estimate = estimate;
                     self.dry_report = Some(report);
-                    Err(BackendError::Io(text))
+                    Err(BackendError::DryRun(text))
                 }
             }
         }
 
-        /// The fee estimate of a dry-run report: who pays, and their pre-existing native balance.
-        fn fee_estimate(&self, report: &DryRunReport) -> Result<FeeEstimate, BackendError> {
+        /// The fee estimate of a dry-run report using an already-opened wallet handle (0 extra
+        /// wallet syncs): who pays, and their pre-existing native balance.
+        fn fee_estimate_with_wallet(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+            report: &DryRunReport,
+        ) -> Result<FeeEstimate, BackendError> {
             match report {
                 DryRunReport::Public {
                     fee,
@@ -1149,7 +2685,7 @@ mod backend_impl {
                     fee: *fee_at_head,
                     reserve: *reserve_at_head,
                     payer: FeePayer::Caller,
-                    available: Some(self.balances(fee.payer.into_value(), None)?.0),
+                    available: Some(self.balances_with_wallet(wallet, fee.payer, None)?.0),
                     revert_reason: revert_reason.clone(),
                 }),
                 DryRunReport::Private {
@@ -1158,10 +2694,8 @@ mod backend_impl {
                     // LEZ v0.4.1: a private transaction's fee must come from a pre-existing
                     // balance of the fee payer chosen by WalletCore (either a pre-funded private
                     // account or the public beneficiary caller), never from what the claim brings.
-                    let wallet = self.wallet()?;
                     let is_private_payer = wallet.get_account_private(fee.payer).is_some();
-                    drop(wallet);
-                    let held = self.balances(fee.payer.into_value(), None)?.0;
+                    let held = self.balances_with_wallet(wallet, fee.payer, None)?.0;
                     Ok(FeeEstimate::for_private_claim(
                         *fee_at_head,
                         fee.reserve,
@@ -1179,10 +2713,27 @@ mod backend_impl {
             state: &Schedule,
             event: &Event,
         ) -> Result<(), BackendError> {
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
+            self.send_op_with_opt_wallet(id, state, event, &mut wallet_opt)
+        }
+
+        fn send_op_with_opt_wallet(
+            &mut self,
+            id: ScheduleId,
+            state: &Schedule,
+            event: &Event,
+            wallet_slot: &mut Option<WalletCore<SequencerClient>>,
+        ) -> Result<(), BackendError> {
+            let public_target = self.public_claim_target.take();
+            let claim_target = self.claim_target.take();
+            let claim_as_of = self.claim_as_of.take();
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
+            if wallet_slot.is_none() {
+                *wallet_slot = Some(self.wallet()?);
+            }
+            let wallet = wallet_slot.as_mut().expect("wallet initialized above");
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state(wallet, address)?
                 .ok_or(BackendError::NotFound(id))?;
             let asset = chain.asset;
             let escrow = Self::escrow_program(asset);
@@ -1191,15 +2742,15 @@ mod backend_impl {
                 .take()
                 .map(AccountId::new)
                 .unwrap_or_else(|| AccountId::new(state.beneficiary));
-            Self::ensure_public_role(&wallet, caller, "caller")?;
+            Self::ensure_public_role(wallet, caller, "caller")?;
             let mut accounts = vec![
-                Self::identity(&wallet, caller).select_program_actor_state(self.program),
+                Self::identity(wallet, caller).select_program_actor_state(self.program),
                 Self::nosign(address, self.program),
                 Self::nosign(address, escrow),
             ];
             if matches!(event, Event::Claimed { .. } | Event::Cancelled { .. }) {
                 if let Asset::Token { program, .. } = asset {
-                    self.verify_token_program(&wallet, program)?;
+                    self.verify_token_program(wallet, program)?;
                     accounts.push(Self::nosign(config_address(&self.program), self.program));
                 }
             }
@@ -1208,23 +2759,17 @@ mod backend_impl {
             let fee_payer = None;
             let instruction = match event {
                 Event::Claimed { to_private, at, .. } => {
-                    // The queued target is used up by this claim either way, and only a private
-                    // claim goes anywhere but the beneficiary's own account.
-                    let queued = self.claim_target.take();
-                    let target = match (*to_private, queued) {
-                        (true, Some(target)) => target,
-                        _ => AccountId::new(state.beneficiary),
-                    };
-                    let private = if *to_private {
-                        wallet.resolve_private_account(target)
-                    } else {
-                        None
-                    };
-                    if *to_private && private.is_none() {
-                        return Err(BackendError::Io(
-                            "the claim target is not a private account of this wallet".into(),
-                        ));
-                    }
+                    // The queued targets were already taken at the top of `send_op` so an early
+                    // error can never leave a stale target behind. Private claims resolve via
+                    // `resolve_claim_destination` (PR3); public claims go to `public_target`
+                    // when explicitly set (e.g., a token's dedicated account), else the
+                    // beneficiary's own account.
+                    let (target, private) = super::resolve_claim_destination(
+                        *to_private,
+                        AccountId::new(state.beneficiary),
+                        claim_target,
+                        |t| wallet.resolve_private_account(t),
+                    )?;
                     let destination = match private {
                         Some(identity) => {
                             let opening = random32()?;
@@ -1259,20 +2804,31 @@ mod backend_impl {
                             let _ = target;
                             if wallet.resolve_private_account(caller).is_none() {
                                 accounts.push(
-                                    Self::identity(&wallet, caller)
+                                    Self::identity(wallet, caller)
                                         .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                                 );
                             }
                             alias
                         }
                         None => {
-                            accounts.push(
-                                Self::identity(&wallet, target).select_program_actor_state(escrow),
-                            );
-                            target
+                            let dest = match public_target {
+                                Some(dest) => {
+                                    Self::ensure_public_role(wallet, dest, "destination")?;
+                                    dest
+                                }
+                                None => target,
+                            };
+                            if dest == caller {
+                                accounts.push(
+                                    Self::identity(wallet, dest).select_program_actor_state(escrow),
+                                );
+                            } else {
+                                accounts.push(Self::nosign(dest, escrow));
+                            }
+                            dest
                         }
                     };
-                    let as_of = self.claim_as_of.take().map_or(*at, |now| now.min(*at));
+                    let as_of = claim_as_of.map_or(*at, |now| now.min(*at));
                     Instruction::ClaimAsOf {
                         schedule: address,
                         to: destination,
@@ -1283,11 +2839,11 @@ mod backend_impl {
                 Event::Cancelled { .. } => {
                     let creator = AccountId::new(state.creator);
                     accounts
-                        .push(Self::identity(&wallet, creator).select_program_actor_state(escrow));
+                        .push(Self::identity(wallet, creator).select_program_actor_state(escrow));
                     if chain.float > 0 {
                         accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                         accounts.push(
-                            Self::identity(&wallet, creator)
+                            Self::identity(wallet, creator)
                                 .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                         );
                     }
@@ -1306,7 +2862,7 @@ mod backend_impl {
                     }
                 }
                 Event::BeneficiaryTransferred { new, .. } => {
-                    Self::ensure_public_role(&wallet, AccountId::new(*new), "new_beneficiary")?;
+                    Self::ensure_public_role(wallet, AccountId::new(*new), "new_beneficiary")?;
                     accounts.push(clock_mention);
                     Instruction::TransferBeneficiary {
                         schedule: address,
@@ -1320,15 +2876,47 @@ mod backend_impl {
                 accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                 let creator = AccountId::new(state.creator);
                 accounts.push(
-                    Self::identity(&wallet, creator)
+                    Self::identity(wallet, creator)
                         .without_signing()
                         .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
                 );
             }
             dedup_mentions(&mut accounts);
-            drop(wallet);
+            let non_fee_delta = match (&instruction, event) {
+                (Instruction::ClaimAsOf { to, to_private, .. }, Event::Claimed { amount, .. }) => {
+                    if !*to_private && matches!(asset, Asset::Native) && *to == caller {
+                        i128::try_from(*amount).ok()
+                    } else if chain.float > 0 && state.creator == *caller.value() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+                (Instruction::Cancel { .. }, _) => {
+                    if matches!(asset, Asset::Native) || chain.float > 0 {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+                (
+                    Instruction::MakeIrrevocable { .. }
+                    | Instruction::SignalMilestone { .. }
+                    | Instruction::TransferBeneficiary { .. },
+                    _,
+                ) => Some(0),
+                _ => None,
+            };
             let message = borsh::to_vec(&instruction).expect("borsh");
-            self.runtime_send(accounts, message, self.programs_for(asset), fee_payer)
+            let programs = self.programs_for(asset);
+            self.runtime_send_with_wallet(
+                wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                non_fee_delta,
+            )
         }
     }
 
@@ -1418,8 +3006,52 @@ mod backend_impl {
                 holding: holder,
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], None)?;
+            self.runtime_send(accounts, message, vec![token_program], None, Some(0))?;
             Ok(definition.into_value())
+        }
+
+        /// Create one new public account in the wallet folder and persist it to `storage.json`.
+        /// Returns the new account's 32-byte id.
+        ///
+        /// Note on labels: `WalletCore` (`wallet` crate in LEZ v0.4.1) stores only cryptographic
+        /// keys in `KeyChain` (`storage.json`) and has no account-label field; Vest keeps labels
+        /// in its own `NameBook` (`vesting-names.json`) and `settings.json` (`added_tokens`).
+        pub fn create_public_account(&self) -> Result<[u8; 32], BackendError> {
+            let mut wallet = self.wallet()?;
+            let id = wallet.create_new_account_public(None).0;
+            wallet
+                .store_persistent_data()
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            Ok(id.into_value())
+        }
+
+        /// Send `amount` native LEZ (base units) from public account `from` (signing and paying
+        /// the fee) to public account `to`.
+        pub fn native_transfer(
+            &mut self,
+            from: [u8; 32],
+            to: [u8; 32],
+            amount: u128,
+        ) -> Result<(), BackendError> {
+            let from = AccountId::new(from);
+            let to = AccountId::new(to);
+            let wallet = self.wallet()?;
+            Self::ensure_public_role(&wallet, from, "from")?;
+            Self::ensure_public_role(&wallet, to, "to")?;
+            let accounts = vec![
+                Self::identity(&wallet, from).select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(to, NATIVE_TOKEN_PROGRAM_ID),
+            ];
+            drop(wallet);
+            let message = borsh::to_vec(&lee_core::native_token::Message::Transfer { to, amount })
+                .expect("borsh");
+            self.runtime_send(
+                accounts,
+                message,
+                Vec::new(),
+                None,
+                i128::try_from(amount).ok().map(|v| -v),
+            )
         }
 
         /// Token program helper: an empty holding of `definition` on `account` (a public signer, or
@@ -1444,36 +3076,214 @@ mod backend_impl {
                 definition: AccountId::new(definition),
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], fee_payer)
+            self.runtime_send(accounts, message, vec![token_program], fee_payer, Some(0))
+        }
+
+        /// Resolve the token-holding account for `(owner, definition)` under the single destination
+        /// rule shared by the module, CLI `summary`, and CLI `claim`:
+        /// (a) `owner` itself if it already holds `definition`,
+        /// (b) the fixed ATA PDA under `ata_program` if it already exists on chain,
+        /// (c) any other ordinary public account in the wallet that already holds `definition`,
+        /// (d) else the fixed ATA PDA with `exists = false`.
+        pub fn token_account_for(
+            &self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+        ) -> Result<TokenAccount, BackendError> {
+            let token_program = self.token_program.ok_or_else(|| {
+                BackendError::Io(
+                    "token_account_for needs --token-program (or network profile)".into(),
+                )
+            })?;
+            let ata_program = self.ata_program.ok_or_else(|| {
+                BackendError::Io(
+                    "token_account_for needs --ata-program (or network profile programs.ata)"
+                        .into(),
+                )
+            })?;
+            let decode_holding = |bytes: &[u8]| match token_core::TokenState::decode(bytes) {
+                Some(token_core::TokenState::Holding(h)) => {
+                    Some((h.definition_id.into_value(), h.balance))
+                }
+                _ => None,
+            };
+            // Check owner and fixed ATA directly via RPC first (0 wallet syncs on the common path).
+            let owner_state = self.public_state_rpc(AccountId::new(owner), token_program)?;
+            let owner_holding = decode_holding(&owner_state);
+            let (ata, _seed) = derive_token_account(
+                ata_program.into_value(),
+                token_program.into_value(),
+                owner,
+                definition,
+            );
+            if owner_holding.is_some_and(|(def, _)| def == definition) {
+                return Ok(resolve_token_account(
+                    owner,
+                    definition,
+                    owner_holding,
+                    ata,
+                    None,
+                    &[],
+                ));
+            }
+            let ata_state = self.public_state_rpc(AccountId::new(ata), token_program)?;
+            let ata_holding = decode_holding(&ata_state);
+            if ata_holding.is_some_and(|(def, _)| def == definition) {
+                return Ok(resolve_token_account(
+                    owner,
+                    definition,
+                    owner_holding,
+                    ata,
+                    ata_holding,
+                    &[],
+                ));
+            }
+            let wallet = self.wallet()?;
+            let other_public: Vec<AccountId> = wallet
+                .storage()
+                .key_chain()
+                .public_account_ids()
+                .map(|(id, _)| id)
+                .filter(|id| *id.value() != owner && *id.value() != ata)
+                .collect();
+            let mut wallet_holdings = Vec::new();
+            for id in other_public {
+                if let Ok(state) = self.public_state_rpc(id, token_program) {
+                    if let Some((def, bal)) = decode_holding(&state) {
+                        wallet_holdings.push((id.into_value(), def, bal));
+                    }
+                }
+            }
+            Ok(resolve_token_account(
+                owner,
+                definition,
+                owner_holding,
+                ata,
+                ata_holding,
+                &wallet_holdings,
+            ))
+        }
+
+        fn build_create_token_account_tx_with_wallet(
+            &self,
+            wallet: &WalletCore<SequencerClient>,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<([u8; 32], Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError>
+        {
+            let token_program = self.token_program.ok_or_else(|| {
+                BackendError::Io(
+                    "create_token_account needs --token-program (or network profile)".into(),
+                )
+            })?;
+            let ata_program = self.ata_program.ok_or_else(|| {
+                BackendError::Io(
+                    "create_token_account needs --ata-program (or network profile programs.ata)"
+                        .into(),
+                )
+            })?;
+            let owner_id = AccountId::new(owner);
+            let def_id = AccountId::new(definition);
+            let payer_id = AccountId::new(fee_payer);
+            Self::ensure_public_role(wallet, owner_id, "owner")?;
+            Self::ensure_public_role(wallet, payer_id, "fee_payer")?;
+            let (ata, _seed) = derive_token_account(
+                ata_program.into_value(),
+                token_program.into_value(),
+                owner,
+                definition,
+            );
+            let mut accounts = vec![
+                Self::identity(wallet, payer_id).select_program_actor_state(ata_program),
+                Self::nosign(AccountId::new(ata), token_program),
+                Self::nosign(def_id, token_program),
+            ];
+            dedup_mentions(&mut accounts);
+            let message = encode_ata_create(token_program.into_value(), owner, definition);
+            let programs = vec![ata_program, token_program];
+            Ok((ata, accounts, message, programs))
+        }
+
+        /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
+        /// return its fee estimate without submitting anything (reuses a recent wallet sync when
+        /// fresh within `WALLET_SYNC_CACHE_TTL`).
+        pub fn estimate_create_token_account_fee(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<FeeEstimate, BackendError> {
+            let (mut wallet, stamp) = self.wallet_for_dry_run()?;
+            let (_ata, accounts, message, programs) = self
+                .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
+            let report = self.runtime.block_on(self.simulate_tx_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                None,
+            ))?;
+            let est = self.fee_estimate_with_wallet(&wallet, &report)?;
+            self.return_dry_run_wallet(wallet, stamp);
+            Ok(est)
+        }
+
+        /// Create the fixed token account (ATA) for `(owner, definition)` via
+        /// `ata_core::Message::Create`. Anyone may create it; `fee_payer` signs and pays the fee.
+        pub fn create_token_account(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<[u8; 32], BackendError> {
+            let mut wallet = self.wallet()?;
+            let (ata, accounts, message, programs) = self
+                .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
+            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, None, Some(0))?;
+            Ok(ata)
         }
 
         /// The wallet's accounts: `(account, private, native balance)`. Public accounts are the
         /// ones it can sign for; private ones are those it holds the keys of. A balance that
-        /// cannot be read is reported as 0.
+        /// cannot be read is reported as 0. Reuses one opened wallet handle across all accounts
+        /// instead of re-opening `WalletCore::new_update_chain` per account.
         pub fn wallet_accounts(&self) -> Result<Vec<([u8; 32], bool, u128)>, BackendError> {
             let wallet = self.wallet()?;
+            let (storage_len, storage_mtime) = self.storage_fingerprint();
+            let stamp = super::WalletSyncStamp {
+                synced_at: std::time::Instant::now(),
+                gas_limit: self.gas_limit,
+                storage_len,
+                storage_mtime,
+            };
             let chain = wallet.storage().key_chain();
-            let public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
-            let private: Vec<AccountId> = chain.private_account_ids().map(|(id, _)| id).collect();
-            drop(wallet);
-            let mut out = Vec::new();
+            let mut public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
+            let mut private: Vec<AccountId> =
+                chain.private_account_ids().map(|(id, _)| id).collect();
+            // Sort deterministically so HashMap iteration order in KeyChain never shuffles the
+            // wallet's default account across refreshes ("Acting for …").
+            public.sort_by_key(|a| *a.value());
+            private.sort_by_key(|a| *a.value());
+            let mut out = Vec::with_capacity(public.len() + private.len());
             for (ids, is_private) in [(public, false), (private, true)] {
                 for id in ids {
-                    let native = self.balances(id.into_value(), None).map_or(0, |(n, _)| n);
+                    let native = self
+                        .balances_with_wallet(&wallet, id, None)
+                        .map_or(0, |(n, _)| n);
                     out.push((id.into_value(), is_private, native));
                 }
             }
+            self.return_dry_run_wallet(wallet, stamp);
             Ok(out)
         }
 
-        /// Native and token balances of a public account, or of a private account of the wallet.
-        pub fn balances(
+        fn balances_with_wallet(
             &self,
-            account: [u8; 32],
+            wallet: &WalletCore<SequencerClient>,
+            account: AccountId,
             token_program: Option<[u8; 32]>,
         ) -> Result<(u128, Option<u128>), BackendError> {
-            let account = AccountId::new(account);
-            let wallet = self.wallet()?;
             let token = |bytes: &[u8]| match token_core::TokenState::decode(bytes) {
                 Some(token_core::TokenState::Holding(h)) => h.balance,
                 _ => 0,
@@ -1487,7 +3297,7 @@ mod backend_impl {
                 return Ok((native, t));
             }
             let native_state = self.runtime.block_on(Self::public_state(
-                &wallet,
+                wallet,
                 account,
                 NATIVE_TOKEN_PROGRAM_ID,
             ))?;
@@ -1495,13 +3305,23 @@ mod backend_impl {
                 .map_err(|e| BackendError::Decode(e.to_string()))?;
             let t = match token_program {
                 Some(t) => Some(token(&self.runtime.block_on(Self::public_state(
-                    &wallet,
+                    wallet,
                     account,
                     AccountId::new(t),
                 ))?)),
                 None => None,
             };
             Ok((native, t))
+        }
+
+        /// Native and token balances of a public account, or of a private account of the wallet.
+        pub fn balances(
+            &self,
+            account: [u8; 32],
+            token_program: Option<[u8; 32]>,
+        ) -> Result<(u128, Option<u128>), BackendError> {
+            let wallet = self.wallet()?;
+            self.balances_with_wallet(&wallet, AccountId::new(account), token_program)
         }
     }
 
@@ -1624,24 +3444,18 @@ mod backend_impl {
 
     impl Backend for LezBackend {
         /// The chain's clock (the last block's timestamp), failing explicitly on RPC/decode error.
+        /// Reads directly via RPC without syncing `WalletCore`.
         fn try_now(&self) -> Result<Timestamp, BackendError> {
-            self.runtime.block_on(async {
-                let wallet = self.wallet()?;
-                let state = Self::public_state(
-                    &wallet,
-                    clock::CLOCK_PROGRAM_ACCOUNT_ID,
-                    clock::clock_account_id(),
-                )
-                .await
+            let state = self
+                .public_state_rpc(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id())
                 .map_err(|e| BackendError::Io(format!("could not read the chain's clock: {e}")))?;
-                let (_, timestamp): (u64, u64) = borsh::from_slice(&state).map_err(|e| {
-                    BackendError::Decode(format!("could not read the chain's clock: {e}"))
-                })?;
-                if timestamp == 0 {
-                    return Err(BackendError::Io("could not read the chain's clock".into()));
-                }
-                Ok(timestamp)
-            })
+            let (_, timestamp): (u64, u64) = borsh::from_slice(&state).map_err(|e| {
+                BackendError::Decode(format!("could not read the chain's clock: {e}"))
+            })?;
+            if timestamp == 0 {
+                return Err(BackendError::Io("could not read the chain's clock".into()));
+            }
+            Ok(timestamp)
         }
 
         /// The chain's clock (the last block's timestamp).
@@ -1651,12 +3465,11 @@ mod backend_impl {
 
         fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
             let address = self.address_of(id)?;
-            let wallet = self.wallet()?;
             let chain = self
-                .chain_state(&wallet, address)?
+                .chain_state_rpc(address)?
                 .ok_or(BackendError::NotFound(id))?;
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
             chain
                 .schedule
@@ -1671,20 +3484,32 @@ mod backend_impl {
         fn next_id(&mut self) -> ScheduleId {
             let id = self.map.next;
             self.map.next += 1;
-            let _ = self.persist();
             id
         }
 
         fn list(&self) -> Vec<(ScheduleId, Schedule)> {
-            self.map
-                .ids
-                .keys()
-                .filter_map(|id| self.load(*id).ok().map(|state| (*id, state)))
+            let mut ids: Vec<ScheduleId> = self.map.ids.keys().copied().collect();
+            for &id in self.map.pending.keys() {
+                if !self.map.ids.contains_key(&id) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.into_iter()
+                .filter_map(|id| self.load(id).ok().map(|state| (id, state)))
                 .collect()
         }
 
         fn set_claim_target(&mut self, target: [u8; 32]) {
             self.claim_target = Some(AccountId::new(target));
+        }
+
+        fn set_public_claim_target(&mut self, target: [u8; 32]) {
+            self.public_claim_target = Some(AccountId::new(target));
+        }
+
+        fn clear_public_claim_target(&mut self) {
+            self.public_claim_target = None;
         }
 
         fn set_claim_as_of(&mut self, as_of: Timestamp) {
@@ -1701,7 +3526,7 @@ mod backend_impl {
                 .take()
                 .ok_or_else(|| BackendError::Io("store() must precede submit()".into()))?;
             match event {
-                Event::Created { .. } => self.send_create(&[(id, state)]),
+                Event::Created { .. } => self.send_create(&[(id, state)], false),
                 _ => self.send_op(id, &state, event),
             }
         }
@@ -1712,11 +3537,13 @@ mod backend_impl {
         ) -> Result<(), BackendError> {
             let creates: Vec<(ScheduleId, Schedule)> =
                 items.iter().map(|(id, s, _)| (*id, s.clone())).collect();
-            self.send_create(&creates)
+            self.send_create(&creates, true)
         }
 
         /// The wallet's dry run of the transaction `submit` would send (the same accounts, the
         /// same instruction, simulated at the head fee state; nothing is proven or sent).
+        /// Reuses a recently synced `WalletCore` handle when fresh within `WALLET_SYNC_CACHE_TTL`
+        /// so `Check claim` skips repeating `WalletCore::new_update_chain`.
         fn estimate_fee(
             &mut self,
             id: ScheduleId,
@@ -1726,9 +3553,14 @@ mod backend_impl {
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
+            self.dry_estimate = None;
+            let (wallet, stamp) = self.wallet_for_dry_run()?;
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = Some(wallet);
             let sent = match event {
-                Event::Created { .. } => self.send_create(&[(id, state.clone())]),
-                _ => self.send_op(id, state, event),
+                Event::Created { .. } => {
+                    self.send_create_with_opt_wallet(&[(id, state.clone())], false, &mut wallet_opt)
+                }
+                _ => self.send_op_with_opt_wallet(id, state, event, &mut wallet_opt),
             };
             self.dry_run = was;
             let report = match (self.dry_report.take(), sent) {
@@ -1738,7 +3570,1047 @@ mod backend_impl {
                     return Err(BackendError::Io("the dry run reported nothing".into()))
                 }
             };
-            self.fee_estimate(&report).map(Some)
+            let wallet = match wallet_opt {
+                Some(wallet) => wallet,
+                None => self.wallet()?,
+            };
+            let est = match self.dry_estimate.take() {
+                Some(est) => est,
+                None => self.fee_estimate_with_wallet(&wallet, &report)?,
+            };
+            self.return_dry_run_wallet(wallet, stamp);
+            Ok(Some(est))
         }
+
+        fn token_account_for(
+            &self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+        ) -> Result<Option<TokenAccount>, BackendError> {
+            if self.token_program.is_none() || self.ata_program.is_none() {
+                return Ok(None);
+            }
+            LezBackend::token_account_for(self, owner, definition).map(Some)
+        }
+
+        fn estimate_create_token_account_fee(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<Option<FeeEstimate>, BackendError> {
+            LezBackend::estimate_create_token_account_fee(self, owner, definition, fee_payer)
+                .map(Some)
+        }
+
+        fn create_token_account(
+            &mut self,
+            owner: [u8; 32],
+            definition: [u8; 32],
+            fee_payer: [u8; 32],
+        ) -> Result<[u8; 32], BackendError> {
+            LezBackend::create_token_account(self, owner, definition, fee_payer)
+        }
+    }
+
+    #[cfg(test)]
+    mod lez_tests {
+        use super::*;
+        use vesting_core::{CreateParams, ScheduleKind};
+
+        fn temp_lez_backend(tag: &str) -> (LezBackend, PathBuf) {
+            let dir = std::env::temp_dir().join(format!(
+                "vest-sdk-lez-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("storage.json"), b"{}").unwrap();
+            let map_path = dir.join("map.json");
+            let backend = LezBackend::open_with_password(
+                "http://127.0.0.1:9",
+                &dir,
+                [0xAA; 32],
+                None,
+                &map_path,
+                Some(String::new()),
+            )
+            .unwrap();
+            (backend, dir)
+        }
+
+        fn dummy_schedule(token: [u8; 32]) -> Schedule {
+            let (state, _) = vesting_core::create(
+                CreateParams {
+                    creator: [0x01; 32],
+                    beneficiary: [0x02; 32],
+                    token,
+                    total: 1_000,
+                    kind: ScheduleKind::Linear {
+                        start: 0,
+                        end: 1_000,
+                    },
+                    cancelable: Some(true),
+                    transferable: Some(false),
+                    cancel_authority: None,
+                    milestone_authority: None,
+                },
+                500,
+            )
+            .unwrap();
+            state
+        }
+
+        #[test]
+        fn send_op_takes_claim_targets_and_as_of_before_first_error() {
+            let (mut backend, dir) = temp_lez_backend("send-op-take");
+            let state = dummy_schedule([0; 32]);
+            let event = Event::Claimed {
+                amount: 500,
+                claimed_total: 500,
+                at: 500,
+                to_private: false,
+            };
+
+            backend.set_public_claim_target([0x33; 32]);
+            backend.set_claim_target([0x44; 32]);
+            backend.set_claim_as_of(500);
+            assert!(backend.public_claim_target.is_some());
+            assert!(backend.claim_target.is_some());
+            assert!(backend.claim_as_of.is_some());
+
+            // Schedule id 999 is absent from the map, so `self.address_of(id)?` fails immediately.
+            let err = backend.send_op(999, &state, &event).unwrap_err();
+            assert!(matches!(err, BackendError::NotFound(999)), "{err:?}");
+            assert!(
+                backend.public_claim_target.is_none(),
+                "public_claim_target must be taken before the first `?`"
+            );
+            assert!(
+                backend.claim_target.is_none(),
+                "claim_target must be taken before the first `?`"
+            );
+            assert!(
+                backend.claim_as_of.is_none(),
+                "claim_as_of must be taken before the first `?`"
+            );
+
+            // `clear_public_claim_target` clears a queued public destination directly.
+            backend.set_public_claim_target([0x55; 32]);
+            assert!(backend.public_claim_target.is_some());
+            backend.clear_public_claim_target();
+            assert!(backend.public_claim_target.is_none());
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn send_create_statically_refuses_token_batch_over_60() {
+            let (mut backend, dir) = temp_lez_backend("token-batch");
+            let tok = dummy_schedule([0x77; 32]);
+            let items: Vec<(ScheduleId, Schedule)> = (0..61).map(|i| (i, tok.clone())).collect();
+            let err = backend.send_create(&items, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("backend I/O error: {}", crate::MAX_TOKEN_BATCH_MSG)
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_batch_simulation_revert, resolve_claim_destination};
+    use crate::BackendError;
+
+    #[test]
+    fn batch_simulation_revert_refuses_submission_with_clear_message() {
+        // Non-reverting simulation is allowed to proceed.
+        assert!(check_batch_simulation_revert(120, None).is_ok());
+
+        // Reverting simulation refuses with batch size, reason, and clear non-submission notice.
+        let err = check_batch_simulation_revert(130, Some("Execution exceeded its cycle budget"))
+            .unwrap_err();
+        match err {
+            BackendError::Io(msg) => {
+                assert!(msg.contains("130"), "expected batch size in: {msg}");
+                assert!(
+                    msg.contains("Execution exceeded its cycle budget"),
+                    "expected revert reason in: {msg}"
+                );
+                assert!(
+                    msg.contains("refusing to send") && msg.contains("nothing was submitted"),
+                    "expected clear refusal in: {msg}"
+                );
+            }
+            other => panic!("expected BackendError::Io, got {other:?}"),
+        }
+
+        // Empty revert string still refuses rather than sending.
+        let empty_err = check_batch_simulation_revert(50, Some("   ")).unwrap_err();
+        assert!(empty_err.to_string().contains("refusing to send"));
+    }
+
+    #[cfg(feature = "names")]
+    #[test]
+    fn get_actor_state_request_builds_actor_struct_not_bare_string() {
+        use logos_rpc::{json, Client, MockRpc};
+        use std::sync::Arc;
+
+        let rpc = Arc::new(MockRpc::new());
+        let cfg_acct = "3AZ2rjYYexampleConfigAccount";
+        let program = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE";
+        rpc.push_ok("getAccountView", json!(null));
+        let client = Client::new(rpc.clone());
+        assert_eq!(
+            client.get_actor_state(cfg_acct, program).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "getAccountView");
+        assert_eq!(
+            calls[0].params,
+            json!([{ "account_id": cfg_acct, "program_account_id": program }])
+        );
+        assert!(
+            !calls[0].params[0].is_string(),
+            "getAccountView must never send a bare string account param"
+        );
+    }
+
+    #[cfg(all(feature = "lez", feature = "guard"))]
+    #[test]
+    fn fetch_on_chain_config_uses_actor_struct_and_fails_closed() {
+        use logos_rpc::{json, Client, MockRpc, RpcError};
+        use std::sync::Arc;
+
+        let program = [0x11u8; 32];
+        let token_program = [0x22u8; 32];
+        let program_id = lee_core::account::AccountId::new(program);
+        let cfg_id = vesting_program::config_address(&program_id);
+        let cfg_state = vesting_program::ConfigState {
+            tag: vesting_program::CONFIG_STATE_TAG,
+            version: vesting_program::CONFIG_VERSION,
+            token_program: lee_core::account::AccountId::new(token_program),
+        };
+        let encoded = borsh::to_vec(&cfg_state).unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        // 1. Valid initialized config.
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program_id.to_string(): encoded } } }),
+        );
+        // 2. Uninitialized account (null).
+        rpc.push_ok("getAccountView", json!(null));
+        // 3. Uninitialized actor state (program absent in actor_states).
+        rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+        // 4. Corrupt borsh bytes -> fail closed.
+        rpc.push_ok(
+            "getAccountView",
+            json!({ "data": { "actor_states": { program_id.to_string(): [1, 2, 3] } } }),
+        );
+        // 5. RPC error -> fail closed.
+        rpc.push(
+            "getAccountView",
+            Err(RpcError::Server {
+                code: -32602,
+                message: "invalid params".into(),
+            }),
+        );
+
+        let client = Client::new(rpc.clone());
+        let got = super::fetch_on_chain_config_with_client(&client, program).unwrap();
+        assert_eq!(got, Some(cfg_state));
+        assert_eq!(
+            super::fetch_on_chain_config_with_client(&client, program).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::fetch_on_chain_config_with_client(&client, program).unwrap(),
+            None
+        );
+        assert!(super::fetch_on_chain_config_with_client(&client, program).is_err());
+        assert!(super::fetch_on_chain_config_with_client(&client, program).is_err());
+
+        // Every request must send the Actor struct `{ account_id, program_account_id }`, never a bare string.
+        let calls = rpc.calls();
+        assert_eq!(calls.len(), 5);
+        for call in calls {
+            assert_eq!(call.method, "getAccountView");
+            let arr = call.params.as_array().expect("params must be an array");
+            assert_eq!(arr.len(), 1);
+            assert!(
+                !arr[0].is_string(),
+                "getAccountView must never send a bare string account param"
+            );
+            assert_eq!(
+                arr[0],
+                json!({
+                    "account_id": cfg_id.to_string(),
+                    "program_account_id": program_id.to_string(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn pr3_lez_rejects_private_claim_target_not_in_wallet_private_accounts() {
+        let beneficiary = [1u8; 32];
+        let public_account = [2u8; 32];
+        let private_account = [3u8; 32];
+
+        let resolve = |id: [u8; 32]| (id == private_account).then_some("priv-identity");
+
+        // Target is a public (or unknown) account: rejected before building any tx.
+        let err = resolve_claim_destination(true, beneficiary, Some(public_account), resolve)
+            .unwrap_err();
+        match err {
+            BackendError::Io(msg) => {
+                assert_eq!(
+                    msg,
+                    "the claim target is not a private account of this wallet"
+                );
+            }
+            other => panic!("expected BackendError::Io, got {other:?}"),
+        }
+
+        // No queued target falls back to the (public) beneficiary: also rejected.
+        let fallback_err = resolve_claim_destination(true, beneficiary, None, resolve).unwrap_err();
+        assert!(fallback_err
+            .to_string()
+            .contains("not a private account of this wallet"));
+
+        // A real private account of the wallet is accepted.
+        let ok =
+            resolve_claim_destination(true, beneficiary, Some(private_account), resolve).unwrap();
+        assert_eq!(ok, (private_account, Some("priv-identity")));
+
+        // A public claim ignores any stale queued target and never requires a private account.
+        let pub_ok = resolve_claim_destination(
+            false,
+            beneficiary,
+            Some(private_account),
+            |_| -> Option<&str> { panic!("public claim must not resolve private accounts") },
+        )
+        .unwrap();
+        assert_eq!(pub_ok, (beneficiary, None));
+    }
+
+    #[test]
+    fn pr3_lez_client_claim_private_refuses_public_target_via_wallet_lookup() {
+        use crate::{AccountRef, Backend, Client, ScheduleId};
+        use std::collections::BTreeMap;
+        use vesting_core::{CreateParams, Event, Schedule, Timestamp};
+
+        struct WalletLookupBackend {
+            now: Timestamp,
+            next: ScheduleId,
+            schedules: BTreeMap<ScheduleId, Schedule>,
+            pending: Option<(ScheduleId, Schedule)>,
+            claim_target: Option<[u8; 32]>,
+            private_accounts: Vec<[u8; 32]>,
+            submitted_txs: usize,
+        }
+
+        impl Backend for WalletLookupBackend {
+            fn now(&self) -> Timestamp {
+                self.now
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                self.schedules
+                    .get(&id)
+                    .cloned()
+                    .ok_or(BackendError::NotFound(id))
+            }
+            fn store(&mut self, id: ScheduleId, state: &Schedule) -> Result<(), BackendError> {
+                self.pending = Some((id, state.clone()));
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                let id = self.next;
+                self.next += 1;
+                id
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                self.schedules
+                    .iter()
+                    .map(|(&id, s)| (id, s.clone()))
+                    .collect()
+            }
+            fn set_claim_target(&mut self, target: [u8; 32]) {
+                self.claim_target = Some(target);
+            }
+            fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
+                let (id, state) = self.pending.take().unwrap();
+                let target = self.claim_target.take();
+                if let Event::Claimed { to_private, .. } = event {
+                    let private_accounts = &self.private_accounts;
+                    resolve_claim_destination(*to_private, state.beneficiary, target, |t| {
+                        private_accounts.contains(&t).then_some(t)
+                    })?;
+                }
+                self.submitted_txs += 1;
+                self.schedules.insert(id, state);
+                Ok(())
+            }
+            fn estimate_fee(
+                &mut self,
+                _id: ScheduleId,
+                state: &Schedule,
+                event: &Event,
+            ) -> Result<Option<crate::FeeEstimate>, BackendError> {
+                let target = self.claim_target.take();
+                if let Event::Claimed { to_private, .. } = event {
+                    let private_accounts = &self.private_accounts;
+                    resolve_claim_destination(*to_private, state.beneficiary, target, |t| {
+                        private_accounts.contains(&t).then_some(t)
+                    })?;
+                }
+                Ok(None)
+            }
+        }
+
+        let creator = [0x01; 32];
+        let beneficiary_public = [0x02; 32];
+        let other_public = [0x03; 32];
+        let private_acct = [0x04; 32];
+
+        let backend = WalletLookupBackend {
+            now: 500,
+            next: 0,
+            schedules: BTreeMap::new(),
+            pending: None,
+            claim_target: None,
+            private_accounts: vec![private_acct],
+            submitted_txs: 0,
+        };
+        let mut client = Client::new(backend);
+        let (id, _, _) = client
+            .create(CreateParams::linear(
+                creator,
+                beneficiary_public,
+                [0u8; 32],
+                1_000,
+                0,
+                1_000,
+            ))
+            .unwrap();
+        assert_eq!(client.backend().submitted_txs, 1);
+
+        // Even when CLI `claim --to-private <public>` wraps a PUBLIC account in AccountRef::private,
+        // the LEZ wallet lookup refuses both `pre_claim_summary` and `claim_private` before submit.
+        let sum_err = client
+            .pre_claim_summary(id, beneficiary_public, AccountRef::private(other_public))
+            .unwrap_err();
+        assert!(
+            sum_err
+                .to_string()
+                .contains("not a private account of this wallet"),
+            "{sum_err}"
+        );
+        let claim_err = client
+            .claim_private(id, beneficiary_public, AccountRef::private(other_public))
+            .unwrap_err();
+        assert!(
+            claim_err
+                .to_string()
+                .contains("not a private account of this wallet"),
+            "{claim_err}"
+        );
+        assert_eq!(client.backend().submitted_txs, 1);
+        assert_eq!(client.backend().load(id).unwrap().claimed, 0);
+
+        // A real private account known to the wallet succeeds.
+        let (_, amount, _) = client
+            .claim_private(id, beneficiary_public, AccountRef::private(private_acct))
+            .unwrap();
+        assert_eq!(amount, 500);
+        assert_eq!(client.backend().submitted_txs, 2);
+        assert_eq!(client.backend().load(id).unwrap().claimed, 500);
+    }
+
+    #[test]
+    fn resolve_token_account_uses_owner_else_ata_else_wallet_holding_else_fixed_ata() {
+        let owner = [0x11; 32];
+        let def = [0x22; 32];
+        let other_def = [0x33; 32];
+        let ata = [0x44; 32];
+        let other_acct_small = [0x55; 32];
+        let other_acct_big = [0x66; 32];
+
+        // (a) Owner holds this token -> returns owner (even if ATA and other accounts also exist).
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((def, 500)),
+            ata,
+            Some((def, 100)),
+            &[(other_acct_big, def, 9_000)],
+        );
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: owner,
+                exists: true,
+                balance: 500,
+                is_ata: false,
+            }
+        );
+
+        // (b) Owner holds another token, ATA exists -> returns ATA with its balance.
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((other_def, 999)),
+            ata,
+            Some((def, 250)),
+            &[(other_acct_big, def, 9_000)],
+        );
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: ata,
+                exists: true,
+                balance: 250,
+                is_ata: true,
+            }
+        );
+
+        // (c) Neither owner nor ATA holds this token, but another wallet account holds it ->
+        // picks the wallet's ordinary holding with the largest balance (`is_ata: false`).
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            Some((other_def, 999)),
+            ata,
+            None,
+            &[
+                (other_acct_small, def, 100),
+                (other_acct_big, def, 750),
+                ([0x77; 32], other_def, 99_999),
+            ],
+        );
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: other_acct_big,
+                exists: true,
+                balance: 750,
+                is_ata: false,
+            }
+        );
+
+        // (d) No account in the wallet holds this token -> returns fixed ATA with exists = false.
+        let got = super::resolve_token_account(
+            owner,
+            def,
+            None,
+            ata,
+            None,
+            &[([0x77; 32], other_def, 99_999)],
+        );
+        assert_eq!(
+            got,
+            crate::TokenAccount {
+                account: ata,
+                exists: false,
+                balance: 0,
+                is_ata: true,
+            }
+        );
+    }
+
+    #[test]
+    fn extended_tx_poll_detects_timeout_finds_late_tx_and_stops_after_window() {
+        assert!(super::is_inclusion_timeout_error(
+            "Transaction not found in preconfigured amount of blocks"
+        ));
+        assert!(super::is_inclusion_timeout_error(
+            "abcd not included: Transaction not found in preconfigured amount of blocks"
+        ));
+        assert!(!super::is_inclusion_timeout_error("insufficient balance"));
+        assert_eq!(super::TX_EXTRA_POLL_TIMEOUT_SECS, 300);
+        assert_eq!(super::TX_EXTRA_POLL_INTERVAL_SECS, 15);
+        assert_eq!(super::TX_EXTRA_POLL_ATTEMPTS, 20);
+
+        // Found on the 3rd retry (after 3 sleeps): returns Some.
+        let mut checks = 0usize;
+        let mut sleeps = 0usize;
+        let found: Option<u64> = super::poll_for_tx_until::<u64, String, _, _>(
+            5,
+            || {
+                checks += 1;
+                Ok((checks == 4).then_some(16311))
+            },
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(found, Some(16311));
+        assert_eq!(checks, 4);
+        assert_eq!(sleeps, 3);
+
+        // Never found: sleeps exactly `retries` times and returns None.
+        let mut checks = 0usize;
+        let mut sleeps = 0usize;
+        let missing: Option<u64> = super::poll_for_tx_until::<u64, String, _, _>(
+            3,
+            || {
+                checks += 1;
+                Ok(None)
+            },
+            || sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(checks, 4);
+        assert_eq!(sleeps, 3);
+    }
+
+    #[test]
+    fn poll_for_tx_forever_backs_off_to_15s_and_never_gives_up() {
+        assert_eq!(super::poll_delay_secs(0), 5);
+        assert_eq!(super::poll_delay_secs(1), 10);
+        assert_eq!(super::poll_delay_secs(2), 15);
+        assert_eq!(super::poll_delay_secs(50), 15);
+
+        let mut checks = 0usize;
+        let mut delays = Vec::new();
+        let found: u64 = super::poll_for_tx_forever::<u64, String, _, _>(
+            || {
+                checks += 1;
+                Ok((checks == 25).then_some(42_000))
+            },
+            |secs| delays.push(secs),
+        )
+        .unwrap();
+        assert_eq!(found, 42_000);
+        assert_eq!(checks, 25);
+        assert_eq!(delays.len(), 24);
+        assert_eq!(&delays[..4], &[5, 10, 15, 15]);
+        assert!(delays[2..].iter().all(|&d| d == 15));
+    }
+
+    #[test]
+    fn poll_for_tx_finality_handles_included_gone_re_included_and_final_at_6_blocks() {
+        use super::{
+            is_tx_final, poll_for_tx_finality, tx_confirmations, FinalizedTx, TxChainObservation,
+            TxCheckOutcome, TX_FINALITY_DEPTH,
+        };
+
+        assert_eq!(TX_FINALITY_DEPTH, 6);
+        assert_eq!(tx_confirmations(16_812, 16_812), 0);
+        assert_eq!(tx_confirmations(16_812, 16_817), 5);
+        assert!(!is_tx_final(16_812, 16_817));
+        assert!(is_tx_final(16_812, 16_818));
+
+        let script = vec![
+            // First included in block 16812 (not final yet).
+            TxCheckOutcome::InBlock {
+                block: 16_812,
+                tip: 16_812,
+                reverted: Some(false),
+            },
+            TxCheckOutcome::InBlock {
+                block: 16_812,
+                tip: 16_815,
+                reverted: Some(false),
+            },
+            // Transient RPC error must NOT falsely flip back to Pending.
+            TxCheckOutcome::TransientError,
+            // Network un-does block 16812: transaction is in no block yet.
+            TxCheckOutcome::NotInBlock,
+            TxCheckOutcome::NotInBlock,
+            // Re-included in block 16827, still not final at depth 5.
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_827,
+                reverted: Some(false),
+            },
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_832,
+                reverted: Some(false),
+            },
+            // 6 blocks deep -> final!
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_833,
+                reverted: Some(false),
+            },
+        ];
+        let mut idx = 0usize;
+        let mut seen = Vec::new();
+        let mut sleeps = Vec::new();
+        let finalized: FinalizedTx = poll_for_tx_finality::<String, _, _, _>(
+            TX_FINALITY_DEPTH,
+            || {
+                let item = script[idx].clone();
+                idx += 1;
+                Ok(item)
+            },
+            |obs| seen.push(obs.clone()),
+            |secs| sleeps.push(secs),
+        )
+        .unwrap();
+
+        assert_eq!(
+            finalized,
+            FinalizedTx {
+                block: 16_827,
+                tip: 16_833,
+                reverted: Some(false),
+            }
+        );
+        assert_eq!(
+            seen,
+            vec![
+                TxChainObservation::Included {
+                    block: 16_812,
+                    tip: 16_812,
+                    confirmations: 0,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_812,
+                    tip: 16_815,
+                    confirmations: 3,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Pending,
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_827,
+                    confirmations: 0,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_832,
+                    confirmations: 5,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_833,
+                    confirmations: 6,
+                    reverted: Some(false),
+                },
+            ]
+        );
+        assert_eq!(sleeps.len(), 7);
+    }
+
+    #[test]
+    fn compute_fee_charged_handles_token_claim_native_claim_create_and_concurrent_credit() {
+        use super::compute_fee_charged;
+
+        // Public token claim where execution base fee moved 8 -> 9:
+        // balance dropped by exactly 866,016 LEZ with 0 non-fee native delta.
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(9_133_984), Some(0)),
+            Some(866_016)
+        );
+        // Public native claim to self (claimed 500,000 LEZ, paid 466,192 LEZ fee):
+        // net balance increased by 33,808 LEZ; fee = (10,000,000 + 500,000) - 10,033,808.
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(10_033_808), Some(500_000)),
+            Some(466_192)
+        );
+        // Native create depositing 1,000,000 LEZ and paying 734,968 LEZ fee:
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(8_265_032), Some(-1_000_000)),
+            Some(734_968)
+        );
+        // Unrelated incoming transfer in the same block exceeds fee -> None (never bogus/negative).
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(15_000_000), Some(0)),
+            None
+        );
+        // Unknown balance or unknown non-fee delta -> None.
+        assert_eq!(compute_fee_charged(None, Some(9_000_000), Some(0)), None);
+        assert_eq!(compute_fee_charged(Some(10_000_000), None, Some(0)), None);
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(9_000_000), None),
+            None
+        );
+    }
+
+    #[test]
+    fn wallet_sync_stamp_reuses_within_ttl_and_invalidates_on_age_gas_or_storage_change() {
+        use super::{WalletSyncStamp, WALLET_SYNC_CACHE_TTL};
+        use std::time::{Duration, Instant, SystemTime};
+
+        let t0 = Instant::now();
+        let mtime = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let stamp = WalletSyncStamp {
+            synced_at: t0,
+            gas_limit: None,
+            storage_len: Some(4096),
+            storage_mtime: mtime,
+        };
+        // Fresh within TTL and unchanged gas_limit/storage -> skip wallet sync.
+        assert!(stamp.is_fresh(
+            t0 + Duration::from_secs(5),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            mtime,
+        ));
+        // Past TTL -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + WALLET_SYNC_CACHE_TTL,
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            mtime,
+        ));
+        // Gas limit changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            Some(500_000),
+            Some(4096),
+            mtime,
+        ));
+        // Storage size changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4200),
+            mtime,
+        ));
+        // Storage mtime changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_005)),
+        ));
+    }
+
+    #[test]
+    fn dry_run_and_sdk_fee_check_compare_payer_balance_with_fee_reserve() {
+        use super::{annotate_dry_run_report, check_fee_reserve};
+        use crate::{FeeEstimate, FeePayer};
+
+        // Exact figures from the 2026-12-14 batch of 74: payer held MORE than the fee
+        // (46,642,631 > 45,780,760) but LESS than the fee reserve (57,180,552).
+        let short_est = FeeEstimate {
+            fee: 45_780_760,
+            reserve: 57_180_552,
+            payer: FeePayer::Caller,
+            available: Some(46_642_631),
+            revert_reason: None,
+        };
+        assert_eq!(short_est.needed(), 57_180_552);
+        assert_eq!(short_est.covered(), Some(false));
+        assert_eq!(short_est.shortfall(), Some(10_537_921));
+
+        // SDK preflight check refuses before sending and prints exact shortfall in plain words.
+        let err = check_fee_reserve(&short_est).unwrap_err().to_string();
+        assert!(err.contains("46642631"), "{err}");
+        assert!(err.contains("57180552"), "{err}");
+        assert!(err.contains("10537921"), "{err}");
+        assert!(err.contains("short"), "{err}");
+        assert!(err.contains("nothing was submitted"), "{err}");
+
+        // Dry-run report must NOT say `action: applies` when payer cannot cover the reserve.
+        let raw = "metered cycles: 5699894\nwire bytes: 22701\nfee at head: 45780760\nreserve at head: 57180552\naction: applies";
+        let annotated = annotate_dry_run_report(raw, &short_est);
+        assert!(
+            !annotated.contains("action: applies"),
+            "dry run must not say applies when reserve is short:\n{annotated}"
+        );
+        assert!(annotated.contains("action: refused"), "{annotated}");
+        assert!(annotated.contains("fee check: NOT ENOUGH"), "{annotated}");
+        assert!(annotated.contains("46642631"), "{annotated}");
+        assert!(annotated.contains("57180552"), "{annotated}");
+        assert!(annotated.contains("10537921 LEZ short"), "{annotated}");
+
+        // Once payer holds the full reserve, both check and dry-run report pass cleanly.
+        let ok_est = FeeEstimate {
+            available: Some(57_180_552),
+            ..short_est.clone()
+        };
+        assert_eq!(ok_est.covered(), Some(true));
+        assert_eq!(ok_est.shortfall(), None);
+        assert!(check_fee_reserve(&ok_est).is_ok());
+        let ok_annotated = annotate_dry_run_report(raw, &ok_est);
+        assert!(ok_annotated.contains("action: applies"), "{ok_annotated}");
+        assert!(ok_annotated.contains("fee check: ok"), "{ok_annotated}");
+
+        // A reverting dry run keeps its revert text untouched.
+        let rev_est = FeeEstimate {
+            revert_reason: Some("Execution exceeded its cycle budget".into()),
+            ..short_est
+        };
+        let rev_raw = "action: REVERTS (Execution exceeded its cycle budget)";
+        assert_eq!(annotate_dry_run_report(rev_raw, &rev_est), rev_raw);
+    }
+
+    #[test]
+    fn timeout_create_formats_show_tx_hint_and_tracks_pending_schedule_for_list() {
+        use super::{
+            extract_tx_id_from_not_included, format_timeout_submit_error, PendingScheduleTracker,
+        };
+
+        let tx_id = "de0fdd4937709cdaf7d077fedee4a40dd87538f5e3c9768ef94666d18a6a20ce";
+        let raw_timeout = BackendError::Io(format!(
+            "{tx_id} not included: Transaction not found in preconfigured amount of blocks"
+        ));
+        assert_eq!(
+            extract_tx_id_from_not_included(&raw_timeout.to_string()),
+            Some(tx_id)
+        );
+        let msg = format_timeout_submit_error(&raw_timeout).expect("timeout hint");
+        assert!(
+            msg.contains("not included: Transaction not found in preconfigured amount of blocks"),
+            "{msg}"
+        );
+        assert!(msg.contains(tx_id), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+            )),
+            "{msg}"
+        );
+
+        let not_confirmed = BackendError::NotConfirmed { hash: tx_id.into() };
+        let msg2 = format_timeout_submit_error(&not_confirmed).expect("not confirmed hint");
+        assert!(msg2.contains(tx_id), "{msg2}");
+        assert!(
+            msg2.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+            )),
+            "{msg2}"
+        );
+
+        // Unrelated errors return None.
+        assert_eq!(
+            format_timeout_submit_error(&BackendError::Io("insufficient funds".into())),
+            None
+        );
+
+        // Pending schedule tracker: timed-out create is stored as pending (next advances),
+        // stays pending while absent from chain, and is promoted into `ids` once it exists.
+        let mut tracker = PendingScheduleTracker::default();
+        let addr_hex = "ab".repeat(32);
+        tracker.record_pending(&[(0, addr_hex.clone())]);
+        assert_eq!(tracker.next, 1);
+        assert!(tracker.ids.is_empty());
+        assert_eq!(tracker.pending.get(&0), Some(&addr_hex));
+
+        // Not yet on chain -> remains pending.
+        assert!(tracker.promote_existing(|_| false).is_empty());
+        assert!(tracker.ids.is_empty());
+        assert!(tracker.pending.contains_key(&0));
+
+        // Once on chain -> promoted into `ids` so `list` picks it up.
+        let promoted = tracker.promote_existing(|a| a == addr_hex);
+        assert_eq!(promoted, vec![(0, addr_hex.clone())]);
+        assert_eq!(tracker.ids.get(&0), Some(&addr_hex));
+        assert!(tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn existing_schedule_on_chain_is_caught_before_simulating_with_import_hint() {
+        use super::check_create_schedules_not_on_chain;
+
+        let existing = "9HVNt1zShUwxMutJArTowr2d9Z1NLrfJmsjLD9v9g62q".to_string();
+        let fresh = "2v6o6r2R8NwZ6rANAypvAPMdb5XyZMCt2FyznJciBEA2".to_string();
+
+        // Fresh schedule passes cleanly.
+        assert!(check_create_schedules_not_on_chain(&[fresh.clone()], |_| Ok(false)).is_ok());
+
+        // Existing schedule is refused before simulating with the exact import hint.
+        let err = check_create_schedules_not_on_chain(&[fresh, existing.clone()], |addr| {
+            Ok(addr == existing)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, BackendError::AlreadyExists { ref address } if address == &existing),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {existing}` to add it to your list."
+            )
+        );
+    }
+
+    #[test]
+    fn dry_run_error_does_not_prefix_backend_io_error() {
+        let err = BackendError::DryRun("cycles: 50000\nfee: 400000".into());
+        let text = err.to_string();
+        assert!(text.starts_with("dry run:\n"), "{text}");
+        assert!(!text.contains("backend I/O error"), "{text}");
+    }
+
+    #[cfg(feature = "guard")]
+    #[test]
+    fn parse_get_transaction_result_handles_null_and_block_pair() {
+        assert_eq!(
+            super::parse_get_transaction_result(&serde_json::Value::Null).unwrap(),
+            None
+        );
+        let pair = serde_json::json!([{"Public": {}}, 16311]);
+        let (_, block) = super::parse_get_transaction_result(&pair)
+            .unwrap()
+            .expect("found");
+        assert_eq!(block, 16311);
+    }
+
+    #[cfg(feature = "names")]
+    #[test]
+    fn derive_token_account_is_deterministic_and_encodes_ata_create() {
+        let profile = crate::network::default_profile();
+        let ata_prog = profile
+            .ata
+            .expect("built-in testnet profile has programs.ata");
+        let tok_prog = profile
+            .token
+            .expect("built-in testnet profile has programs.token");
+        let owner = crate::names::parse_address("C9AWKV37TC5Nq9LJp961Yv31qY6qBxhyZQsbutsa7aQm")
+            .expect("owner base58");
+        let def = crate::names::parse_address("HmECYnR1VwgxM61FcoFPvx2JCF9MDx9jmYKapVx1VGb")
+            .expect("TKNA base58");
+
+        let (ata1, seed1) = super::derive_token_account(ata_prog, tok_prog, owner, def);
+        let (ata2, seed2) = super::derive_token_account(ata_prog, tok_prog, owner, def);
+        assert_eq!(ata1, ata2);
+        assert_eq!(seed1, seed2);
+        assert_ne!(ata1, owner);
+        assert_ne!(ata1, def);
+
+        // Matches logos_accounts::derive_pda(&ata_prog, &seed1).
+        let pda = logos_accounts::derive_pda(&logos_accounts::AccountId::new(ata_prog), &seed1);
+        assert_eq!(ata1, pda.into_value());
+
+        // Different owner or different definition yields a different fixed account.
+        let (ata_other_owner, _) = super::derive_token_account(ata_prog, tok_prog, [0x99; 32], def);
+        assert_ne!(ata1, ata_other_owner);
+
+        // Borsh encoding of ata_core::Message::Create roundtrips cleanly.
+        let bytes = super::encode_ata_create(tok_prog, owner, def);
+        assert_eq!(bytes.len(), 1 + 32 + 32 + 32);
+        let decoded: ata_core::Message = borsh::from_slice(&bytes).expect("decode ata Create");
+        assert_eq!(
+            decoded,
+            ata_core::Message::Create {
+                token_program_id: lee_core::account::AccountId::new(tok_prog),
+                owner: lee_core::account::AccountId::new(owner),
+                definition: lee_core::account::AccountId::new(def),
+            }
+        );
     }
 }

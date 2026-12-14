@@ -16,6 +16,8 @@ pub enum SdkError {
         program: AccountId,
         expected: Option<AccountId>,
     },
+    /// A batch containing token schedules exceeds [`crate::MAX_TOKEN_BATCH`].
+    TokenBatchTooLarge { count: usize, max: usize },
 }
 
 impl SdkError {
@@ -26,6 +28,7 @@ impl SdkError {
             SdkError::Backend(_) => 1000,
             SdkError::TargetNotPrivate { .. } => 1001,
             SdkError::NonCanonicalTokenProgram { .. } => 1002,
+            SdkError::TokenBatchTooLarge { .. } => 1003,
         }
     }
 
@@ -48,6 +51,7 @@ impl SdkError {
                     hex::encode(program)
                 ),
             },
+            SdkError::TokenBatchTooLarge { .. } => crate::MAX_TOKEN_BATCH_MSG.to_string(),
         }
     }
 }
