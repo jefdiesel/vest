@@ -2654,10 +2654,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.claimDestinations(row, [{ id: OTHER, base58: L.base58Of(OTHER) }], [], true, false, {}),
   ], [
     "Fixed TKNA account · set up on first claim",
-    own + " · holds TKNA",
-    L.short(L.base58Of(OTHER)) + " · holds TKNA",
+    own + " · holds 0.000000000000000005 TKNA",
+    L.short(L.base58Of(OTHER)) + " · holds 0.000000000000000005 TKNA",
     "Fixed TKNA account · set up on first claim",
-    own + " · holds Other",
+    own + " · holds 5 base units of Other",
     own, "Needs Names Wallet 0.21.0", own,
     [],
   ]);
@@ -2686,7 +2686,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
-    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured)"),
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)"),
     qml.includes("line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token)"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
@@ -2825,8 +2825,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     null,
     { line: "Names Wallet is sending the new schedule…", next: "" },
     { line: "Names Wallet is sending the request…", next: "" },
-    { line: "Sent; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
-    { line: "Sent · transaction c6d0f1…3e3a; waiting for its block.", next: "It usually lands in one to three minutes. Vest shows the result here." },
+    { line: "Sent; waiting for its block.", next: "It can take 10+ minutes on this network. Vest shows the result here." },
+    { line: "Sent · transaction c6d0f1…3e3a; waiting for its block.", next: "It can take 10+ minutes on this network. Vest shows the result here." },
     null,
   ]);
   const writeBlock = between("function namesWrite(", "function checkPayee(");
@@ -3132,9 +3132,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.walletSendingLine(1000, 81000),
     L.walletSendingLine(1000, 81000, L.WALLET_SEND_POLL_RETRY_LINE),
   ], [
-    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 0 s.",
-    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 1 min 20 s.",
-    "Sending… waiting for the network to include it. This can take a few minutes. Elapsed: 1 min 20 s. Still sending; checking again…",
+    "Preparing and signing… (about 30 s). Elapsed: 0 s.",
+    "Preparing and signing… (about 30 s). Elapsed: 1 min 20 s.",
+    "Preparing and signing… (about 30 s). Elapsed: 1 min 20 s. Still sending; checking again…",
   ]);
 
   const sendDone = { ok: true, state: "done", elapsed_ms: 82000, result: { ok: true, id: 4, tx: { hash: "ab".repeat(32) } } };
@@ -4071,14 +4071,14 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, false,
   ]);
 
-  // 6. Immediate wallet send job shows "Sending… waiting for the network to include it" at once.
+  // 6. Immediate wallet send job shows "Preparing and signing… (about 30 s)" at once.
   const immJob = L.initialWalletSendJob(1, "claim", { workingOn: "claim", resultAt: "claim", resultFor: "7", scheduleId: "7" }, 5000);
   check("Job H #6: initialWalletSendJob starts immediately with pendingStart so walletSendingLine shows right away", [
     immJob.pendingStart,
     immJob.kind,
     immJob.scheduleId,
     L.walletProvingLock(null, immJob, false).sending,
-    L.walletSendingLine(immJob.startedAt, 5000, immJob.pollNote).startsWith("Sending… waiting for the network to include it."),
+    L.walletSendingLine(immJob.startedAt, 5000, immJob.pollNote).startsWith("Preparing and signing… (about 30 s)"),
   ], [true, "claim", "7", true, true]);
 
   // 7. "Opening…" until accounts are read; never flashes "Open (0 accounts)".
@@ -4153,7 +4153,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const sentLine = L.walletSendingLine(1000, 13000, "", "Setting up your Names account…", subHash);
   check("Job I A/B: walletSendingLine shows short tx id and plain slow-network waiting copy once submitted", [
     sentLine.includes("Sent · transaction " + L.short(subHash)),
-    sentLine.includes("waiting for the network to include it (this network can take 10+ minutes). You can close this; Vest keeps checking."),
+    sentLine.includes("waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking."),
     sentLine.includes("Elapsed: 12 s."),
   ], [true, true, true]);
 
@@ -4478,4 +4478,246 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.addTokenIntroLine({ alreadyReady: true }),
     qml.includes("Logic.addTokenIntroLine(ats.view)"),
   ], [true, true, "", true]);
+}
+
+// ── Job K: Multi-owner fixed accounts, Tokens list, pending note, timing, stale line, Add by code ─
+{
+  const OWNER_D = "d1".repeat(32);
+  const OWNER_R = "e2".repeat(32);
+  const ORD_O = "f3".repeat(32);
+  const ATA_D = "a1".repeat(32);
+  const ATA_R = "b2".repeat(32);
+  const TOK_NAMES = "c4".repeat(32);
+  const OWNER_D_B58 = L.base58Of(OWNER_D);
+  const OWNER_R_B58 = L.base58Of(OWNER_R);
+  const ORD_O_B58 = L.base58Of(ORD_O);
+  const ATA_D_B58 = L.base58Of(ATA_D);
+  const ATA_R_B58 = L.base58Of(ATA_R);
+  const TOK_NAMES_B58 = L.base58Of(TOK_NAMES);
+  const TX_SETUP = "9f8e7d6c5b4a39281716151413121110fedcba98";
+
+  const schedR = L.fromModule({
+    id: 42,
+    kind: { type: "linear", start: 0, end: 1000 },
+    creator: OWNER_D,
+    beneficiary: OWNER_R,
+    token: TOK_NAMES,
+    token_base58: TOK_NAMES_B58,
+    token_name: "Names",
+    total: "180",
+    claimed: "0",
+    claimable: "180",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+  const schedD = L.fromModule({
+    id: 43,
+    kind: { type: "linear", start: 0, end: 1000 },
+    creator: OWNER_R,
+    beneficiary: OWNER_D,
+    token: TOK_NAMES,
+    token_base58: TOK_NAMES_B58,
+    token_name: "Names",
+    total: "250",
+    claimed: "0",
+    claimable: "250",
+    locked: "0",
+    mine: { beneficiary: true },
+  });
+
+  const holdingAtaD = {
+    account: ATA_D,
+    account_base58: ATA_D_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "250",
+    balance_display: "250 Names",
+    is_ata: true,
+    owner: OWNER_D,
+    owner_base58: OWNER_D_B58,
+  };
+  const holdingAtaRZero = {
+    account: ATA_R,
+    account_base58: ATA_R_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "0",
+    balance_display: "0 Names",
+    is_ata: true,
+    owner: OWNER_R,
+    owner_base58: OWNER_R_B58,
+  };
+  const holdingAtaR180 = Object.assign({}, holdingAtaRZero, {
+    balance: "180",
+    balance_display: "180 Names",
+  });
+  const holdingOrd = {
+    account: ORD_O,
+    account_base58: ORD_O_B58,
+    definition: TOK_NAMES_B58,
+    definition_hex: TOK_NAMES,
+    name: "Names",
+    symbol: "Names",
+    decimals: 0,
+    balance: "50",
+    balance_display: "50 Names",
+    is_ata: false,
+  };
+  const ownerlessAta = Object.assign({}, holdingAtaD, { owner: "", owner_base58: "" });
+
+  const pendingSetupR = {
+    job: "ws-9",
+    pendingStart: false,
+    kind: "add_token",
+    scheduleId: "42",
+    definition: TOK_NAMES_B58,
+    owner: OWNER_R_B58,
+    account: ATA_R_B58,
+    txHash: TX_SETUP,
+  };
+  const pendingSetupRNoTx = Object.assign({}, pendingSetupR, { txHash: "" });
+
+  // 1: Two owners in one wallet — D's fixed account is NEVER shown or chosen for R; while R's
+  // set-up is pending, shows "Your Names account (<R's ATA>) is being set up · transaction <short>."
+  const statusRBefore = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, null);
+  const statusRPending = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupR);
+  const statusRPendingNoTx = L.receiverTokenStatus(schedR, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupRNoTx);
+  const statusDWhileRPending = L.receiverTokenStatus(schedD, [holdingAtaD], true, [], "wallet", false, {}, true, pendingSetupR);
+  const detailRPending = L.ownDestinationDetail(schedR, [holdingAtaD], true, false, {}, [], "wallet", true, pendingSetupR);
+  const detailRAfterZero = L.ownDestinationDetail(schedR, [holdingAtaD, holdingAtaRZero], true, false, {}, [], "wallet", true, null);
+  const detailRAfter180 = L.ownDestinationDetail(schedR, [holdingAtaD, holdingAtaR180], true, false, {}, [], "wallet", true, null);
+
+  check("Job K #1: another owner's fixed account is never shown/used for R; pending set-up shows R's fixed account and tx", [
+    L.findTokenHoldingForSchedule(schedR, [holdingAtaD]),
+    L.findTokenHoldingForSchedule(schedR, [ownerlessAta]),
+    L.findTokenHoldingForSchedule(schedD, [holdingAtaD]).account_base58,
+    L.findTokenHoldingForSchedule(schedR, [holdingAtaD, holdingOrd]).account_base58,
+    statusRBefore.needsSetup,
+    statusRBefore.destAccount,
+    statusRPending.setupPending,
+    statusRPending.ready,
+    statusRPending.line,
+    statusRPendingNoTx.line,
+    statusDWhileRPending.destAccount,
+    statusDWhileRPending.line,
+    detailRPending,
+    detailRAfterZero,
+    detailRAfter180,
+  ], [
+    null,
+    null,
+    ATA_D_B58,
+    ORD_O_B58,
+    true,
+    "",
+    true,
+    false,
+    "Your Names account (" + L.short(ATA_R_B58) + ") is being set up · transaction " + L.short(TX_SETUP) + ".",
+    "Your Names account (" + L.short(ATA_R_B58) + ") is being set up…",
+    ATA_D_B58,
+    "Public claims go to your Names account (" + L.short(ATA_D_B58) + ").",
+    L.short(ATA_R_B58) + " · being set up · transaction " + L.short(TX_SETUP),
+    L.short(ATA_R_B58) + " · set up, empty",
+    L.short(ATA_R_B58) + " · holds 180 Names",
+  ]);
+
+  // 2: Settings -> Tokens lists EVERY fixed account (with its owner) + ordinary accounts, shows
+  // real balances, and says "set up, empty" (never "holds" / "held") at 0.
+  const twoOwnersChoices = L.payTokenChoices([holdingAtaD, holdingAtaR180, holdingOrd], [], "wallet");
+  const twoOwnersLines = L.settingsTokenAccountLines(twoOwnersChoices[0], {});
+  const withZeroChoices = L.payTokenChoices([holdingAtaD, holdingAtaRZero], [], "wallet");
+  const withZeroLines = L.settingsTokenAccountLines(withZeroChoices[0], {});
+  const emptyAddedChoices = L.payTokenChoices([], [{ definition: TOK_NAMES_B58, name: "Names", symbol: "Names", decimals: 0 }], "wallet");
+  check("Job K #2: Settings -> Tokens lists every owner's fixed account and ordinary accounts; never says holds at 0", [
+    twoOwnersChoices.length,
+    twoOwnersLines,
+    withZeroLines,
+    L.settingsTokenAccountLines(emptyAddedChoices[0], {}),
+    L.payTokenChoiceDetail(withZeroChoices[0]),
+    L.payTokenChoiceDetail(L.payTokenChoices([holdingAtaRZero], [], "wallet")[0]),
+    L.holdingBalanceClause(holdingAtaRZero),
+    L.holdingBalanceClause(holdingAtaR180),
+  ], [
+    1,
+    [
+      "Names · held by " + L.short(OWNER_D_B58) + ": 250 (fixed account " + L.short(ATA_D_B58) + ")",
+      "held by " + L.short(OWNER_R_B58) + ": 180 (fixed account " + L.short(ATA_R_B58) + ")",
+      "held by " + L.short(ORD_O_B58) + ": 50 (ordinary account)",
+    ],
+    [
+      "Names · held by " + L.short(OWNER_D_B58) + ": 250 (fixed account " + L.short(ATA_D_B58) + ")",
+      L.short(OWNER_R_B58) + ": set up, empty (fixed account " + L.short(ATA_R_B58) + ")",
+    ],
+    ["Not set up yet"],
+    "Fixed account · 250 Names",
+    "Fixed account · set up, empty",
+    "set up, empty",
+    "holds 180 Names",
+  ]);
+
+  // 3: One-line note on the schedule next to the greyed button while any send is pending.
+  check("Job K #3: schedulePendingSendNote explains why the button is greyed for set-up, claim, transfer, and private proof", [
+    L.schedulePendingSendNote(schedR, pendingSetupR, null),
+    L.schedulePendingSendNote(schedR, pendingSetupRNoTx, null),
+    L.schedulePendingSendNote(schedR, { job: "ws-10", kind: "claim", txHash: TX_SETUP }, null),
+    L.schedulePendingSendNote(schedR, { job: "ws-11", kind: "transfer", txHash: TX_SETUP }, null),
+    L.schedulePendingSendNote(schedR, null, { job: "pc-1", txHash: "" }),
+    L.schedulePendingSendNote(schedR, null, { job: "pc-1", txHash: TX_SETUP }),
+    L.schedulePendingSendNote(schedR, null, null),
+  ], [
+    "Set-up sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Set-up in progress · preparing and signing… Vest continues by itself.",
+    "Claim sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Transfer sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "Private claim proving on this computer… Vest continues by itself.",
+    "Private claim sent · transaction " + L.short(TX_SETUP) + " · waiting for the network. Vest continues by itself.",
+    "",
+  ]);
+
+  // 4: "Preparing and signing… (about 30 s)" from second 0, then "Sent · transaction …" with one
+  // consistent "10+ minutes on this network" wording everywhere.
+  const prepLine = L.walletSendingLine(1000, 1000, "", "", "");
+  const sentWaitLine = L.walletSendingLine(1000, 35000, "", "", TX_SETUP);
+  const namesSentProg = L.writeProgress({ state: "sent", tx: TX_SETUP }, "the claim");
+  const guideRecv = L.guideSteps("receive", 4);
+  check("Job K #4: Preparing and signing from second 0, then Sent with consistent '10+ minutes on this network' wording", [
+    prepLine,
+    sentWaitLine.includes("Sent · transaction " + L.short(TX_SETUP)),
+    sentWaitLine.includes(L.NETWORK_WAIT_TIME),
+    namesSentProg.next.includes(L.NETWORK_WAIT_TIME),
+    guideRecv[4].detail.includes(L.NETWORK_WAIT_TIME),
+    !prepLine.includes("few minutes"),
+  ], [
+    "Preparing and signing… (about 30 s). Elapsed: 0 s.",
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // 5: Stale "…Checking the claim…" line is cleared once the check finishes.
+  check("Job K #5: shouldClearClaimCheckStatus clears stale 'Checking the claim…' lines and errors, keeps completed receipts", [
+    L.shouldClearClaimCheckStatus("Set up your Names account (EZ66…1234) · transaction abcd…9876. Checking the claim…", false),
+    L.shouldClearClaimCheckStatus("Your fixed Names account is set up. Checking the claim…", false),
+    L.shouldClearClaimCheckStatus("Some error", true),
+    L.shouldClearClaimCheckStatus("Claimed 180 Names · transaction abcd…9876.", false),
+    L.shouldClearClaimCheckStatus("", false),
+  ], [true, true, true, false, false]);
+
+  // 6: "Add a schedule by code" shown on every list page (Claimable, Unvested, Paying out), never Settings or when chain closed.
+  check("Job K #6: addScheduleByCodeShown is true on Claimable, Unvested, and Paying out when chain is open", [
+    L.addScheduleByCodeShown("claimable", true),
+    L.addScheduleByCodeShown("unvested", true),
+    L.addScheduleByCodeShown("pay", true),
+    L.addScheduleByCodeShown("settings", true),
+    L.addScheduleByCodeShown("claimable", false),
+    L.addScheduleByCodeShown("unvested", false),
+  ], [true, true, true, false, false, false]);
 }

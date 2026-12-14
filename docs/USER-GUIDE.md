@@ -121,7 +121,7 @@ time.
      - You can also set up a token's fixed account ahead of time with **Add token** in **Settings →
        Tokens** or **Paying out**.
    - **My public account** (LEZ schedules): pays your own public account in the open. Anyone can see
-     the amount and where it went; it lands in a few seconds to a couple of minutes. In both
+     the amount and where it went; inclusion can take 10+ minutes on this network. In both
      wallet-folder mode and Names Wallet mode, Vest estimates the network fee and checks whether the
      paying account covers it (if the estimate is unavailable in Names Wallet mode, Vest says so
      without blocking and Names Wallet shows the fee on its approval screen).
@@ -154,8 +154,9 @@ time.
      sheet first, and every wallet-folder write runs in the background with a progress card so the
      UI never freezes:
      - For a **public claim**, the sheet shows the claimable amount, beneficiary account, estimated
-       fee, and fee check before you press **Claim**. While waiting for block inclusion, Vest shows
-       `"Sending… waiting for the network to include it. This can take a few minutes. Elapsed: …"`.
+       fee, and fee check before you press **Claim**. While preparing and waiting for block
+       inclusion, Vest shows `"Preparing and signing… (about 30 s)"` and then `"Sent · transaction …
+       · waiting for the network to include it (10+ minutes on this network)"`.
      - For a **private claim**, the sheet shows the claimable amount, estimated fee, whether your
        public account covers the fee (blocking the claim with the exact shortfall if it is short),
        and the full privacy disclosure from the module. After you press **Claim privately**, Vest
@@ -312,3 +313,7 @@ the message.
 The command line (`vesting`, in `cli/`) does everything the app does, against a JSON file for
 practice or the network with `--profile lez-testnet` (or `--network`) and `--wallet`; `README.md`
 has every command.
+
+Sending LEZ to a never-used public account with the LEZ wallet CLI needs the receiver's initial key
+(`--to-initial-key`), not only the account id. A new receiver should share their account's payment
+address or initial key so senders can fund it for the first time.

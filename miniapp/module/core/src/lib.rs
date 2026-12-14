@@ -2750,7 +2750,13 @@ impl Module {
                 self.token_names.insert(id, name.clone());
             }
 
-            let accounts = self.wallet_accounts()?;
+            // Reuse the accounts already known from the parent module (avoiding a redundant
+            // `WalletCore::new_update_chain` wallet sync inside the worker before creating the ATA).
+            let accounts = if !self.last_accounts.is_empty() {
+                self.last_accounts.clone()
+            } else {
+                self.wallet_accounts()?
+            };
             let explicit_owner = match owner_arg.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => Some(
                     names::parse_address(raw)
@@ -2852,21 +2858,24 @@ impl Module {
                 }
             };
 
-            let (needed, have) = match self.wallet_estimate_ata_create_fee(owner, id, fee_payer.id)
-            {
-                Ok(Some(fee)) => {
-                    if let Some(reason) = fee.revert_reason {
-                        return Err(format!(
-                            "Setting up your {label} account would revert ({reason}); nothing was sent."
-                        ));
-                    }
-                    (
-                        fee.needed(),
-                        fee.available
-                            .unwrap_or_else(|| fee_payer.balance.unwrap_or(0)),
-                    )
+            // Check `fee_payer`'s native balance against the live head reserve without running a
+            // second dry-run simulation + wallet sync here (`wallet_create_token_account` ->
+            // `WalletCore::send_tx_with_pre_check` already simulates with `allow_revert = false`
+            // right before signing and submitting).
+            let needed = est_reserve;
+            let have = {
+                #[cfg(feature = "lez")]
+                {
+                    self.rpc_for_net(&net)
+                        .ok()
+                        .flatten()
+                        .and_then(|rpc| names_backend::native_balance_rpc(&rpc, &fee_payer.id).ok())
+                        .unwrap_or_else(|| fee_payer.balance.unwrap_or(0))
                 }
-                _ => (est_reserve, fee_payer.balance.unwrap_or(0)),
+                #[cfg(not(feature = "lez"))]
+                {
+                    fee_payer.balance.unwrap_or(0)
+                }
             };
             if have < needed {
                 let short = needed.saturating_sub(have);
@@ -2889,7 +2898,7 @@ impl Module {
                 {
                     *step = Some(1);
                     *steps = Some(1);
-                    *step_label = Some(format!("Setting up your {label} account…"));
+                    *step_label = None;
                 }
             }
             let (created_ata, tx) =
@@ -2911,24 +2920,6 @@ impl Module {
                 "tx": tx,
             })))
         })
-    }
-
-    fn wallet_estimate_ata_create_fee(
-        &mut self,
-        #[allow(unused_variables)] owner: AccountId,
-        #[allow(unused_variables)] definition: AccountId,
-        #[allow(unused_variables)] fee_payer: AccountId,
-    ) -> Result<Option<vesting_sdk::FeeEstimate>, String> {
-        #[cfg(feature = "lez")]
-        {
-            if let AppBackend::Wallet(backend) = self.client()?.backend_mut() {
-                return backend
-                    .estimate_create_token_account_fee(owner, definition, fee_payer)
-                    .map(Some)
-                    .map_err(|e| e.to_string());
-            }
-        }
-        Ok(None)
     }
 
     fn wallet_create_token_account(
@@ -3193,7 +3184,12 @@ impl Module {
                 .filter(|a| !a.private)
                 .map(|a| a.id)
                 .collect();
-            let defs = self.known_token_definitions_for(Some(tp));
+            let mut defs = self.known_token_definitions_for(Some(tp));
+            for h in &holdings {
+                if h.definition != [0u8; 32] && !defs.contains(&h.definition) {
+                    defs.push(h.definition);
+                }
+            }
             if !owners.is_empty() && !defs.is_empty() {
                 if let Ok(atas) =
                     names_backend::ata_holdings_rpc(&rpc, &ata_prog, &tp, &owners, &defs)
@@ -3208,12 +3204,17 @@ impl Module {
     /// The holdings rows of the shared public accounts under the token program of the
     /// deployment open now (`self.client`), and that token program.
     fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
-        let defs_snapshot =
+        let mut defs_snapshot =
             self.known_token_definitions_for(self.network.as_ref().and_then(|n| n.token_program));
         let backend = self.names_backend()?;
         let token_program = backend.token_program();
         let ata_program = backend.ata_program();
         let mut holdings = backend.token_holdings()?;
+        for h in &holdings {
+            if h.definition != [0u8; 32] && !defs_snapshot.contains(&h.definition) {
+                defs_snapshot.push(h.definition);
+            }
+        }
         if let (Some(ata_prog), Some(tp)) = (ata_program, token_program) {
             let owners: Vec<AccountId> = backend
                 .accounts()
@@ -3620,7 +3621,7 @@ impl Module {
             } else {
                 (Some(self.resolve(trimmed)?.0), None)
             };
-            let summary = self.summary_for_state(id, &state, trimmed)?;
+            let (summary, resolved_dest) = self.summary_for_state_with_dest(id, &state, trimmed)?;
             let token_name = self.token_name(&state.token, None);
             let claimable_display =
                 display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
@@ -3634,7 +3635,7 @@ impl Module {
                 (true, Some(target), _) => format!("Private/{}", b58(&target)),
                 (true, None, _) => "your private account".to_string(),
                 (false, _, Some(dest)) => format!("Public/{}", b58(&dest)),
-                (false, _, None) => format!("Public/{}", b58(&state.beneficiary)),
+                (false, _, None) => format!("Public/{}", b58(&resolved_dest)),
             };
             let disclosure = is_private.then(|| {
                 let beneficiary_label = self.book.display(&state.beneficiary);
@@ -3679,19 +3680,14 @@ impl Module {
         })
     }
 
-    fn summary(&mut self, id: u64, private_target: &str) -> Result<PreClaimSummary, String> {
-        let state = self.schedule(id)?;
-        self.summary_for_state(id, &state, private_target)
-    }
-
-    fn summary_for_state(
+    fn summary_for_state_with_dest(
         &mut self,
         id: u64,
         state: &Schedule,
         private_target: &str,
-    ) -> Result<PreClaimSummary, String> {
+    ) -> Result<(PreClaimSummary, AccountId), String> {
         let trimmed = private_target.trim();
-        let (caller, destination) = if trimmed.is_empty() {
+        let (caller, destination, resolved_dest) = if trimmed.is_empty() {
             let dest = if state.token != [0u8; 32] {
                 self.client()?
                     .token_account_for(state.beneficiary, state.token)
@@ -3702,21 +3698,27 @@ impl Module {
             } else {
                 state.beneficiary
             };
-            (state.beneficiary, AccountRef::public(dest))
+            (state.beneficiary, AccountRef::public(dest), dest)
         } else if trimmed.starts_with("Public/") {
             let (acct, _) = self.resolve(trimmed)?;
             if self.names_mode() {
-                (acct, AccountRef::public(state.beneficiary))
+                (
+                    acct,
+                    AccountRef::public(state.beneficiary),
+                    state.beneficiary,
+                )
             } else {
-                (state.beneficiary, AccountRef::public(acct))
+                (state.beneficiary, AccountRef::public(acct), acct)
             }
         } else {
             let (target, _) = self.resolve(trimmed)?;
-            (state.beneficiary, AccountRef::private(target))
+            (state.beneficiary, AccountRef::private(target), target)
         };
-        self.client()?
+        let summary = self
+            .client()?
             .pre_claim_summary(id, caller, destination)
-            .map_err(|e| e.message())
+            .map_err(|e| e.message())?;
+        Ok((summary, resolved_dest))
     }
 
     /// `Client::create`. Input: one schedule (`creator`, `beneficiary`, `token` ("LEZ" or a
@@ -4027,6 +4029,7 @@ impl Module {
             let guard_local = self.guard_local;
             let caching = self.caching;
             let token_names = self.token_names.clone();
+            let worker_last_accounts = self.last_accounts.clone();
             let progress = std::sync::Arc::clone(&state);
             let job_id_for_worker = job_id.clone();
             let job_id_for_cleanup = job_id.clone();
@@ -4062,6 +4065,7 @@ impl Module {
                     worker.guard_local = guard_local;
                     worker.caching = caching;
                     worker.token_names = token_names;
+                    worker.last_accounts = worker_last_accounts;
                     let template = pending_send::PendingSend {
                         job_id: job_id_for_worker,
                         kind: "claim_private".into(),
@@ -4958,7 +4962,11 @@ impl Module {
                         Err(refusal_json) => return Ok(refusal_json),
                     };
                     let def_b58 = b58(&id);
-                    let accts = self.wallet_accounts().unwrap_or_default();
+                    let accts = if !self.last_accounts.is_empty() {
+                        self.last_accounts.clone()
+                    } else {
+                        self.wallet_accounts().unwrap_or_default()
+                    };
                     let owner_id = owner
                         .as_deref()
                         .and_then(names::parse_address)
@@ -5077,8 +5085,12 @@ impl Module {
                 return Ok(self.fail_wallet_busy());
             }
 
-            // Warm cached accounts before the worker becomes the sole wallet writer.
-            let _ = self.wallet_accounts();
+            // Warm cached accounts only when not yet known so starting a send does not trigger a
+            // redundant `WalletCore::new_update_chain` wallet sync on the main thread.
+            if self.last_accounts.is_empty() {
+                let _ = self.wallet_accounts();
+            }
+            let worker_last_accounts = self.last_accounts.clone();
             self.wallet_send_seq += 1;
             let job_id = format!("ws-{}", self.wallet_send_seq);
             let started_ms = now_epoch_ms();
@@ -5175,6 +5187,7 @@ impl Module {
                     worker.guard_local = guard_local;
                     worker.caching = caching;
                     worker.token_names = token_names;
+                    worker.last_accounts = worker_last_accounts;
                     #[cfg(test)]
                     {
                         worker.test_fail_next_token_init = test_fail_next_token_init;

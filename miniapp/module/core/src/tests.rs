@@ -5376,3 +5376,120 @@ fn token_setup_plan_uses_minimal_rpc_reads_and_skips_fee_read_when_ready() {
     assert_eq!(rpc.call_count("getFeeState"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn job_k_two_owners_in_one_wallet_never_share_fixed_account_and_holdings_lists_both() {
+    let _serial = lock();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-k-two-owners-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = [0x81u8; 32];
+    let tok_prog = [0x82u8; 32];
+    let tok_def = [0x83u8; 32];
+    let owner_d = [0x84u8; 32];
+    let owner_r = [0x85u8; 32];
+    let def_b58 = names::base58(&tok_def);
+
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": names::base58(&own), "floor_block": 1 },
+                "token": names::base58(&tok_prog),
+                "ata": "6mQ47y5C6cH5a4T2kQ2cN5Q8r3p6L9m2N5p8Q1r4S7t"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = Module::new(&dir);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "network_file": net_file.display().to_string(),
+                "accounts": [
+                    { "id": names::base58(&owner_d), "private": false, "balance": "10000000" },
+                    { "id": names::base58(&owner_r), "private": false, "balance": "10000000" }
+                ]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let (ata_d, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner_d, tok_def);
+    let (ata_r, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner_r, tok_def);
+    assert_ne!(ata_d, ata_r);
+
+    // 1. D's fixed account holds 250 Names, R's fixed account does not exist yet, neither ordinary
+    //    account holds Names. `token_setup_plan` for R must return R's fixed account (ready=false),
+    //    NEVER D's fixed account.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // owner_r ordinary holding: none
+    rpc.push_ok("getAccountView", Value::Null); // ata_r holding: does not exist yet
+    rpc.push_ok("getAccountView", Value::Null); // owner_d ordinary holding: none
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    let plan_r = parse(module.token_setup_plan(
+        &json!({ "definition": def_b58, "owner": names::base58(&owner_r) }).to_string(),
+    ));
+    assert_eq!(plan_r["ok"], true, "{plan_r}");
+    assert_eq!(plan_r["ready"], false, "{plan_r}");
+    assert_eq!(plan_r["account"], names::base58(&ata_r), "{plan_r}");
+    assert_ne!(plan_r["account"], names::base58(&ata_d));
+    assert_eq!(plan_r["owner"], names::base58(&owner_r));
+
+    // 2. Once both D's fixed account (250) and R's fixed account (180) exist, `token_holdings()`
+    //    returns BOTH fixed accounts, each tagged with its own owner and balance.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog)); // canonical check in token_holdings_rpc
+    rpc.push_ok("getAccountView", Value::Null); // owner_d ordinary
+    rpc.push_ok("getAccountView", Value::Null); // owner_r ordinary
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 250),
+    ); // ata_d holding
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    ); // definition lookup for ata_d
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 180),
+    ); // ata_r holding
+    let holdings_reply = parse(module.token_holdings());
+    assert_eq!(holdings_reply["ok"], true, "{holdings_reply}");
+    let rows = holdings_reply["holdings"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "must list both owners' fixed accounts: {rows:?}"
+    );
+    assert_eq!(rows[0]["account_base58"], names::base58(&ata_d));
+    assert_eq!(rows[0]["owner_base58"], names::base58(&owner_d));
+    assert_eq!(rows[0]["balance"], "250");
+    assert_eq!(rows[0]["is_ata"], true);
+    assert_eq!(rows[1]["account_base58"], names::base58(&ata_r));
+    assert_eq!(rows[1]["owner_base58"], names::base58(&owner_r));
+    assert_eq!(rows[1]["balance"], "180");
+    assert_eq!(rows[1]["is_ata"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

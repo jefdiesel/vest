@@ -1307,22 +1307,50 @@ mod backend_impl {
             self.chain_state_rpc(address)
         }
 
+        /// Process-wide 10-minute cache of deployed program ELFs keyed by `(sequencer, program_id)`
+        /// so background send workers reuse ELFs already fetched by `pre_claim_summary` or earlier
+        /// calls instead of re-downloading every ELF segment over RPC.
+        fn shared_program_cache(
+        ) -> &'static std::sync::Mutex<BTreeMap<(String, AccountId), (std::time::Instant, Program)>>
+        {
+            static CACHE: std::sync::OnceLock<
+                std::sync::Mutex<BTreeMap<(String, AccountId), (std::time::Instant, Program)>>,
+            > = std::sync::OnceLock::new();
+            CACHE.get_or_init(Default::default)
+        }
+
         async fn catalog(
             &self,
             wallet: &WalletCore<SequencerClient>,
             programs: &[AccountId],
         ) -> Result<ProgramCatalog, BackendError> {
+            let seq_key = self.sequencer.to_string();
             let cached = |id: &AccountId| {
-                self.programs.lock().ok().and_then(|programs| {
+                let local = self.programs.lock().ok().and_then(|programs| {
                     programs
                         .get(id)
+                        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
+                        .map(|(_, program)| program.clone())
+                });
+                if local.is_some() || !self.caching {
+                    return local;
+                }
+                Self::shared_program_cache().lock().ok().and_then(|cache| {
+                    cache
+                        .get(&(seq_key.clone(), *id))
                         .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
                         .map(|(_, program)| program.clone())
                 })
             };
             let keep = |id: AccountId, program: &Program| {
-                if let (true, Ok(mut programs)) = (self.caching, self.programs.lock()) {
-                    programs.insert(id, (std::time::Instant::now(), program.clone()));
+                if self.caching {
+                    let now = std::time::Instant::now();
+                    if let Ok(mut programs) = self.programs.lock() {
+                        programs.insert(id, (now, program.clone()));
+                    }
+                    if let Ok(mut cache) = Self::shared_program_cache().lock() {
+                        cache.insert((seq_key.clone(), id), (now, program.clone()));
+                    }
                 }
             };
             let mut entries = Vec::new();

@@ -343,7 +343,7 @@ Item {
     readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
     readonly property bool isTokenSelected: !!(selected && !Logic.isNative(selected.token))
     readonly property var receiverToken: isTokenSelected
-        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured)
+        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured, walletSendJob)
         : null
     readonly property var otherDestinations: (isWalletSigner() || isTokenSelected) ? [] : Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
     readonly property string slotTakenText: isTokenSelected && !isWalletSigner() ? Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured) : ""
@@ -1586,7 +1586,8 @@ Item {
             var inserted = applyImportedSchedule(r)
             if (inserted) {
                 var cat = Logic.receiveCategory(inserted)
-                if (tab === "claimable" || tab === "unvested") {
+                var isManaged = !!(inserted.mine && (inserted.mine.creator || inserted.mine.cancel_authority || inserted.mine.milestone_authority))
+                if (tab === "claimable" || tab === "unvested" || (tab === "pay" && !isManaged && inserted.mine && inserted.mine.beneficiary)) {
                     var targetTab = cat === "claimable" ? "claimable" : "unvested"
                     if (tab !== targetTab) {
                         autoTabSwitching = true
@@ -1913,8 +1914,7 @@ Item {
             }, 120000)
             return
         }
-        var toArg = tokDest !== "" ? ("Public/" + tokDest) : ""
-        startWalletPublicClaimSummary(s, toArg, tokDest, null)
+        startWalletPublicClaimSummary(s, "", tokDest, null)
     }
 
     function startWalletPublicClaimSummary(s, toArg, tokDest, setupJustDone) {
@@ -1930,13 +1930,17 @@ Item {
             claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this claim.", s.beneficiary), true); return }
-            if (resultBad) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
             var sum = r.summary
             var parsed = Logic.walletPublicFee(sum, root.nativeDecimals)
             var tokLabel = sum.token_name || (s.tokenLabel || "")
             var justDone = setupJustDone || (setupDone && setupDone.id === String(s.id)
                 ? { label: setupDone.tokenLabel || tokLabel, tx: setupDone.tx || "", account: setupDone.account || tokDest || "" }
                 : null)
+            var sumDest = sum.destination ? String(sum.destination).replace(/^Public\//, "") : ""
+            var resolvedDest = tokDest !== ""
+                ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
+                : (sumDest !== "" ? sumDest : s.beneficiary)
             confirm = {
                 id: String(s.id),
                 walletSigner: true,
@@ -1949,7 +1953,7 @@ Item {
                 snapshot: Logic.scheduleSnapshot(s),
                 amount: sum.claimable || "",
                 amountDisplay: sum.claimable_display || s.claimable_display,
-                destAccount: tokDest !== "" ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest) : s.beneficiary,
+                destAccount: resolvedDest,
                 to: toArg,
                 approveAs: "",
                 feePayer: s.beneficiary,
@@ -1973,7 +1977,7 @@ Item {
             }
             if (r.ready === true && r.account) {
                 pendingAtaRecheckTimer.stop()
-                if (resultBad) say("")
+                if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
                 var label = (c.offer && c.offer.label) || c.tokenName || Logic.short(c.tokenBase58)
                 var prevTx = (setupDone && setupDone.id === String(s.id) && setupDone.tx) ? setupDone.tx : ""
                 setupDone = { id: String(s.id), tokenLabel: label, tx: prevTx, account: r.account, line: Logic.setupDoneLine(Logic.short(r.account), label) }
@@ -2064,7 +2068,7 @@ Item {
             claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this private claim.", s.beneficiary), true); return }
-            if (resultBad) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
             var sum = r.summary
             var checked = Logic.walletPrivateCheck(sum, root.nativeDecimals, root.names)
             confirm = {
@@ -2224,7 +2228,7 @@ Item {
                 say("Your " + label + " account is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
                 readAccounts()
                 readTokenHoldings()
-                if (confirm !== null && confirm.needsAtaSetup && root.selected && (sid === "" || String(root.selected.id) === sid)) {
+                if (((confirm !== null && confirm.needsAtaSetup) || sid !== "") && root.selected && (sid === "" || String(root.selected.id) === sid)) {
                     startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct })
                 }
             } else if (j.kind === "claim") {
@@ -2656,6 +2660,7 @@ Item {
             // Vt1 item 3: another row or tab was chosen meanwhile: this answer isn't shown under it.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
             // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
@@ -2744,6 +2749,7 @@ Item {
             // Vt1 item 3: dropped before anything is asked of Names Wallet when the selection moved.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
+            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var isToken = r.is_token === true
@@ -4114,7 +4120,7 @@ Item {
                         enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: root.isTokenSelected ? ("Public · " + Logic.scheduleTokenName(root.selected) + " account") : "My public account"
-                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured)
+                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && (root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === "")
                         opacity: root.publicTokenClaimBlocked || (root.isTokenSelected ? !(root.receiverToken && root.receiverToken.ready) : root.slotTakenText !== "") ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -4193,6 +4199,14 @@ Item {
                         enabled: root.claimDestUsable
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
+                    }
+                    Body {
+                        objectName: "vest.schedulePendingSendNote"
+                        readonly property string note: Logic.schedulePendingSendNote(root.selected, root.walletSendJob, root.walletPrivateJob)
+                        visible: note !== ""
+                        text: note
+                        color: look.ink
+                        font.weight: Font.Medium
                     }
                     Body {
                         objectName: "vest.checkClaimWaitLine"
@@ -4524,6 +4538,15 @@ Item {
                         job: root.walletSendJob
                         lineObjectName: "vest.walletTransferSendingLine"
                     }
+                    Body {
+                        objectName: "vest.transferPendingSendNote"
+                        readonly property string note: (root.walletSendJob !== null && !(root.walletSendJob.kind === "transfer" && !!root.selected && String(root.selected.id) === root.walletSendJob.scheduleId)) || root.walletPrivateJob !== null
+                            ? Logic.schedulePendingSendNote(root.selected, root.walletSendJob, root.walletPrivateJob) : ""
+                        visible: note !== ""
+                        text: note
+                        color: look.ink
+                        font.weight: Font.Medium
+                    }
                     Sheet {
                         objectName: "vest.walletTransferSheet"
                         visible: root.walletTransferSheet !== null && !!root.selected && String(root.walletTransferSheet.id) === String(root.selected.id)
@@ -4551,15 +4574,6 @@ Item {
                     }
                 }
                 ResultLines { id: transferResultLines; objectName: "vest.transferResult"; active: root.resultAt === "transfer" && root.receiving && root.canWrite && root.selected !== null && root.selected.transferable && !Logic.isClosed(root.selected) && (root.resultFor === "" || String(root.selected.id) === root.resultFor) }
-            }
-
-            Card {
-                visible: root.tab === "unvested" && root.chainOpen
-                Heading { text: "Add a schedule by code" }
-                Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
-                Label { text: "Schedule code" }
-                ImportRow {}
-                ResultLines { id: importResultLines; objectName: "vest.importResult"; active: root.resultAt === "import" && root.tab === "unvested" && root.chainOpen }
             }
 
             TechDetails {
@@ -4630,11 +4644,7 @@ Item {
                         objectName: "vest.assetHolding-" + index
                         Layout.fillWidth: true
                         label: Logic.holdingLabel(modelData)
-                        detail: modelData.hasHolding
-                            ? (modelData.balance_display || Logic.tokenAmountOf(modelData.balance, modelData))
-                            : (modelData.hasAtaHolding
-                                ? ("Fixed account · " + (modelData.ataBalanceDisplay || "ready to receive"))
-                                : "Not set up yet")
+                        detail: Logic.payTokenChoiceDetail(modelData)
                         chosen: root.cAssetMode === "holding" && root.cTokenDef === modelData.definition
                         onPressed: { root.cAssetMode = "holding"; root.cTokenDef = modelData.definition }
                     }
@@ -5161,6 +5171,16 @@ Item {
                             lineObjectName: "vest.walletManageSendingLine-" + managed.modelData.id
                         }
                         Body {
+                            objectName: "vest.managedPendingSendNote-" + managed.modelData.id
+                            readonly property bool ownInline: root.walletSendJob !== null && (root.walletSendJob.kind === "cancel" || root.walletSendJob.kind === "make_irrevocable" || root.walletSendJob.kind === "signal_milestone") && String(managed.modelData.id) === root.walletSendJob.scheduleId
+                            readonly property string note: !ownInline && root.canWrite && !Logic.isClosed(managed.modelData)
+                                ? Logic.schedulePendingSendNote(managed.modelData, root.walletSendJob, root.walletPrivateJob) : ""
+                            visible: note !== ""
+                            text: note
+                            color: look.ink
+                            font.weight: Font.Medium
+                        }
+                        Body {
                             objectName: "vest.nothingToCancel-" + managed.modelData.id
                             visible: root.canWrite && !Logic.isClosed(managed.modelData) && managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator)
                                 && Logic.nothingToCancel(managed.modelData, root.viewTime())
@@ -5204,6 +5224,16 @@ Item {
                         }
                     }
                 }
+            }
+
+            Card {
+                objectName: "vest.addScheduleByCodeCard"
+                visible: Logic.addScheduleByCodeShown(root.tab, root.chainOpen)
+                Heading { text: "Add a schedule by code" }
+                Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
+                Label { text: "Schedule code" }
+                ImportRow {}
+                ResultLines { id: importResultLines; objectName: "vest.importResult"; active: root.resultAt === "import" && Logic.addScheduleByCodeShown(root.tab, root.chainOpen) }
             }
 
             // ── Settings ────────────────────────────────────────────────────────────
@@ -5371,12 +5401,14 @@ Item {
                             look: root.look; key: "Token"; monospace: true
                             value: Logic.tokenFullLine(Logic.tokenNameOf(tokRow.modelData), tokRow.modelData.definition)
                         }
-                        Body {
-                            text: tokRow.modelData.hasHolding
-                                ? ("Held on " + Logic.short(tokRow.modelData.holdingAccountBase58) + " · " + (tokRow.modelData.balance_display || Logic.tokenAmountOf(tokRow.modelData.balance, tokRow.modelData)))
-                                : (tokRow.modelData.hasAtaHolding
-                                    ? ("Fixed account " + Logic.short(tokRow.modelData.ataAccountBase58) + " · " + (tokRow.modelData.ataBalanceDisplay || "ready to receive"))
-                                    : "Not set up yet")
+                        Repeater {
+                            model: Logic.settingsTokenAccountLines(tokRow.modelData, root.names)
+                            delegate: Body {
+                                required property string modelData
+                                required property int index
+                                objectName: "vest.settingsTokenAccountLine-" + tokRow.index + "-" + index
+                                text: modelData
+                            }
                         }
                         Flow {
                             Layout.fillWidth: true

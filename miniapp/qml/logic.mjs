@@ -1258,7 +1258,7 @@ export function writeProgress(v, thing) {
     if (isSentWaiting(r)) {
         return {
             line: sentWaitingLine(r),
-            next: "It usually lands in one to three minutes. Vest shows the result here."
+            next: "It can take " + NETWORK_WAIT_TIME + ". Vest shows the result here."
         }
     }
     if (r.state === "running") {
@@ -1664,7 +1664,7 @@ export function guideSteps(role, at) {
            "Vest looks for schedules paying your accounts on the chain and lists them under Claimable or Unvested. If one is missing, add it with its schedule code under Unvested.",
            "Choose a schedule below: it shows what is claimable now, what is still locked, and the next unlock.",
            "Press Check claim. Vest shows the amount and where it goes before anything is sent. A public claim is visible on the chain; a private claim sends to a one-time address and takes " + PRIVATE_PROOF_TIME + " to prove.",
-           "Names Wallet shows the claim and its fee. Approve it there; a public claim usually lands in one to three minutes, and a private claim proves on this computer first."]
+           "Names Wallet shows the claim and its fee. Approve it there; inclusion can take " + NETWORK_WAIT_TIME + ", and a private claim proves on this computer first."]
     return steps.map(function(text, i) {
         return { n: i + 1, text: text, detail: details[i], state: i < at ? "done" : i === at ? "now" : "later" }
     })
@@ -2168,6 +2168,8 @@ export function payTokenChoices(holdings, addedTokens, signer) {
                 hasHolding: true,
                 holdingAccount: String(pickedOrd.account || ""),
                 holdingAccountBase58: String(pickedOrd.account_base58 || base58Of(pickedOrd.account || "")),
+                ordinaryHoldings: ordList.slice(),
+                ataHoldings: ataList.slice(),
                 hasAtaHolding: !!pickedAta,
                 ataAccount: pickedAta ? String(pickedAta.account || "") : "",
                 ataAccountBase58: pickedAta ? String(pickedAta.account_base58 || base58Of(pickedAta.account || "")) : "",
@@ -2182,6 +2184,8 @@ export function payTokenChoices(holdings, addedTokens, signer) {
                 hasHolding: false,
                 holdingAccount: "",
                 holdingAccountBase58: "",
+                ordinaryHoldings: [],
+                ataHoldings: ataList.slice(),
                 hasAtaHolding: true,
                 ataAccount: String(pickedAta.account || ""),
                 ataAccountBase58: String(pickedAta.account_base58 || base58Of(pickedAta.account || "")),
@@ -2215,6 +2219,8 @@ export function payTokenChoices(holdings, addedTokens, signer) {
             total_supply_display: t.total_supply_display || "",
             hasHolding: false,
             hasAtaHolding: false,
+            ordinaryHoldings: [],
+            ataHoldings: [],
             ataAccount: "",
             ataAccountBase58: "",
             ataBalance: "0",
@@ -3177,29 +3183,48 @@ export function findTokenHoldingForSchedule(s, holdings, addedTokens, signer) {
         var hHex = String(h.account || "").trim().toLowerCase()
         if ((benB58 !== "" && hB58 === benB58) || (benLower !== "" && hHex === benLower)) return h
     }
-    // (b) Fixed ATA for this beneficiary.
+    // (b) Fixed ATA for this beneficiary ONLY (never another owner's fixed account).
     for (var j = 0; j < matches.length; j++) {
         var a = matches[j]
         if (!a.is_ata) continue
         var oB58 = String(a.owner_base58 || base58Of(a.owner || "")).trim()
         var oHex = String(a.owner || "").trim().toLowerCase()
-        if (oB58 === "" && oHex === "") return a
         if ((benB58 !== "" && oB58 === benB58) || (benLower !== "" && oHex === benLower)) return a
     }
-    // (c) Any existing ordinary holding (e.g., from old Add token or another shared account).
+    // (c) Any existing ordinary holding (never another owner's fixed ATA).
     var ordinary = matches.filter(function(m) { return !m.is_ata })
     if (ordinary.length) return pickPreferredHolding(ordinary, "")
-    return pickPreferredHolding(matches, "")
+    return null
+}
+
+/// Whether `pendingSend` (e.g. `walletSendJob`) is a pending fixed-account set-up (`add_token`)
+/// for schedule `s`'s `(beneficiary, token)` pair. Returns the pending job or null.
+export function pendingSetupForSchedule(s, pendingSend) {
+    if (!s || isNative(s.token) || !pendingSend) return null
+    if (!pendingSend.job && !pendingSend.pendingStart) return null
+    if (pendingSend.kind !== "add_token") return null
+    var tokKey = normalizeAccountKey(s.token_base58 || s.token || "")
+    var jobTokKey = normalizeAccountKey(pendingSend.definition || "")
+    if (tokKey === "" || jobTokKey === "" || tokKey !== jobTokKey) return null
+    var benKey = normalizeAccountKey(s.beneficiary || "")
+    var jobOwnerKey = normalizeAccountKey(pendingSend.owner || "")
+    if (jobOwnerKey !== "") return benKey !== "" && jobOwnerKey === benKey ? pendingSend : null
+    if (pendingSend.scheduleId !== undefined && pendingSend.scheduleId !== null && String(pendingSend.scheduleId) !== "")
+        return String(pendingSend.scheduleId) === String(s.id) ? pendingSend : null
+    return null
 }
 
 /// Receiver status for a token schedule under the one-account-per-token rule (same on ALL wallets):
-/// - If the user already has an account holding this token (beneficiary itself, fixed ATA, or
-///   existing ordinary holding) -> public claims go straight to it.
+/// - If the user already has an account holding this token (beneficiary itself, beneficiary's own
+///   fixed ATA, or existing ordinary holding — NEVER another owner's fixed ATA) -> public claims go
+///   straight to it.
+/// - Else if this beneficiary's fixed account set-up is currently pending -> shows
+///   "Your <token> account (<short>) is being set up · transaction <short>."
 /// - Else for an earlier-deployment token in wallet-folder mode -> can be claimed privately.
 /// - Else -> `needsSetup: true` and `ready: !blocked` so pressing "Check claim" opens the one
 ///   sheet "Set up your account for <token>" (showing token id, fixed address, fee; one approval;
 ///   then the claim). Never blocks on beneficiary holding another token when ATA is configured!
-export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured) {
+export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured, pendingSend) {
     if (!s || isNative(s.token)) return null
     var hasAta = ataConfigured !== false
     var token = scheduleTokenName(s)
@@ -3211,6 +3236,7 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             destHex: "",
             needsAddToken: false,
             needsSetup: false,
+            setupPending: false,
             resuming: false,
             blockedByOther: false,
             buttonLabel: "",
@@ -3228,10 +3254,36 @@ export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, bl
             isAta: !!existing.is_ata,
             needsAddToken: false,
             needsSetup: false,
+            setupPending: false,
             resuming: false,
             blockedByOther: false,
             buttonLabel: "",
             line: "Public claims go to your " + token + " account (" + short(acctB58) + ")."
+        }
+    }
+    var pending = pendingSetupForSchedule(s, pendingSend)
+    if (pending) {
+        var pendingAcct = String(pending.account || "").trim()
+        var pendingTx = clean(String(pending.txHash || "")).trim()
+        var acctPart = pendingAcct ? " (" + short(pendingAcct) + ")" : ""
+        var pendingLine = pendingTx !== ""
+            ? "Your " + token + " account" + acctPart + " is being set up · transaction " + short(pendingTx) + "."
+            : "Your " + token + " account" + acctPart + " is being set up…"
+        return {
+            ready: false,
+            loading: false,
+            destAccount: pendingAcct,
+            destHex: "",
+            isAta: true,
+            needsAddToken: false,
+            needsSetup: false,
+            setupPending: true,
+            resuming: false,
+            pendingAccount: pendingAcct,
+            pendingTx: pendingTx,
+            blockedByOther: false,
+            buttonLabel: "",
+            line: pendingLine
         }
     }
     if (signer === "wallet" && isEarlier(s)) {
@@ -3317,9 +3369,20 @@ export function slotTakenLine(s, holdings, ataConfigured) {
         + ", so it can't hold " + token + " too. Claim privately instead."
 }
 
+/// Format a holding row's balance clause for destination details:
+/// shows the real balance when > 0 ("holds 180 Names"), and "set up, empty" at 0 (never "holds" at 0).
+export function holdingBalanceClause(holding) {
+    if (!holding) return "set up, empty"
+    var bal = String(holding.balance || "0")
+    if (!above(bal, "0")) return "set up, empty"
+    var disp = holding.balance_display || tokenAmountOf(bal, holding)
+    return "holds " + disp
+}
+
 /// Vest 0.10.3+: the detail of the public claim choice: for a token schedule, names the holding
-/// account if one exists, otherwise notes the fixed account will be set up on first claim.
-export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured) {
+/// account with its real balance (or "set up, empty" at 0), or the pending set-up, or notes the
+/// fixed account will be set up on first claim.
+export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured, pendingSend) {
     if (!s) return ""
     if (blocked) return "Needs Names Wallet 0.21.0"
     var label = labelled(s.beneficiary, names)
@@ -3328,12 +3391,19 @@ export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedT
     var token = scheduleTokenName(s)
     if (existing) {
         var acctLabel = labelled(existing.account || existing.account_base58, names)
-        return acctLabel + " · holds " + token
+        return acctLabel + " · " + holdingBalanceClause(existing)
+    }
+    var pending = pendingSetupForSchedule(s, pendingSend)
+    if (pending) {
+        var pAcct = String(pending.account || "").trim()
+        var pTx = clean(String(pending.txHash || "")).trim()
+        return (pAcct ? short(pAcct) : "Fixed " + token + " account")
+            + " · being set up" + (pTx ? " · transaction " + short(pTx) : "")
     }
     if (ataConfigured !== false) return "Fixed " + token + " account · set up on first claim"
     var mine = holdingsForAccount(holdings, s.beneficiary)
     if (!mine.length) return label + " · needs a " + token + " holding first"
-    return label + " · holds " + holdingTokenName(mine[0])
+    return label + " · " + holdingBalanceClause(mine[0])
 }
 
 /// Vest 0.10.3: said before the claim card once a holding set-up has landed.
@@ -3450,7 +3520,8 @@ export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to u
 export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
 export const WALLET_PROVING_LOCK_LINE = "A private claim is still proving. Wait for it to finish before changing signers or network settings."
 export const WALLET_POLL_RETRY_LINE = "Still proving; checking again…"
-export const WALLET_SENDING_BASE = "Sending… waiting for the network to include it. This can take a few minutes."
+export const NETWORK_WAIT_TIME = "10+ minutes on this network"
+export const WALLET_SENDING_BASE = "Preparing and signing… (about 30 s)"
 export const WALLET_SEND_LOCK_LINE = "A transaction is still being sent. Wait for it to finish before changing signers or network settings."
 export const WALLET_SEND_POLL_RETRY_LINE = "Still sending; checking again…"
 export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before sending again."
@@ -3653,21 +3724,23 @@ export function walletProvingLine(startedAt, nowMs, note) {
 
 /// Live sending progress line for background wallet-folder sends:
 /// - Once submitted (`txHash` non-empty): shows the short transaction id and plain slow-network
-///   waiting copy ("Sent · transaction <short> · waiting for the network to include it (this
-///   network can take 10+ minutes). You can close this; Vest keeps checking.").
-/// - Before submission: per-step label (when given) or fixed notice, plus elapsed time and
-///   optional poll retry note.
+///   waiting copy ("Sent · transaction <short> · waiting for the network to include it (10+ minutes
+///   on this network). You can close this; Vest keeps checking.").
+/// - Before submission: per-step label (when given) or "Preparing and signing… (about 30 s)",
+///   plus elapsed time and optional poll retry note.
 export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash) {
     var hash = clean(String(txHash || "")).trim()
     var extra = note ? clean(String(note)).trim() : ""
     if (hash !== "") {
         var sentBase = "Sent · transaction " + short(hash)
-            + " · waiting for the network to include it (this network can take 10+ minutes). You can close this; Vest keeps checking."
+            + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
             + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
         return extra !== "" ? sentBase + " " + extra : sentBase
     }
     var head = stepLabel ? clean(String(stepLabel)).trim() : ""
-    var base = (head !== "" ? head : WALLET_SENDING_BASE) + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+    var lead = head !== "" ? head : WALLET_SENDING_BASE
+    var sep = /[.!?…]$/.test(lead) ? " " : ". "
+    var base = lead + sep + "Elapsed: " + formatElapsed(startedAt, nowMs) + "."
     return extra !== "" ? base + " " + extra : base
 }
 
@@ -4394,4 +4467,140 @@ export function tokenHoldingsStatusLine(loading, loaded, error) {
 export function addTokenIntroLine(view) {
     if (view && view.alreadyReady) return ""
     return "Paste the token's definition address. Vest checks it on the chain and sets up your fixed receive account for it in 1 transaction."
+}
+
+// ── Job K: Multi-owner Tokens list, pending note on schedule, stale status clear, Add by code ──
+
+/// Format a holding amount for Settings → Tokens lines: strips redundant trailing token name when
+/// the line already names the token ("250 Names" → "250"), keeping units when unlisted ("250 base units").
+function settingsAmountOnly(holding, tokLabel) {
+    var bal = String((holding && holding.balance) || "0")
+    var disp = (holding && holding.balance_display) ? String(holding.balance_display) : tokenAmountOf(bal, holding)
+    var suffix = tokLabel ? " " + tokLabel : ""
+    if (suffix && disp.length > suffix.length && disp.slice(disp.length - suffix.length) === suffix)
+        return disp.slice(0, disp.length - suffix.length)
+    return disp
+}
+
+/// Settings → Tokens account lines for one token row (from `payTokenChoices`), listing EVERY
+/// fixed account (with its owner) and EVERY ordinary account in the wallet for that token.
+/// Example:
+/// - "Names · held by D…: 250 (fixed account BsYQ…)"
+/// - "held by R…: 180 (fixed account EZ66…)"
+/// Never says "holds" / "held" at 0 balance (says "set up, empty").
+export function settingsTokenAccountLines(tokenRow, names) {
+    if (!tokenRow) return []
+    var tokLabel = tokenNameOf(tokenRow) || short(tokenRow.definition || "")
+    var atas = Array.isArray(tokenRow.ataHoldings) ? tokenRow.ataHoldings : []
+    var ords = Array.isArray(tokenRow.ordinaryHoldings) ? tokenRow.ordinaryHoldings : []
+    // Backwards-compatible fallback when a caller constructs a synthetic tokenRow without arrays.
+    if (!atas.length && tokenRow.hasAtaHolding && tokenRow.ataAccountBase58) {
+        atas = [{
+            account: tokenRow.ataAccount || tokenRow.ataAccountBase58,
+            account_base58: tokenRow.ataAccountBase58,
+            owner: tokenRow.owner || "",
+            owner_base58: tokenRow.owner_base58 || "",
+            balance: tokenRow.ataBalance || "0",
+            balance_display: tokenRow.ataBalanceDisplay || "",
+            name: tokenRow.name || "",
+            symbol: tokenRow.symbol || "",
+            decimals: tokenRow.decimals,
+            is_ata: true
+        }]
+    }
+    if (!ords.length && tokenRow.hasHolding && tokenRow.holdingAccountBase58) {
+        ords = [{
+            account: tokenRow.holdingAccount || tokenRow.holdingAccountBase58,
+            account_base58: tokenRow.holdingAccountBase58,
+            balance: tokenRow.balance || "0",
+            balance_display: tokenRow.balance_display || "",
+            name: tokenRow.name || "",
+            symbol: tokenRow.symbol || "",
+            decimals: tokenRow.decimals,
+            is_ata: false
+        }]
+    }
+    var lines = []
+    for (var i = 0; i < atas.length; i++) {
+        var a = atas[i]
+        var ownerRaw = a.owner_base58 || base58Of(a.owner || "")
+        var ownerLabel = ownerRaw ? labelled(a.owner || ownerRaw, names) : "unknown owner"
+        var acctShort = short(a.account_base58 || base58Of(a.account || ""))
+        var prefix = lines.length === 0 ? tokLabel + " · " : ""
+        if (above(String(a.balance || "0"), "0")) {
+            lines.push(prefix + "held by " + ownerLabel + ": " + settingsAmountOnly(a, tokLabel) + " (fixed account " + acctShort + ")")
+        } else {
+            lines.push(prefix + ownerLabel + ": set up, empty (fixed account " + acctShort + ")")
+        }
+    }
+    for (var j = 0; j < ords.length; j++) {
+        var h = ords[j]
+        var acctLabel = labelled(h.account || h.account_base58, names)
+        var ordPrefix = lines.length === 0 ? tokLabel + " · " : ""
+        if (above(String(h.balance || "0"), "0")) {
+            lines.push(ordPrefix + "held by " + acctLabel + ": " + settingsAmountOnly(h, tokLabel) + " (ordinary account)")
+        } else {
+            lines.push(ordPrefix + acctLabel + ": set up, empty (ordinary account)")
+        }
+    }
+    if (lines.length === 0) return ["Not set up yet"]
+    return lines
+}
+
+/// Detail line for a token row on the Paying out picker when tokens sit in fixed account(s):
+/// shows the real balance or "set up, empty" at 0 (never "holds" at 0).
+export function payTokenChoiceDetail(row) {
+    if (!row) return ""
+    if (row.hasHolding) {
+        if (!above(String(row.balance || "0"), "0")) return "Set up, empty"
+        return row.balance_display || tokenAmountOf(row.balance, row)
+    }
+    if (row.hasAtaHolding) {
+        if (!above(String(row.ataBalance || "0"), "0")) return "Fixed account · set up, empty"
+        return "Fixed account · " + (row.ataBalanceDisplay || tokenAmountOf(row.ataBalance, row))
+    }
+    return "Not set up yet"
+}
+
+/// One-line note shown on a schedule right next to a greyed button while a wallet-folder send
+/// (set-up, claim, transfer, cancel, etc.) or private-claim proof is pending and blocks actions.
+export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
+    if (walletSendJob && (walletSendJob.job || walletSendJob.pendingStart)) {
+        var kind = String(walletSendJob.kind || "")
+        var tx = clean(String(walletSendJob.txHash || "")).trim()
+        var what = kind === "add_token" ? "Set-up"
+            : kind === "claim" ? "Claim"
+            : kind === "transfer" ? "Transfer"
+            : kind === "cancel" ? "Cancel"
+            : kind === "make_irrevocable" ? "Update"
+            : kind === "signal_milestone" ? "Milestone unlock"
+            : "Transaction"
+        if (tx !== "") {
+            return what + " sent · transaction " + short(tx) + " · waiting for the network. Vest continues by itself."
+        }
+        return what + " in progress · preparing and signing… Vest continues by itself."
+    }
+    if (walletPrivateJob && walletPrivateJob.job) {
+        var ptx = clean(String(walletPrivateJob.txHash || "")).trim()
+        if (ptx !== "") {
+            return "Private claim sent · transaction " + short(ptx) + " · waiting for the network. Vest continues by itself."
+        }
+        return "Private claim proving on this computer… Vest continues by itself."
+    }
+    return ""
+}
+
+/// Whether a transient status line (such as "…Checking the claim…") should be cleared once
+/// the follow-up claim check has finished and the claim sheet opens.
+export function shouldClearClaimCheckStatus(resultText, resultBad) {
+    if (resultBad) return true
+    return /Checking the claim/i.test(String(resultText || ""))
+}
+
+/// Whether the "Add a schedule by code" card is shown on `tab`: shown on every schedule list page
+/// (Claimable, Unvested, Paying out) — both in empty states and at the bottom of each list.
+export function addScheduleByCodeShown(tab, chainOpen) {
+    if (!chainOpen) return false
+    var t = String(tab || "")
+    return t === "claimable" || t === "unvested" || t === "pay"
 }
