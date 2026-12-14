@@ -93,7 +93,7 @@ $V cancel 0
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
-[threat model](docs/THREAT-MODEL.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
+[integrating from launchpads](docs/INTEGRATING.md) · [threat model](docs/THREAT-MODEL.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
 [the user guide](docs/USER-GUIDE.md) · [Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
 
 ## Build and test
@@ -235,6 +235,10 @@ $V transfer 0 $BOB                         # only if --transferable true was set
 
 After cancellation, tokens vested before the cancel remain claimable by the beneficiary;
 unvested tokens go back to the creator.
+
+## For launchpads and other programs
+
+Launchpads (RFP-016) and investor-allocation tools can create up to 120 native or 60 canonical-token Vest schedules in one transaction using [`vesting_sdk::compose`](sdk/src/compose.rs) — either directly from a signed public wallet account or via a chained call from another LEZ program forwarding a signed payer's grants (see [`reference/launchpad-caller/`](reference/launchpad-caller/src/lib.rs)). Vest charges zero protocol fee and has no fee switch; integrators that want a broker fee collect it in their own program or flow. Full message layout, accounts, costs, fixed-account rules, and what is not yet possible for unsigned PDA vaults are in [`docs/INTEGRATING.md`](docs/INTEGRATING.md).
 
 ## Using the SDK from a module
 

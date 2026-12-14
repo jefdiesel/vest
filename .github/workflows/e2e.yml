@@ -28,8 +28,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Unit tests (core, SDK and its LNS resolver, CLI on the JSON backend, program events, IDL check, Basecamp module core, vendored logos-sdk crates)
-        run: cargo test -p vesting-core -p vesting-sdk -p vesting-cli -p vesting-program -p idl-check -p vesting-module-core -p logos-lns -p logos-rpc -p logos-accounts
+      - name: Unit tests (core, SDK and its LNS resolver, CLI on the JSON backend, program events, IDL check and source mirror, launchpad caller, Basecamp module core, vendored logos-sdk crates)
+        run: cargo test -p vesting-core -p vesting-sdk -p vesting-cli -p vesting-program -p idl-check -p vesting -p launchpad-caller -p vesting-module-core -p logos-lns -p logos-rpc -p logos-accounts
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -41,6 +41,14 @@ jobs:
       # Run locally or on a Basecamp host with:
       #   QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=... QT_PLUGIN_PATH=... \
       #     python3 miniapp/tools/render.py <qml-bin> <out-dir>
+
+  spel-idl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate SPEL v0.8.1 IDL and verify against committed idl/vesting.spel.json
+        run: bash scripts/generate-idl.sh --check
 
   e2e:
     runs-on: ubuntu-24.04

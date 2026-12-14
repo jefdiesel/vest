@@ -6,6 +6,8 @@
 
 pub mod backend;
 pub mod client;
+/// Helpers for composing with Vest (`Instruction::Create`) from launchpads and other programs.
+pub mod compose;
 pub mod error;
 /// LEZ v0.4.1 backend. The `wire` mirror and its offline tests build with no chain dependencies;
 /// `LezBackend` itself needs the `lez` feature.
