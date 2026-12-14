@@ -1,4 +1,4 @@
-# Vest 0.11.0 (app) / 0.10.0 (module) *(unreleased; last published release is 0.10.6)*: read-only without a wallet, a signer picker, and testnet reliability
+# Vest 0.11.0 (app) / 0.10.0 (module) *(release candidate, 2026-12-14)*: read-only without a wallet, a signer picker, and testnet reliability
 
 Vest now opens directly on a working read-only view even with no wallet installed. You can sign with **Names Wallet** (default when installed) or a local **LEZ wallet folder**.
 
@@ -21,6 +21,13 @@ Vest now opens directly on a working read-only view even with no wallet installe
 
 ## Known limits
 
+- **Tested on Logos Basecamp 0.4.2** and on the earlier 0.4.1 test build, on the official LEZ v0.4.1 testnet.
+- **After a restart, a Names Wallet claim can read "Fully claimed." before it is 6 blocks deep.** Seen once: Vest restarted while a Names Wallet claim was 4 of 6 blocks deep and showed the schedule as finished. The wallet-folder path keeps its progress line through a restart. Fixed in 0.11.1.
+- **The number in "Schedule 129" is local to your wallet, not the chain's number.** It follows the order your wallet learned of schedules, so two wallets can show different numbers for the same schedule. The short code next to it (for example `5xSHYZ…Fpfu`) is the schedule's real identifier. 0.11.1 shows the chain's number.
+- **While a sent transaction waits for the network, Create, Add schedule and signer changes are locked.** Seen: 16 minutes. Vest keeps checking and unlocks when it lands. 0.11.1 says why at each blocked press and adds a way to stop waiting.
+- **No fee line yet on the LEZ create sheet and the cancel sheet.** Claims and token creates show their fee.
+- **A start date in the past keeps its date:** the part already unlocked can be claimed at once (the form's text says unlocking starts now).
+- **Independent security review:** `docs/SECURITY-REVIEW.md` (0 critical, 1 high, 1 medium, 7 low). The high one is deliberate on testnet: this deployment of the program is updatable by its deployer key so fixes can ship; it gets locked before any deployment that holds real value. SDK and CLI fixes from the review ship in 0.11.1.
 - **Network fees can step up between the quote and the send (seen: +12%).** Dynamic base fees can move between fee estimation and block inclusion. Confirmation sheets show the fee now and the most it can be (the reserve cap), and the result line after inclusion shows the fee actually charged.
 - **Claim fees are paid at the price on the day of the claim; a fee float is fixed at creation.** The claimer pays network fees at the network's current price per step on the day they claim, and that price moves over time. A fee float set at creation is a fixed LEZ amount (it cannot be topped up after creation on the deployed program).
 - **Shared wallet folders and public token claims.** With the CLI or a LEZ wallet folder, a public token claim goes to an account in the same wallet that already holds that token. If the payer and the beneficiary are accounts in the same wallet folder, that can be the payer's account — the destination is always printed before sending. Give the beneficiary its own token account first (`vesting token-account <definition> --owner <beneficiary> --create` or `vesting token-init`) to keep them apart.
