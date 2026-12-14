@@ -7,7 +7,7 @@
 //! with `syn` in a single pass:
 //!
 //! ```sh
-//! spel generate-idl idl-source --message Instruction --state ScheduleState --events events
+//! spel generate-idl idl-source --message Instruction --state ScheduleState --state ConfigState --events events
 //! ```
 //!
 //! The unit tests in this crate serialize every mirrored type alongside the real

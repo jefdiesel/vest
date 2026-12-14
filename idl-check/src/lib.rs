@@ -19,9 +19,41 @@ use vesting_program::{
     ScheduleState, Sponsor, VestingEvent, CONFIG_STATE_TAG, CONFIG_VERSION,
 };
 
-/// The committed hand-written reference IDL (`idl/vesting.json`).
+/// The committed SPEL v0.8.1 generated IDL (`idl/vesting.spel.json`).
+pub fn generated_idl() -> Value {
+    serde_json::from_str(include_str!("../../idl/vesting.spel.json"))
+        .expect("valid SPEL-generated IDL")
+}
+
+/// The earlier committed hand-written reference IDL (`idl/vesting.json`).
 pub fn handwritten_idl() -> Value {
     serde_json::from_str(include_str!("../../idl/vesting.json")).expect("valid hand-written IDL")
+}
+
+/// Extract declared state type names from either SPEL v0.8.1 (`"state_types": ["ScheduleState", ...]`)
+/// or the earlier hand-written format (`"state": { "defined": "ScheduleState" }`).
+pub fn state_type_names(idl: &Value) -> Vec<&str> {
+    if let Some(arr) = idl.get("state_types").and_then(Value::as_array) {
+        let names: Vec<&str> = arr
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| entry.get("defined").and_then(Value::as_str))
+                    .unwrap_or_else(|| panic!("invalid state_types entry: {entry}"))
+            })
+            .collect();
+        assert!(!names.is_empty(), "IDL state_types must not be empty");
+        return names;
+    }
+    if let Some(name) = idl
+        .get("state")
+        .and_then(|s| s.get("defined"))
+        .and_then(Value::as_str)
+    {
+        return vec![name];
+    }
+    panic!("IDL must declare `state_types` (SPEL v0.8.1) or `state`");
 }
 
 /// Load and parse an IDL JSON file from `path`.
@@ -115,24 +147,28 @@ pub fn encode(idl: &Value, ty: &Value, value: &Value) -> Vec<u8> {
             .position(|entry| entry["name"] == variant)
             .unwrap_or_else(|| panic!("type {name} has no variant {variant}"));
         let mut out = vec![u8::try_from(index).unwrap()];
-        for field in variants[index]["fields"].as_array().unwrap() {
-            out.extend(encode(
-                idl,
-                &field["type"],
-                &value[field["name"].as_str().unwrap()],
-            ));
+        if let Some(fields) = variants[index].get("fields").and_then(Value::as_array) {
+            for field in fields {
+                out.extend(encode(
+                    idl,
+                    &field["type"],
+                    &value[field["name"].as_str().unwrap()],
+                ));
+            }
         }
         return out;
     }
     assert_eq!(def["kind"], "struct", "{name}");
     let mut out = Vec::new();
-    for field in def["fields"].as_array().unwrap() {
-        let field_name = field["name"].as_str().unwrap();
-        assert!(
-            value.get(field_name).is_some(),
-            "{name}: the test value lacks field {field_name}"
-        );
-        out.extend(encode(idl, &field["type"], &value[field_name]));
+    if let Some(fields) = def.get("fields").and_then(Value::as_array) {
+        for field in fields {
+            let field_name = field["name"].as_str().unwrap();
+            assert!(
+                value.get(field_name).is_some(),
+                "{name}: the test value lacks field {field_name}"
+            );
+            out.extend(encode(idl, &field["type"], &value[field_name]));
+        }
     }
     out
 }
@@ -149,12 +185,14 @@ fn message<'a>(idl: &'a Value, name: &str) -> &'a Value {
 fn encode_message(idl: &Value, name: &str, values: &Value) -> Vec<u8> {
     let m = message(idl, name);
     let mut out = vec![u8::try_from(m["tag"].as_u64().unwrap()).unwrap()];
-    for field in m["fields"].as_array().unwrap() {
-        out.extend(encode(
-            idl,
-            &field["type"],
-            &values[field["name"].as_str().unwrap()],
-        ));
+    if let Some(fields) = m.get("fields").and_then(Value::as_array) {
+        for field in fields {
+            out.extend(encode(
+                idl,
+                &field["type"],
+                &values[field["name"].as_str().unwrap()],
+            ));
+        }
     }
     out
 }
@@ -200,14 +238,21 @@ fn new_schedule() -> (NewSchedule, Value) {
     )
 }
 
-/// Assert that `idl` is SPEL v2 with all 8 vesting messages in tag order `0..=7`.
+/// Assert that `idl` is SPEL v2 (accepting SPEL v0.8.1 `state_types` or legacy `state`)
+/// with `ScheduleState` declared and all 8 vesting messages in tag order `0..=7`.
 pub fn check_header_and_message_order(idl: &Value) {
     assert_eq!(idl["version"], "2", "IDL version must be \"2\"");
-    assert_eq!(
-        idl["state"],
-        json!({ "defined": "ScheduleState" }),
-        "IDL state must be ScheduleState"
+    let states = state_type_names(idl);
+    assert!(
+        states.contains(&"ScheduleState"),
+        "IDL state_types/state must include ScheduleState, got {states:?}"
     );
+    for state_name in &states {
+        assert!(
+            find_type(idl, state_name).is_some(),
+            "IDL state type `{state_name}` is missing from `types`"
+        );
+    }
     let names: Vec<_> = idl["messages"]
         .as_array()
         .expect("IDL has messages array")
@@ -389,14 +434,45 @@ pub fn check_state_against_program(idl: &Value, require_config_state: bool) {
                 "pending": { "variant": "Create", "creator": h(1), "params": nv },
             }),
         ),
+        (
+            // Pending unit-variant Op::Cancel (exercises unit variants without `"fields"` in SPEL v0.8.1).
+            ScheduleState {
+                version: 1,
+                nonce: [8; 32],
+                asset: Asset::Native,
+                schedule: None,
+                float: 0,
+                per_claim: 0,
+                pending: Some(Pending::Op {
+                    caller: a(1),
+                    op: Op::Cancel,
+                }),
+            },
+            json!({
+                "version": 1, "nonce": h(8), "asset": { "variant": "Native" }, "schedule": null,
+                "float": "0", "per_claim": "0",
+                "pending": { "variant": "Op", "caller": h(1), "op": { "variant": "Cancel" } },
+            }),
+        ),
     ];
+    let schedule_state_ty = json!({ "defined": "ScheduleState" });
     for (real, value) in cases {
         assert_eq!(
-            encode(idl, &idl["state"], &value),
+            encode(idl, &schedule_state_ty, &value),
             borsh::to_vec(&real).unwrap()
         );
     }
-    if require_config_state || find_type(idl, "ConfigState").is_some() {
+    let declared_states = state_type_names(idl);
+    if require_config_state
+        || declared_states.contains(&"ConfigState")
+        || find_type(idl, "ConfigState").is_some()
+    {
+        if require_config_state && idl.get("state_types").is_some() {
+            assert!(
+                declared_states.contains(&"ConfigState"),
+                "IDL state_types must include ConfigState, got {declared_states:?}"
+            );
+        }
         let cfg = ConfigState {
             tag: CONFIG_STATE_TAG,
             version: CONFIG_VERSION,
@@ -604,14 +680,21 @@ fn compare_field_lists(
 pub fn diff_idls(handwritten: &Value, generated: &Value) -> Vec<String> {
     let mut diffs = Vec::new();
 
-    // 1. Top-level metadata and state
-    for key in ["version", "name", "state"] {
+    // 1. Top-level metadata and state types (supports both `state` and SPEL v0.8.1 `state_types`)
+    for key in ["version", "name"] {
         if handwritten[key] != generated[key] {
             diffs.push(format!(
                 "{key}: hand-written={}, generated={}",
                 handwritten[key], generated[key]
             ));
         }
+    }
+    let hand_states = state_type_names(handwritten);
+    let gen_states = state_type_names(generated);
+    if hand_states != gen_states {
+        diffs.push(format!(
+            "state: hand-written={hand_states:?}, generated={gen_states:?}"
+        ));
     }
 
     // 2. Messages & tags
@@ -855,6 +938,50 @@ mod tests {
                 .any(|d| d.contains("types.ConfigState: missing")),
             "{diffs:?}"
         );
+    }
+
+    #[test]
+    fn committed_spel_generated_idl_passes_full_byte_check() {
+        let spel = generated_idl();
+        assert!(
+            spel["state_types"].is_array(),
+            "idl/vesting.spel.json must use SPEL v0.8.1 `state_types`"
+        );
+        verify_idl_against_program(&spel, false);
+
+        // Zero wire differences in messages, tags, or event selectors vs hand-written reference.
+        let diffs = diff_idls(&handwritten_idl(), &spel);
+        assert!(
+            !diffs
+                .iter()
+                .any(|d| d.starts_with("messages.") || d.contains(".selector:")),
+            "unexpected wire diff between idl/vesting.json and idl/vesting.spel.json: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn spel_v081_idl_with_both_state_types_passes_strict_byte_check() {
+        // Takes the real SPEL v0.8.1 generated file and adds `ConfigState` (what regenerating
+        // with `--state ScheduleState --state ConfigState` emits) to verify strict checks of both
+        // state types, all 8 messages, and all 7 events.
+        let mut with_cfg = generated_idl();
+        let state_types = with_cfg["state_types"].as_array_mut().unwrap();
+        if !state_types.iter().any(|s| s == "ConfigState") {
+            state_types.push(json!("ConfigState"));
+        }
+        let types = with_cfg["types"].as_array_mut().unwrap();
+        if !types.iter().any(|t| t["name"] == "ConfigState") {
+            types.push(json!({
+                "name": "ConfigState",
+                "kind": "struct",
+                "fields": [
+                    { "name": "tag", "type": "u8" },
+                    { "name": "version", "type": "u8" },
+                    { "name": "token_program", "type": "account_id" }
+                ]
+            }));
+        }
+        verify_idl_against_program(&with_cfg, true);
     }
 
     #[test]

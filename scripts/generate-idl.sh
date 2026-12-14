@@ -59,27 +59,25 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 HELP="$("$SPEL" generate-idl --help 2>&1 || true)"
-if echo "$HELP" | grep -q -- "--output"; then
-  "$SPEL" generate-idl "$ROOT/idl-source" \
-    --message Instruction \
-    --state ScheduleState \
-    --events events \
-    --output "$OUT"
-elif echo "$HELP" | grep -q -- " -o"; then
-  "$SPEL" generate-idl "$ROOT/idl-source" \
-    --message Instruction \
-    --state ScheduleState \
-    --events events \
-    -o "$OUT"
-else
-  "$SPEL" generate-idl "$ROOT/idl-source" \
-    --message Instruction \
-    --state ScheduleState \
-    --events events > "$OUT"
+run_spel_gen() {
+  local out="$1"
+  shift
+  if echo "$HELP" | grep -q -- "--output"; then
+    "$SPEL" generate-idl "$ROOT/idl-source" --message Instruction "$@" --events events --output "$out"
+  elif echo "$HELP" | grep -q -- " -o"; then
+    "$SPEL" generate-idl "$ROOT/idl-source" --message Instruction "$@" --events events -o "$out"
+  else
+    "$SPEL" generate-idl "$ROOT/idl-source" --message Instruction "$@" --events events > "$out"
+  fi
+}
+
+if ! run_spel_gen "$OUT" --state ScheduleState --state ConfigState; then
+  echo "Retrying spel generate-idl with comma-separated --state list..." >&2
+  run_spel_gen "$OUT" --state ScheduleState,ConfigState
 fi
 
 echo "Generated SPEL v2 IDL at $OUT"
-cargo run --manifest-path "$ROOT/Cargo.toml" -p idl-check -- "$OUT"
+cargo run --manifest-path "$ROOT/Cargo.toml" -p idl-check -- --require-config-state "$OUT"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
   if [ ! -f "$COMMITTED" ]; then

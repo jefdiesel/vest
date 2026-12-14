@@ -70,7 +70,8 @@ $V cancel 0
 
 ### Live evidence
 
-- [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — *(pending live CLI round on current program `Ag79c…` / `FWX7CE…`)*
+- [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — **current program `Ag79c…` / `FWX7CE…`**, full CLI live round (blocks 17180–17284): create (linear, cliff+linear, milestone; native & Names token), public claim & cliff refusal, real-proof private token claim, cancel, signal, make irrevocable, transfer, separate authorities, 59-native real batch & chain/CLI batch limits, concurrent claims in one block, `show-tx` finality, and post-0.9.0 costs.
+- [`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) — **current program `Ag79c…`**, live `indexer_service` `getEvents` read-back: 269/269 events in 89 transactions across all seven event kinds (32/32 listed 2026-12-13 transactions matched, 0 missing, 0 mismatched).
 - [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md) — **current program `Ag79c…`**, Vest 0.11.0 / module 0.10.0 in Basecamp 0.4.1 with a LEZ wallet folder and no Names Wallet installed: read-only start, password unlock, linear create, public claim (with fee check and 0-LEZ shortfall refusal), real-proof private claim (with disclosure and fee check), cancel, and background sends.
 - [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — *(earlier program `H4BEP7…`)* every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
 - [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — *(earlier program `H4BEP7…`)* all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
@@ -86,7 +87,7 @@ $V cancel 0
 | `methods/` | Guest builds (risc0 3.1.0): the program, and the 0.4 token program (`vendor/lez-programs-token`: logos-blockchain/lez-programs `472ea41`, its LEZ v0.4.x branch, rebuilt on v0.4.1) for tests and deployments. Native by default; `RISC0_USE_DOCKER=1` builds in RISC Zero's pinned Docker builder (`deploy/repro-build.sh`). |
 | `sdk/` (`vesting-sdk`) | `Client` with the full lifecycle and the `Backend` trait, including the pre-claim summary with the claim's simulated fee; feature `lez` adds `LezBackend`, which talks to the program through a LEZ wallet (public and private claims, dry runs, deploy, token helpers); feature `names` the LNS resolver. |
 | `cli/` (`vesting-cli`) | The `vesting` binary: a JSON-file backend for trying the rules offline, the chain with `--network`/`--wallet` (feature `lez`); LNS names accepted for every account. |
-| `idl/`, `idl-check/` | The SPEL v2 IDL of the program, checked byte for byte against the program's own encoding. |
+| `idl/`, `idl-source/`, `idl-check/` | The SPEL v0.8.1 generated IDL v2 (`idl/vesting.spel.json`, with the earlier hand-written `idl/vesting.json` kept as a reference), checked byte for byte against the program's own encoding. |
 | `miniapp/` | Basecamp packages: the `vesting` core module (`miniapp/module`, Rust over the SDK on the chain) and the `vesting_ui` app (QML). |
 | `web/viewer/` | A static, read-only page that reads a schedule from the chain and shows vested, claimable, locked and the next unlock. |
 | `e2e/`, `scripts/` | End to end on an in-process standalone LEZ v0.4.1 sequencer driving `scripts/e2e.sh` (CI: `.github/workflows/e2e.yml`); measurement and public-chain smoke scripts. |
@@ -103,7 +104,7 @@ As CI's unit job runs them (no risc0 toolchain needed):
 ```sh
 cargo fmt --all -- --check
 cargo test -p vesting-core -p vesting-sdk -p vesting-cli -p vesting-program -p idl-check \
-  -p vesting-module-core -p logos-lns -p logos-rpc -p logos-accounts
+  -p vesting -p launchpad-caller -p vesting-module-core -p logos-lns -p logos-rpc -p logos-accounts
 node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs sdk/qml/VestSDK.test.mjs reference/faucet-miniapp/logic.test.mjs
 ```
 
@@ -319,9 +320,11 @@ Events: every transition emits one `ProgramEvent` (selector = first 8 bytes of
 `SHA256("vesting::<Variant>")`, data = borsh `VestingEvent { schedule, event }` with the core
 event; plus `vesting::ConfigInitialized` from `InitConfig` in 0.9.0); `program/tests/events.rs`
 and `program/tests/config.rs` check them. On the official LEZ v0.4.1 testnet, events are read back
-from `indexer_service` (`getEvents`, verified 25/25 in
-[`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)); a standalone sequencer
-serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
+from `indexer_service` (`getEvents`, verified 269/269 on `Ag79c…` in
+[`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) and 25/25 on `H4BEP7…` in
+[`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md)); the public sequencer
+endpoint does not serve `getEvents` and a standalone sequencer serves none. Details in
+[`docs/EVENTS.md`](docs/EVENTS.md).
 
 ## Mini-app and viewer
 
@@ -357,9 +360,11 @@ serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
 - The token fee float of private token claims can be drawn by a beneficiary as plain LEZ (the
   program cannot tell a private destination from a public one on LEZ v0.4.1); the creator's loss is
   capped by the deposit. Details in [`docs/IDL.md`](docs/IDL.md) and [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
-- A standalone sequencer stores no program events; on the official LEZ v0.4.1 testnet, events are
-  read through `indexer_service` (`getEvents`, [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md))
-  and lag wall-clock time by chain finality ([`docs/EVENTS.md`](docs/EVENTS.md)).
+- The public sequencer endpoint does not serve `getEvents`, and a standalone sequencer stores no
+  program events; on the official LEZ v0.4.1 testnet, events are read through `indexer_service`
+  (`getEvents`, [`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) on
+  `Ag79c…` and [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) on `H4BEP7…`)
+  and lag wall-clock time by chain finality (~9 hours on 2026-12-14; [`docs/EVENTS.md`](docs/EVENTS.md)).
 - Schedule ids in the CLI and SDK are local; a beneficiary on another machine imports the
   schedule account (`vesting import <account>`). The Basecamp app discovers schedules automatically
   from the chain with schedule-code import as a fallback.

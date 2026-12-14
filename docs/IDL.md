@@ -5,12 +5,16 @@ The interface of the vesting program for LEZ v0.4.0-rc3 (`program/src/lib.rs`, c
 reads the clock, keeps state and moves tokens. The SDK's LEZ backend (`sdk/src/lez.rs`) and the
 CLI use these types directly.
 
-The machine-readable IDL is **`idl/vesting.json`**, in SPEL's IDL v2 (the LEZ 0.4 actor-model
-format: messages with Borsh tags, state, events with selectors, types). It covers all eight
-messages (including `InitConfig`), the schedule and config states (`ScheduleState`, `ConfigState`),
-and the seven events (including `ConfigInitialized`), and `idl-check` verifies it byte for byte
-against the program's own Borsh encoding (`cargo test -p idl-check`). What SPEL does and does not
-support for this program is in `docs/SPEL-GAP.md`.
+The machine-readable IDL is **`idl/vesting.spel.json`**, generated with **SPEL v0.8.1** via
+`scripts/generate-idl.sh` from `idl-source/` in SPEL's IDL v2 format (`version`, `name`,
+`messages` with positional Borsh tags, `state_types`, `events` with `sha256("vesting::<Event>")[..8]`
+selectors, and `types`). It covers all eight messages (including `InitConfig`), the schedule and
+config states (`ScheduleState`, `ConfigState`), and all seven events (including
+`ConfigInitialized`), and `idl-check` verifies it byte for byte against the program's own Borsh
+encoding (`cargo test -p idl-check` or `cargo run -p idl-check -- idl/vesting.spel.json`). The
+earlier hand-written **`idl/vesting.json`** is kept as a reference and remains byte-checked
+alongside `idl/vesting.spel.json`. Details on how SPEL v0.8.1 generates and checks the IDL are in
+`docs/SPEL-GAP.md`.
 
 ## Deployments
 

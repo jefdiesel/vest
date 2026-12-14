@@ -12,17 +12,32 @@ actor `(S, V)` (`program/src/lib.rs`, `Response::event`):
 So `data` is the 32-byte schedule account followed by the core event below (tag byte included).
 The core events are defined in `core/src/event.rs`; `borsh_roundtrips_state_and_events` in
 `core/tests/unit.rs` checks every variant, and `program/tests/events.rs` checks that each
-transition emits exactly one event with the right selector and payload. Every event carries `at`,
-the effective time (`max(t, last_time)`) of the transition.
+transition emits exactly one event with the right selector and payload. Every event carries `at`, the program's effective ("as-of") time (`max(t, last_time)`) of the
+transition — **not** the timestamp of the block that included the transaction. In the 2026-12-14
+live read-back ([`docs/live/events-ag79c-20261214.md`](live/events-ag79c-20261214.md)), `at` was
+1 to 19 minutes before the block's own timestamp.
 
-**Where to read them.** Clients read events through the indexer's `getEvents` (filter by program
-id and selector) or the sequencer FFI's `sequencer_ffi_query_events`; the sequencer's JSON-RPC
-serves none. On LEZ v0.4.0-rc3 a sequencer stores a block's events only for blocks that come back
-through the Bedrock channel: it drops the events of the blocks it produces itself
-(`lez/sequencer/core/src/lib.rs` at `bafd07be`, `Ok((_events, tx_reverted))` in the produce path).
-A standalone sequencer (a mock Bedrock, as on the public demo chain) therefore stores no program
-events past genesis; on a chain with Bedrock (the testnet) they are available once the block is
-finalized.
+**Where to read them.** The public sequencer endpoint (`https://testnet.lez.logos.co`) does **not**
+serve `getEvents` — it answers with JSON-RPC error `-32601` (`"Method not found"`). On LEZ v0.4.1,
+events come from `indexer_service` (`getEvents`, filtering by `program_account_id`, a block range
+of at most 1,000 blocks, or `tx_hash`), which replays the LEZ channel from a Logos Blockchain
+(Bedrock) node and serves only **finalized** blocks. Finality lagged block production by about
+**9 hours** on 2026-12-14 (~9 h 20 min at 16:30 UTC; ~7 h on 2026-12-07). A standalone sequencer
+(mock Bedrock) stores no program events past genesis (`lez/sequencer/core/src/lib.rs`,
+`Ok((_events, tx_reverted))` in the produce path).
+
+**Live read-backs:**
+- Current deployment `Ag79c…`: [`docs/live/events-ag79c-20261214.md`](live/events-ag79c-20261214.md)
+  — 269/269 events in 89 transactions read back from `indexer_service` across all seven event kinds
+  (including `ConfigInitialized` and a private claim with `to_private: true`), 32/32 listed
+  2026-12-13 transactions matched, 0 missing, 0 mismatched.
+- Earlier deployment `H4BEP7…`: [`docs/live/events-041-20261207.md`](live/events-041-20261207.md) —
+  25/25 transactions verified.
+
+Decoder kit: `tools/indexer/query-vest-events.py` (dispatches by selector so `ConfigInitialized`
+decodes as `{config, token_program}` rather than a schedule event) and
+`tools/indexer/run-indexer.sh` (queries the Ag79c lists `txs-ag79c-20261213.tsv` and
+`txs-ag79c-20261214.tsv` by default).
 
 ## Borsh byte layout (used throughout)
 
