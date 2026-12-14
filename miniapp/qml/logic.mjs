@@ -10,6 +10,8 @@
 import * as SDK from "./NamesWalletSDK.mjs"
 
 /// The three schedule kinds the creator can choose.
+/// How long this network takes to include a send. Declared first: used by text built further down.
+export const NETWORK_WAIT_TIME = "10+ minutes on this network"
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -3520,7 +3522,6 @@ export const WALLET_LOCKED_TEXT = "Wallet folder locked: enter the password to u
 export const WALLET_PROVING_BASE = "Proving on this computer; this takes 5–10 minutes. Keep Vest open."
 export const WALLET_PROVING_LOCK_LINE = "A private claim is still proving. Wait for it to finish before changing signers or network settings."
 export const WALLET_POLL_RETRY_LINE = "Still proving; checking again…"
-export const NETWORK_WAIT_TIME = "10+ minutes on this network"
 export const WALLET_SENDING_BASE = "Preparing and signing… (about 30 s)"
 export const WALLET_SEND_LOCK_LINE = "A transaction is still being sent. Wait for it to finish before changing signers or network settings."
 export const WALLET_SEND_POLL_RETRY_LINE = "Still sending; checking again…"

@@ -1930,7 +1930,7 @@ Item {
             claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this claim.", s.beneficiary), true); return }
-            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
             var sum = r.summary
             var parsed = Logic.walletPublicFee(sum, root.nativeDecimals)
             var tokLabel = sum.token_name || (s.tokenLabel || "")
@@ -1977,7 +1977,7 @@ Item {
             }
             if (r.ready === true && r.account) {
                 pendingAtaRecheckTimer.stop()
-                if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
+                if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
                 var label = (c.offer && c.offer.label) || c.tokenName || Logic.short(c.tokenBase58)
                 var prevTx = (setupDone && setupDone.id === String(s.id) && setupDone.tx) ? setupDone.tx : ""
                 setupDone = { id: String(s.id), tokenLabel: label, tx: prevTx, account: r.account, line: Logic.setupDoneLine(Logic.short(r.account), label) }
@@ -2068,7 +2068,7 @@ Item {
             claimCheckLabel = ""
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this private claim.", s.beneficiary), true); return }
-            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
             var sum = r.summary
             var checked = Logic.walletPrivateCheck(sum, root.nativeDecimals, root.names)
             confirm = {
@@ -2660,7 +2660,7 @@ Item {
             // Vt1 item 3: another row or tab was chosen meanwhile: this answer isn't shown under it.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
-            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
             // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
@@ -2749,7 +2749,7 @@ Item {
             // Vt1 item 3: dropped before anything is asked of Names Wallet when the selection moved.
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok) { resultAt = "claim"; resultFor = String(s.id); say(r.error, true); return }
-            if (Logic.shouldClearClaimCheckStatus(resultText, resultBad)) say("")
+            if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var isToken = r.is_token === true
