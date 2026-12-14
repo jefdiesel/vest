@@ -695,6 +695,37 @@ pub fn fetch_tx_status(rpc: &str, hash: &str) -> Result<Option<TxStatus>, String
     }))
 }
 
+/// Duration for which a synced `WalletCore` handle may be reused by read-only dry-run fee
+/// estimates without repeating `WalletCore::new_update_chain`. Real writes always re-sync.
+pub const WALLET_SYNC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Stamp tracking whether a cached synced `WalletCore` is still fresh for a dry-run fee quote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletSyncStamp {
+    pub synced_at: std::time::Instant,
+    pub gas_limit: Option<u64>,
+    pub storage_len: Option<u64>,
+    pub storage_mtime: Option<std::time::SystemTime>,
+}
+
+impl WalletSyncStamp {
+    /// True when the cached sync is younger than `ttl` and neither `gas_limit` nor the wallet's
+    /// `storage.json` fingerprint changed on disk.
+    pub fn is_fresh(
+        &self,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+        gas_limit: Option<u64>,
+        storage_len: Option<u64>,
+        storage_mtime: Option<std::time::SystemTime>,
+    ) -> bool {
+        now.saturating_duration_since(self.synced_at) < ttl
+            && self.gas_limit == gas_limit
+            && self.storage_len == storage_len
+            && self.storage_mtime == storage_mtime
+    }
+}
+
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
 /// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
 /// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
@@ -791,6 +822,12 @@ mod backend_impl {
         reads: std::sync::Mutex<BTreeMap<AccountId, (std::time::Instant, Vec<u8>)>>,
         /// Cached write-once on-chain config PDA `(C, V)`.
         config_cache: std::sync::Mutex<Option<ConfigState>>,
+        /// Recently synced `WalletCore` handle reused by dry-run fee estimates within
+        /// `WALLET_SYNC_CACHE_TTL` so `Check claim` skips repeating `WalletCore::new_update_chain`
+        /// right after opening a wallet or another recent sync. Real writes always invalidate and
+        /// open a fresh synced wallet.
+        cached_wallet:
+            std::sync::Mutex<Option<(super::WalletSyncStamp, WalletCore<SequencerClient>)>>,
         caching: bool,
         gas_limit: Option<u64>,
         last: Option<LastTx>,
@@ -894,6 +931,7 @@ mod backend_impl {
                 programs: Default::default(),
                 reads: Default::default(),
                 config_cache: Default::default(),
+                cached_wallet: Default::default(),
                 caching: true,
                 gas_limit: None,
                 last: None,
@@ -915,13 +953,14 @@ mod backend_impl {
                 .map_err(|e| BackendError::Io(e.to_string()))
         }
 
-        /// Measurements: turn the read caches (program catalog, schedule states) off.
+        /// Measurements: turn the read caches (program catalog, schedule states, wallet sync) off.
         #[doc(hidden)]
         pub fn set_caching(&mut self, on: bool) {
             self.caching = on;
             self.programs.lock().map(|mut p| p.clear()).ok();
             self.reads.lock().map(|mut r| r.clear()).ok();
             self.config_cache.lock().map(|mut c| *c = None).ok();
+            self.invalidate_wallet_cache();
         }
 
         /// Pin the LEZ v0.4.1 zone ID: passed to `WalletConfigOverrides.zone_id` for
@@ -985,6 +1024,7 @@ mod backend_impl {
             }
             self.reads.lock().map(|mut r| r.clear()).ok();
             self.config_cache.lock().map(|mut c| *c = None).ok();
+            self.invalidate_wallet_cache();
             self.sponsor = None;
         }
 
@@ -1010,7 +1050,10 @@ mod backend_impl {
 
         /// The execution gas a public transaction declares at most (`None`: the wallet's default).
         pub fn set_gas_limit(&mut self, limit: Option<u64>) {
-            self.gas_limit = limit;
+            if self.gas_limit != limit {
+                self.gas_limit = limit;
+                self.invalidate_wallet_cache();
+            }
         }
 
         pub fn last_tx(&self) -> Option<&LastTx> {
@@ -1434,7 +1477,21 @@ mod backend_impl {
                 .map(|(id, _)| *id)
         }
 
+        fn storage_fingerprint(&self) -> (Option<u64>, Option<std::time::SystemTime>) {
+            match std::fs::metadata(&self.wallet_storage) {
+                Ok(meta) => (Some(meta.len()), meta.modified().ok()),
+                Err(_) => (None, None),
+            }
+        }
+
+        fn invalidate_wallet_cache(&self) {
+            if let Ok(mut slot) = self.cached_wallet.lock() {
+                *slot = None;
+            }
+        }
+
         fn wallet(&self) -> Result<WalletCore<SequencerClient>, BackendError> {
+            self.invalidate_wallet_cache();
             let overrides = WalletConfigOverrides {
                 sequencer: Some(SequencerConnectionData {
                     sequencer_addr: self.sequencer.clone(),
@@ -1456,6 +1513,65 @@ mod backend_impl {
             wallet.set_dry_run(self.dry_run);
             wallet.set_allow_revert(false);
             Ok(wallet)
+        }
+
+        /// Reuse a recently synced `WalletCore` handle for a read-only dry-run fee quote when the
+        /// wallet was synced within `WALLET_SYNC_CACHE_TTL` and `storage.json` has not changed on
+        /// disk; otherwise open and sync a fresh handle.
+        fn wallet_for_dry_run(
+            &self,
+        ) -> Result<(WalletCore<SequencerClient>, super::WalletSyncStamp), BackendError> {
+            let (len, mtime) = self.storage_fingerprint();
+            let now = std::time::Instant::now();
+            if self.caching {
+                if let Ok(mut slot) = self.cached_wallet.lock() {
+                    if let Some((stamp, mut wallet)) = slot.take() {
+                        if stamp.is_fresh(
+                            now,
+                            super::WALLET_SYNC_CACHE_TTL,
+                            self.gas_limit,
+                            len,
+                            mtime,
+                        ) {
+                            wallet.set_dry_run(self.dry_run);
+                            wallet.set_allow_revert(false);
+                            return Ok((wallet, stamp));
+                        }
+                    }
+                }
+            }
+            let wallet = self.wallet()?;
+            let (len_after, mtime_after) = self.storage_fingerprint();
+            let stamp = super::WalletSyncStamp {
+                synced_at: std::time::Instant::now(),
+                gas_limit: self.gas_limit,
+                storage_len: len_after,
+                storage_mtime: mtime_after,
+            };
+            Ok((wallet, stamp))
+        }
+
+        fn return_dry_run_wallet(
+            &self,
+            wallet: WalletCore<SequencerClient>,
+            stamp: super::WalletSyncStamp,
+        ) {
+            if !self.caching {
+                return;
+            }
+            let (len, mtime) = self.storage_fingerprint();
+            if !stamp.is_fresh(
+                std::time::Instant::now(),
+                super::WALLET_SYNC_CACHE_TTL,
+                self.gas_limit,
+                len,
+                mtime,
+            ) {
+                return;
+            }
+            if let Ok(mut slot) = self.cached_wallet.lock() {
+                *slot = Some((stamp, wallet));
+            }
         }
 
         fn persist(&self) -> Result<(), BackendError> {
@@ -2230,6 +2346,7 @@ mod backend_impl {
             match sent {
                 Sent::Applied(last) => {
                     self.last = Some(last);
+                    self.invalidate_wallet_cache();
                     if let Ok(mut reads) = self.reads.lock() {
                         reads.clear();
                     }
@@ -2784,14 +2901,15 @@ mod backend_impl {
         }
 
         /// Simulate `ata_core::Message::Create` for `(owner, definition)` paid by `fee_payer` and
-        /// return its fee estimate without submitting anything (single wallet sync).
+        /// return its fee estimate without submitting anything (reuses a recent wallet sync when
+        /// fresh within `WALLET_SYNC_CACHE_TTL`).
         pub fn estimate_create_token_account_fee(
             &mut self,
             owner: [u8; 32],
             definition: [u8; 32],
             fee_payer: [u8; 32],
         ) -> Result<FeeEstimate, BackendError> {
-            let mut wallet = self.wallet()?;
+            let (mut wallet, stamp) = self.wallet_for_dry_run()?;
             let (_ata, accounts, message, programs) = self
                 .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
             let report = self.runtime.block_on(self.simulate_tx_with_wallet(
@@ -2801,7 +2919,9 @@ mod backend_impl {
                 programs,
                 None,
             ))?;
-            self.fee_estimate_with_wallet(&wallet, &report)
+            let est = self.fee_estimate_with_wallet(&wallet, &report)?;
+            self.return_dry_run_wallet(wallet, stamp);
+            Ok(est)
         }
 
         /// Create the fixed token account (ATA) for `(owner, definition)` via
@@ -2825,6 +2945,13 @@ mod backend_impl {
         /// instead of re-opening `WalletCore::new_update_chain` per account.
         pub fn wallet_accounts(&self) -> Result<Vec<([u8; 32], bool, u128)>, BackendError> {
             let wallet = self.wallet()?;
+            let (storage_len, storage_mtime) = self.storage_fingerprint();
+            let stamp = super::WalletSyncStamp {
+                synced_at: std::time::Instant::now(),
+                gas_limit: self.gas_limit,
+                storage_len,
+                storage_mtime,
+            };
             let chain = wallet.storage().key_chain();
             let mut public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
             let mut private: Vec<AccountId> =
@@ -2842,6 +2969,7 @@ mod backend_impl {
                     out.push((id.into_value(), is_private, native));
                 }
             }
+            self.return_dry_run_wallet(wallet, stamp);
             Ok(out)
         }
 
@@ -3104,8 +3232,8 @@ mod backend_impl {
 
         /// The wallet's dry run of the transaction `submit` would send (the same accounts, the
         /// same instruction, simulated at the head fee state; nothing is proven or sent).
-        /// Reuses a single opened `WalletCore` handle across building, simulation, and payer
-        /// balance check so `Check claim` never syncs the wallet multiple times.
+        /// Reuses a recently synced `WalletCore` handle when fresh within `WALLET_SYNC_CACHE_TTL`
+        /// so `Check claim` skips repeating `WalletCore::new_update_chain`.
         fn estimate_fee(
             &mut self,
             id: ScheduleId,
@@ -3115,7 +3243,8 @@ mod backend_impl {
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
-            let mut wallet_opt: Option<WalletCore<SequencerClient>> = None;
+            let (wallet, stamp) = self.wallet_for_dry_run()?;
+            let mut wallet_opt: Option<WalletCore<SequencerClient>> = Some(wallet);
             let sent = match event {
                 Event::Created { .. } => {
                     self.send_create_with_opt_wallet(&[(id, state.clone())], false, &mut wallet_opt)
@@ -3134,7 +3263,9 @@ mod backend_impl {
                 Some(wallet) => wallet,
                 None => self.wallet()?,
             };
-            self.fee_estimate_with_wallet(&wallet, &report).map(Some)
+            let est = self.fee_estimate_with_wallet(&wallet, &report)?;
+            self.return_dry_run_wallet(wallet, stamp);
+            Ok(Some(est))
         }
 
         fn token_account_for(
@@ -3895,6 +4026,61 @@ mod tests {
             compute_fee_charged(Some(10_000_000), Some(9_000_000), None),
             None
         );
+    }
+
+    #[test]
+    fn wallet_sync_stamp_reuses_within_ttl_and_invalidates_on_age_gas_or_storage_change() {
+        use super::{WalletSyncStamp, WALLET_SYNC_CACHE_TTL};
+        use std::time::{Duration, Instant, SystemTime};
+
+        let t0 = Instant::now();
+        let mtime = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let stamp = WalletSyncStamp {
+            synced_at: t0,
+            gas_limit: None,
+            storage_len: Some(4096),
+            storage_mtime: mtime,
+        };
+        // Fresh within TTL and unchanged gas_limit/storage -> skip wallet sync.
+        assert!(stamp.is_fresh(
+            t0 + Duration::from_secs(5),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            mtime,
+        ));
+        // Past TTL -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + WALLET_SYNC_CACHE_TTL,
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            mtime,
+        ));
+        // Gas limit changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            Some(500_000),
+            Some(4096),
+            mtime,
+        ));
+        // Storage size changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4200),
+            mtime,
+        ));
+        // Storage mtime changed -> re-sync.
+        assert!(!stamp.is_fresh(
+            t0 + Duration::from_secs(2),
+            WALLET_SYNC_CACHE_TTL,
+            None,
+            Some(4096),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_005)),
+        ));
     }
 
     #[test]

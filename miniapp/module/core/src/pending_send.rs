@@ -268,7 +268,14 @@ pub fn parse_already_pending(
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> (std::path::PathBuf, Guard) {
         let dir = std::env::temp_dir().join(format!(
             "vest-pending-send-{tag}-{}-{}",
             std::process::id(),
@@ -278,12 +285,12 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        (dir.clone(), Guard(dir))
     }
 
     #[test]
     fn pending_send_persists_reopens_attaches_and_clears_on_land() {
-        let dir = temp_dir("lifecycle");
+        let (dir, _guard) = temp_dir("lifecycle");
         let signer = "4AfzbXB9MmEJfwY2Zg1Lp4cpR8RfowcaKeJ34n7fC6ME";
         let def = "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk";
         let key = action_key_add_token(signer, def);

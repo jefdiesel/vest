@@ -21,15 +21,11 @@ fn parse(text: String) -> Value {
 }
 
 /// A module in a fresh folder, with creator 1, beneficiary 2 and a private account 5 in the
-/// "wallet", the clock at `now`, and `decimals`.
+/// "wallet", the clock at `now`, and `decimals`. Its temp folder is removed automatically on drop.
 fn fresh(now: u64, decimals: u8) -> Module {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("vesting-module-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, guard) = make_temp_dir("vesting-module");
     let mut module = Module::new(&dir);
+    module.temp_dir_guard = Some(Arc::new(guard));
     let configured = parse(
         module.configure(
             &json!({
@@ -5076,15 +5072,7 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let _serial = lock();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vesting-pending-resume-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, _guard) = make_temp_dir("vesting-pending-resume");
 
     // Mock JSON-RPC server: returns `null` for getTransaction until `release` flips true,
     // then returns `[{"Public":{}}, 16500]` for getTransaction and `16506` for getLastBlockId (6 deep).
@@ -6412,4 +6400,52 @@ fn job_p_names_claim_call_to_unshared_ordinary_account_is_refused() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_t_item11_failed_wallet_open_does_not_stick_in_wallet_mode() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc);
+    let dir = module.dir.clone();
+    module.set_expected_wallet_password(Some("correct-secret".into()));
+
+    // Attempting to open a wallet folder from Names/read-only mode with the wrong password fails
+    // and must NOT persist `signer = "wallet"` or leave `wallet_open` / `wallet_locked` true.
+    let failed = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "wallet_dir": dir.join("missing-wallet").display().to_string(),
+                "password": "wrong-password"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["signer"], "names", "{failed}");
+    assert_eq!(failed["wallet_open"], false, "{failed}");
+    assert_eq!(failed["wallet_locked"], false, "{failed}");
+
+    let settings = parse(module.settings());
+    assert_eq!(settings["signer"], "names", "{settings}");
+    assert_eq!(settings["wallet_open"], false, "{settings}");
+    assert_eq!(settings["wallet_locked"], false, "{settings}");
+    assert_eq!(settings["settings"]["wallet_dir"], "", "{settings}");
+}
+
+#[test]
+fn job_t_item13_test_temp_dirs_are_removed_on_drop() {
+    let _serial = lock();
+    let dir = {
+        let module = fresh(500, 0);
+        let d = module.dir.clone();
+        assert!(d.exists(), "temp dir must exist while Module is alive");
+        d
+    };
+    assert!(
+        !dir.exists(),
+        "vesting-module-* temp dir must be removed when Module drops: {}",
+        dir.display()
+    );
 }

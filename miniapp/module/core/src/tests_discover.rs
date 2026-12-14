@@ -285,14 +285,10 @@ fn clock(timestamp: u64) -> Value {
 }
 
 /// A module signing with Names Wallet on a scripted chain that is the official LEZ v0.4.1
-/// testnet's Vest deployment, with `floor` as the program's first block.
+/// testnet's Vest deployment, with `floor` as the program's first block. Its temp folder is
+/// removed automatically when the returned `Module` drops.
 fn scan_module(rpc: &Arc<MockRpc>, floor: u64) -> Module {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("vesting-discover-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, guard) = make_temp_dir("vesting-discover");
     let file = dir.join("net.json");
     std::fs::write(
         &file,
@@ -305,6 +301,7 @@ fn scan_module(rpc: &Arc<MockRpc>, floor: u64) -> Module {
     )
     .unwrap();
     let mut module = Module::new(&dir);
+    module.temp_dir_guard = Some(Arc::new(guard));
     module.set_chain_client(RpcClient::new(rpc.clone()));
     module.set_scan_client(RpcClient::new(rpc.clone()));
     module.set_scan_pacing(Duration::ZERO, Duration::from_secs(60));
@@ -1442,14 +1439,7 @@ fn near_u64_max_blocks_and_overflowing_milestone_do_not_panic() {
 
 #[test]
 fn save_writes_atomically_and_leaves_no_tmp_file() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vesting-discover-save-{}-{nanos}",
-        std::process::id()
-    ));
+    let (dir, _guard) = make_temp_dir("vesting-discover-save");
     let mut state = discover::ScanState::fresh(CHAIN, &id(PROGRAM), BLOCK_CREATE1);
     state.last_block = Some(BLOCK_CREATE1);
     state.tip = BLOCK_CREATE1;
@@ -1457,7 +1447,6 @@ fn save_writes_atomically_and_leaves_no_tmp_file() {
     assert!(discover::ScanState::path(&dir).exists());
     assert!(!dir.join(format!("{}.tmp", discover::STATE_FILE)).exists());
     assert_eq!(discover::ScanState::load(&dir), Some(state));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2478,15 +2467,7 @@ fn scan_done_wallet_open_new_block_is_read_by_next_discover_call() {
         views,
         clock_view: clock(1_796_268_400_000),
     });
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vesting-discover-follow-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, _guard) = make_temp_dir("vesting-discover-follow");
     let net_file = dir.join("net.json");
     std::fs::write(
         &net_file,
@@ -3108,12 +3089,7 @@ fn pending_send_reorg_included_then_gone_then_re_included_final_at_6_blocks() {
         }
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "vest-reorg-finality-{}-{}",
-        std::process::id(),
-        now_epoch_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, _guard) = make_temp_dir("vest-reorg-finality");
     let tx_hash = "deadbeef0123456789deadbeef0123456789deadbeef0123456789deadbeef01";
     let signer = names::base58(&[0x44; 32]);
     let rec = pending_send::PendingSend {
@@ -3215,15 +3191,7 @@ fn pending_send_reorg_included_then_gone_then_re_included_final_at_6_blocks() {
 #[test]
 fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_list() {
     let _serial = lock();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vesting-job-p-cold-restart-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, _guard) = make_temp_dir("vesting-job-p-cold-restart");
     let clock_view = |ts: u64| {
         let clock_prog = vesting_program::clock::clock_account_id().into_value();
         let bytes = borsh::to_vec(&(1u64, ts)).unwrap();
@@ -3407,12 +3375,7 @@ fn job_p_names_wallet_tx_status_6_block_finality_and_reorg() {
         }
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "vest-job-p-names-finality-{}-{}",
-        std::process::id(),
-        now_epoch_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, _guard) = make_temp_dir("vest-job-p-names-finality");
     let mut module = Module::new(&dir);
     let cfg = parse(
         module.configure(
@@ -3789,4 +3752,151 @@ fn job_r_untracked_claim_on_known_schedule_updates_numbers_from_chain() {
     let rows = listed["schedules"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{listed}");
     assert_eq!(rows[0]["claimed"], after_claimed.to_string(), "{listed}");
+}
+
+#[test]
+fn job_t_pre_claim_summary_fast_mode_skips_fee_simulation() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Scan block 2776 so schedule 0 (S1) is imported.
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s1());
+    let scan = parse(module.discover(""));
+    assert_eq!(scan["ok"], true, "{scan}");
+    assert_eq!(scan["done"], true, "{scan}");
+
+    // Fast mode (`simulate: false`): only schedule view + clock view, ZERO `getFeeState` / dry-run.
+    let before_calls = rpc.calls().len();
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", clock(1_800_000_000_000));
+    let fast = parse(module.pre_claim_summary(0, r#"{"target":"","simulate":false}"#));
+    assert_eq!(fast["ok"], true, "{fast}");
+    let fast_sum = &fast["summary"];
+    assert_eq!(fast_sum["fee_simulated"], false, "{fast}");
+    assert_eq!(fast_sum["fee_pending"], true, "{fast}");
+    assert_eq!(fast_sum["fee_covered"], Value::Null, "{fast}");
+    assert_eq!(fast_sum["destination"], format!("Public/{}", d.payee));
+    let fast_claimable: u128 = fast_sum["claimable"].as_str().unwrap().parse().unwrap();
+    assert!(fast_claimable > 0, "{fast}");
+    let fast_methods: Vec<String> = rpc
+        .calls()
+        .into_iter()
+        .skip(before_calls)
+        .map(|c| c.method)
+        .collect();
+    assert!(
+        !fast_methods.iter().any(|m| m == "getFeeState"),
+        "fast mode must skip fee simulation: {fast_methods:?}"
+    );
+    assert_eq!(
+        fast_methods.len(),
+        2,
+        "only schedule + clock reads: {fast_methods:?}"
+    );
+
+    // Default mode (`""`): runs full fee simulation (`getFeeState`) and returns `fee_simulated: true`.
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", clock(1_800_000_000_000));
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    rpc.push_ok("getAccountView", view_payee());
+    let full = parse(module.pre_claim_summary(0, ""));
+    assert_eq!(full["ok"], true, "{full}");
+    let full_sum = &full["summary"];
+    assert_eq!(full_sum["fee_simulated"], true, "{full}");
+    assert_eq!(full_sum["fee_pending"], false, "{full}");
+    assert_eq!(full_sum["claimable"], fast_sum["claimable"]);
+    assert_eq!(full_sum["destination"], fast_sum["destination"]);
+}
+
+#[test]
+fn job_t_item8_readonly_import_existing_keeps_label_and_repairs_wrong_id0() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    // Read-only mode: no signer accounts given (`mine.is_empty()`).
+
+    // Scan block 2776 so S1 is in the read-only scan list.
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    let scan = parse(module.discover(""));
+    assert_eq!(scan["ok"], true, "{scan}");
+    assert_eq!(scan["done"], true, "{scan}");
+
+    // 1. Calling import_schedule on S1 (already in read-only list) must NOT assign numeric id 0
+    //    or mutate the Names id map, and must report already_in_list: true + read_only: true.
+    let imp = parse(module.import_schedule(&d.s1));
+    assert_eq!(imp["ok"], true, "{imp}");
+    assert_eq!(imp["already_in_list"], true, "{imp}");
+    assert_eq!(imp["read_only"], true, "{imp}");
+    assert_eq!(imp["id"], json!(d.s1), "{imp}");
+    assert_eq!(imp["schedule"]["id"], json!(d.s1), "{imp}");
+    assert_eq!(imp["schedule"]["read_only"], true, "{imp}");
+    assert!(
+        module.client().unwrap().backend().schedule_id(&id(&d.s1)).is_none(),
+        "read-only import of an already-scanned schedule must never write numeric id 0 into the id map"
+    );
+
+    // 2. Simulate an already-stored wrong entry from before this fix (S1 stored at numeric id 0
+    //    in the Names id map on disk), then reload and call list() in read-only mode.
+    rpc.push_ok("getAccountView", view_s1());
+    let _ = module
+        .client()
+        .unwrap()
+        .backend_mut()
+        .import_account_with_state(id(&d.s1))
+        .unwrap();
+    assert_eq!(
+        module.client().unwrap().backend().schedule_id(&id(&d.s1)),
+        Some(0)
+    );
+    // Reloading list() in read-only mode must repair the wrong id-0 entry on disk and emit S1
+    // cleanly as an unnumbered read-only row (`id = base58`, `read_only = true`, never `id = 0`).
+    rpc.push_ok("getAccountView", clock(1_800_000_000_000));
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let rows = listed["schedules"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["id"], json!(d.s1), "{listed}");
+    assert_eq!(rows[0]["read_only"], true, "{listed}");
+    assert!(
+        module
+            .client()
+            .unwrap()
+            .backend()
+            .schedule_id(&id(&d.s1))
+            .is_none(),
+        "wrong numeric id 0 entry for scanned schedule must be repaired on load"
+    );
+}
+
+#[test]
+fn job_t_item13_scan_module_temp_dir_removed_on_drop() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let dir = {
+        let module = scan_module(&rpc, BLOCK_CREATE1);
+        let d = module.dir.clone();
+        assert!(d.exists(), "temp dir must exist while scan_module is alive");
+        d
+    };
+    assert!(
+        !dir.exists(),
+        "vesting-discover-* temp dir must be removed when Module drops: {}",
+        dir.display()
+    );
 }

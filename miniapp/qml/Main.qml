@@ -48,12 +48,25 @@ Item {
     onChainOpenChanged: if (chainOpen) startScan()
 
     // ── Signer seam: Names Wallet (default) or a local LEZ wallet folder ───────────
-    NamesWallet { id: wallet; app: "vesting_ui"; bridge: typeof logos !== "undefined" ? logos : null }
+    property string namesInstallState: "unknown" // "unknown" | "installed" | "not_installed"
+    property bool pkgManagerUnavailable: false
+    property string connectErrorKind: ""         // "" | "not_installed" | "slow" | "other"
+    property int namesProbeGen: 0
+    property int namesConnectGen: 0
+    NamesWallet { id: wallet; app: "vesting_ui"; bridge: typeof logos !== "undefined" ? logos : null; patience: root.namesInstallState === "installed" ? 10000 : 4000; fastProbe: root.namesInstallState !== "installed" }
     readonly property bool zoneMismatch: wallet.config !== null && info !== null && info.network !== null
         && Logic.zoneProblem(wallet.config, info.network.chain_id, root.networkName, info.network.zone_id, info.network.rpc) !== ""
     // "checking" | "missing" | "otherZone" | "disconnected" | "asking" | "connected"
     readonly property string namesState: root.zoneMismatch && (wallet.status === "connected" || wallet.status === "disconnected" || wallet.status === "asking") ? "otherZone" : wallet.status
-    onNamesStateChanged: if (namesState === "connected") connectError = ""
+    onNamesStateChanged: {
+        if (namesState === "connected" || namesState === "disconnected" || namesState === "asking" || namesState === "otherZone" || namesState === "unsupported")
+            namesInstallState = "installed"
+        if (namesState === "connected") {
+            connectError = ""
+            connectErrorKind = ""
+            if (!walletFolderMode) settingsWalletExpanded = false
+        }
+    }
     readonly property string namesProblem: namesState === "otherZone" ? Logic.otherZoneMessage(root.networkName) : wallet.problem
     readonly property bool walletFolderMode: info !== null && info.signer === "wallet"
     readonly property bool walletFolderOpen: walletFolderMode && info.wallet_open === true
@@ -502,6 +515,23 @@ Item {
             })
     }
 
+    /// Scroll the schedule detail card into the visible viewport when the user picks a row.
+    function scrollDetailIntoView() {
+        if (!receiveDetailCard || !receiveDetailCard.visible) return
+        var pos = receiveDetailCard.mapToItem(column, 0, 0)
+        var top = column.y + pos.y
+        var bottom = top + receiveDetailCard.height
+        var target = Logic.scrollDetailTargetY(top, bottom, page.contentY, page.height, page.contentHeight)
+        if (target !== null) page.contentY = target
+    }
+
+    /// Select a schedule row on Claimable / Unvested / Finished and scroll its detail into view.
+    function selectRecipientRow(id) {
+        recipientId = id
+        if (!claimRequest) confirm = null
+        Qt.callLater(root.scrollDetailIntoView)
+    }
+
     /// Scroll the active result line into the visible viewport when a send or action finishes.
     function scrollResultIntoView() {
         var candidates = [claimResultLines, transferResultLines, importResultLines, createResultLines, settingsResultLines, pageResultLines]
@@ -519,28 +549,94 @@ Item {
 
     // ── Names Wallet (the Names Wallet SDK: busy retry, one timer per wait, states) ──
 
+    /// Ask Basecamp's `package_manager` which packages are installed so missing Names Wallet is
+    /// known in milliseconds with zero retries against an uninstalled `names` module.
+    property var pkgProbeDone: null
+    function probeInstalledPackages(done) {
+        var finish = done || function() {}
+        if (!bridgeReady || pkgManagerUnavailable) { finish(namesInstallState); return }
+        var settled = false
+        var resolve = function(raw) {
+            if (settled) return
+            settled = true
+            namesPkgTimer.stop()
+            pkgProbeDone = null
+            var parsed = Logic.parseInstalledPackages(raw)
+            if (parsed.known) {
+                wallet.installedPackages = parsed.packages
+                namesInstallState = parsed.hasWallet ? "installed" : "not_installed"
+                if (!parsed.hasWallet && wallet.current !== null) wallet.forgetWallet()
+            } else {
+                pkgManagerUnavailable = true
+            }
+            finish(namesInstallState)
+        }
+        pkgProbeDone = function() { resolve("") }
+        namesPkgTimer.interval = Logic.NAMES_PKG_TIMEOUT_MS
+        namesPkgTimer.restart()
+        if (logos.callModuleAsync) {
+            logos.callModuleAsync("package_manager", "getInstalledPackages", [], resolve, Logic.NAMES_PKG_TIMEOUT_MS)
+        } else {
+            Qt.callLater(function() {
+                var raw = ""
+                try { raw = logos.callModule("package_manager", "getInstalledPackages", []) } catch (error) { raw = "" }
+                resolve(raw)
+            })
+        }
+    }
+    Timer { id: namesPkgTimer; repeat: false; onTriggered: if (root.pkgProbeDone) root.pkgProbeDone() }
+
     /// Where Names Wallet stands (installed and open, on our network, which accounts it gave),
     /// then the vesting module is told the accounts and the chain is read.
     function readNames() {
         stopBalanceRetry()
+        namesCheckTimer.stop()
+        namesProbeGen += 1
+        var pGen = namesProbeGen
+        wallet.resetProbe()
         namesCheckPending = true
         namesSlowTimer.restart()
-        wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
-            namesCheckPending = false
-            namesSlowTimer.stop()
-            if (w.state !== "connected" || root.zoneMismatch) {
-                // Read-only chain view still lists and opens schedules without a wallet.
-                // Already opened by namesSlowTimer while Names Wallet was slow to answer: once is enough.
-                if (earlyChainRead && chainOpen && listLoadedOnce) { earlyChainRead = false; return }
+        probeInstalledPackages(function(installState) {
+            if (pGen !== root.namesProbeGen) return
+            namesCheckTimer.interval = installState === "installed" ? Logic.NAMES_SLOW_TIMEOUT_MS : Logic.NAMES_PROBE_TIMEOUT_MS
+            namesCheckTimer.restart()
+            wallet.check({ chain: info && info.network ? info.network.chain_id : "" }, function(w) {
+                if (pGen !== root.namesProbeGen) return
+                namesCheckTimer.stop()
+                namesCheckPending = false
+                namesSlowTimer.stop()
+                if (w.state === "none" || (w.state === "missing" && root.namesInstallState === "unknown"))
+                    root.namesInstallState = "not_installed"
+                else if (w.state === "connected" || w.state === "disconnected" || w.state === "asking" || w.state === "otherZone" || w.state === "unsupported")
+                    root.namesInstallState = "installed"
+                if (w.state !== "connected" || root.zoneMismatch) {
+                    // Read-only chain view still lists and opens schedules without a wallet.
+                    // Already opened by namesSlowTimer while Names Wallet was slow to answer: once is enough.
+                    if (earlyChainRead && chainOpen && listLoadedOnce) { earlyChainRead = false; return }
+                    earlyChainRead = false
+                    readChain()
+                    return
+                }
                 earlyChainRead = false
-                readChain()
-                return
-            }
-            earlyChainRead = false
-            namesAccountsRead(w.accounts)
-            maybeResumePrivateClaim()
-            maybeResumeNamesRequest()
+                namesAccountsRead(w.accounts)
+                maybeResumePrivateClaim()
+                maybeResumeNamesRequest()
+            })
         })
+    }
+    Timer {
+        id: namesCheckTimer; repeat: false
+        onTriggered: {
+            if (!root.namesCheckPending) return
+            root.namesProbeGen += 1
+            wallet.cancelProbe()
+            root.namesCheckPending = false
+            namesSlowTimer.stop()
+            if (root.namesInstallState === "unknown") root.namesInstallState = "not_installed"
+            if (root.earlyChainRead && root.chainOpen && root.listLoadedOnce) { root.earlyChainRead = false; return }
+            root.earlyChainRead = false
+            root.readChain()
+        }
     }
 
     // Vest 0.11.0: with Names Wallet not installed its check takes minutes to give up. The
@@ -636,6 +732,7 @@ Item {
             return
         }
         if (!isWalletSigner()) {
+            if (!hasSigner) return
             if (!plan.setup || !Logic.namesReachesTokens(wallet.features)) {
                 addTokenSheet = Object.assign({}, sheetNow, {
                     working: false,
@@ -934,6 +1031,7 @@ Item {
         stopBalanceRetry()
         connGen += 1
         newFound = []
+        settingsWalletExpanded = false
         walletSwitchPending = true
         listLoadedOnce = false
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
@@ -1048,38 +1146,88 @@ Item {
     /// 1. Connect: the person picks, in the Names app, which accounts Vest may see. The SDK takes
     /// them to Names (Basecamp's navigation intent, declared in metadata.json `uses`) and Names
     /// brings them back once they answer.
+    function reportConnectFailure(failure) {
+        namesConnectTimer.stop()
+        root.accessRequest = null
+        root.connecting = false
+        var cls = Logic.classifyNamesConnectFailure(failure, root.namesInstallState, root.namesState)
+        if (cls.kind === "not_installed" && root.namesInstallState === "unknown")
+            root.namesInstallState = "not_installed"
+        root.connectErrorKind = cls.kind
+        root.connectError = cls.text
+        if (!root.hasSigner && root.schedules.length === 0) readChain(true)
+    }
+
     function connectNames(sharedBefore) {
-        connecting = true
+        namesConnectTimer.stop()
+        namesConnectGen += 1
+        var cGen = namesConnectGen
         connectError = ""
+        connectErrorKind = ""
         resultAt = ""
         resultFor = ""
         lastDetail = ""
         say("")
-        wallet.connect("To show your schedules and claim what has unlocked for you", {}, {
-            waiting: function(v) { root.connecting = false; root.accessRequest = v },
-            done: function(v) {
-                root.connecting = false
-                root.accessRequest = null
-                if (v.state === "approved") {
-                    if (wallet.status === "connected") namesAccountsRead(wallet.accounts)
-                    else loading = false
-                    // After "Share a private account": say so when a public account wasn't ticked again.
-                    say(Logic.reshareLine(sharedBefore || [], wallet.accounts), false, Logic.nextLine("connect"))
-                } else if (v.state === "failed") {
-                    root.connectError = Logic.connectProblem(v.error).text || Logic.requestLine(v, "the connection")
-                    if (!root.hasSigner && root.schedules.length === 0) readChain(true)
-                } else {
-                    say(Logic.requestLine(v, "the connection"), true)
-                    if (!root.hasSigner && root.schedules.length === 0) readChain(true)
-                }
-            },
-            failed: function(r) {
-                root.accessRequest = null
-                root.connecting = false
-                root.connectError = Logic.connectProblem(r.error).text
-                if (!root.hasSigner && root.schedules.length === 0) readChain(true)
+        var startConnect = function() {
+            if (cGen !== root.namesConnectGen) return
+            if (root.namesInstallState === "not_installed" || root.namesState === "none") {
+                reportConnectFailure({ none: true })
+                return
             }
-        })
+            wallet.resetProbe()
+            namesConnectTimer.interval = root.namesInstallState === "installed" ? Logic.NAMES_SLOW_TIMEOUT_MS : Logic.NAMES_PROBE_TIMEOUT_MS
+            namesConnectTimer.restart()
+            wallet.connect("To show your schedules and claim what has unlocked for you", {}, {
+                waiting: function(v) {
+                    if (cGen !== root.namesConnectGen) return
+                    namesConnectTimer.stop()
+                    root.namesInstallState = "installed"
+                    root.connecting = false
+                    root.accessRequest = v
+                },
+                done: function(v) {
+                    if (cGen !== root.namesConnectGen) return
+                    namesConnectTimer.stop()
+                    root.connecting = false
+                    root.accessRequest = null
+                    if (v.state === "approved") {
+                        root.namesInstallState = "installed"
+                        if (wallet.status === "connected") namesAccountsRead(wallet.accounts)
+                        else loading = false
+                        // After "Share a private account": say so when a public account wasn't ticked again.
+                        say(Logic.reshareLine(sharedBefore || [], wallet.accounts), false, Logic.nextLine("connect"))
+                    } else if (v.state === "failed") {
+                        reportConnectFailure({ error: v.error || Logic.requestLine(v, "the connection") })
+                    } else {
+                        say(Logic.requestLine(v, "the connection"), true)
+                        if (!root.hasSigner && root.schedules.length === 0) readChain(true)
+                    }
+                },
+                failed: function(r) {
+                    if (cGen !== root.namesConnectGen) return
+                    reportConnectFailure(r)
+                }
+            })
+        }
+        if (namesInstallState === "not_installed" && pkgManagerUnavailable) {
+            reportConnectFailure({ none: true })
+            return
+        }
+        connecting = true
+        if (namesInstallState === "installed") {
+            startConnect()
+        } else {
+            probeInstalledPackages(function() { startConnect() })
+        }
+    }
+    Timer {
+        id: namesConnectTimer; repeat: false
+        onTriggered: {
+            if (!root.connecting) return
+            root.namesConnectGen += 1
+            wallet.cancelProbe()
+            root.reportConnectFailure({ timedOut: true })
+        }
     }
 
     // ── Wallet folder signer helpers (password kept in memory in the module only) ──
@@ -1133,6 +1281,7 @@ Item {
             }
             walletError = ""
             walletSetupOpen = false
+            settingsWalletExpanded = false
             accounts = []
             accountsLoaded = false
             accountsRetryCount = 0
@@ -1222,8 +1371,6 @@ Item {
             connGen += 1
             newFound = []
             walletSwitchPending = true
-            accounts = []
-            accountsLoaded = false
             cCreator = ""
             tokenHoldings = []
             tokenHoldingsEarlier = []
@@ -1234,23 +1381,41 @@ Item {
             invalidateReceiverDest(false)
             walletDirInput = ""
             walletSetupOpen = false
-            if (r.network) info = r
-            // Job N #7: return immediately to the read-only list of all schedules (no leftover wallet filter),
-            // keeping the existing scan state on the same network so opening another folder is instant.
+            settingsWalletExpanded = false
+            var namesStillConnected = root.namesState === "connected"
+            var remainingNamesAccounts = namesStillConnected
+                ? ((wallet.accounts && wallet.accounts.length) ? Logic.grantedRows(wallet.accounts) : root.grantedAccounts)
+                : []
+            // Job N #7 / Job T #2: keep the full chain pool cached, but when Names Wallet is still
+            // connected go straight to Names Wallet's rows (never flashing the read-only list).
             var roRows = Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)
-            listGen += 1
-            schedules = roRows
-            walletSwitchPending = false
-            listLoadedOnce = roRows.length > 0
             if (roRows.length > 0)
                 allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, roRows, { walletChanged: false })
+            var nextAfterClose = Logic.schedulesAfterCloseWallet(allScannedSchedules, r.cached_schedules, namesStillConnected, remainingNamesAccounts)
+            listGen += 1
+            if (nextAfterClose.mode === "names") {
+                grantedAccounts = remainingNamesAccounts
+                accounts = remainingNamesAccounts
+                accountsLoaded = nextAfterClose.accountsLoaded
+                schedules = nextAfterClose.rows
+                walletSwitchPending = true
+                listLoadedOnce = nextAfterClose.rows.length > 0
+                if (r.network) info = r
+            } else {
+                accounts = []
+                accountsLoaded = false
+                if (r.network) info = r
+                schedules = roRows
+                walletSwitchPending = false
+                listLoadedOnce = roRows.length > 0
+            }
             if (r.cached_names && typeof r.cached_names === "object")
                 names = Object.assign({}, names, r.cached_names)
             if (r.cached_time) setChainTime(r.cached_time)
             pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
             if (chainOpen && !scanStarted) startScan()
             say("Stopped using the wallet folder.")
-            readChain(true)
+            if (nextAfterClose.readChainNow) readChain(true)
             readNames()
         }, 60000)
     }
@@ -1312,20 +1477,12 @@ Item {
                     walletSwitchPending = false
                     allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, roRowsNames, { walletChanged: false })
                 }
-                if (["missing", "none", "unsupported"].indexOf(namesState) >= 0) {
-                    refresh()
-                    say("Names Wallet wasn't found in Basecamp. Install and open Names Wallet, or use a LEZ wallet folder.")
-                } else if (namesState === "otherZone") {
+                if (namesState === "otherZone") {
                     openNamesWallet()
                 } else {
                     connectNames()
                 }
             }, 60000)
-            return
-        }
-        if (["missing", "none", "unsupported"].indexOf(namesState) >= 0) {
-            refresh()
-            say("Names Wallet wasn't found in Basecamp. Install and open Names Wallet, or use a LEZ wallet folder.")
             return
         }
         if (namesState === "otherZone") {
@@ -1340,6 +1497,7 @@ Item {
     /// The vesting module's settings, then the active signer (Names Wallet or saved wallet folder).
     function refresh() {
         loading = true
+        pkgManagerUnavailable = false
         if (resultBad) say("")
         invalidateReceiverDest(true)
         call("settings", [], function(r) {
@@ -1977,13 +2135,30 @@ Item {
 
     function applyImportedSchedule(r) {
         if (!r || !r.schedule) return null
+        if (r.already_in_list === true) {
+            return Logic.findScheduleByCode(schedules, r.address_base58 || r.id) || findById(schedules, r.id)
+        }
         listGen += 1
         schedules = Logic.upsertScheduleRow(schedules, r.schedule)
         if (r.time) setChainTime(r.time)
         if (r.names && typeof r.names === "object") {
             names = Object.assign({}, names, r.names)
         }
-        return findById(schedules, r.id)
+        return findById(schedules, r.id) || Logic.findScheduleByCode(schedules, r.address_base58 || r.id)
+    }
+
+    function selectScheduleTab(row) {
+        if (!row) return
+        var cat = Logic.receiveCategory(row)
+        var isManaged = !!(row.mine && (row.mine.creator || row.mine.cancel_authority || row.mine.milestone_authority))
+        if (tab === "claimable" || tab === "unvested" || (tab === "pay" && !isManaged && row.mine && row.mine.beneficiary)) {
+            var targetTab = cat === "claimable" ? "claimable" : "unvested"
+            if (tab !== targetTab) {
+                autoTabSwitching = true
+                tab = targetTab
+                autoTabSwitching = false
+            }
+        }
     }
 
     function doImport() {
@@ -1992,6 +2167,15 @@ Item {
         lastDetail = ""
         var a = Logic.parseScheduleCode(importField.text)
         if (!a.ok) { say("Paste the schedule code the person paying you sent.", true); return }
+        var existing = Logic.findScheduleByCode(schedules, importField.text)
+        if (existing) {
+            importField.text = ""
+            selectScheduleTab(existing)
+            recipientId = existing.id
+            Qt.callLater(root.scrollDetailIntoView)
+            say("It's already in your list.")
+            return
+        }
         busy = true
         workingOn = "import"
         call("import_schedule", [importField.text.trim()], function(r) {
@@ -2008,23 +2192,27 @@ Item {
                 return
             }
             importField.text = ""
+            if (r.already_in_list === true) {
+                var alreadyRow = Logic.findScheduleByCode(schedules, r.address_base58 || a.account) || findById(schedules, r.id)
+                if (alreadyRow) {
+                    selectScheduleTab(alreadyRow)
+                    recipientId = alreadyRow.id
+                } else {
+                    recipientId = r.id
+                }
+                say("It's already in your list.")
+                return
+            }
             // Job J #5: insert the row immediately from the imported state, then say it's in the list.
             var inserted = applyImportedSchedule(r)
-            if (inserted) {
-                var cat = Logic.receiveCategory(inserted)
-                var isManaged = !!(inserted.mine && (inserted.mine.creator || inserted.mine.cancel_authority || inserted.mine.milestone_authority))
-                if (tab === "claimable" || tab === "unvested" || (tab === "pay" && !isManaged && inserted.mine && inserted.mine.beneficiary)) {
-                    var targetTab = cat === "claimable" ? "claimable" : "unvested"
-                    if (tab !== targetTab) {
-                        autoTabSwitching = true
-                        tab = targetTab
-                        autoTabSwitching = false
-                    }
-                }
-            }
-            recipientId = r.id
+            if (inserted) selectScheduleTab(inserted)
+            recipientId = inserted ? inserted.id : r.id
             var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
-            say("Added schedule " + Logic.scheduleNumber(r) + (importCode ? " · " + importCode : "") + (Logic.isEarlier(r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
+            if (r.read_only === true || (inserted && inserted.read_only === true)) {
+                say("Added " + Logic.scheduleHeading(inserted || r) + (Logic.isEarlier(inserted || r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
+            } else {
+                say("Added schedule " + Logic.scheduleNumber(r) + (importCode ? " · " + importCode : "") + (Logic.isEarlier(r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
+            }
             readChain(true)
         }, 60000)
     }
@@ -2063,7 +2251,10 @@ Item {
     function goToFinishedSchedule(sid) {
         tab = "unvested"
         var target = findById(closedSchedules, sid) || findById(unvestedSchedules, sid)
-        if (target) pickQuietly(function() { recipientId = target.id })
+        if (target) {
+            pickQuietly(function() { recipientId = target.id })
+            Qt.callLater(root.scrollDetailIntoView)
+        }
     }
 
     /// Re-open Names Wallet's access sheet so the person can also share a private account.
@@ -2569,7 +2760,7 @@ Item {
             workingOn = "summary"
             claimCheckStartedAt = Date.now()
             claimCheckLabel = "Checking your token account on the network…"
-            call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })], function(r) {
+            call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: false })], function(r) {
                 busy = false
                 workingOn = ""
                 claimCheckStartedAt = 0
@@ -2584,86 +2775,69 @@ Item {
                     startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, prevSetup)
                     return
                 }
-                var offer = Logic.ataSetupSheetOffer(r)
-                confirm = {
-                    id: String(s.id),
-                    walletSigner: true,
-                    isPrivate: false,
-                    isToken: true,
-                    needsHolding: true,
-                    needsAtaSetup: true,
-                    plan: r,
-                    tokenBase58: r.definition || tokB58,
-                    tokenName: offer.label,
-                    ownerBase58: ownerB58,
-                    ataAccount: r.account || "",
-                    ataFallback: "",
-                    pendingAlreadyLine: "",
-                    offer: offer,
-                    snapshot: Logic.scheduleSnapshot(s),
-                    amountDisplay: s.claimable_display,
-                    destAccount: r.account || "",
-                    to: r.account ? ("Public/" + r.account) : "",
-                    approveAs: "",
-                    feePayer: r.fee_payer || s.beneficiary,
-                    feeText: offer.feeLine,
-                    fee: { ok: offer.canProceed, message: offer.shortfallLine }
-                }
-            }, 120000)
+                confirm = Logic.walletAtaSetupConfirmBeforeFee(s, r, { tokB58: tokB58, ownerB58: ownerB58 })
+                publicFeeGen += 1
+                var feeGen = publicFeeGen
+                call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })], function(q) {
+                    if (feeGen !== root.publicFeeGen || !root.confirm || !root.confirm.walletSigner || !root.confirm.needsAtaSetup || String(root.confirm.id) !== String(s.id)) return
+                    if (q && q.ok && q.ready === true && q.account) {
+                        var prevSetup2 = setupDone && setupDone.id === String(s.id)
+                            ? { label: setupDone.tokenLabel || q.symbol || q.name || Logic.short(tokB58), tx: setupDone.tx || "", account: q.account }
+                            : null
+                        startWalletPublicClaimSummary(s, "Public/" + q.account, q.account, prevSetup2)
+                        return
+                    }
+                    root.confirm = Logic.walletAtaSetupConfirmAfterFee(root.confirm, q, ownerB58)
+                }, 120000)
+            }, 60000)
             return
         }
         startWalletPublicClaimSummary(s, "", tokDest, null)
     }
 
-    function startWalletPublicClaimSummary(s, toArg, tokDest, setupJustDone) {
-        var isTok = !Logic.isNative(s.token)
+    function startWalletPublicClaimSummary(s, toArg, tokDest, setupJustDone, afterFast) {
+        var targetArg = String(toArg || "")
         busy = true
         workingOn = "summary"
         claimCheckStartedAt = Date.now()
-        claimCheckLabel = "Checking the fee on the network…"
-        call("pre_claim_summary", [Logic.scheduleArg(s), toArg], function(r) {
+        claimCheckLabel = "Checking the claim on the network…"
+        call("pre_claim_summary", [Logic.scheduleArg(s), JSON.stringify({ target: targetArg, simulate: false })], function(r) {
             busy = false
             workingOn = ""
             claimCheckStartedAt = 0
             claimCheckLabel = ""
-            if (!Logic.sameSelection(s, root.selected, root.receiving)) return
-            if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this claim.", s.beneficiary), true); return }
+            if (!Logic.sameSelection(s, root.selected, root.receiving)) {
+                if (afterFast) afterFast()
+                return
+            }
+            if (!r.ok || !r.summary) {
+                resultAt = "claim"; resultFor = String(s.id)
+                say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this claim.", s.beneficiary), true)
+                if (afterFast) afterFast()
+                return
+            }
             if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
             var sum = r.summary
-            var parsed = Logic.walletPublicFee(sum, root.nativeDecimals)
             var tokLabel = sum.token_name || (s.tokenLabel || "")
             var justDone = setupJustDone || (setupDone && setupDone.id === String(s.id)
                 ? { label: setupDone.tokenLabel || tokLabel, tx: setupDone.tx || "", account: setupDone.account || tokDest || "" }
                 : null)
-            var sumDest = sum.destination ? String(sum.destination).replace(/^Public\//, "") : ""
-            var resolvedDest = sumDest !== ""
-                ? sumDest
-                : (tokDest !== ""
-                    ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
-                    : s.beneficiary)
-            var destIsAta = sum.destination_is_ata === true
-                || (sum.destination_is_ata === undefined && !!(receiverToken && receiverToken.isAta && Logic.base58Of(resolvedDest) === receiverToken.destAccount))
-            confirm = {
-                id: String(s.id),
-                walletSigner: true,
-                isPrivate: false,
-                isToken: isTok,
-                isAta: destIsAta,
-                tokenName: tokLabel,
+            confirm = Logic.walletPublicConfirmBeforeFee(s, sum, {
+                toArg: targetArg,
+                tokDest: tokDest,
                 setupJustDone: justDone,
-                vestsOverTime: Logic.vestsOverTime(s),
-                allClaimed: Logic.claimTakesTheRest(s),
-                snapshot: Logic.scheduleSnapshot(s),
-                amount: sum.claimable || "",
-                amountDisplay: sum.claimable_display || s.claimable_display,
-                destAccount: resolvedDest,
-                to: toArg,
-                approveAs: "",
-                feePayer: s.beneficiary,
-                feeText: parsed.fee,
-                fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+                receiverToken: receiverToken
+            })
+            if (confirm.checkingFee) {
+                publicFeeGen += 1
+                var feeGen = publicFeeGen
+                call("pre_claim_summary", [Logic.scheduleArg(s), targetArg], function(q) {
+                    if (feeGen !== root.publicFeeGen || !root.confirm || !root.confirm.walletSigner || root.confirm.isPrivate || root.confirm.needsHolding || String(root.confirm.id) !== String(s.id)) return
+                    root.confirm = Logic.walletPublicConfirmAfterFee(root.confirm, q, root.nativeDecimals, s.beneficiary)
+                }, 120000)
             }
-        }, 120000)
+            if (afterFast) afterFast()
+        }, 60000)
     }
 
     function recheckOpenAtaSheet() {
@@ -2684,9 +2858,14 @@ Item {
                 var label = (c.offer && c.offer.label) || c.tokenName || Logic.short(c.tokenBase58)
                 var prevTx = (setupDone && setupDone.id === String(s.id) && setupDone.tx) ? setupDone.tx : ""
                 setupDone = { id: String(s.id), tokenLabel: label, tx: prevTx, account: r.account, line: Logic.setupDoneLine(Logic.short(r.account), label) }
-                readAccounts()
-                readTokenHoldings()
-                startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, { label: label, tx: prevTx, account: r.account })
+                startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, { label: label, tx: prevTx, account: r.account }, function() {
+                    readAccounts()
+                    readTokenHoldings()
+                })
+                return
+            }
+            if (root.confirm.checkingFee) {
+                if (root.confirm.pendingAlreadyLine) pendingAtaRecheckTimer.restart()
                 return
             }
             var mergedPlan = r
@@ -2763,10 +2942,14 @@ Item {
                 setupDone = { id: sid, tokenLabel: label, tx: tx, account: acct, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
                 say("Set up your " + label + " account" + (acct ? " (" + Logic.short(acct) + ")" : "") + Logic.txFeeSuffix(r, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
                 invalidateReceiverDest(true)
-                readAccounts()
-                readTokenHoldings()
                 if (root.selected && String(root.selected.id) === sid) {
-                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct })
+                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct }, function() {
+                        readAccounts()
+                        readTokenHoldings()
+                    })
+                } else {
+                    readAccounts()
+                    readTokenHoldings()
                 }
             },
             onFailed: function(r) {
@@ -2791,8 +2974,8 @@ Item {
         busy = true
         workingOn = "summary"
         claimCheckStartedAt = Date.now()
-        claimCheckLabel = "Checking the fee on the network…"
-        call("pre_claim_summary", [Logic.scheduleArg(s), privateAccount], function(r) {
+        claimCheckLabel = "Checking the claim on the network…"
+        call("pre_claim_summary", [Logic.scheduleArg(s), JSON.stringify({ target: privateAccount, simulate: false })], function(r) {
             busy = false
             workingOn = ""
             claimCheckStartedAt = 0
@@ -2800,31 +2983,16 @@ Item {
             if (!Logic.sameSelection(s, root.selected, root.receiving)) return
             if (!r.ok || !r.summary) { resultAt = "claim"; resultFor = String(s.id); say(Logic.mapAlreadyPendingError(r.error || "Couldn't check this private claim.", s.beneficiary), true); return }
             if (Logic.shouldClearClaimCheckStatus(resultLine, resultBad)) say("")
-            var sum = r.summary
-            var checked = Logic.walletPrivateCheck(sum, root.nativeDecimals, root.names)
-            confirm = {
-                id: String(s.id),
-                walletSigner: true,
-                isPrivate: true,
-                isToken: sum.is_token === true || !Logic.isNative(s.token),
-                vestsOverTime: Logic.vestsOverTime(s),
-                allClaimed: Logic.claimTakesTheRest(s),
-                snapshot: Logic.scheduleSnapshot(s),
-                amount: sum.claimable || "",
-                amountDisplay: sum.claimable_display || s.claimable_display,
-                destAccount: sum.destination || privateAccount,
-                signer: "Public/" + Logic.base58Of(s.beneficiary),
-                signerHex: s.beneficiary,
-                disclosure: checked.disclosure,
-                checkingFee: false,
-                checkStartedAt: 0,
-                needsProver: false,
-                quoteChecked: true,
-                checkResult: checked.check,
-                feeText: checked.parsed.fee,
-                fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }
+            confirm = Logic.walletPrivateConfirmBeforeFee(s, r.summary, privateAccount)
+            if (confirm.checkingFee) {
+                privateClaimGen += 1
+                var pGen = privateClaimGen
+                call("pre_claim_summary", [Logic.scheduleArg(s), privateAccount], function(q) {
+                    if (pGen !== root.privateClaimGen || !root.confirm || !root.confirm.walletSigner || !root.confirm.isPrivate || String(root.confirm.id) !== String(s.id)) return
+                    root.confirm = Logic.walletPrivateConfirmAfterFee(root.confirm, q, root.nativeDecimals, root.names, s.beneficiary)
+                }, 120000)
             }
-        }, 120000)
+        }, 60000)
     }
 
     function refreshAfterWalletWrite() {
@@ -2954,10 +3122,14 @@ Item {
                     setupDone = { id: sid, tokenLabel: label, tx: tx, account: acct, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
                 }
                 say("Your " + label + " account is set up" + Logic.txFeeSuffix(res, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
-                readAccounts()
-                readTokenHoldings()
                 if (((confirm !== null && confirm.needsAtaSetup) || sid !== "") && root.selected && (sid === "" || String(root.selected.id) === sid)) {
-                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct })
+                    startWalletPublicClaimSummary(root.selected, acct ? ("Public/" + acct) : "", acct, { label: label, tx: tx, account: acct }, function() {
+                        readAccounts()
+                        readTokenHoldings()
+                    })
+                } else {
+                    readAccounts()
+                    readTokenHoldings()
                 }
             } else if (j.kind === "claim") {
                 var claimTx = (res.tx && res.tx.hash ? String(res.tx.hash) : "") || (res.tx_hash ? String(res.tx_hash) : "") || (j.txHash || "")
@@ -3218,7 +3390,7 @@ Item {
     }
 
     function confirmWalletPrivateClaim() {
-        if (!confirm || !confirm.walletSigner || !confirm.isPrivate || !confirm.fee.ok) return
+        if (!confirm || !confirm.walletSigner || !confirm.isPrivate || confirm.checkingFee || !confirm.fee.ok) return
         var c = confirm
         var sid = String(c.id || "")
         resultAt = "claim"
@@ -3562,7 +3734,7 @@ Item {
     }
 
     function openPrivateClaim() {
-        if (!confirm || !confirm.isPrivate || !confirm.fee.ok) return
+        if (!confirm || !confirm.isPrivate || confirm.checkingFee || !confirm.fee.ok) return
         if (confirm.walletSigner) { confirmWalletPrivateClaim(); return }
         wallet.open()
     }
@@ -3570,7 +3742,7 @@ Item {
     /// The holding set-up a public token claim needs first (Names Wallet 0.21): one approval in
     /// Names Wallet; once it has landed, the claim is checked again and offered.
     function setupHolding() {
-        if (!confirm || !confirm.needsHolding) return
+        if (!confirm || !confirm.needsHolding || confirm.checkingFee || (confirm.needsAtaSetup && !confirm.fee.ok)) return
         var c = confirm
         if (c.walletSigner && c.needsAtaSetup) { confirmWalletAtaSetup(c); return }
         if (!c.setup) return
@@ -3645,7 +3817,7 @@ Item {
     }
 
     function confirmClaim() {
-        if (!confirm || !confirm.fee.ok) return
+        if (!confirm || confirm.checkingFee || !confirm.fee.ok) return
         var c = confirm
         if (c.walletSigner) { confirmWalletPublicClaim(c); return }
         var sid = String(c.id || "")
@@ -4387,6 +4559,12 @@ Item {
                 Link { objectName: "vest.settingsLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab !== "settings"; text: "Settings"; onPressed: root.tab = "settings" }
                 Link { objectName: "vest.settingsBackLink"; look: root.look; Layout.alignment: Qt.AlignTop; visible: !root.menuShown && root.tab === "settings"; text: "Back"; onPressed: root.tab = "claimable" }
             }
+            Body {
+                objectName: "vest.readOnlyTopLine"
+                visible: Logic.readOnlyTopLine(root.hasSigner) !== ""
+                color: look.dim
+                text: Logic.readOnlyTopLine(root.hasSigner)
+            }
 
             // ── Active private-claim proof (shown after reload or when away from the claim sheet) ──
             Card {
@@ -4539,6 +4717,33 @@ Item {
                     color: look.alarm
                     text: root.walletError
                 }
+                Body {
+                    objectName: "vest.bannerConnectError"
+                    visible: root.connectError !== "" && !root.walletSetupOpen
+                    color: look.alarm
+                    text: root.connectError
+                }
+                Flow {
+                    visible: root.connectError !== "" && !root.walletSetupOpen && (Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState) || root.connectErrorKind !== "not_installed")
+                    Layout.fillWidth: true
+                    spacing: 16
+                    Action {
+                        objectName: "vest.bannerOpenNamesButton"
+                        visible: Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState)
+                        look: root.look
+                        label: "Open Names Wallet"
+                        busyLabel: "Opening Names Wallet…"
+                        working: root.openingNames
+                        onPressed: root.openNamesWallet()
+                    }
+                    Link {
+                        objectName: "vest.bannerConnectRetryLink"
+                        visible: root.connectErrorKind !== "not_installed"
+                        look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                        text: "Check again"
+                        onPressed: root.connectNames()
+                    }
+                }
             }
             Card {
                 visible: root.namesState === "choose" && root.tab !== "settings"
@@ -4631,18 +4836,25 @@ Item {
                                 text: root.connectError
                             }
                             Flow {
-                                visible: step.now && step.modelData.n === 1 && root.connectError !== ""
+                                visible: step.now && step.modelData.n === 1 && root.connectError !== "" && (Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState) || root.connectErrorKind !== "not_installed")
                                 Layout.fillWidth: true
                                 spacing: 16
                                 Action {
                                     objectName: "vest.openNamesButton"
+                                    visible: Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState)
                                     look: root.look
                                     label: "Open Names Wallet"
                                     busyLabel: "Opening Names Wallet…"
                                     working: root.openingNames
                                     onPressed: root.openNamesWallet()
                                 }
-                                Link { objectName: "vest.connectRetryLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; text: "Check again"; onPressed: root.connectNames() }
+                                Link {
+                                    objectName: "vest.connectRetryLink"
+                                    visible: root.connectErrorKind !== "not_installed"
+                                    look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                                    text: "Check again"
+                                    onPressed: root.connectNames()
+                                }
                             }
                         }
                     }
@@ -4831,7 +5043,7 @@ Item {
                         mark: Logic.deploymentLabel(modelData)
                         detail: Logic.rowState(modelData, root.pendingClaimState)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
+                        onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
             }
@@ -4839,7 +5051,7 @@ Item {
             Card {
                 visible: root.tab === "unvested" && root.unvestedSchedules.length > 0
                 Heading { text: "Still unvested" }
-                Body { text: "These pay you later: nothing to claim yet." }
+                Body { objectName: "vest.unvestedSubtitle"; text: Logic.unvestedSubtitle(root.hasSigner) }
                 Repeater {
                     model: root.tab === "unvested" ? root.unvestedSchedules : []
                     delegate: Choice {
@@ -4851,7 +5063,7 @@ Item {
                         detail: row.detail
                         mark: Logic.deploymentLabel(modelData)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
+                        onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
             }
@@ -4870,7 +5082,7 @@ Item {
                         mark: Logic.deploymentLabel(modelData)
                         detail: Logic.rowState(modelData, root.pendingClaimState)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
-                        onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
+                        onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
             }
@@ -4908,7 +5120,18 @@ Item {
                     }
                     if (anchorSheetActive) lastAnchoredY = y
                 }
-                Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : "" }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : ""; Layout.fillWidth: true }
+                    Link {
+                        objectName: "vest.backToListLink"
+                        look: root.look
+                        visible: root.shownSchedules.length > 1
+                        text: "Back to list"
+                        onPressed: page.contentY = 0
+                    }
+                }
                 Body { objectName: "vest.detailMark"; visible: !!root.selected && Logic.deploymentLabel(root.selected) !== ""; text: root.selected ? Logic.deploymentLabel(root.selected) : "" }
                 Body { objectName: "vest.detailStatusLine"; visible: !!root.selected && Logic.statusLine(root.selected, root.pendingClaimState) !== ""; text: root.selected ? Logic.statusLine(root.selected, root.pendingClaimState) : ""; color: look.ink }
                 Body {
@@ -5251,13 +5474,13 @@ Item {
                     // R5-8: the private fee step can take minutes: how long so far, and why.
                     Body {
                         objectName: "vest.privateFeeWait"
-                        visible: !!(root.confirm && root.confirm.isPrivate && root.confirm.checkingFee)
+                        visible: !!(root.confirm && root.confirm.isPrivate && !root.confirm.walletSigner && root.confirm.checkingFee)
                         text: root.confirm && root.confirm.isPrivate ? Logic.privateFeeWaitLine(root.confirm.checkStartedAt, root.tick) : ""
                     }
                     Body {
                         objectName: "vest.feeCheckLine"
                         // Private fee check, wallet-folder fee check, Names-mode public fee check when known, and any refusal.
-                        visible: !!(root.confirm && (root.confirm.isPrivate || !root.confirm.fee.ok || (!root.confirm.needsHolding && root.confirm.fee.message !== "")))
+                        visible: !!(root.confirm && root.confirm.fee.message !== "" && (root.confirm.isPrivate || !root.confirm.fee.ok || !root.confirm.needsHolding))
                         text: root.confirm ? root.confirm.fee.message : ""
                         color: root.confirm && (!root.confirm.fee.ok || root.confirm.fee.alarm) && !root.confirm.checkingFee ? look.alarm : look.dim
                     }
@@ -5363,8 +5586,8 @@ Item {
                             objectName: "vest.setupHoldingButton"
                             visible: claimSheet.sheetActions.showSetupButton
                             look: root.look; strong: true; changes: true; busy: root.busy
-                            enabledNow: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
-                            enabled: !!(root.confirm && root.confirm.needsHolding && (!root.confirm.needsAtaSetup || root.confirm.fee.ok) && root.walletSendJob === null)
+                            enabledNow: Logic.setupHoldingButtonEnabled(root.confirm, root.walletSendJob)
+                            enabled: Logic.setupHoldingButtonEnabled(root.confirm, root.walletSendJob)
                             label: root.confirm && root.confirm.needsHolding ? (root.confirm.offer.buttonLabel || root.confirm.offer.button || "") : ""
                             busyLabel: "Working…"
                             working: root.workingOn === "setup" || (root.walletSendJob !== null && root.walletSendJob.kind === "add_token")
@@ -5374,14 +5597,14 @@ Item {
                             objectName: "vest.confirmClaimButton"
                             visible: claimSheet.sheetActions.showConfirmClaimButton
                             look: root.look; strong: true; changes: true; busy: root.busy
-                            enabledNow: !!(root.confirm && root.confirm.fee.ok && (root.confirm.walletSigner ? (root.walletPrivateJob === null && root.walletSendJob === null) : (!root.confirm.isPrivate || (root.claimRequest !== null && root.claimRequest.state === "pending"))))
+                            enabledNow: Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)
                             label: root.confirm && root.confirm.walletSigner
                                 ? (root.confirm.isPrivate ? "Claim privately" : "Claim")
                                 : (root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"))
                             busyLabel: root.confirm && root.confirm.walletSigner
                                 ? (root.confirm.isPrivate ? Logic.walletPrivateClaimBusyLabel(root.walletPrivateJob) : (root.walletSendJob !== null ? "Sending…" : "Claiming…"))
                                 : (root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : (root.claimRequest !== null && Logic.isSentWaiting(root.claimRequest) ? "Sent" : "Waiting for Names…"))
-                            working: root.workingOn === "claim" || root.walletPrivateJob !== null || (root.walletSendJob !== null && root.walletSendJob.kind === "claim") || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
+                            working: root.workingOn === "claim" || root.walletPrivateJob !== null || (root.walletSendJob !== null && root.walletSendJob.kind === "claim") || !!(root.confirm && !root.confirm.walletSigner && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
                         }
                         Action {
@@ -6161,7 +6384,9 @@ Item {
 
             // ── Settings ────────────────────────────────────────────────────────────
             Card {
+                id: settingsSigningCard
                 visible: root.tab === "settings"
+                readonly property var signerPanel: Logic.settingsSignerPanelState(root.walletFolderMode, root.settingsWalletExpanded, root.namesState)
                 Heading { text: "Signing" }
                 Body { text: "Choose how Vest signs transactions. Names Wallet keeps keys in its own app and shows its own approval screen. A LEZ wallet folder is opened directly by Vest." }
                 Body {
@@ -6175,7 +6400,7 @@ Item {
                     Layout.fillWidth: true
                     label: "Names Wallet (recommended)"
                     detail: root.activeSigner === "names" ? "Connected" : (root.namesState === "otherZone" ? "Wrong network" : (["missing", "none", "unsupported"].indexOf(root.namesState) >= 0 ? "Not found" : "Not connected"))
-                    chosen: !root.walletFolderMode && !root.settingsWalletExpanded
+                    chosen: settingsSigningCard.signerPanel.namesChosen
                     enabledNow: root.provingLock.canChangeSigner
                     onPressed: if (root.provingLock.canChangeSigner) { root.settingsWalletExpanded = false; root.chooseConnectNames() }
                 }
@@ -6184,14 +6409,15 @@ Item {
                     Layout.fillWidth: true
                     label: "Use a LEZ wallet folder"
                     detail: root.walletOpening ? "Opening…" : (root.walletFolderOpen ? (root.accountsLoaded ? "Open" : "Opening…") : (root.walletFolderLocked ? "Locked" : "Local folder"))
-                    chosen: root.walletFolderMode || root.settingsWalletExpanded
+                    chosen: settingsSigningCard.signerPanel.walletChosen
                     enabledNow: root.provingLock.canChangeSigner
                     onPressed: if (root.provingLock.canChangeSigner) { root.settingsWalletExpanded = true; root.walletError = "" }
                 }
 
                 // Names Wallet controls (unchanged when Names Wallet is in use)
                 ColumnLayout {
-                    visible: !root.walletFolderMode && !root.settingsWalletExpanded
+                    objectName: "vest.settingsNamesPanel"
+                    visible: settingsSigningCard.signerPanel.showNamesPanel
                     Layout.fillWidth: true
                     spacing: 8
                     FactRow { look: root.look; visible: wallet.current !== null; key: "Wallet"; value: Logic.walletDisplayName(wallet.current) }
@@ -6208,15 +6434,49 @@ Item {
                             working: root.connecting
                             onPressed: root.chooseConnectNames()
                         }
-                        Link { objectName: "vest.disconnectLink"; look: root.look; visible: root.namesState === "connected"; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.resultAt = ""; root.say(r.error, true) }) }
+                        Link { objectName: "vest.disconnectLink"; look: root.look; visible: settingsSigningCard.signerPanel.showDisconnectNames; text: "Disconnect Names Wallet"; onPressed: wallet.disconnect(function() { root.onDisconnected() }, function(r) { root.resultAt = ""; root.say(r.error, true) }) }
                         Link { objectName: "vest.changeWalletLink"; look: root.look; visible: wallet.wallets.length > 1; text: "Use another wallet"; onPressed: { wallet.forgetWallet(); root.refresh() } }
+                    }
+                    Body {
+                        objectName: "vest.settingsConnectError"
+                        visible: root.connectError !== "" && root.namesState !== "connected"
+                        color: look.alarm
+                        text: root.connectError
+                    }
+                    Flow {
+                        visible: root.connectError !== "" && root.namesState !== "connected"
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Link {
+                            objectName: "vest.settingsConnectUseWalletLink"
+                            visible: root.connectErrorKind === "not_installed"
+                            look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                            text: "Use a LEZ wallet folder"
+                            onPressed: { root.settingsWalletExpanded = true; root.walletError = "" }
+                        }
+                        Action {
+                            objectName: "vest.settingsOpenNamesButton"
+                            visible: Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState)
+                            look: root.look
+                            label: "Open Names Wallet"
+                            busyLabel: "Opening Names Wallet…"
+                            working: root.openingNames
+                            onPressed: root.openNamesWallet()
+                        }
+                        Link {
+                            objectName: "vest.settingsConnectRetryLink"
+                            visible: root.connectErrorKind !== "not_installed"
+                            look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                            text: "Check again"
+                            onPressed: root.connectNames()
+                        }
                     }
                 }
 
                 // LEZ wallet folder controls (open, locked, or setup)
                 ColumnLayout {
                     objectName: "vest.settingsWalletPanel"
-                    visible: root.walletFolderMode || root.settingsWalletExpanded
+                    visible: settingsSigningCard.signerPanel.showWalletPanel
                     Layout.fillWidth: true
                     Layout.topMargin: 4
                     spacing: 8
@@ -6269,7 +6529,7 @@ Item {
                         }
                         Action {
                             objectName: "vest.stopFolderButton"
-                            visible: root.walletFolderOpen
+                            visible: Logic.showStopFolderControl(root.walletFolderOpen)
                             look: root.look; changes: true; busy: root.busy
                             enabledNow: root.provingLock.canCloseFolder
                             label: "Stop using this folder"
@@ -6279,7 +6539,7 @@ Item {
                         }
                         Link {
                             objectName: "vest.settingsStopFolderLink"
-                            visible: !root.walletFolderOpen && root.walletFolderMode
+                            visible: false
                             look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
                             enabled: root.provingLock.canCloseFolder
                             opacity: enabled ? 1 : 0.55
@@ -6865,7 +7125,7 @@ Item {
     component AddTokenSheet: Sheet {
         id: ats
         readonly property var view: root.addTokenSheet && root.addTokenSheet.plan
-            ? Logic.addTokenPlanView(root.addTokenSheet.plan, root.nativeDecimals) : null
+            ? Logic.addTokenPlanView(root.addTokenSheet.plan, root.nativeDecimals, root.hasSigner) : null
         readonly property bool runningHere: root.walletSendJob !== null && root.walletSendJob.kind === "add_token"
         readonly property bool namesSentHere: !!(root.addTokenSheet && root.addTokenSheet.namesRequest && Logic.isSentWaiting(root.addTokenSheet.namesRequest))
         Heading { text: ats.view ? ats.view.title : "Add token" }

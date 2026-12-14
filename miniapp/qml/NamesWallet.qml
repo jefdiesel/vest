@@ -24,6 +24,14 @@ Item {
     property string app: ""
     /// How long one call may take before it counts as no answer (ms).
     property int patience: 30000
+    /// Optional installed packages list from Basecamp's `package_manager` (passed to SDK `host.wallets`).
+    property var installedPackages: null
+    /// True while Names Wallet's installation has not yet been confirmed: use a short timeout and
+    /// stop on the first unanswered probe instead of retrying for 3+ minutes.
+    property bool fastProbe: false
+    /// Set true by `cancelProbe()` to stop any in-flight SDK retry loop immediately.
+    property bool probeCancelled: false
+    property var hostObj: null
 
     /// SDK.STATES: checking, none, choose, missing, unsupported, otherZone, disconnected, asking, connected.
     property string status: "checking"
@@ -55,22 +63,32 @@ Item {
     }
     function sdk() {
         if (core) return core
-        core = SDK.create({
+        hostObj = {
+            wallets: Array.isArray(wallet.installedPackages) ? wallet.installedPackages : undefined,
             call: function(module, method, args, callback, ms) {
                 var b = wallet.bridge
-                if (!b) return false
-                if (b.callModuleAsync) { b.callModuleAsync(module, method, args, callback, ms || wallet.patience); return true }
+                if (!b || wallet.probeCancelled) return false
+                var limit = wallet.fastProbe ? Math.min(ms || wallet.patience, 4000) : (ms || wallet.patience)
+                var deliver = function(raw) {
+                    if (wallet.probeCancelled) return
+                    if (wallet.fastProbe && (raw === undefined || raw === null || String(raw) === "")) {
+                        callback("Module not reachable: " + module)
+                        return
+                    }
+                    callback(raw)
+                }
+                if (b.callModuleAsync) { b.callModuleAsync(module, method, args, deliver, limit); return true }
                 if (!b.callModule) return false
                 Qt.callLater(function() {
                     var raw
                     try { raw = b.callModule(module, method, args) } catch (error) { raw = "" }
-                    callback(raw)
+                    deliver(raw)
                 })
                 return true
             },
             later: function(f, ms) {
                 var t = oneShot.createObject(wallet, { interval: Math.max(1, ms) })
-                t.then = f
+                t.then = function() { if (!wallet.probeCancelled && f) f() }
                 t.start()
             },
             open: function(appName) {
@@ -120,9 +138,16 @@ Item {
                 wallet.current = w.current
                 wallet.updated()
             }
-        })
+        }
+        core = SDK.create(hostObj)
         return core
     }
+
+    onInstalledPackagesChanged: {
+        if (hostObj) hostObj.wallets = Array.isArray(installedPackages) ? installedPackages : undefined
+    }
+    function cancelProbe() { probeCancelled = true }
+    function resetProbe() { probeCancelled = false }
 
     Component {
         id: oneShot

@@ -1096,9 +1096,15 @@ export function isEarlier(s) {
 }
 
 /// The number a person sees for a schedule: an earlier deployment's own number, else its id.
+/// Read-only schedules have no local number, so their address is returned instead of a number
+/// (never `"0"`).
 export function scheduleNumber(s) {
     if (!s) return ""
+    if (s.read_only === true) {
+        return s.address_base58 || s.address || ""
+    }
     if (isEarlier(s) && s.number !== undefined && s.number !== null && s.number !== "") return s.number
+    if (s.id === undefined || s.id === null || s.id === "") return ""
     return s.id
 }
 
@@ -1190,8 +1196,15 @@ export function callOptions(account) {
 export function scheduleName(s) {
     var num = scheduleNumber(s)
     var word = isEarlier(s) ? "Earlier schedule" : "Schedule"
-    if (num === undefined || num === null || num === "") return word
+    var code = scheduleCodeShort(s)
+    if (s && s.read_only === true) {
+        return code ? word + " " + code : word
+    }
+    if (num === undefined || num === null || num === "") {
+        return code ? word + " " + code : word
+    }
     var text = String(num).trim()
+    if (text === "") return code ? word + " " + code : word
     if (HEX.test(text) || (BASE58.test(text) && text.length >= 32))
         return word + " " + short(base58Of(text))
     return word + " " + text
@@ -2661,9 +2674,12 @@ export function tokenPayerStatus(tokenChoice, signer, amountBase, tranchesBase, 
     }
 }
 
+/// Plain line shown in the Add token / Set up account sheet when no signer is connected.
+export const NO_SIGNER_TOKEN_SETUP_LINE = "A signer is needed to set up a token account. Connect Names Wallet or use a LEZ wallet folder."
+
 /// Format the one-action Add token confirmation view from `token_setup_plan` reply (single-step
 /// fixed ATA creation on both wallet-folder and Names Wallet modes).
-export function addTokenPlanView(plan, decimals) {
+export function addTokenPlanView(plan, decimals, hasSigner) {
     var p = plan || {}
     var info = tokenInfo(p)
     var label = info.name || short(p.definition || "")
@@ -2695,6 +2711,33 @@ export function addTokenPlanView(plan, decimals) {
             alreadyReady: true
         }
     }
+    var hasPositiveFee = above(String(p.setup_fee || "0"), "0")
+        || above(String(p.setup_reserve || "0"), "0")
+        || /[1-9]/.test(String(p.setup_fee_display || ""))
+        || /[1-9]/.test(String(p.setup_reserve_display || ""))
+    var noSigner = hasSigner === false
+        || p.no_signer === true
+        || (isNames && !p.owner && !p.setup && !hasPositiveFee)
+    if (noSigner) {
+        return {
+            title: "Set up your account for " + label,
+            tokenLine: full,
+            tokenId: String(p.definition || ""),
+            fixedAddress: acct,
+            isAta: true,
+            addressLabel: "Fixed address",
+            copyAddressLabel: "Copy fixed address",
+            copiedAddressLabel: "Fixed address",
+            supplyLine: supply,
+            stepsLine: NO_SIGNER_TOKEN_SETUP_LINE,
+            feeLine: "",
+            shortfallLine: "",
+            canProceed: false,
+            buttonLabel: "Set up your account for " + label,
+            isNames: isNames,
+            alreadyReady: false
+        }
+    }
     var feeDisp = p.setup_fee_display || lezText(p.setup_fee || "0", decimals)
     var resDisp = p.setup_reserve_display || lezText(p.setup_reserve || "0", decimals)
     var hasPayer = !!(p.fee_payer && String(p.fee_payer).trim() !== "")
@@ -2709,9 +2752,13 @@ export function addTokenPlanView(plan, decimals) {
             copyAddressLabel: "Copy fixed address",
             copiedAddressLabel: "Fixed address",
             supplyLine: supply,
-            stepsLine: "Setting up your fixed " + label + " account needs a public account in this wallet folder with at least " + resDisp + ".",
+            stepsLine: hasPositiveFee
+                ? ("Setting up your fixed " + label + " account needs a public account in this wallet folder with at least " + resDisp + ".")
+                : ("Setting up your fixed " + label + " account needs a public account with LEZ in this wallet folder."),
             feeLine: "",
-            shortfallLine: "No account in this wallet folder has enough LEZ for the set-up fee (" + resDisp + ").",
+            shortfallLine: hasPositiveFee
+                ? ("No account in this wallet folder has enough LEZ for the set-up fee (" + resDisp + ").")
+                : "No public account in this wallet folder has enough LEZ for the set-up fee.",
             canProceed: false,
             buttonLabel: "Set up your account for " + label,
             isNames: false,
@@ -2720,14 +2767,16 @@ export function addTokenPlanView(plan, decimals) {
     }
     var stepsLine = "Creates your fixed " + label + " account" + (acct ? " (" + short(acct) + ")" : "") + " in 1 transaction so you can receive " + label + " claims."
     var simulated = p.fee_simulated === true
-    var feeLine = isNames
-        ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
-        : (simulated
-            ? ("Network fee: " + (resDisp !== "" && resDisp !== feeDisp
-                ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
-                : (feeDisp + " now (may change if the network fee moves before it is included)"))
-                + ", paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
-            : ("Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ")."))
+    var feeLine = !hasPositiveFee
+        ? ""
+        : (isNames
+            ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
+            : (simulated
+                ? ("Network fee: " + (resDisp !== "" && resDisp !== feeDisp
+                    ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
+                    : (feeDisp + " now (may change if the network fee moves before it is included)"))
+                    + ", paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
+                : ("Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")))
     var shortfallLine = (!isNames && p.covered === false)
         ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ", needs " + resDisp + ")."
         : (p.revert_reason ? "Simulation reverted: " + clean(p.revert_reason) : "")
@@ -5096,8 +5145,29 @@ export function anchoredScrollY(contentY, deltaY, viewHeight, contentHeight) {
     return Math.abs(target - y) >= 0.5 ? target : null
 }
 
+/// Find an existing schedule row matching a pasted schedule code (`<addr>` or `<addr> token:<tok>`),
+/// by normalized `address_base58`, `address`, or `id`. Returns `null` when not in `schedules`.
+export function findScheduleByCode(schedules, codeInput) {
+    var list = Array.isArray(schedules) ? schedules : []
+    var parsed = parseScheduleCode(codeInput)
+    var key = normalizeAccountKey(parsed && parsed.ok ? parsed.account : codeInput)
+    if (!key) return null
+    for (var i = 0; i < list.length; i++) {
+        var s = list[i]
+        if (!s) continue
+        if (normalizeAccountKey(s.address_base58 || "") === key
+                || normalizeAccountKey(s.address || "") === key
+                || normalizeAccountKey(s.id !== undefined && s.id !== null ? String(s.id) : "") === key) {
+            return s
+        }
+    }
+    return null
+}
+
 /// Insert or update a single schedule row (from `import_schedule`) in `schedules` immediately so
-/// the row appears before a full `list()` refresh completes.
+/// the row appears before a full `list()` refresh completes. Never mutates or reorders a schedule
+/// that is already in the list (`already_in_list`) and never overwrites a read-only schedule's id
+/// with a bogus numeric `0`.
 export function upsertScheduleRow(schedules, rawRow) {
     var list = Array.isArray(schedules) ? schedules.slice() : []
     if (!rawRow || typeof rawRow !== "object") return list
@@ -5111,6 +5181,8 @@ export function upsertScheduleRow(schedules, rawRow) {
         var sameId = rowId !== "" && String(cur.id) === rowId
         var sameAddr = rowAddr !== "" && normalizeAccountKey(cur.address_base58 || cur.address || "") === rowAddr
         if (sameId || sameAddr) {
+            if (rawRow.already_in_list === true) return list
+            if (cur.read_only === true && (adapted.read_only === true || rowId === "0")) return list
             list[i] = adapted
             replaced = true
             break
@@ -5825,4 +5897,434 @@ export function resumedNamesConfirm(saved, schedule) {
         feeText: "Names Wallet shows the exact fee before you approve.",
         fee: { ok: true, message: "", alarm: false }
     }
+}
+
+// ── Job T #1: Fast wallet-folder claim / set-up sheet with async dry-run fee ──────────────
+
+export const ESTIMATING_FEE_LINE = "Estimating the fee…"
+
+/// Initial wallet-folder public claim confirmation sheet as soon as fast chain reads know the
+/// claimable amount and destination (before the dry run answers). Shows `"Estimating the fee…"`
+/// with `checkingFee: true` and `fee.ok: false` so the Claim button stays disabled until the fee
+/// check answers.
+export function walletPublicConfirmBeforeFee(s, sum, opts) {
+    var sched = s || {}
+    var sm = sum || {}
+    var o = opts || {}
+    var isTok = !isNative(sched.token)
+    var toArg = String(o.toArg || "")
+    var tokDest = String(o.tokDest || "")
+    var receiverToken = o.receiverToken || null
+    var tokLabel = sm.token_name || sched.tokenLabel || ""
+    var sumDest = sm.destination ? String(sm.destination).replace(/^Public\//, "") : ""
+    var resolvedDest = sumDest !== ""
+        ? sumDest
+        : (tokDest !== ""
+            ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
+            : sched.beneficiary)
+    var destIsAta = sm.destination_is_ata === true
+        || (sm.destination_is_ata === undefined && !!(receiverToken && receiverToken.isAta && base58Of(resolvedDest) === receiverToken.destAccount))
+    var hasClaimable = above(sm.claimable || "0", "0")
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: false,
+        isToken: isTok,
+        isAta: destIsAta,
+        tokenName: tokLabel,
+        setupJustDone: o.setupJustDone || null,
+        vestsOverTime: vestsOverTime(sched),
+        allClaimed: claimTakesTheRest(sched),
+        snapshot: scheduleSnapshot(sched),
+        amount: sm.claimable || "",
+        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        destAccount: resolvedDest,
+        to: toArg,
+        approveAs: "",
+        feePayer: sched.beneficiary || "",
+        checkingFee: hasClaimable,
+        feeText: hasClaimable ? ESTIMATING_FEE_LINE : "None (nothing claimable)",
+        fee: hasClaimable
+            ? { ok: false, message: "", action: "" }
+            : { ok: false, message: "Nothing is claimable right now.", action: "" }
+    }
+}
+
+/// Apply the dry-run `pre_claim_summary` reply onto an open wallet-folder public claim sheet.
+export function walletPublicConfirmAfterFee(prev, reply, decimals, fallbackBeneficiary) {
+    if (!prev) return null
+    if (!reply || !reply.ok || !reply.summary) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackBeneficiary || prev.feePayer || ""),
+                action: ""
+            }
+        })
+    }
+    var sum = reply.summary
+    var parsed = walletPublicFee(sum, decimals)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        amount: sum.claimable || prev.amount || "",
+        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        feeText: parsed.fee,
+        fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+    })
+}
+
+/// Initial wallet-folder fixed token account (ATA) set-up sheet from fast chain reads
+/// (`token_setup_plan` with `simulate: false`), before the dry run answers. Shows
+/// `"Estimating the fee…"` and keeps the set-up button disabled until the fee check answers.
+export function walletAtaSetupConfirmBeforeFee(s, plan, opts) {
+    var sched = s || {}
+    var r = plan || {}
+    var o = opts || {}
+    var tokB58 = String(o.tokB58 || r.definition || "")
+    var ownerB58 = String(o.ownerB58 || r.owner || base58Of(sched.beneficiary || ""))
+    var offer = ataSetupSheetOffer(r)
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: false,
+        isToken: true,
+        needsHolding: true,
+        needsAtaSetup: true,
+        plan: r,
+        tokenBase58: r.definition || tokB58,
+        tokenName: offer.label,
+        ownerBase58: ownerB58,
+        ataAccount: r.account || "",
+        ataFallback: "",
+        pendingAlreadyLine: "",
+        offer: offer,
+        snapshot: scheduleSnapshot(sched),
+        amountDisplay: sched.claimable_display || "",
+        destAccount: r.account || "",
+        to: r.account ? ("Public/" + r.account) : "",
+        approveAs: "",
+        feePayer: r.fee_payer || sched.beneficiary || "",
+        checkingFee: true,
+        feeText: ESTIMATING_FEE_LINE,
+        fee: { ok: false, message: "" }
+    }
+}
+
+/// Apply the dry-run `token_setup_plan` (`simulate: true`) reply onto an open wallet-folder ATA
+/// set-up sheet.
+export function walletAtaSetupConfirmAfterFee(prev, reply, fallbackOwner) {
+    if (!prev) return null
+    if (!reply || !reply.ok) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackOwner || prev.ownerBase58 || "")
+            }
+        })
+    }
+    var offer = ataSetupSheetOffer(reply)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        plan: reply,
+        offer: offer,
+        feePayer: reply.fee_payer || prev.feePayer || "",
+        feeText: offer.feeLine,
+        fee: { ok: offer.canProceed, message: offer.shortfallLine }
+    })
+}
+
+/// Initial wallet-folder private claim sheet from fast chain reads (`simulate: false`), before
+/// the dry run answers. Shows `"Estimating the fee…"` with Claim privately disabled until done.
+export function walletPrivateConfirmBeforeFee(s, sum, privateAccount) {
+    var sched = s || {}
+    var sm = sum || {}
+    var hasClaimable = above(sm.claimable || "0", "0")
+    return {
+        id: String(sched.id),
+        walletSigner: true,
+        isPrivate: true,
+        isToken: sm.is_token === true || !isNative(sched.token),
+        vestsOverTime: vestsOverTime(sched),
+        allClaimed: claimTakesTheRest(sched),
+        snapshot: scheduleSnapshot(sched),
+        amount: sm.claimable || "",
+        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        destAccount: sm.destination || String(privateAccount || ""),
+        signer: "Public/" + base58Of(sched.beneficiary || ""),
+        signerHex: sched.beneficiary || "",
+        disclosure: String(sm.disclosure || ""),
+        checkingFee: hasClaimable,
+        checkStartedAt: hasClaimable ? Date.now() : 0,
+        needsProver: false,
+        quoteChecked: !hasClaimable,
+        checkResult: null,
+        feeText: hasClaimable ? ESTIMATING_FEE_LINE : "None (nothing claimable)",
+        fee: hasClaimable
+            ? { ok: false, message: "", action: "" }
+            : { ok: false, message: "Nothing is claimable right now.", action: "" }
+    }
+}
+
+/// Apply the dry-run `pre_claim_summary` reply onto an open wallet-folder private claim sheet.
+export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallbackBeneficiary) {
+    if (!prev) return null
+    if (!reply || !reply.ok || !reply.summary) {
+        return Object.assign({}, prev, {
+            checkingFee: false,
+            quoteChecked: true,
+            checkResult: null,
+            feeText: "Couldn't check the fee",
+            fee: {
+                ok: false,
+                message: mapAlreadyPendingError((reply && reply.error) || "Couldn't check the fee.", fallbackBeneficiary || prev.signerHex || ""),
+                action: ""
+            }
+        })
+    }
+    var sum = reply.summary
+    var checked = walletPrivateCheck(sum, decimals, names)
+    return Object.assign({}, prev, {
+        checkingFee: false,
+        quoteChecked: true,
+        checkResult: checked.check,
+        amount: sum.claimable || prev.amount || "",
+        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        disclosure: checked.disclosure || prev.disclosure || "",
+        feeText: checked.parsed.fee,
+        fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }
+    })
+}
+
+/// Whether the Claim / Claim privately button on the confirm sheet is enabled:
+/// stays disabled while `checkingFee` is true or `!fee.ok`, and while a wallet send/proof runs.
+export function confirmClaimButtonEnabled(confirm, walletSendJob, walletPrivateJob, claimRequest) {
+    if (!confirm || confirm.checkingFee === true) return false
+    if (!confirm.fee || confirm.fee.ok !== true) return false
+    if (confirm.walletSigner) {
+        return walletPrivateJob === null && walletSendJob === null
+    }
+    return !confirm.isPrivate || (claimRequest !== null && claimRequest.state === "pending")
+}
+
+/// Whether the Set up holding / fixed account button on the confirm sheet is enabled:
+/// stays disabled while `checkingFee` is true, when an ATA fee check failed, or while sending.
+export function setupHoldingButtonEnabled(confirm, walletSendJob) {
+    if (!confirm || !confirm.needsHolding || confirm.checkingFee === true) return false
+    if (confirm.needsAtaSetup && (!confirm.fee || confirm.fee.ok !== true)) return false
+    return walletSendJob === null
+}
+
+// ── Job T #2: Stopping wallet folder while Names Wallet stays connected ───────────────────
+
+/// Decide the immediate schedule list and mode after `"Stop using this folder"` (`close_wallet`):
+/// - When Names Wallet is still connected (`namesConnected === true`), filter the cached chain
+///   pool directly to `namesAccounts` so the view goes straight to Names Wallet's rows and never
+///   flashes the full read-only list under `"Acting for …"`.
+/// - Otherwise (no remaining signer), return the full read-only schedule list and reload via
+///   `readChain(true)`.
+export function schedulesAfterCloseWallet(allScannedSchedules, cachedSchedules, namesConnected, namesAccounts) {
+    var roRows = readOnlySchedulesFromCache(allScannedSchedules, cachedSchedules)
+    if (namesConnected === true) {
+        var accts = toList(namesAccounts)
+        if (accts.length > 0) {
+            var pool = roRows.length > 0 ? roRows : toList(allScannedSchedules)
+            var namesRows = schedulesForWalletSwitch(pool, accts, [])
+            return {
+                mode: "names",
+                rows: namesRows,
+                pool: roRows,
+                accountsLoaded: true,
+                readChainNow: false
+            }
+        }
+        return {
+            mode: "names",
+            rows: [],
+            pool: roRows,
+            accountsLoaded: false,
+            readChainNow: false
+        }
+    }
+    return {
+        mode: "readonly",
+        rows: roRows,
+        pool: roRows,
+        accountsLoaded: false,
+        readChainNow: true
+    }
+}
+
+// ── Job T #3: Settings signer panel shows Names Wallet when Names is connected ────────────
+
+/// Whether the Settings → Signing card shows the Names Wallet panel (with `"Disconnect Names
+/// Wallet"`) or the LEZ wallet folder panel.
+export function settingsSignerPanelState(walletFolderMode, settingsWalletExpanded, namesState) {
+    var walletShown = !!walletFolderMode || !!settingsWalletExpanded
+    var namesShown = !walletShown
+    return {
+        namesChosen: namesShown,
+        walletChosen: walletShown,
+        showNamesPanel: namesShown,
+        showWalletPanel: walletShown,
+        showDisconnectNames: namesShown && String(namesState || "") === "connected"
+    }
+}
+
+// ── Job T #7: Fast Names Wallet install detection & distinct error states ─────────────────
+
+export const NAMES_NOT_INSTALLED_LINE = "Names Wallet isn't installed in this Basecamp. Install it from the package manager, or use a LEZ wallet folder."
+export const NAMES_SLOW_LINE = "Names Wallet is installed, but isn't answering yet (it may still be starting). Try again in a moment."
+export const NAMES_PKG_TIMEOUT_MS = 3000
+export const NAMES_PROBE_TIMEOUT_MS = 4500
+export const NAMES_SLOW_TIMEOUT_MS = 20000
+
+/// Parse Basecamp's `package_manager.getInstalledPackages` reply into `{known, packages, wallets, hasWallet}`.
+/// Returns `known: true` when a valid non-empty installed-package list was returned so the SDK can
+/// decide immediately with zero IPC calls to `names`.
+export function parseInstalledPackages(raw) {
+    var parsed = raw
+    for (var depth = 0; depth < 2 && typeof parsed === "string"; depth++) {
+        try { parsed = JSON.parse(parsed) } catch (error) { break }
+    }
+    var list = null
+    if (Array.isArray(parsed)) {
+        list = parsed
+    } else if (parsed && typeof parsed === "object") {
+        if (parsed.success === false) return { known: false, packages: null, wallets: [], hasWallet: false }
+        if (Array.isArray(parsed.packages)) list = parsed.packages
+        else if (Array.isArray(parsed.installed)) list = parsed.installed
+        else if (Array.isArray(parsed.value)) list = parsed.value
+    }
+    if (!Array.isArray(list) || list.length === 0) {
+        return { known: false, packages: null, wallets: [], hasWallet: false }
+    }
+    var wallets = SDK.walletRows(list)
+    return {
+        known: true,
+        packages: list,
+        wallets: wallets,
+        hasWallet: wallets.length > 0
+    }
+}
+
+/// Classify a Names Wallet connection failure into `"not_installed"`, `"slow"`, or `"other"`,
+/// ensuring `"not_installed"` never offers `"Open Names Wallet"` and uses a distinct message from
+/// `"installed but slow to answer"`.
+export function classifyNamesConnectFailure(failure, namesInstallState, namesState) {
+    var f = (failure && typeof failure === "object") ? failure : { error: String(failure == null ? "" : failure) }
+    var install = String(namesInstallState || "unknown")
+    var st = String(namesState || "")
+    var errText = String(f.error == null ? "" : f.error)
+    if (install === "not_installed" || st === "none" || f.none === true) {
+        return {
+            kind: "not_installed",
+            text: NAMES_NOT_INSTALLED_LINE,
+            showOpenNames: false,
+            showUseWalletFolder: true,
+            showCheckAgain: false
+        }
+    }
+    var cp = connectProblem(errText)
+    if (install === "installed") {
+        if (cp.noWallet) {
+            return {
+                kind: "other",
+                text: cp.text,
+                showOpenNames: true,
+                showUseWalletFolder: false,
+                showCheckAgain: true
+            }
+        }
+        if (f.timedOut === true || f.missing === true || f.unclear === true || f.busy === true
+                || /not answering|no answer|restarting|not reachable|busy|timed out/i.test(errText)) {
+            return {
+                kind: "slow",
+                text: NAMES_SLOW_LINE,
+                showOpenNames: true,
+                showUseWalletFolder: false,
+                showCheckAgain: true
+            }
+        }
+        return {
+            kind: "other",
+            text: cp.text || NAMES_SLOW_LINE,
+            showOpenNames: true,
+            showUseWalletFolder: false,
+            showCheckAgain: true
+        }
+    }
+    // Installation state unknown: an unanswered/unreachable probe means Names Wallet is not installed.
+    if (st === "missing" || f.missing === true || f.unclear === true || f.timedOut === true
+            || /not installed|not reachable|not found|not loaded|no answer|not answering|restarting|no such|unknown (module|method)/i.test(errText)) {
+        return {
+            kind: "not_installed",
+            text: NAMES_NOT_INSTALLED_LINE,
+            showOpenNames: false,
+            showUseWalletFolder: true,
+            showCheckAgain: false
+        }
+    }
+    return {
+        kind: "other",
+        text: cp.text || NAMES_NOT_INSTALLED_LINE,
+        showOpenNames: false,
+        showUseWalletFolder: true,
+        showCheckAgain: true
+    }
+}
+
+/// Whether `"Open Names Wallet"` may be shown beside a connection error: ONLY when Names Wallet is
+/// confirmed installed (never when missing/not installed, so Basecamp's raw load error is never hit).
+export function showOpenNamesOnConnectError(connectErrorKind, namesInstallState, namesState) {
+    if (String(connectErrorKind || "") === "not_installed") return false
+    var st = String(namesState || "")
+    if (st === "none" || st === "missing") return false
+    return String(namesInstallState || "") === "installed"
+}
+
+// ── Job T #9: Scroll schedule detail card into view after clicking a row ──────────────────
+
+/// Target `contentY` to bring the schedule detail card (`top..bottom`) into view after clicking a
+/// row in a long schedule list (e.g. 211 rows, ~11,000 px above the detail card). Returns `null`
+/// if the detail card's heading and body are already visible in the viewport; otherwise scrolls so
+/// the top of the detail card sits cleanly near the top of the viewport (24 px margin).
+export function scrollDetailTargetY(top, bottom, contentY, viewHeight, contentHeight) {
+    var t = Number(top) || 0
+    var b = Number(bottom) || 0
+    var y = Number(contentY) || 0
+    var vh = Number(viewHeight) || 0
+    var ch = Number(contentHeight) || 0
+    if (vh <= 0) return null
+    var maxY = Math.max(0, ch - vh)
+    if (t >= y && b <= y + vh) return null
+    return Math.max(0, Math.min(t - 24, maxY))
+}
+
+// ── Job T #11: "Stop using this folder" only when a folder is actually open ──────────────
+
+/// Whether `"Stop using this folder"` may be shown: ONLY when a LEZ wallet folder is actually open
+/// (never after a failed wallet-folder open).
+export function showStopFolderControl(walletFolderOpen) {
+    return walletFolderOpen === true
+}
+
+// ── Job T #12: Read-only top line and Unvested tab subtitle without a signer ─────────────
+
+export const READ_ONLY_TOP_LINE = "Read-only view: connect a signer to claim or create."
+
+/// Short line near the top of the screen when no signer is connected (`""` once connected).
+export function readOnlyTopLine(hasSigner) {
+    return hasSigner ? "" : READ_ONLY_TOP_LINE
+}
+
+/// Subtitle of the Still unvested card: personal wording only when a signer is connected;
+/// neutral chain-wide wording in read-only mode.
+export function unvestedSubtitle(hasSigner) {
+    return hasSigner
+        ? "These pay you later: nothing to claim yet."
+        : "Schedules on the chain that have not fully unlocked yet."
 }

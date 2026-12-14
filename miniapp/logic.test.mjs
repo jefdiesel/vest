@@ -6568,3 +6568,626 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
   ]);
 }
+
+// ── Job T: live round 12 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const BEN_HEX = "11".repeat(32);
+  const DEST_HEX = "22".repeat(32);
+  const TOK_HEX = "33".repeat(32);
+  const ATA_B58 = L.base58Of("44".repeat(32));
+  const TOK_B58 = L.base58Of(TOK_HEX);
+  const BEN_B58 = L.base58Of(BEN_HEX);
+  const DEST_B58 = L.base58Of(DEST_HEX);
+  const schedTok = {
+    id: 769,
+    kind: "linear",
+    token: TOK_HEX,
+    token_base58: TOK_B58,
+    tokenLabel: "Names",
+    beneficiary: BEN_HEX,
+    creator: "55".repeat(32),
+    total: "3",
+    claimed: "0",
+    claimable: "3",
+    claimable_display: "3 Names",
+    locked: "0",
+  };
+
+  // Item 1a: Wallet-folder public claim sheet before and after dry-run fee arrives.
+  const fastPublic = {
+    schedule: 769,
+    claimable: "3",
+    claimable_display: "3 Names",
+    is_token: true,
+    token_name: "Names",
+    destination: "Public/" + DEST_B58,
+    destination_is_ata: false,
+    fee_simulated: false,
+    fee_pending: true,
+  };
+  const beforePublic = L.walletPublicConfirmBeforeFee(schedTok, fastPublic, {
+    toArg: "",
+    tokDest: DEST_B58,
+    setupJustDone: null,
+    receiverToken: null,
+  });
+  const afterPublicOk = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      estimated_fee: "770480",
+      estimated_fee_display: "770,480 LEZ",
+      fee_reserve: "961552",
+      fee_reserve_display: "961,552 LEZ",
+      fee_simulated: true,
+      fee_covered: true,
+      fee_available_display: "5,000,000 LEZ",
+    },
+  }, 0, BEN_HEX);
+  const afterPublicShort = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      estimated_fee: "770480",
+      estimated_fee_display: "770,480 LEZ",
+      fee_reserve: "961552",
+      fee_reserve_display: "961,552 LEZ",
+      fee_simulated: true,
+      fee_covered: false,
+      fee_available_display: "100,000 LEZ",
+      short_by: "861552",
+      short_by_display: "861,552 LEZ",
+    },
+  }, 0, BEN_HEX);
+  const afterPublicErr = L.walletPublicConfirmAfterFee(beforePublic, {
+    ok: false,
+    error: "RPC unavailable",
+  }, 0, BEN_HEX);
+  const zeroPublic = L.walletPublicConfirmBeforeFee(schedTok, {
+    claimable: "0",
+    claimable_display: "0 Names",
+    destination: "Public/" + DEST_B58,
+  }, {});
+
+  // Item 1b: Wallet-folder ATA set-up sheet before and after dry-run fee arrives.
+  const fastAtaPlan = {
+    signer: "wallet",
+    definition: TOK_B58,
+    symbol: "Names",
+    ready: false,
+    is_ata: true,
+    owner: BEN_B58,
+    account: ATA_B58,
+    fee_payer: BEN_B58,
+    fee_payer_balance_display: "5,000,000 LEZ",
+    setup_fee: "450000",
+    setup_fee_display: "450,000 LEZ",
+    setup_reserve: "560000",
+    setup_reserve_display: "560,000 LEZ",
+    fee_simulated: false,
+    covered: true,
+  };
+  const beforeAta = L.walletAtaSetupConfirmBeforeFee(schedTok, fastAtaPlan, {
+    tokB58: TOK_B58,
+    ownerB58: BEN_B58,
+  });
+  const afterAtaOk = L.walletAtaSetupConfirmAfterFee(beforeAta, Object.assign({}, fastAtaPlan, {
+    ok: true,
+    fee_simulated: true,
+    setup_fee: "465192",
+    setup_fee_display: "465,192 LEZ",
+    setup_reserve: "580000",
+    setup_reserve_display: "580,000 LEZ",
+    covered: true,
+  }), BEN_B58);
+  const afterAtaShort = L.walletAtaSetupConfirmAfterFee(beforeAta, Object.assign({}, fastAtaPlan, {
+    ok: true,
+    fee_simulated: true,
+    covered: false,
+    short_by: "200000",
+    short_by_display: "200,000 LEZ",
+  }), BEN_B58);
+
+  // Item 1c: Wallet-folder private claim sheet before and after dry-run fee arrives.
+  const beforePriv = L.walletPrivateConfirmBeforeFee(schedTok, {
+    claimable: "3",
+    claimable_display: "3 Names",
+    is_token: true,
+    destination: "Private/" + DEST_B58,
+    disclosure: "Privacy disclosure\nParagraph 1.",
+  }, "Private/" + DEST_B58);
+  const afterPrivOk = L.walletPrivateConfirmAfterFee(beforePriv, {
+    ok: true,
+    summary: {
+      claimable: "3",
+      claimable_display: "3 Names",
+      beneficiary: BEN_HEX,
+      beneficiary_base58: BEN_B58,
+      estimated_fee: "5967500",
+      estimated_fee_display: "5,967,500 LEZ",
+      fee_reserve: "6200000",
+      fee_reserve_display: "6,200,000 LEZ",
+      fee_needed: "6200000",
+      fee_needed_display: "6,200,000 LEZ",
+      fee_available: "10000000",
+      fee_available_display: "10,000,000 LEZ",
+      fee_simulated: true,
+      fee_covered: true,
+      disclosure: "Privacy disclosure\nParagraph 1.",
+    },
+  }, 0, {}, BEN_HEX);
+
+  const beginWalletBlockT = qml.slice(qml.indexOf("function beginWalletPublicClaim("), qml.indexOf("function recheckOpenAtaSheet("));
+  const ataDoneBlockT = qml.slice(qml.indexOf("function confirmWalletAtaSetup("), qml.indexOf("function beginWalletPrivateClaim("));
+  check("Job T #1: wallet-folder claim and set-up sheets open immediately with 'Estimating the fee…' and Claim disabled until dry run answers", [
+    // Public claim before fee: amount + destination shown, fee says "Estimating the fee…", Claim disabled.
+    beforePublic.amountDisplay,
+    beforePublic.destAccount,
+    beforePublic.checkingFee,
+    beforePublic.feeText,
+    beforePublic.fee.ok,
+    L.confirmClaimButtonEnabled(beforePublic, null, null, null),
+    // Public claim after fee (ok): simulated fee filled in, Claim enabled.
+    afterPublicOk.checkingFee,
+    afterPublicOk.feeText,
+    afterPublicOk.fee.ok,
+    L.confirmClaimButtonEnabled(afterPublicOk, null, null, null),
+    // Public claim after fee (shortfall / error / zero): Claim stays disabled.
+    afterPublicShort.checkingFee,
+    L.confirmClaimButtonEnabled(afterPublicShort, null, null, null),
+    afterPublicErr.checkingFee,
+    afterPublicErr.feeText,
+    L.confirmClaimButtonEnabled(afterPublicErr, null, null, null),
+    zeroPublic.checkingFee,
+    L.confirmClaimButtonEnabled(zeroPublic, null, null, null),
+    // Set-up sheet before fee: fixed address known, fee says "Estimating the fee…", Set-up button disabled.
+    beforeAta.ataAccount,
+    beforeAta.checkingFee,
+    beforeAta.feeText,
+    L.setupHoldingButtonEnabled(beforeAta, null),
+    // Set-up sheet after fee (ok / shortfall): Set-up button enables only when covered.
+    afterAtaOk.checkingFee,
+    afterAtaOk.feeText.includes("465,192 LEZ now (at most 580,000 LEZ"),
+    L.setupHoldingButtonEnabled(afterAtaOk, null),
+    afterAtaShort.checkingFee,
+    L.setupHoldingButtonEnabled(afterAtaShort, null),
+    // Private claim before & after fee: disabled while estimating, enabled once covered.
+    beforePriv.checkingFee,
+    beforePriv.feeText,
+    L.confirmClaimButtonEnabled(beforePriv, null, null, null),
+    afterPrivOk.checkingFee,
+    L.confirmClaimButtonEnabled(afterPrivOk, null, null, null),
+    // Main.qml fast-sheet wiring & post-setup ordering (startWalletPublicClaimSummary before readAccounts/readTokenHoldings).
+    beginWalletBlockT.includes("simulate: false"),
+    beginWalletBlockT.includes("Logic.walletAtaSetupConfirmBeforeFee("),
+    beginWalletBlockT.includes("Logic.walletAtaSetupConfirmAfterFee("),
+    beginWalletBlockT.includes("Logic.walletPublicConfirmBeforeFee("),
+    beginWalletBlockT.includes("Logic.walletPublicConfirmAfterFee("),
+    ataDoneBlockT.indexOf("startWalletPublicClaimSummary(") < ataDoneBlockT.indexOf("readAccounts()"),
+    qml.includes("Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)"),
+    qml.includes("Logic.setupHoldingButtonEnabled(root.confirm, root.walletSendJob)"),
+  ], [
+    "3 Names",
+    DEST_B58,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    false,
+    "770,480 LEZ now (at most 961,552 LEZ if the network fee rises before it is included)",
+    true,
+    true,
+    false,
+    false,
+    false,
+    "Couldn't check the fee",
+    false,
+    false,
+    false,
+    ATA_B58,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    true,
+    true,
+    false,
+    false,
+    true,
+    "Estimating the fee…",
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 2: "Stop using this folder" while Names Wallet is also connected goes straight to
+  // Names Wallet's rows without flashing the 196 read-only rows.
+  const NAMES_A = "aa".repeat(32);
+  const NAMES_B = "bb".repeat(32);
+  const OTHER_ACCT = "cc".repeat(32);
+  const pool196 = [];
+  for (let i = 0; i < 196; i++) {
+    const ben = i < 2 ? (i === 0 ? NAMES_A : NAMES_B) : OTHER_ACCT;
+    pool196.push({
+      id: "sched-" + i,
+      address: (i < 16 ? "0" : "") + i.toString(16) + "00".repeat(31),
+      address_base58: L.base58Of((i < 16 ? "0" : "") + i.toString(16) + "00".repeat(31)),
+      beneficiary: ben,
+      creator: OTHER_ACCT,
+      cancel_authority: OTHER_ACCT,
+      milestone_authority: OTHER_ACCT,
+      total: "100",
+      claimed: "0",
+      claimable: "100",
+      locked: "0",
+      read_only: true,
+      mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+    });
+  }
+  const namesGranted = L.grantedRows([
+    { account: "Public/" + L.base58Of(NAMES_A), account_kind: "public" },
+    { account: "Public/" + L.base58Of(NAMES_B), account_kind: "public" },
+  ]);
+  const closeWithNames = L.schedulesAfterCloseWallet(pool196, [], true, namesGranted);
+  const closeWithoutNames = L.schedulesAfterCloseWallet(pool196, [], false, []);
+  const closeBlockT = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  check("Job T #2: Stop using this folder with Names Wallet connected goes straight to Names Wallet's rows (no 196-row read-only flash)", [
+    closeWithNames.mode,
+    closeWithNames.rows.length,
+    closeWithNames.accountsLoaded,
+    closeWithNames.readChainNow,
+    closeWithNames.pool.length,
+    L.visibleSchedules(closeWithNames.rows, "claimable", true, closeWithNames.accountsLoaded).length,
+    L.visibleRecipientSchedules(closeWithNames.rows, true, closeWithNames.accountsLoaded).length,
+    closeWithoutNames.mode,
+    closeWithoutNames.rows.length,
+    closeWithoutNames.readChainNow,
+    L.visibleSchedules(closeWithoutNames.rows, "claimable", false, false).length,
+    closeBlockT.includes("Logic.schedulesAfterCloseWallet("),
+    closeBlockT.includes("if (nextAfterClose.readChainNow) readChain(true)"),
+  ], [
+    "names",
+    2,
+    true,
+    false,
+    196,
+    2,
+    2,
+    "readonly",
+    196,
+    true,
+    196,
+    true,
+    true,
+  ]);
+
+  // Item 3: Settings shows the Names Wallet panel with "Disconnect Names Wallet" right after
+  // stopping the wallet folder when Names Wallet is the connected signer.
+  const panelNamesAfterStop = L.settingsSignerPanelState(false, false, "connected");
+  const panelWalletOpen = L.settingsSignerPanelState(true, false, "connected");
+  const panelUserExpandedWallet = L.settingsSignerPanelState(false, true, "connected");
+  const panelReadOnly = L.settingsSignerPanelState(false, false, "disconnected");
+  const openBlockT = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const namesReadBlockT = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  check("Job T #3: Settings shows Names Wallet panel with 'Disconnect Names Wallet' when Names Wallet is the connected signer", [
+    panelNamesAfterStop.namesChosen,
+    panelNamesAfterStop.walletChosen,
+    panelNamesAfterStop.showNamesPanel,
+    panelNamesAfterStop.showWalletPanel,
+    panelNamesAfterStop.showDisconnectNames,
+    panelWalletOpen.namesChosen,
+    panelWalletOpen.walletChosen,
+    panelWalletOpen.showNamesPanel,
+    panelWalletOpen.showWalletPanel,
+    panelWalletOpen.showDisconnectNames,
+    panelUserExpandedWallet.walletChosen,
+    panelUserExpandedWallet.showWalletPanel,
+    panelReadOnly.namesChosen,
+    panelReadOnly.showNamesPanel,
+    panelReadOnly.showDisconnectNames,
+    closeBlockT.includes("settingsWalletExpanded = false"),
+    openBlockT.includes("settingsWalletExpanded = false"),
+    namesReadBlockT.includes("settingsWalletExpanded = false"),
+    qml.includes("Logic.settingsSignerPanelState(root.walletFolderMode, root.settingsWalletExpanded, root.namesState)"),
+  ], [
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 7: Fast missing-Names-Wallet detection, distinct not-installed vs installed-but-slow
+  // messages, zero retries when not installed, no "Open Names Wallet" button when not installed,
+  // and bounded <= 20s wait when installed but slow.
+  const pkgsOnlyVest = JSON.stringify([
+    { name: "vesting", type: "core", category: "finance" },
+    { name: "vesting_ui", type: "ui_qml", category: "finance" },
+  ]);
+  const pkgsWithNames = JSON.stringify([
+    { name: "vesting", type: "core", category: "finance" },
+    { name: "names", type: "core", category: "wallet", displayName: "Names" },
+  ]);
+  const parsedOnlyVest = L.parseInstalledPackages(pkgsOnlyVest);
+  const parsedDoubleEncoded = L.parseInstalledPackages(JSON.stringify(pkgsOnlyVest));
+  const parsedWithNames = L.parseInstalledPackages(pkgsWithNames);
+  const parsedUnavailable = L.parseInstalledPackages("");
+  const parsedEmpty = L.parseInstalledPackages("[]");
+
+  let ipcCallsWhenNotInstalled = 0;
+  let stateWhenNotInstalled = "";
+  const sdkNone = SDK.create({
+    wallets: parsedOnlyVest.packages,
+    call: () => { ipcCallsWhenNotInstalled += 1; return true; },
+    later: (f) => f(),
+  });
+  sdkNone.check({}, (w) => { stateWhenNotInstalled = w.state; });
+
+  const notInstFromPkg = L.classifyNamesConnectFailure({ none: true }, "not_installed", "none");
+  const notInstFromProbe = L.classifyNamesConnectFailure({ timedOut: true }, "unknown", "missing");
+  const slowWhenInstalled = L.classifyNamesConnectFailure({ timedOut: true }, "installed", "checking");
+  const unclearWhenInstalled = L.classifyNamesConnectFailure({ unclear: true, error: SDK.WORDS.restarting }, "installed", "disconnected");
+  const namesWalletQml = readFileSync(new URL("./qml/NamesWallet.qml", import.meta.url), "utf8");
+  check("Job T #7: missing Names Wallet detected immediately with distinct message, no Open Names Wallet button, and <=20s slow cap", [
+    parsedOnlyVest.known,
+    parsedOnlyVest.hasWallet,
+    parsedDoubleEncoded.known && !parsedDoubleEncoded.hasWallet,
+    parsedWithNames.known,
+    parsedWithNames.hasWallet,
+    parsedUnavailable.known,
+    parsedEmpty.known,
+    stateWhenNotInstalled,
+    ipcCallsWhenNotInstalled,
+    notInstFromPkg.kind,
+    notInstFromPkg.text,
+    notInstFromPkg.showOpenNames,
+    notInstFromPkg.showUseWalletFolder,
+    notInstFromProbe.kind,
+    notInstFromProbe.text === L.NAMES_NOT_INSTALLED_LINE,
+    notInstFromProbe.showOpenNames,
+    slowWhenInstalled.kind,
+    slowWhenInstalled.text !== notInstFromPkg.text,
+    slowWhenInstalled.showCheckAgain,
+    slowWhenInstalled.showOpenNames,
+    unclearWhenInstalled.kind,
+    L.NAMES_PROBE_TIMEOUT_MS <= 5000,
+    L.NAMES_SLOW_TIMEOUT_MS <= 20000,
+    L.showOpenNamesOnConnectError("not_installed", "not_installed", "none"),
+    L.showOpenNamesOnConnectError("not_installed", "unknown", "missing"),
+    L.showOpenNamesOnConnectError("slow", "installed", "disconnected"),
+    qml.includes('callModuleAsync("package_manager", "getInstalledPackages"'),
+    qml.includes("vest.settingsConnectError"),
+    qml.includes("vest.settingsConnectUseWalletLink"),
+    qml.includes("vest.bannerConnectError"),
+    qml.includes("Logic.showOpenNamesOnConnectError(root.connectErrorKind, root.namesInstallState, root.namesState)"),
+    namesWalletQml.includes("property var installedPackages: null"),
+    namesWalletQml.includes("property bool fastProbe: false"),
+    namesWalletQml.includes("function cancelProbe()"),
+  ], [
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false,
+    "none",
+    0,
+    "not_installed",
+    "Names Wallet isn't installed in this Basecamp. Install it from the package manager, or use a LEZ wallet folder.",
+    false,
+    true,
+    "not_installed",
+    true,
+    false,
+    "slow",
+    true,
+    true,
+    true,
+    "slow",
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 8: Add by code on an already-listed schedule changes nothing except selecting it,
+  // says "It's already in your list.", and a schedule with no number never displays as "Schedule 0".
+  const roAddr = "7VZTQDz6P5Z2a6Q5r7P3n8M2k4J9h6G1f5D8c2B4EDaM";
+  const roRow = {
+    id: roAddr,
+    address: "aa".repeat(32),
+    address_base58: roAddr,
+    read_only: true,
+    kind: "linear",
+    total_display: "100 LEZ",
+    claimable: "100",
+    claimable_display: "100 LEZ",
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  };
+  const roRowBrokenId0 = { ...roRow, id: 0 };
+  const unnumberedRow = { id: "", address_base58: roAddr, kind: "linear", total_display: "100 LEZ" };
+  const listBefore = [
+    { id: "Other111111111111111111111111111111111111111", address_base58: "Other111111111111111111111111111111111111111", read_only: true },
+    roRow,
+  ];
+  const foundExisting = L.findScheduleByCode(listBefore, roAddr);
+  const foundWithTokenHint = L.findScheduleByCode(listBefore, roAddr + " token:FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y");
+  const afterUpsertAlready = L.upsertScheduleRow(listBefore, { ...roRowBrokenId0, already_in_list: true });
+  const afterUpsertBogus0 = L.upsertScheduleRow(listBefore, roRowBrokenId0);
+  const doImportBlock = qml.slice(qml.indexOf("function doImport("), qml.indexOf("// ── Claiming"));
+  check("Job T #8: adding an existing schedule keeps its order/label and unnumbered schedules never show as Schedule 0", [
+    foundExisting !== null && foundExisting.id === roAddr,
+    foundWithTokenHint !== null && foundWithTokenHint.id === roAddr,
+    L.scheduleName(roRow),
+    L.scheduleHeading(roRow),
+    L.scheduleName(roRowBrokenId0),
+    L.scheduleHeading(roRowBrokenId0),
+    L.scheduleName(unnumberedRow),
+    L.scheduleHeading(unnumberedRow),
+    afterUpsertAlready.length,
+    afterUpsertAlready[1].id,
+    afterUpsertBogus0[1].id,
+    doImportBlock.includes("Logic.findScheduleByCode(schedules, importField.text)"),
+    doImportBlock.includes("It's already in your list."),
+    doImportBlock.includes("r.already_in_list === true"),
+  ], [
+    true,
+    true,
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    "Schedule 7VZTQD…EDaM",
+    2,
+    roAddr,
+    roAddr,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 9: Clicking a schedule row in a long list (e.g. 211 rows, detail ~11,000 px below)
+  // scrolls the detail card into view; no-ops if detail is already fully in the viewport.
+  const scrollDownToDetail = L.scrollDetailTargetY(11200, 11700, 120, 720, 12100);
+  const scrollAlreadyVisible = L.scrollDetailTargetY(200, 600, 100, 720, 1200);
+  const scrollClampedMax = L.scrollDetailTargetY(11800, 12050, 0, 720, 12100);
+  check("Job T #9: choosing a row scrolls schedule detail card into view", [
+    scrollDownToDetail,
+    scrollAlreadyVisible,
+    scrollClampedMax,
+    qml.includes("function selectRecipientRow(id)"),
+    qml.includes("function scrollDetailIntoView()"),
+    qml.includes("Logic.scrollDetailTargetY("),
+    (qml.match(/onPressed: root\.selectRecipientRow\(modelData\.id\)/g) || []).length,
+    qml.includes('objectName: "vest.backToListLink"'),
+  ], [
+    11176,
+    null,
+    11380,
+    true,
+    true,
+    true,
+    3,
+    true,
+  ]);
+
+  // Item 10: With no signer, Settings → Tokens / AddTokenSheet disables "Set up your account for …",
+  // shows the plain no-signer line, and never shows a "0 LEZ" fee estimate.
+  const noSignerPlan = {
+    signer: "names",
+    no_signer: true,
+    definition: "5H5sQ1f2W3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8L9m",
+    name: "Names",
+    symbol: "Names",
+    ready: false,
+    owner: null,
+    account: null,
+    fee_payer: null,
+    covered: false,
+  };
+  const viewNoSignerExplicit = L.addTokenPlanView(noSignerPlan, 0, false);
+  const viewNoSignerInferred = L.addTokenPlanView({ ...noSignerPlan, no_signer: undefined }, 0);
+  const viewZeroFeeNames = L.addTokenPlanView({
+    signer: "names",
+    definition: noSignerPlan.definition,
+    name: "Names",
+    ready: false,
+    owner: "Owner111111111111111111111111111111111111111",
+    account: "Ata11111111111111111111111111111111111111111",
+    setup: { program: "P" },
+    setup_fee: "0",
+    setup_reserve: "0",
+  }, 0, true);
+  check("Job T #10: no-signer token setup disables button, shows no-signer line, and never shows 0 LEZ fee", [
+    viewNoSignerExplicit.canProceed,
+    viewNoSignerExplicit.stepsLine,
+    viewNoSignerExplicit.feeLine,
+    viewNoSignerInferred.canProceed,
+    viewNoSignerInferred.stepsLine === L.NO_SIGNER_TOKEN_SETUP_LINE,
+    viewNoSignerInferred.feeLine,
+    viewZeroFeeNames.feeLine,
+    qml.includes("Logic.addTokenPlanView(root.addTokenSheet.plan, root.nativeDecimals, root.hasSigner)"),
+    qml.includes("if (!hasSigner) return"),
+  ], [
+    false,
+    "A signer is needed to set up a token account. Connect Names Wallet or use a LEZ wallet folder.",
+    "",
+    false,
+    true,
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 11: "Stop using this folder" shows ONLY when a wallet folder is actually open
+  // (never after a failed wallet-folder open).
+  check("Job T #11: 'Stop using this folder' shows only when a wallet folder is actually open", [
+    L.showStopFolderControl(false),
+    L.showStopFolderControl(true),
+    L.showStopFolderControl(null),
+    qml.includes("visible: Logic.showStopFolderControl(root.walletFolderOpen)"),
+    !qml.includes("visible: !root.walletFolderOpen && root.walletFolderMode"),
+  ], [
+    false,
+    true,
+    false,
+    true,
+    true,
+  ]);
+
+  // Item 12: Read-only Unvested tab subtitle & top read-only line when no signer is connected.
+  check("Job T #12: read-only mode shows neutral Unvested subtitle and top read-only line", [
+    L.unvestedSubtitle(false),
+    L.unvestedSubtitle(true),
+    L.readOnlyTopLine(false),
+    L.readOnlyTopLine(true),
+    qml.includes('objectName: "vest.readOnlyTopLine"'),
+    qml.includes("Logic.readOnlyTopLine(root.hasSigner)"),
+    qml.includes("Logic.unvestedSubtitle(root.hasSigner)"),
+  ], [
+    "Schedules on the chain that have not fully unlocked yet.",
+    "These pay you later: nothing to claim yet.",
+    "Read-only view: connect a signer to claim or create.",
+    "",
+    true,
+    true,
+    true,
+  ]);
+}

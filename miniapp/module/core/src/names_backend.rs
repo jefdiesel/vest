@@ -1033,6 +1033,29 @@ impl NamesBackend {
         &self.rpc
     }
 
+    /// Remove any id-map entries whose lowercase hex address is in `remove_hex`, persisting when
+    /// changed (used to repair read-only schedules that were mistakenly assigned numeric id 0).
+    pub fn prune_accounts(
+        &mut self,
+        remove_hex: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, BackendError> {
+        if remove_hex.is_empty() || self.map.ids.is_empty() {
+            return Ok(0);
+        }
+        let before = self.map.ids.len();
+        self.map
+            .ids
+            .retain(|_, addr_hex| !remove_hex.contains(addr_hex));
+        let removed = before.saturating_sub(self.map.ids.len());
+        if removed > 0 {
+            if self.map.ids.is_empty() {
+                self.map.next = 0;
+            }
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
     fn persist(&self) -> Result<(), BackendError> {
         let bytes = serde_json::to_vec_pretty(&self.map)
             .map_err(|e| BackendError::Decode(e.to_string()))?;

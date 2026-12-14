@@ -454,6 +454,34 @@ pub struct Module {
     /// Tests: override finality polling delay (milliseconds) so reorg tests run quickly.
     #[cfg(test)]
     finality_poll_ms: Option<u64>,
+    /// Tests: removes `self.dir` when the owning `Module` drops (even on panic).
+    #[cfg(test)]
+    temp_dir_guard: Option<std::sync::Arc<TempDirGuard>>,
+}
+
+#[cfg(test)]
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn make_temp_dir(prefix: &str) -> (PathBuf, TempDirGuard) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = TempDirGuard(dir.clone());
+    (dir, guard)
 }
 
 fn ok(mut value: Value) -> String {
@@ -682,6 +710,8 @@ impl Module {
             test_setup_transfers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             finality_poll_ms: None,
+            #[cfg(test)]
+            temp_dir_guard: None,
         }
     }
 
@@ -1868,6 +1898,8 @@ impl Module {
         // Reload added_tokens from disk before merging so a stale parent copy can never erase a
         // token account saved by a background add_token worker.
         self.reload_added_tokens_from_disk();
+        let prev_signer_raw = self.settings.signer.clone();
+        let was_wallet_mode = !self.names_mode();
         let prev_wallet_dir = self.settings.wallet_dir.clone();
         let wallet_action = patch.get("signer").and_then(Value::as_str) == Some("wallet")
             || patch.get("wallet_dir").is_some()
@@ -1947,11 +1979,25 @@ impl Module {
                 answer.to_string()
             }
             Err(OpenError::Wallet { message, locked }) => {
-                // Failed wallet-folder open: keep wallet_dir, drop bad password, and fall back
-                // to a read-only chain client so schedules and the locked banner stay usable.
+                // Failed wallet-folder open: drop bad password and fall back to a read-only chain
+                // client. If no wallet folder was previously open/configured (or the path is not a
+                // valid wallet folder), revert signer and wallet_dir so Vest never sticks in
+                // wallet-folder mode after a failed open.
                 self.password = None;
                 self.wallet_open = false;
-                self.wallet_locked = locked;
+                if !locked || !was_wallet_mode {
+                    self.settings.signer = prev_signer_raw;
+                    self.settings.wallet_dir = prev_wallet_dir;
+                    self.wallet_locked = false;
+                    let _ = std::fs::create_dir_all(&self.dir).and_then(|_| {
+                        std::fs::write(
+                            self.dir.join("settings.json"),
+                            serde_json::to_vec_pretty(&self.settings).unwrap_or_default(),
+                        )
+                    });
+                } else {
+                    self.wallet_locked = true;
+                }
                 self.status = message.clone();
                 if let Ok(net) = self.effective_network() {
                     if let Ok(ro) = self.open_names_client(&net, false, Vec::new()) {
@@ -2868,8 +2914,10 @@ impl Module {
                 explicit_owner.or_else(|| accounts.iter().find(|a| !a.private).map(|a| a.id));
 
             let Some(owner) = owner else {
+                let no_signer = is_names && accounts.is_empty();
                 return Ok(ok(json!({
                     "signer": if is_names { "names" } else { "wallet" },
+                    "no_signer": no_signer,
                     "definition": def_b58,
                     "name": name,
                     "symbol": listed.as_ref().map(|t| t.symbol.clone()),
@@ -2885,7 +2933,11 @@ impl Module {
                     "account": Value::Null,
                     "fee_payer": Value::Null,
                     "covered": false,
-                    "note": "No public account in this wallet yet.",
+                    "note": if no_signer {
+                        "A signer is needed to set up a token account. Connect Names Wallet or use a LEZ wallet folder."
+                    } else {
+                        "No public account in this wallet yet."
+                    },
                 })));
             };
 
@@ -3724,6 +3776,9 @@ impl Module {
             }
             let _ = self.client()?;
             let own = self.network.clone().ok_or("not connected")?;
+            if mine.is_empty() && self.names_mode() {
+                self.repair_readonly_id_maps(&own);
+            }
             if !mine.is_empty() && !self.wallet_job_running() {
                 self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, &mine);
             }
@@ -4174,17 +4229,41 @@ impl Module {
         })
     }
 
+    /// Parse `pre_claim_summary`'s second parameter: either a bare target string (`""`,
+    /// `"Public/<acct>"`, `"Private/<acct>"`) with `simulate = true`, or a JSON object
+    /// `{"target": "...", "simulate": false}` (also accepting `"to"` as alias for `"target"`).
+    fn parse_pre_claim_target(input: &str) -> Result<(String, bool), String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with('{') {
+            let val: Value =
+                serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
+            let target = val
+                .get("target")
+                .or_else(|| val.get("to"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let simulate = val.get("simulate").and_then(Value::as_bool).unwrap_or(true);
+            return Ok((target, simulate));
+        }
+        Ok((trimmed.to_string(), true))
+    }
+
     /// `Client::pre_claim_summary`: claimable now, the simulated fee of the claim the
     /// beneficiary would send, and whether its payer can pay it. `private_target` empty or
-    /// `"Public/<payer>"`: a public claim (with an explicit paying account when given).
+    /// `"Public/<payer>"`: a public claim (with an explicit paying account when given), or a JSON
+    /// object `{"target": "...", "simulate": false}` for the fast chain-read summary before the
+    /// dry run answers.
     pub fn pre_claim_summary(&mut self, id: u64, private_target: &str) -> String {
         self.routed(id, |m, id| m.pre_claim_summary_here(id, private_target))
     }
 
     fn pre_claim_summary_here(&mut self, id: u64, private_target: &str) -> String {
         answer(|| {
+            let (target_str, simulate) = Self::parse_pre_claim_target(private_target)?;
             let state = self.schedule(id)?;
-            let trimmed = private_target.trim();
+            let trimmed = target_str.trim();
             let (dest_id, public_dest) = if trimmed.is_empty() {
                 (None, None)
             } else if trimmed.starts_with("Public/") {
@@ -4193,7 +4272,7 @@ impl Module {
                 (Some(self.resolve(trimmed)?.0), None)
             };
             let (summary, resolved_dest, dest_is_ata) =
-                self.summary_for_state_with_dest(id, &state, trimmed)?;
+                self.summary_for_state_with_dest(id, &state, trimmed, simulate)?;
             let token_name = self.token_name(&state.token, None);
             let claimable_display =
                 display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
@@ -4231,6 +4310,7 @@ impl Module {
                 "estimated_fee": summary.estimated_fee.to_string(),
                 "estimated_fee_display": display::amount(summary.estimated_fee),
                 "fee_simulated": fee.is_some(),
+                "fee_pending": !simulate && summary.claimable > 0,
                 "fee_payer": fee.map(|f| match f.payer {
                     FeePayer::Caller => "caller",
                     FeePayer::ClaimTarget => "claim_target",
@@ -4258,6 +4338,7 @@ impl Module {
         id: u64,
         state: &Schedule,
         private_target: &str,
+        simulate: bool,
     ) -> Result<(PreClaimSummary, AccountId, bool), String> {
         let trimmed = private_target.trim();
         let (caller, destination, resolved_dest, dest_is_ata) = if trimmed.is_empty() {
@@ -4344,6 +4425,20 @@ impl Module {
                 false,
             )
         };
+        if !simulate {
+            let now = self.client()?.try_now().map_err(|e| e.message())?;
+            let claimable_now = state.claimable_at(now);
+            let summary = PreClaimSummary {
+                schedule: id,
+                claimable: claimable_now,
+                estimated_fee: 0,
+                fee: None,
+                fee_covered: None,
+                next_unlock: vesting_core::next_unlock(state, now),
+                destination_kind: destination.kind,
+            };
+            return Ok((summary, resolved_dest, dest_is_ata));
+        }
         let summary = self
             .client()?
             .pre_claim_summary(id, caller, destination)
@@ -7071,6 +7166,106 @@ impl Module {
         (row, now, labels)
     }
 
+    /// Repair any schedule addresses that were mistakenly assigned numeric ids (e.g. `Schedule 0`)
+    /// in `vesting-names-ids*.json` while no signer was connected (read-only mode). Any address
+    /// already present in the read-only scan is pruned from the Names id map on load so it shows
+    /// cleanly as an unnumbered read-only schedule (`id = base58`).
+    fn repair_readonly_id_maps(&mut self, own: &Network) {
+        self.repair_readonly_id_map_here(own, discover::STATE_FILE);
+        for earlier in self.earlier_networks(own) {
+            let Some(program) = earlier.program else {
+                continue;
+            };
+            let file = discover::earlier_state_file(&program);
+            let net = earlier.clone();
+            let _ = self.on_earlier(earlier, |m| {
+                m.repair_readonly_id_map_here(&net, &file);
+            });
+        }
+    }
+
+    fn repair_readonly_id_map_here(&mut self, dep: &Network, scan_file: &str) {
+        let Some(program) = dep.program else {
+            return;
+        };
+        let state = discover::ScanState::load_from(&self.dir, scan_file).filter(|s| {
+            s.program == b58(&program)
+                && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+        });
+        let Some(state) = state else {
+            return;
+        };
+        if state.schedules.is_empty() {
+            return;
+        }
+        let scanned_hex: std::collections::BTreeSet<String> = state
+            .schedules
+            .keys()
+            .filter_map(|addr_b58| discover::parse_b58(addr_b58).map(hex::encode))
+            .collect();
+        if scanned_hex.is_empty() {
+            return;
+        }
+        if let Some(client) = self.client.as_mut() {
+            if let AppBackend::Names(backend) = client.backend_mut() {
+                let _ = backend.prune_accounts(&scanned_hex);
+            }
+        }
+    }
+
+    /// Build a read-only schedule row (no local numeric id: `id = address_base58`, `read_only = true`).
+    fn readonly_imported_row(
+        &self,
+        account: AccountId,
+        schedule: &Schedule,
+        net: &Network,
+        is_earlier: bool,
+    ) -> (Value, u64, serde_json::Map<String, Value>) {
+        let (mut row, now, labels) = self.imported_schedule_row(0, account, schedule, net, None);
+        row["id"] = json!(b58(&account));
+        row["read_only"] = json!(true);
+        if is_earlier {
+            row["earlier"] = json!(true);
+        }
+        (row, now, labels)
+    }
+
+    /// Look up `account` in the saved read-only `ScanState` files without mutating any id map.
+    fn find_in_readonly_scan(
+        &self,
+        own: &Network,
+        account: &AccountId,
+    ) -> Option<(Schedule, Network, bool)> {
+        let addr_b58 = b58(account);
+        let mut deployments: Vec<(Network, String, bool)> =
+            vec![(own.clone(), discover::STATE_FILE.to_string(), false)];
+        for earlier in self.earlier_networks(own) {
+            if let Some(program) = earlier.program {
+                deployments.push((earlier, discover::earlier_state_file(&program), true));
+            }
+        }
+        for (dep, file, is_earlier) in deployments {
+            let state = discover::ScanState::load_from(&self.dir, &file).filter(|s| {
+                dep.program.map(|p| b58(&p)) == Some(s.program.clone())
+                    && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                    && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+            });
+            let Some(state) = state else {
+                continue;
+            };
+            let canonical_b58 = dep.token_program.map(|p| b58(&p));
+            if let Some(known) = state.schedules.get(&addr_b58) {
+                if known.is_canonical(canonical_b58.as_deref()) {
+                    if let Some(schedule) = known.decoded() {
+                        return Some((schedule, dep, is_earlier));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Give an on-chain schedule account (made elsewhere) a local id, so its beneficiary sees it.
     /// Accepts either a bare schedule address (old codes) or `<schedule> token:<token_id>`.
     /// A schedule of an earlier deployment gets that deployment's id (`earlier`, `number`,
@@ -7086,13 +7281,50 @@ impl Module {
             let (sched_part, hinted_token) = Self::parse_schedule_code_input(account);
             let (account, _) = self.resolve(sched_part)?;
             let hinted_token = hinted_token.map(str::to_string);
+            let mine = self.wallet_account_ids().unwrap_or_default();
+
+            // Read-only mode (no signer connected): if the schedule is already in the read-only
+            // scanned list, never mutate the Names id map (which would assign bogus numeric id 0).
+            if mine.is_empty() && self.names_mode() {
+                let _ = self.client()?;
+                let own = self.network.clone().ok_or("not connected")?;
+                if let Some((schedule, dep, is_earlier)) =
+                    self.find_in_readonly_scan(&own, &account)
+                {
+                    let (row, now, labels) =
+                        self.readonly_imported_row(account, &schedule, &dep, is_earlier);
+                    let mut reply = json!({
+                        "id": b58(&account),
+                        "address_base58": b58(&account),
+                        "read_only": true,
+                        "already_in_list": true,
+                        "earlier": is_earlier,
+                        "program": dep.program.map(|p| b58(&p)),
+                        "schedule": row,
+                        "time": now,
+                    });
+                    if let Some(tok) = hinted_token {
+                        reply["token_base58"] = json!(tok);
+                    }
+                    if !labels.is_empty() {
+                        reply["names"] = Value::Object(labels);
+                    }
+                    return Ok(ok(reply));
+                }
+            }
+
+            let already_here = self.client()?.backend().schedule_id(&account).is_some();
             let refused = match self
                 .client()?
                 .backend_mut()
                 .import_account_with_state(account)
             {
                 Ok((id, imported_state)) => {
-                    let mut reply = json!({ "id": id, "address_base58": b58(&account) });
+                    let mut reply = json!({
+                        "id": id,
+                        "address_base58": b58(&account),
+                        "already_in_list": already_here,
+                    });
                     if let Some(tok) = hinted_token {
                         reply["token_base58"] = json!(tok);
                     }
@@ -7113,15 +7345,18 @@ impl Module {
             for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
                 let program = earlier.program;
                 let dep_net = earlier.clone();
-                let imported = self.on_earlier(earlier, |m| {
-                    m.client()?.backend_mut().import_account_with_state(account)
-                })?;
+                let (already_earlier, imported) = self.on_earlier(earlier, |m| {
+                    let already = m.client()?.backend().schedule_id(&account).is_some();
+                    let res = m.client()?.backend_mut().import_account_with_state(account);
+                    Ok::<_, String>((already, res))
+                })??;
                 if let Ok((local, imported_state)) = imported {
                     let ext_id = earlier_id(slot, local);
                     let mut reply = json!({
                         "id": ext_id,
                         "number": local,
                         "earlier": true,
+                        "already_in_list": already_earlier,
                         "program": program.map(|p| b58(&p)),
                         "address_base58": b58(&account),
                     });
