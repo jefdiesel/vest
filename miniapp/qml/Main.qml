@@ -979,7 +979,20 @@ Item {
         next[key] = { loading: true, loaded: false, error: "", account: prevAcct }
         receiverDestCache = next
         call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
-            if (gen !== root.receiverDestGen || !Logic.answerCurrent(cGen, root.connGen, root.hasSigner)) return
+            if (gen !== root.receiverDestGen) return
+            if (!Logic.answerCurrent(cGen, root.connGen, root.hasSigner)) {
+                // The signer changed while this read ran. Do not leave the "loading" mark behind
+                // (live round 13: "Checking your wallet for a Names account…" stayed for 6 minutes):
+                // drop it and ask again for the row on screen.
+                var stale = Object.assign({}, root.receiverDestCache)
+                if (stale[key] && stale[key].loading) {
+                    delete stale[key]
+                    root.receiverDestCache = stale
+                }
+                if (root.hasSigner && root.selected && Logic.receiverDestKey(root.selected) === key)
+                    root.ensureReceiverDest(root.selected, false)
+                return
+            }
             var updated = Object.assign({}, root.receiverDestCache)
             if (!r.ok) {
                 updated[key] = { loading: false, loaded: false, error: r.error || Logic.USER_READ_TIMEOUT_LINE }
