@@ -3035,8 +3035,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rustLib.includes("fn close_wallet(&mut self) -> String;"),
     rustLib.includes("fn claim_private_start(&mut self, id: String, target: String) -> String;"),
     rustLib.includes("fn claim_private_status(&mut self, job_id: String) -> String;"),
-    coreCargo.includes('version = "0.10.0"'),
-    rustCargo.includes('version = "0.10.0"'),
+    coreCargo.includes('version = "0.10.1"'),
+    rustCargo.includes('version = "0.10.1"'),
   ], [true, true, true, true, true]);
 
   check("0.11.0: render.py includes all 7 new scenarios", [
