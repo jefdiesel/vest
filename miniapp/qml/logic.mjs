@@ -12,6 +12,8 @@ import * as SDK from "./NamesWalletSDK.mjs"
 /// The three schedule kinds the creator can choose.
 /// How long this network takes to include a send. Declared first: used by text built further down.
 export const NETWORK_WAIT_TIME = "10+ minutes on this network"
+export const USER_READ_TIMEOUT_MS = 60000
+export const USER_READ_TIMEOUT_LINE = "The network did not answer. Try again."
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -1087,20 +1089,29 @@ export function callOptions(account) {
 
 /// "Earlier schedule 3" for a schedule of the earlier deployment, "Schedule 3" for the current
 /// one: both deployments number from 0, so the word tells them apart (journey round vt1, item 2).
+/// For read-only rows whose `id` is the 32-byte address itself (no local number yet), shortens
+/// the address so rows never show a 44-character unbreakable id.
 export function scheduleName(s) {
     var num = scheduleNumber(s)
     var word = isEarlier(s) ? "Earlier schedule" : "Schedule"
-    return num !== undefined && num !== null && num !== "" ? word + " " + num : word
+    if (num === undefined || num === null || num === "") return word
+    var text = String(num).trim()
+    if (HEX.test(text) || (BASE58.test(text) && text.length >= 32))
+        return word + " " + short(base58Of(text))
+    return word + " " + text
 }
 
 /// "Schedule 5 · VuETD2…V8Ji" when a schedule code is known, else "Schedule 5"; "Earlier
 /// schedule 5 · …" for the earlier deployment. Its mark (deploymentLabel) is not part of it: rows
 /// and the detail page show the mark on a line of its own, so a narrow window never cuts it.
+/// Avoids duplicating the short code when `scheduleName(s)` already carries it (read-only rows).
 export function scheduleHeading(s) {
     s = s || {}
     var code = scheduleCodeShort(s)
     var name = scheduleName(s)
-    return code ? name + " · " + code : name
+    if (!code) return name
+    if (name.length >= code.length && name.slice(name.length - code.length) === code) return name
+    return name + " · " + code
 }
 
 /// Journey round vt1, item 6: a cancel would return nothing: everything has unlocked at `now`
@@ -2807,46 +2818,67 @@ export function unvestedRow(s, names, now) {
     }
 }
 
-/// Where a scan stands: {where, at, tip, known, pending}. `where` is "" for the current Vest, or
-/// " in the earlier Vest" once the current one is at the tip and an earlier deployment (the
-/// answer's `earlier`: [{to_block, from_block, done, known, pending}]) is still read.
+/// Where the CURRENT deployment's scan stands: {at, tip, known, pending, done}.
+/// Never switches to an earlier deployment's block/count (earlier deployments have their own
+/// smaller status line via `earlierScanLine`).
 function scanProgress(scan) {
     var s = scan || {}
     var blockOf = function(p) { var b = p.to_block === null || p.to_block === undefined ? p.from_block : p.to_block; return b === undefined ? null : b }
     var at = blockOf(s)
     var tip = s.tip
-    var known = Math.max(0, Number(s.known) || 0)
-    var pending = Math.max(0, Number(s.pending) || 0)
-    var ownAtTip = !!tip && at !== null && Number(at) >= Number(tip) && pending === 0
-    var later = (s.earlier || []).filter(function(e) { return e && e.done === false })
-    if (!s.done && ownAtTip && later.length) {
-        var e = later[0]
-        return {
-            where: " in the earlier Vest",
-            at: blockOf(e),
-            tip: tip,
-            known: e.known !== undefined ? Math.max(0, Number(e.known) || 0) : known,
-            pending: e.pending !== undefined ? Math.max(0, Number(e.pending) || 0) : pending
-        }
+    var earlierList = Array.isArray(s.earlier) ? s.earlier : []
+    var earlierKnown = 0
+    var earlierPending = 0
+    for (var i = 0; i < earlierList.length; i++) {
+        var e = earlierList[i]
+        if (!e) continue
+        earlierKnown += Math.max(0, Number(e.known) || 0)
+        earlierPending += Math.max(0, Number(e.pending) || 0)
     }
-    return { where: "", at: at, tip: tip, known: known, pending: pending }
+    var known = s.own_known !== undefined && s.own_known !== null
+        ? Math.max(0, Number(s.own_known) || 0)
+        : Math.max(0, (Number(s.known) || 0) - earlierKnown)
+    var pending = s.own_pending !== undefined && s.own_pending !== null
+        ? Math.max(0, Number(s.own_pending) || 0)
+        : Math.max(0, (Number(s.pending) || 0) - earlierPending)
+    var ownDone = s.own_done !== undefined && s.own_done !== null
+        ? !!s.own_done
+        : (!!s.done || (!!tip && at !== null && Number(at) >= Number(tip) && pending === 0))
+    return { at: at, tip: tip, known: known, pending: pending, done: ownDone }
 }
 
 function scanWords(lead, scan) {
     var p = scanProgress(scan)
-    if (p.at === null || !p.tip) return lead + "…" + p.where
-    var line = "Up to block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
+    if (p.at === null || !p.tip) return lead + "…"
+    return "Up to block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
         + " · " + grouped(String(p.known)) + " found"
         + (p.pending > 0 ? ", " + grouped(String(p.pending)) + " still loading" : "")
-    return p.where ? line + " (earlier Vest)" : line
 }
 
-/// The quiet progress line while Vest reads the chain:
-/// "Up to block N of M · K found, P still loading" (or "(earlier Vest)" when reading an earlier
-/// deployment). "" once at the tip with nothing left to load.
+/// The quiet headline progress line while Vest reads the chain: always reports the CURRENT
+/// deployment's progress and count ("Up to block N of M · K found[, P still loading]").
+/// "" once everything (current and any earlier deployments) is done.
 export function scanLine(scan) {
     if (!scan || scan.done) return ""
     return scanWords("Looking for schedules on the chain", scan)
+}
+
+/// Second, smaller status line for an earlier deployment, shown ONLY while an earlier deployment
+/// is still scanning (`e.done === false`). "" once earlier deployments finish or when none exist.
+export function earlierScanLine(scan) {
+    if (!scan || scan.done) return ""
+    var later = (scan.earlier || []).filter(function(e) { return e && e.done === false })
+    if (!later.length) return ""
+    var e = later[0]
+    var at = e.to_block === null || e.to_block === undefined ? e.from_block : e.to_block
+    var tip = scan.tip
+    if (at === null || at === undefined || !tip)
+        return "Earlier Vest: looking for schedules on the chain…"
+    var known = Math.max(0, Number(e.known) || 0)
+    var pending = Math.max(0, Number(e.pending) || 0)
+    return "Earlier Vest: up to block " + grouped(String(at)) + " of " + grouped(String(tip))
+        + " · " + grouped(String(known)) + " found"
+        + (pending > 0 ? ", " + grouped(String(pending)) + " still loading" : "")
 }
 
 /// Scan progress line for the header, keeping the last seen numbers (`scanSeen`) across
@@ -2857,6 +2889,15 @@ export function scanStatusLine(scan, scanSeen, scanBusy, scanDone) {
     if (scanDone) return ""
     if (scanSeen && scanSeen.tip) return scanLine(Object.assign({}, scanSeen, { done: false }))
     return scanBusy ? "Looking for schedules on the chain…" : ""
+}
+
+/// Earlier-deployment status line for the header (second, smaller line), keeping last seen
+/// numbers while still scanning and returning "" once done or when no earlier deployment scans.
+export function earlierScanStatusLine(scan, scanSeen, scanDone) {
+    if (scan) return earlierScanLine(scan)
+    if (scanDone) return ""
+    if (scanSeen && scanSeen.tip) return earlierScanLine(Object.assign({}, scanSeen, { done: false }))
+    return ""
 }
 
 /// R6-8: the card on Claimable or Unvested while the first scan of this connection still runs.
@@ -2890,10 +2931,49 @@ function normalizeAccountKey(id) {
     return base58Of(s)
 }
 
-/// R6-8 / Job I: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for
+/// Keep refreshed wallet accounts in their previously established order so `"Acting for …"`
+/// never jumps by itself across background account refreshes. Still-present accounts stay in
+/// their previous positions (with updated fields); newly added accounts are appended at the end.
+export function stabilizeAccountOrder(prevAccounts, nextAccounts) {
+    var next = Array.isArray(nextAccounts) ? nextAccounts.slice() : []
+    var prev = Array.isArray(prevAccounts) ? prevAccounts : []
+    if (!prev.length || !next.length) return next
+    var byKey = {}
+    var unkeyed = []
+    for (var i = 0; i < next.length; i++) {
+        var a = next[i]
+        if (!a) continue
+        var k = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        if (k) byKey[k] = a
+        else unkeyed.push(a)
+    }
+    var out = []
+    var used = {}
+    for (var j = 0; j < prev.length; j++) {
+        var p = prev[j]
+        if (!p) continue
+        var pk = normalizeAccountKey(p.base58 || p.id || p.account || "")
+        if (pk && byKey[pk] && !used[pk]) {
+            out.push(byKey[pk])
+            used[pk] = true
+        }
+    }
+    for (var n = 0; n < next.length; n++) {
+        var b = next[n]
+        if (!b) continue
+        var nk = normalizeAccountKey(b.base58 || b.id || b.account || "")
+        if (nk && !used[nk]) {
+            out.push(b)
+            used[nk] = true
+        }
+    }
+    return out.concat(unkeyed)
+}
+
+/// R6-8 / Job L: "Acting for alice · 3jXk…9aBc" — the accounts Vest reads and claims for
 /// (`accounts` rows: {id, base58, name, private}). "" when there are none.
 /// When `preferred` (string or array of account ids/addresses) is supplied, names the first
-/// matching public account (e.g. the account that receives/pays for the selected schedule) first.
+/// matching public account (the wallet's chosen/default account) first.
 export function actingForLine(accounts, names, preferred) {
     var entries = [], privateCount = 0
     ;(accounts || []).forEach(function(a) {
@@ -3226,14 +3306,32 @@ export function pendingSetupForSchedule(s, pendingSend) {
 /// - Else -> `needsSetup: true` and `ready: !blocked` so pressing "Check claim" opens the one
 ///   sheet "Set up your account for <token>" (showing token id, fixed address, fee; one approval;
 ///   then the claim). Never blocks on beneficiary holding another token when ATA is configured!
-export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured, pendingSend) {
+export function receiverTokenStatus(s, holdings, loaded, addedTokens, signer, blocked, names, ataConfigured, pendingSend, holdingsError) {
     if (!s || isNative(s.token)) return null
     var hasAta = ataConfigured !== false
     var token = scheduleTokenName(s)
     if (!loaded) {
+        var errText = String(holdingsError || "").trim()
+        if (errText !== "") {
+            return {
+                ready: !blocked,
+                loading: false,
+                error: true,
+                destAccount: "",
+                destHex: "",
+                needsAddToken: false,
+                needsSetup: hasAta,
+                setupPending: false,
+                resuming: false,
+                blockedByOther: false,
+                buttonLabel: "",
+                line: userReadErrorText({ error: errText }, USER_READ_TIMEOUT_LINE)
+            }
+        }
         return {
             ready: false,
             loading: true,
+            error: false,
             destAccount: "",
             destHex: "",
             needsAddToken: false,
@@ -3529,24 +3627,100 @@ export const WALLET_WRITE_UNCLEAR_LINE = "No answer yet. Check the list before s
 export const WALLET_POLL_MAX_FAILURES = 60
 export const WALLET_START_IDLE_MIN_MS = 60000
 
+/// Re-label existing (e.g. read-only) schedule rows with `mine` flags using the newly opened
+/// wallet's accounts so opening a wallet on top of a read-only list never blanks the screen while
+/// waiting for `list()` to return.
+export function relabelSchedulesForWallet(schedules, accounts) {
+    var list = schedules || []
+    var keys = {}
+    var count = 0
+    ;(accounts || []).forEach(function(a) {
+        if (!a) return
+        var k = normalizeAccountKey(a.base58 || a.id || a.account || "")
+        if (k) { keys[k] = true; count += 1 }
+    })
+    if (count === 0) return list
+    return list.map(function(s) {
+        if (!s) return s
+        var ben = normalizeAccountKey(s.beneficiary || "")
+        var cre = normalizeAccountKey(s.creator || "")
+        var can = normalizeAccountKey(s.cancel_authority || "")
+        var mil = normalizeAccountKey(s.milestone_authority || "")
+        var mine = {
+            beneficiary: !!(ben && keys[ben]),
+            creator: !!(cre && keys[cre]),
+            cancel_authority: !!(can && keys[can]),
+            milestone_authority: !!(mil && keys[mil])
+        }
+        return Object.assign({}, s, { mine: mine, mine_labeled: true })
+    })
+}
+
+function keepUnlabeledReadOnly(list, hasSigner, accountsLoaded) {
+    return !!hasSigner && accountsLoaded === false && list.some(function(s) {
+        return s && s.read_only === true && !s.mine_labeled
+    })
+}
+
+/// Schedules shown on the receiving tabs (all categories).
+export function visibleRecipientSchedules(schedules, hasSigner, accountsLoaded) {
+    var list = schedules || []
+    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded)) return list
+    return list.filter(function(s) { return s && s.mine && s.mine.beneficiary })
+}
+
+/// Schedules shown on Paying out.
+export function visibleMySchedules(schedules, hasSigner, accountsLoaded) {
+    var list = schedules || []
+    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded)) return list
+    return list.filter(function(s) {
+        return s && s.mine && (s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
+    })
+}
+
 /// Schedules shown in `category` ("claimable" | "unvested" | "closed").
-/// With a signer: only schedules paying your accounts (identical to 0.10.6).
+/// With a signer: only schedules paying your accounts, except while read-only rows are still
+/// waiting for the newly opened wallet's accounts (`accountsLoaded === false`) so the list never
+/// blanks on wallet open.
 /// Without a signer (read-only mode): all schedules read from the chain in that category.
-export function visibleSchedules(schedules, category, hasSigner) {
-    if (hasSigner) return paying(schedules, category)
-    return (schedules || []).filter(function(s) { return receiveCategory(s) === category })
+export function visibleSchedules(schedules, category, hasSigner, accountsLoaded) {
+    var list = schedules || []
+    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        return list.filter(function(s) { return receiveCategory(s) === category })
+    return paying(list, category)
 }
 
 /// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
-export function visibleMenuItems(schedules, hasSigner) {
-    if (hasSigner) return menuItems(schedules)
+export function visibleMenuItems(schedules, hasSigner, accountsLoaded) {
     var counts = {
-        claimable: visibleSchedules(schedules, "claimable", false).length,
-        unvested: visibleSchedules(schedules, "unvested", false).length
+        claimable: visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded).length,
+        unvested: visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded).length
     }
     return MENU.map(function(m) {
         return { key: m.key, label: m.label, count: counts[m.key] === undefined ? -1 : counts[m.key] }
     })
+}
+
+/// Find the matching schedule after a list refresh, falling back from `id` to `address_base58`
+/// when read-only rows (base58 ids) are replaced by wallet rows (numeric ids).
+export function findScheduleMatch(schedules, currentId, fallbackAddress) {
+    var list = schedules || []
+    var wantId = currentId !== undefined && currentId !== null ? String(currentId) : ""
+    if (wantId !== "") {
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && String(list[i].id) === wantId) return list[i]
+        }
+    }
+    var wantAddr = normalizeAccountKey(fallbackAddress || wantId)
+    if (wantAddr !== "") {
+        for (var j = 0; j < list.length; j++) {
+            var s = list[j]
+            if (!s) continue
+            var addr = normalizeAccountKey(s.address_base58 || s.address || "")
+            if (addr && addr === wantAddr) return s
+        }
+    }
+    return null
 }
 
 /// Turn a wallet-folder open/configure error into one plain sentence (never echoing a password).
@@ -4095,8 +4269,50 @@ export const LIST_STILL_LOADING_LINE = "Still loading your schedules…"
 /// Whether a failed `list` reply is a timeout / transient no-answer error.
 export function isListTimeoutError(reply) {
     if (!reply || reply.ok) return false
-    if (reply.unclear === true) return true
-    return /timeout|timed out|no answer/i.test(String(reply.error || ""))
+    if (reply.unclear === true || reply.timeout === true) return true
+    return /timeout|timed out|no answer|did not answer/i.test(String(reply.error || ""))
+}
+
+/// Whether a failed user-read reply is a timeout / no-answer error.
+export function isUserReadTimeoutError(reply) {
+    if (!reply || reply.ok) return false
+    if (reply.timeout === true || reply.unclear === true) return true
+    return /timeout|timed out|no answer|did not answer/i.test(String(reply.error || ""))
+}
+
+/// Plain error line for a user read: timeout / no-answer errors always become
+/// `"The network did not answer. Try again."`.
+export function userReadErrorText(reply, fallback) {
+    if (isUserReadTimeoutError(reply)) return USER_READ_TIMEOUT_LINE
+    var msg = reply && reply.error ? clean(String(reply.error)).trim() : ""
+    return msg !== "" ? msg : (fallback || USER_READ_TIMEOUT_LINE)
+}
+
+/// Return the ids of pending user reads whose elapsed time at `nowMs` has reached `timeoutMs`
+/// (defaults to `USER_READ_TIMEOUT_MS` = 60 s).
+export function expiredUserReadIds(pending, nowMs, timeoutMs) {
+    var now = Number(nowMs) || 0
+    var limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : USER_READ_TIMEOUT_MS
+    var out = []
+    if (!pending) return out
+    if (Array.isArray(pending)) {
+        for (var i = 0; i < pending.length; i++) {
+            var e = pending[i]
+            if (!e) continue
+            var cap = Number(e.timeout) > 0 ? Math.min(Number(e.timeout), limit) : limit
+            if (now - (Number(e.startedAt) || 0) >= cap) out.push(String(e.id))
+        }
+        return out
+    }
+    var keys = Object.keys(pending)
+    for (var k = 0; k < keys.length; k++) {
+        var key = keys[k]
+        var entry = pending[key]
+        if (!entry) continue
+        var entryCap = Number(entry.timeout) > 0 ? Math.min(Number(entry.timeout), limit) : limit
+        if (now - (Number(entry.startedAt) || 0) >= entryCap) out.push(key)
+    }
+    return out
 }
 
 /// Decide how the UI reacts to a `list` reply:
@@ -4191,6 +4407,8 @@ export function isUserReadMethod(method) {
         || m === "token_setup_plan"
         || m === "accounts"
         || m === "token_holdings"
+        || m === "list"
+        || m === "show"
         || m === "claim_call"
         || m === "claim_call_to"
         || m === "private_claim_call"
@@ -4459,7 +4677,10 @@ export function upsertScheduleRow(schedules, rawRow) {
 /// first load before any holdings are known.
 export function tokenHoldingsStatusLine(loading, loaded, error) {
     if (loading) return loaded ? "Updating…" : "Reading tokens held by your accounts…"
-    if (error) return "Couldn't read token holdings: " + clean(error)
+    if (error) {
+        var cleaned = clean(error).trim()
+        return cleaned === USER_READ_TIMEOUT_LINE ? USER_READ_TIMEOUT_LINE : ("Couldn't read token holdings: " + cleaned)
+    }
     return ""
 }
 

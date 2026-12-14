@@ -146,6 +146,12 @@ impl ModuleBackend for AppBackend {
     ) -> Result<(u64, Option<Schedule>), String> {
         each!(self, b => b.import_account_with_state(a))
     }
+    fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+        each!(self, b => b.register_known_accounts(accounts))
+    }
+    fn id_map_entries(&self) -> Vec<(u64, AccountId)> {
+        each!(self, b => b.id_map_entries())
+    }
     fn schedule_address(&self, id: u64) -> Option<AccountId> {
         each!(self, b => b.schedule_address(id))
     }
@@ -417,6 +423,9 @@ pub struct Module {
     /// `token_holdings`, `create_call`, and on-demand definition reads so `list()` and summaries
     /// label token schedules with their name.
     token_names: std::collections::BTreeMap<AccountId, String>,
+    /// Schedule accounts modified by a local write since the last live read, so `list()` refreshes
+    /// them directly from the chain even when serving a large wallet from `ScanState`.
+    dirty_schedules: std::collections::BTreeSet<AccountId>,
     /// Open clients of the earlier deployments (`programs.vesting_legacy`), by Vest program.
     earlier: std::collections::BTreeMap<AccountId, Client<AppBackend>>,
     /// Tests: the Names signer of an earlier deployment reads the chain through this client.
@@ -643,6 +652,7 @@ impl Module {
             scan_chain_cache: None,
             scan_batch_supported: None,
             token_names: std::collections::BTreeMap::new(),
+            dirty_schedules: std::collections::BTreeSet::new(),
             earlier: std::collections::BTreeMap::new(),
             earlier_chain_client: None,
             #[cfg(test)]
@@ -1651,6 +1661,28 @@ impl Module {
         self.accounts_cache = None;
     }
 
+    fn mark_schedule_dirty(&mut self, id: u64) {
+        if id < EARLIER_ID_BASE {
+            if let Some(addr) = self
+                .client
+                .as_ref()
+                .and_then(|c| c.backend().schedule_address(id))
+            {
+                self.dirty_schedules.insert(addr);
+            }
+        } else if let Ok((net, local)) = self.earlier_of(id) {
+            if let Some(program) = net.program {
+                if let Some(addr) = self
+                    .earlier
+                    .get(&program)
+                    .and_then(|c| c.backend().schedule_address(local))
+                {
+                    self.dirty_schedules.insert(addr);
+                }
+            }
+        }
+    }
+
     fn tx(&self) -> Value {
         #[cfg(feature = "lez")]
         if let Some(AppBackend::Wallet(backend)) = self.client.as_ref().map(|c| c.backend()) {
@@ -1844,6 +1876,7 @@ impl Module {
         self.network = None;
         self.earlier.clear();
         self.token_names.clear();
+        self.dirty_schedules.clear();
         self.accounts_cache = None;
         self.scan_chain_cache = None;
         self.scan_batch_supported = None;
@@ -1900,6 +1933,7 @@ impl Module {
         self.network = None;
         self.earlier.clear();
         self.token_names.clear();
+        self.dirty_schedules.clear();
         self.accounts_cache = None;
         self.scan_chain_cache = None;
         self.scan_batch_supported = None;
@@ -3036,7 +3070,11 @@ impl Module {
                     None => self.effective_network()?,
                 };
                 let accounts = if self.wallet_open {
-                    self.wallet_accounts()?
+                    if !self.last_accounts.is_empty() {
+                        self.last_accounts.clone()
+                    } else {
+                        self.wallet_accounts()?
+                    }
                 } else {
                     Vec::new()
                 };
@@ -3244,7 +3282,7 @@ impl Module {
     /// an earlier deployment (`earlier`, with the deployment's own id as `number`).
     pub fn list(&mut self) -> String {
         answer(|| {
-            let mine: Vec<AccountId> = self.wallet_accounts()?.iter().map(|a| a.id).collect();
+            let mine: Vec<AccountId> = self.wallet_account_ids()?;
             let on_chain = self.names_mode() || cfg!(feature = "lez");
             let now = self.chain_now()?;
             // A failed clock read is 0: say so, never show every schedule as of 1970.
@@ -3258,13 +3296,18 @@ impl Module {
                     Some(net) => net.clone(),
                     None => self.effective_network()?,
                 };
-                let (mut rows, mut hidden) = self.list_here_rpc(&own, &mine, now, &mut labels)?;
+                let (mut rows, mut hidden) =
+                    self.list_here_rpc(&own, discover::STATE_FILE, &mine, now, &mut labels)?;
                 for row in rows.iter_mut() {
                     mark_deployment(row, &own, None);
                 }
                 for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
+                    let earlier_file = earlier
+                        .program
+                        .map(|p| discover::earlier_state_file(&p))
+                        .unwrap_or_default();
                     let (more, more_hidden) =
-                        self.list_here_rpc(&earlier, &mine, now, &mut labels)?;
+                        self.list_here_rpc(&earlier, &earlier_file, &mine, now, &mut labels)?;
                     for mut row in more {
                         let local = row["id"].as_u64().unwrap_or(0);
                         row["id"] = json!(earlier_id(slot, local));
@@ -3296,7 +3339,8 @@ impl Module {
             if !mine.is_empty() && !self.wallet_job_running() {
                 self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, &mine);
             }
-            let (mut rows, mut hidden) = self.list_here(&mine, now, &mut labels)?;
+            let (mut rows, mut hidden) =
+                self.list_here(&own, discover::STATE_FILE, &mine, now, &mut labels)?;
             for row in rows.iter_mut() {
                 mark_deployment(row, &own, None);
             }
@@ -3309,7 +3353,8 @@ impl Module {
                             m.adopt_known_wallet_schedules(&net, file, &mine);
                         }
                     }
-                    m.list_here(&mine, now, &mut labels)
+                    let file_str = earlier_file.as_deref().unwrap_or("");
+                    m.list_here(&net, file_str, &mine, now, &mut labels)
                 })??;
                 for mut row in more {
                     let local = row["id"].as_u64().unwrap_or(0);
@@ -3339,13 +3384,11 @@ impl Module {
         })
     }
 
-    /// Direct lookup first for a wallet open on a chain that has already been scanned:
-    /// any canonical schedule in `file` (`vesting-discover*.json`) whose beneficiary or creator
-    /// (or cancel/milestone authority) is one of `mine` and is not yet in the active backend's id
-    /// map is imported directly without waiting for another full block scan. Schedules where a
-    /// wallet account is beneficiary or creator are looked up before authority-only ones.
+    /// Register canonical wallet-owned schedules already decoded in `file` (`vesting-discover*.json`)
+    /// into the active backend's local id map with zero network reads (persisting once), so opening
+    /// a wallet with hundreds of schedules never blocks `list()` on hundreds of sequential RPCs.
     fn adopt_known_wallet_schedules(&mut self, dep: &Network, file: &str, mine: &[AccountId]) {
-        if mine.is_empty() {
+        if mine.is_empty() || file.is_empty() {
             return;
         }
         let Some(program) = dep.program else {
@@ -3391,12 +3434,9 @@ impl Module {
             return;
         }
         wanted.sort_by_key(|(prio, _)| *prio);
-        for (_, account) in wanted {
-            if let Ok(client) = self.client() {
-                if client.backend_mut().import_account(account).is_err() {
-                    break;
-                }
-            }
+        let accounts: Vec<AccountId> = wanted.into_iter().map(|(_, acct)| acct).collect();
+        if let Ok(client) = self.client() {
+            let _ = client.backend_mut().register_known_accounts(&accounts);
         }
     }
 
@@ -3472,52 +3512,127 @@ impl Module {
         }
     }
 
+    /// Serve a large wallet's schedule list (`entries.len() > LIST_LIVE_THRESHOLD`) from the
+    /// saved `ScanState` in 0 RPCs for clean schedules, refreshing only locally-acted (`dirty`)
+    /// or scan-missing schedules live within `self.scan_budget` and `MAX_READS_PER_CALL`.
+    fn list_from_scan_state(
+        &mut self,
+        dep: &Network,
+        scan_file: &str,
+        entries: &[(u64, AccountId)],
+    ) -> Option<(Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>)> {
+        if entries.len() <= discover::LIST_LIVE_THRESHOLD || scan_file.is_empty() {
+            return None;
+        }
+        let program = dep.program?;
+        let state = discover::ScanState::load_from(&self.dir, scan_file).filter(|s| {
+            s.program == b58(&program)
+                && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+        })?;
+        if state.schedules.is_empty() {
+            return None;
+        }
+        let canonical_b58 = dep.token_program.map(|p| b58(&p));
+        let deadline = std::time::Instant::now() + self.scan_budget;
+        let mut live_reads = 0usize;
+        let mut valid = Vec::with_capacity(entries.len());
+        let mut hidden = Vec::new();
+        for &(id, addr) in entries {
+            let b58_addr = b58(&addr);
+            let is_dirty = self.dirty_schedules.contains(&addr);
+            let known = state.schedules.get(&b58_addr);
+            if !is_dirty {
+                if let Some(k) = known {
+                    if let Some(sched) = k.decoded() {
+                        if k.is_canonical(canonical_b58.as_deref()) {
+                            valid.push((id, sched, Some(addr)));
+                        } else {
+                            hidden.push(json!({
+                                "id": id,
+                                "address": hex::encode(addr),
+                                "address_base58": b58_addr,
+                                "token_program": k.token_program,
+                                "reason": names_backend::NON_CANONICAL_TOKEN_MSG,
+                            }));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if live_reads < discover::MAX_READS_PER_CALL && std::time::Instant::now() < deadline {
+                live_reads += 1;
+                if let Ok(sched) = self.schedule(id) {
+                    self.dirty_schedules.remove(&addr);
+                    valid.push((id, sched, Some(addr)));
+                    continue;
+                }
+            }
+            // Fallback to ScanState snapshot if live refresh ran out of budget or failed.
+            if let Some(k) = known {
+                if let Some(sched) = k.decoded() {
+                    if k.is_canonical(canonical_b58.as_deref()) {
+                        valid.push((id, sched, Some(addr)));
+                    }
+                }
+            }
+        }
+        Some((valid, hidden))
+    }
+
     /// The rows of the deployment open now (`self.client`), at `now`: `(schedules, hidden)`.
     fn list_here(
         &mut self,
+        dep: &Network,
+        scan_file: &str,
         mine: &[AccountId],
         now: u64,
         labels: &mut serde_json::Map<String, Value>,
     ) -> Result<(Vec<Value>, Vec<Value>), String> {
-        let client = self.client()?;
+        let entries = self.client()?.backend().id_map_entries();
         let (schedules, hidden): (Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>) =
-            match client.backend() {
-                AppBackend::Names(backend) => backend.list_checked(),
-                #[cfg(feature = "lez")]
-                AppBackend::Wallet(backend) => {
-                    let (valid, skipped) = backend.list_checked();
-                    let valid = valid
-                        .into_iter()
-                        .map(|(id, state, _)| {
-                            let address = backend.schedule_address(id);
-                            (id, state, address)
-                        })
-                        .collect();
-                    let skipped = skipped
-                        .into_iter()
-                        .map(|(id, addr, reason)| {
-                            json!({
-                                "id": id,
-                                "address": hex::encode(addr),
-                                "address_base58": b58(&addr),
-                                "reason": reason,
+            if let Some(fast) = self.list_from_scan_state(dep, scan_file, &entries) {
+                fast
+            } else {
+                let client = self.client()?;
+                match client.backend() {
+                    AppBackend::Names(backend) => backend.list_checked(),
+                    #[cfg(feature = "lez")]
+                    AppBackend::Wallet(backend) => {
+                        let (valid, skipped) = backend.list_checked();
+                        let valid = valid
+                            .into_iter()
+                            .map(|(id, state, _)| {
+                                let address = backend.schedule_address(id);
+                                (id, state, address)
                             })
-                        })
-                        .collect();
-                    (valid, skipped)
+                            .collect();
+                        let skipped = skipped
+                            .into_iter()
+                            .map(|(id, addr, reason)| {
+                                json!({
+                                    "id": id,
+                                    "address": hex::encode(addr),
+                                    "address_base58": b58(&addr),
+                                    "reason": reason,
+                                })
+                            })
+                            .collect();
+                        (valid, skipped)
+                    }
+                    #[cfg(not(feature = "lez"))]
+                    AppBackend::Wallet(_) => (
+                        client
+                            .list()
+                            .into_iter()
+                            .map(|(id, state)| {
+                                let address = client.backend().schedule_address(id);
+                                (id, state, address)
+                            })
+                            .collect(),
+                        Vec::new(),
+                    ),
                 }
-                #[cfg(not(feature = "lez"))]
-                AppBackend::Wallet(_) => (
-                    client
-                        .list()
-                        .into_iter()
-                        .map(|(id, state)| {
-                            let address = client.backend().schedule_address(id);
-                            (id, state, address)
-                        })
-                        .collect(),
-                    Vec::new(),
-                ),
             };
         let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
         for (id, state, address) in &schedules {
@@ -3552,6 +3667,7 @@ impl Module {
     fn list_here_rpc(
         &mut self,
         net: &Network,
+        scan_file: &str,
         mine: &[AccountId],
         now: u64,
         labels: &mut serde_json::Map<String, Value>,
@@ -3559,12 +3675,17 @@ impl Module {
         let Some(program) = net.program else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let Some(rpc) = self.rpc_for_net(net)? else {
-            return Ok((Vec::new(), Vec::new()));
-        };
         let map_path = self.id_map_path("lez", net, &program);
+        let entries = names_backend::load_id_map_entries(&map_path);
         let (schedules, hidden) =
-            names_backend::list_checked_rpc(&rpc, &program, net.token_program, &map_path);
+            if let Some(fast) = self.list_from_scan_state(net, scan_file, &entries) {
+                fast
+            } else {
+                let Some(rpc) = self.rpc_for_net(net)? else {
+                    return Ok((Vec::new(), Vec::new()));
+                };
+                names_backend::list_checked_rpc(&rpc, &program, net.token_program, &map_path)
+            };
         let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
         for (id, state, address) in &schedules {
             for account in [
@@ -3915,7 +4036,10 @@ impl Module {
                 None => self.client()?.claim_public(id, caller),
             };
             match result {
-                Ok((next, amount, _)) => Ok(self.claimed(&next, amount)),
+                Ok((next, amount, _)) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(self.claimed(&next, amount))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -3971,7 +4095,10 @@ impl Module {
                 }
             }
             match self.client()?.claim_private(id, caller, destination) {
-                Ok((next, amount, _)) => Ok(self.claimed(&next, amount)),
+                Ok((next, amount, _)) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(self.claimed(&next, amount))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -4236,6 +4363,7 @@ impl Module {
         };
         if needs_refresh {
             self.sync_after_worker();
+            self.mark_schedule_dirty(schedule_id);
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
@@ -5400,6 +5528,9 @@ impl Module {
         };
         if needs_refresh {
             self.sync_after_worker();
+            if let Some(sid) = schedule_id {
+                self.mark_schedule_dirty(sid);
+            }
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
@@ -5527,11 +5658,14 @@ impl Module {
             let token = schedule.token;
             let token_name = self.token_name(&token, None);
             match self.client()?.cancel(id, caller) {
-                Ok((_, refund, _)) => Ok(ok(json!({
-                    "refund": refund.to_string(),
-                    "refund_display": display::amount_of_named(refund, &token, token_name.as_deref()),
-                    "tx": self.tx(),
-                }))),
+                Ok((_, refund, _)) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(ok(json!({
+                        "refund": refund.to_string(),
+                        "refund_display": display::amount_of_named(refund, &token, token_name.as_deref()),
+                        "tx": self.tx(),
+                    })))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -5568,7 +5702,10 @@ impl Module {
                 schedule.cancel_authority
             };
             match self.client()?.make_irrevocable(id, caller) {
-                Ok(_) => Ok(ok(json!({ "tx": self.tx() }))),
+                Ok(_) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(ok(json!({ "tx": self.tx() })))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -5600,11 +5737,14 @@ impl Module {
             let token = schedule.token;
             let token_name = self.token_name(&token, None);
             match self.client()?.signal_milestone(id, caller, index as usize) {
-                Ok((_, amount, _)) => Ok(ok(json!({
-                    "amount": amount.to_string(),
-                    "amount_display": display::amount_of_named(amount, &token, token_name.as_deref()),
-                    "tx": self.tx(),
-                }))),
+                Ok((_, amount, _)) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(ok(json!({
+                        "amount": amount.to_string(),
+                        "amount_display": display::amount_of_named(amount, &token, token_name.as_deref()),
+                        "tx": self.tx(),
+                    })))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -5634,9 +5774,12 @@ impl Module {
             let caller = self.schedule(id)?.beneficiary;
             let (to, name) = self.resolve(new_beneficiary.trim())?;
             match self.client()?.transfer_beneficiary(id, caller, to) {
-                Ok(_) => Ok(ok(json!({
-                    "beneficiary": hex::encode(to), "name": name, "tx": self.tx(),
-                }))),
+                Ok(_) => {
+                    self.mark_schedule_dirty(id);
+                    Ok(ok(json!({
+                        "beneficiary": hex::encode(to), "name": name, "tx": self.tx(),
+                    })))
+                }
                 Err(error) => Ok(sdk_fail(error)),
             }
         })
@@ -6478,6 +6621,8 @@ impl Module {
             let started = std::time::Instant::now();
             let budget = self.scan_budget;
             let mut pace = discover::Pacer::new(self.scan_gap);
+            let mut reads_used = 0usize;
+            let max_reads = discover::MAX_READS_PER_CALL;
             let cached_chain = if self.scan_client.is_none() {
                 self.scan_chain_cache
                     .as_ref()
@@ -6494,6 +6639,7 @@ impl Module {
             let (served, served_zone) = match cached_chain {
                 Some(pair) => pair,
                 None => {
+                    reads_used += 1;
                     let served = match pace.call(&client, "getChannelId", json!([]))? {
                         Value::String(id) => id.trim_start_matches("0x").to_lowercase(),
                         other => return Err(format!("getChannelId: unexpected answer {other}")),
@@ -6505,6 +6651,7 @@ impl Module {
                         ));
                     }
                     let served_zone = if !net.zone_id.is_empty() {
+                        reads_used += 1;
                         let z: String = match pace.call(&client, "getZoneId", json!([]))? {
                             Value::String(id) => id
                                 .trim()
@@ -6541,6 +6688,7 @@ impl Module {
             };
             let earlier = self.earlier_networks(&net);
             self.adopt_earlier_scans(&earlier);
+            reads_used += 1;
             let tip = pace
                 .call(&client, "getLastBlockId", json!([]))?
                 .as_u64()
@@ -6560,6 +6708,8 @@ impl Module {
                 &chain,
                 &mut pace,
                 own_deadline,
+                &mut reads_used,
+                max_reads,
             )?;
             let mut found = own.found.clone();
             let mut new_rows = own.new_rows.clone();
@@ -6574,51 +6724,61 @@ impl Module {
             // Always finish the active deployment (`own`) before spending budget on earlier
             // deployments, so fresh schedules on the current Vest program are never starved
             // behind historical blocks of an earlier deployment.
-            if error.is_none() && own.done {
-                for (slot, earlier_net) in earlier.into_iter().enumerate() {
-                    let Some(program) = earlier_net.program else {
-                        continue;
-                    };
-                    let file = discover::earlier_state_file(&program);
-                    let scan_net = earlier_net.clone();
-                    let scan = self.on_earlier(earlier_net, |m| {
-                        m.scan_deployment(
-                            &scan_net,
-                            &file,
-                            &mine,
-                            &chain,
-                            &mut pace,
-                            started + budget,
-                        )
-                    })??;
-                    found.extend(scan.found.iter().cloned());
-                    for mut row in scan.new_rows.iter().cloned() {
-                        if let Some(local) = row["id"].as_u64() {
-                            row["id"] = json!(earlier_id(slot, local));
-                            row["number"] = json!(local);
+            if error.is_none() && own.done && !earlier.is_empty() {
+                if reads_used >= max_reads || std::time::Instant::now() >= own_deadline {
+                    done = false;
+                } else {
+                    for (slot, earlier_net) in earlier.into_iter().enumerate() {
+                        let Some(program) = earlier_net.program else {
+                            continue;
+                        };
+                        if reads_used >= max_reads || std::time::Instant::now() >= own_deadline {
+                            done = false;
+                            break;
                         }
-                        row["earlier"] = json!(true);
-                        row["program"] = json!(b58(&program));
-                        new_rows.push(row);
-                    }
-                    changed |= scan.changed;
-                    done &= scan.done;
-                    incoming += scan.incoming;
-                    known += scan.known;
-                    pending += scan.pending;
-                    skipped_non_canonical.extend(scan.skipped.iter().cloned());
-                    others.push(json!({
-                        "program": b58(&program),
-                        "from_block": scan.from_block,
-                        "to_block": scan.to_block,
-                        "floor": scan.floor,
-                        "done": scan.done,
-                        "known": scan.known,
-                        "pending": scan.pending,
-                    }));
-                    if scan.error.is_some() {
-                        error = scan.error.clone();
-                        break;
+                        let file = discover::earlier_state_file(&program);
+                        let scan_net = earlier_net.clone();
+                        let scan = self.on_earlier(earlier_net, |m| {
+                            m.scan_deployment(
+                                &scan_net,
+                                &file,
+                                &mine,
+                                &chain,
+                                &mut pace,
+                                own_deadline,
+                                &mut reads_used,
+                                max_reads,
+                            )
+                        })??;
+                        found.extend(scan.found.iter().cloned());
+                        for mut row in scan.new_rows.iter().cloned() {
+                            if let Some(local) = row["id"].as_u64() {
+                                row["id"] = json!(earlier_id(slot, local));
+                                row["number"] = json!(local);
+                            }
+                            row["earlier"] = json!(true);
+                            row["program"] = json!(b58(&program));
+                            new_rows.push(row);
+                        }
+                        changed |= scan.changed;
+                        done &= scan.done;
+                        incoming += scan.incoming;
+                        known += scan.known;
+                        pending += scan.pending;
+                        skipped_non_canonical.extend(scan.skipped.iter().cloned());
+                        others.push(json!({
+                            "program": b58(&program),
+                            "from_block": scan.from_block,
+                            "to_block": scan.to_block,
+                            "floor": scan.floor,
+                            "done": scan.done,
+                            "known": scan.known,
+                            "pending": scan.pending,
+                        }));
+                        if scan.error.is_some() {
+                            error = scan.error.clone();
+                            break;
+                        }
                     }
                 }
             }
@@ -6642,6 +6802,9 @@ impl Module {
                 "tip_scanned": own.tip_scanned,
                 "tip": tip,
                 "done": done,
+                "own_done": own.done,
+                "own_known": own.known,
+                "own_pending": own.pending,
                 "found": found,
                 "new": new_rows,
                 "changed": changed,
@@ -6691,6 +6854,7 @@ impl Module {
     ///   the working `span_cap` so subsequent ranges do not bounce back into oversized replies.
     /// - When `shrink_from_right` is true (newest-first tip/backlog), shrinking keeps `end` fixed
     ///   and moves `start` upward so the freshest block `end` is always scanned first.
+    #[allow(clippy::too_many_arguments)]
     fn fetch_scan_range(
         state: &mut discover::ScanState,
         client: &RpcClient,
@@ -6699,6 +6863,8 @@ impl Module {
         end: u64,
         shrink_from_right: bool,
         deadline: std::time::Instant,
+        reads_used: &mut usize,
+        max_reads: usize,
         dirty: &mut bool,
     ) -> Result<(Vec<common::block::Block>, u64, u64), String> {
         let mut cur_start = start;
@@ -6706,6 +6872,7 @@ impl Module {
         let blocks = loop {
             let attempt_span =
                 (u128::from(cur_end) - u128::from(cur_start) + 1).min(u128::from(u64::MAX)) as u64;
+            *reads_used = reads_used.saturating_add(1);
             match pace
                 .call(client, "getBlockRange", json!([cur_start, cur_end]))
                 .and_then(|answer| discover::decode_blocks(&answer))
@@ -6725,7 +6892,9 @@ impl Module {
                         // never fail and wait a minute on the same oversized range.
                         can_shrink
                     } else {
-                        can_shrink && std::time::Instant::now() < deadline
+                        can_shrink
+                            && *reads_used < max_reads
+                            && std::time::Instant::now() < deadline
                     };
                     if may_continue {
                         if shrink_from_right {
@@ -6858,6 +7027,8 @@ impl Module {
         client: &RpcClient,
         pace: &mut discover::Pacer,
         deadline: std::time::Instant,
+        reads_used: &mut usize,
+        max_reads: usize,
         priority_only: bool,
         dirty: &mut bool,
         changed: &mut bool,
@@ -6865,7 +7036,7 @@ impl Module {
         state.prioritize_pending(mine);
         let mut drained = false;
         while !state.pending.is_empty() {
-            if std::time::Instant::now() >= deadline {
+            if *reads_used >= max_reads || std::time::Instant::now() >= deadline {
                 break;
             }
             if priority_only && !state.priority_pending.contains(&state.pending[0]) {
@@ -6900,6 +7071,7 @@ impl Module {
                 pace.mark();
                 match batch_res {
                     Ok(Some(views)) if views.len() == batch_accts.len() => {
+                        *reads_used = reads_used.saturating_add(1);
                         self.scan_batch_supported = Some(true);
                         for ((acct, _), view) in batch_accts.iter().zip(views.into_iter()) {
                             Self::apply_scanned_view(state, acct, view, mine, changed);
@@ -6914,6 +7086,7 @@ impl Module {
                         self.scan_batch_supported = Some(false);
                     }
                     Err(e) => {
+                        *reads_used = reads_used.saturating_add(1);
                         if drained {
                             state.save_to(&self.dir, file)?;
                             *dirty = false;
@@ -6922,8 +7095,12 @@ impl Module {
                     }
                 }
             }
+            if *reads_used >= max_reads || std::time::Instant::now() >= deadline {
+                break;
+            }
             // Single-account read (either 1 item left or endpoint does not support batches).
             let (acct, id) = batch_accts.remove(0);
+            *reads_used = reads_used.saturating_add(1);
             pace.wait();
             let view = discover::read_state(client, &id, program);
             pace.mark();
@@ -6963,6 +7140,8 @@ impl Module {
         client: &RpcClient,
         pace: &mut discover::Pacer,
         deadline: std::time::Instant,
+        reads_used: &mut usize,
+        max_reads: usize,
         canonical_cache: &mut Option<Option<String>>,
         found: &mut Vec<Value>,
         new_rows: &mut Vec<Value>,
@@ -6971,12 +7150,15 @@ impl Module {
         changed: &mut bool,
         error: &mut Option<String>,
     ) -> Result<(usize, usize, Vec<Value>), String> {
-        let out_of_time = || std::time::Instant::now() >= deadline;
+        let budget_done = |used: usize| used >= max_reads || std::time::Instant::now() >= deadline;
         let has_tokens = state.schedules.values().any(|k| !k.native);
         let canonical_b58: Option<String> = if has_tokens {
             if let Some(cached) = canonical_cache.as_ref() {
                 cached.clone()
+            } else if budget_done(*reads_used) {
+                net.token_program.map(|p| b58(&p))
             } else {
+                *reads_used = reads_used.saturating_add(1);
                 pace.wait();
                 let cfg_read = discover::read_config(client, program);
                 pace.mark();
@@ -7094,11 +7276,12 @@ impl Module {
                 }
                 continue;
             }
-            if *imports >= discover::IMPORTS_PER_CALL || out_of_time() {
+            if *imports >= discover::IMPORTS_PER_CALL || budget_done(*reads_used) {
                 unimported_wallet += 1;
                 continue;
             }
             *imports += 1;
+            *reads_used = reads_used.saturating_add(1);
             pace.wait();
             let imported = self.client()?.backend_mut().import_account(account);
             pace.mark();
@@ -7140,6 +7323,7 @@ impl Module {
     /// 4. **Older backlog:** close any remaining gap newest-first, shrinking immediately on `-32008`
     ///    and remembering the working span;
     /// 5. **Final import pass** for any wallet schedules discovered in steps 3–4.
+    #[allow(clippy::too_many_arguments)]
     fn scan_deployment(
         &mut self,
         net: &Network,
@@ -7148,6 +7332,8 @@ impl Module {
         chain: &ScanChain<'_>,
         pace: &mut discover::Pacer,
         deadline: std::time::Instant,
+        reads_used: &mut usize,
+        max_reads: usize,
     ) -> Result<DeploymentScan, String> {
         let program = net
             .program
@@ -7180,7 +7366,8 @@ impl Module {
             dirty = true;
         }
         let from_block = state.next_block();
-        let out_of_time = || std::time::Instant::now() >= deadline;
+        let out_of_budget =
+            |used: usize| used >= max_reads || std::time::Instant::now() >= deadline;
         let mut error = None;
         let mut read = 0u64;
         let mut changed = false;
@@ -7188,17 +7375,20 @@ impl Module {
         // ── Phase 1: Newest first (tip catch-up) ────────────────────────────────────────
         // Always cover blocks from the last scanned tip to `tip` before draining older pending
         // accounts or historical backlog so newly created schedules appear within ~1 minute.
-        if !out_of_time() && read < max {
+        if !out_of_budget(*reads_used) && read < max {
             match state.tip_scanned {
                 Some(ts) if tip > ts => {
-                    while state.tip_scanned.is_some_and(|h| h < tip) && read < max && !out_of_time()
+                    while state.tip_scanned.is_some_and(|h| h < tip)
+                        && read < max
+                        && !out_of_budget(*reads_used)
                     {
                         let cur = state.tip_scanned.unwrap().saturating_add(1);
                         let req_span = state.effective_span(RANGE_LEN);
                         let want_len = req_span.min(max - read);
                         let end = cur.saturating_add(want_len - 1).min(tip);
                         match Self::fetch_scan_range(
-                            &mut state, client, pace, cur, end, false, deadline, &mut dirty,
+                            &mut state, client, pace, cur, end, false, deadline, reads_used,
+                            max_reads, &mut dirty,
                         ) {
                             Ok((blocks, cov_lo, cov_hi)) => {
                                 Self::record_touched_blocks(
@@ -7230,7 +7420,7 @@ impl Module {
                             if gap <= u128::from(want_len) {
                                 match Self::fetch_scan_range(
                                     &mut state, client, pace, next_low, tip, false, deadline,
-                                    &mut dirty,
+                                    reads_used, max_reads, &mut dirty,
                                 ) {
                                     Ok((blocks, cov_lo, cov_hi)) => {
                                         Self::record_touched_blocks(
@@ -7260,7 +7450,7 @@ impl Module {
                                 let start = tip.saturating_sub(want_len - 1).max(next_low);
                                 match Self::fetch_scan_range(
                                     &mut state, client, pace, start, tip, true, deadline,
-                                    &mut dirty,
+                                    reads_used, max_reads, &mut dirty,
                                 ) {
                                     Ok((blocks, cov_lo, cov_hi)) => {
                                         Self::record_touched_blocks(
@@ -7287,7 +7477,7 @@ impl Module {
         }
         // Immediately decode views touched in Phase 1 (priority_pending) so a fresh schedule at
         // the tip is known and imported right away.
-        if error.is_none() && !state.priority_pending.is_empty() {
+        if error.is_none() && !state.priority_pending.is_empty() && !out_of_budget(*reads_used) {
             if let Err(e) = self.drain_scan_pending(
                 &mut state,
                 file,
@@ -7296,6 +7486,8 @@ impl Module {
                 client,
                 pace,
                 deadline,
+                reads_used,
+                max_reads,
                 true,
                 &mut dirty,
                 &mut changed,
@@ -7321,6 +7513,8 @@ impl Module {
                 client,
                 pace,
                 deadline,
+                reads_used,
+                max_reads,
                 &mut canonical_cache,
                 &mut found,
                 &mut new_rows,
@@ -7339,7 +7533,7 @@ impl Module {
         }
 
         // ── Phase 3: Drain remaining pending views (batched) ────────────────────────────
-        if error.is_none() && !state.pending.is_empty() && !out_of_time() {
+        if error.is_none() && !state.pending.is_empty() && !out_of_budget(*reads_used) {
             if let Err(e) = self.drain_scan_pending(
                 &mut state,
                 file,
@@ -7348,6 +7542,8 @@ impl Module {
                 client,
                 pace,
                 deadline,
+                reads_used,
+                max_reads,
                 false,
                 &mut dirty,
                 &mut changed,
@@ -7357,7 +7553,11 @@ impl Module {
         }
 
         // ── Phase 4: Older backlog (newest-first downward when head_floor is set) ───────
-        while error.is_none() && !state.blocks_done(tip) && read < max && !out_of_time() {
+        while error.is_none()
+            && !state.blocks_done(tip)
+            && read < max
+            && !out_of_budget(*reads_used)
+        {
             if !state.pending.is_empty() {
                 if let Err(e) = self.drain_scan_pending(
                     &mut state,
@@ -7367,6 +7567,8 @@ impl Module {
                     client,
                     pace,
                     deadline,
+                    reads_used,
+                    max_reads,
                     false,
                     &mut dirty,
                     &mut changed,
@@ -7374,7 +7576,7 @@ impl Module {
                     error = Some(e);
                     break;
                 }
-                if !state.pending.is_empty() || out_of_time() {
+                if !state.pending.is_empty() || out_of_budget(*reads_used) {
                     break;
                 }
             }
@@ -7390,7 +7592,8 @@ impl Module {
                 let want_len = req_span.min(max - read).min(hf - next_low);
                 let start = end.saturating_sub(want_len - 1);
                 match Self::fetch_scan_range(
-                    &mut state, client, pace, start, end, true, deadline, &mut dirty,
+                    &mut state, client, pace, start, end, true, deadline, reads_used, max_reads,
+                    &mut dirty,
                 ) {
                     Ok((blocks, cov_lo, cov_hi)) => {
                         Self::record_touched_blocks(
@@ -7418,7 +7621,8 @@ impl Module {
                 let want_len = req_span.min(max - read);
                 let end = next.saturating_add(want_len - 1).min(tip);
                 match Self::fetch_scan_range(
-                    &mut state, client, pace, next, end, false, deadline, &mut dirty,
+                    &mut state, client, pace, next, end, false, deadline, reads_used, max_reads,
+                    &mut dirty,
                 ) {
                     Ok((blocks, cov_lo, cov_hi)) => {
                         Self::record_touched_blocks(
@@ -7438,7 +7642,7 @@ impl Module {
                     }
                 }
             }
-            if !state.pending.is_empty() && !out_of_time() {
+            if !state.pending.is_empty() && !out_of_budget(*reads_used) {
                 if let Err(e) = self.drain_scan_pending(
                     &mut state,
                     file,
@@ -7447,6 +7651,8 @@ impl Module {
                     client,
                     pace,
                     deadline,
+                    reads_used,
+                    max_reads,
                     false,
                     &mut dirty,
                     &mut changed,
@@ -7471,6 +7677,8 @@ impl Module {
                 client,
                 pace,
                 deadline,
+                reads_used,
+                max_reads,
                 &mut canonical_cache,
                 &mut found,
                 &mut new_rows,

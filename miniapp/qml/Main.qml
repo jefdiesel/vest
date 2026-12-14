@@ -181,6 +181,8 @@ Item {
     property string listQuietLine: "" // small plain "Still loading your schedules…" on background timeout
     property int listRetryCount: 0
     property int userReadsInFlight: 0 // user-requested reads in flight: scan yields to them
+    property int userReadSeq: 0       // monotonic id for in-flight user reads
+    property var pendingUserReads: ({}) // id -> {id, method, startedAt, timeout, finish}
     property int tokenHoldingsGen: 0  // bumped on each `token_holdings` read so older replies drop
     property bool busy: false
     property string workingOn: ""
@@ -260,35 +262,32 @@ Item {
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
     readonly property bool canReadChain: chainOpen || hasSigner
-    readonly property var recipientSchedules: hasSigner ? schedules.filter(function(s) { return s.mine.beneficiary }) : schedules
-    readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner)
-    readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner)
-    readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner)
+    readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded)
+    readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded)
+    readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded)
+    readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner, accountsLoaded)
     readonly property bool receiving: tab === "claimable" || tab === "unvested"
     // The schedules of the menu entry on screen; the detail shows the chosen one (or the first).
     readonly property var shownSchedules: tab === "claimable" ? claimableSchedules
         : tab === "unvested" ? unvestedSchedules.concat(closedSchedules) : []
-    readonly property var menu: Logic.visibleMenuItems(schedules, hasSigner)
+    readonly property var menu: Logic.visibleMenuItems(schedules, hasSigner, accountsLoaded)
     // A wide window has the menu on the left; a narrow one has it as a row at the top.
     readonly property bool wide: width >= 860
     readonly property bool menuShown: chainOpen || hasSigner
     readonly property string scanText: Logic.scanStatusLine(scan, scanSeen, scanBusy, scanDone)
+    readonly property string earlierScanText: Logic.earlierScanStatusLine(scan, scanSeen, scanDone)
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
     readonly property bool receiveScanWaiting: receiving && chainOpen && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
     readonly property string actingForText: hasSigner ? Logic.actingForLine(
         activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts,
         names,
-        selected
-            ? [selected.beneficiary, receiverToken && receiverToken.destAccount ? receiverToken.destAccount : "", selected.creator]
-            : (cCreator ? [cCreator] : [])
+        cCreator ? [cCreator] : []
     ) : ""
     readonly property string newText: Logic.newLine(Logic.pruneNewFound(newFound, schedules), names)
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
-    readonly property var mySchedules: hasSigner
-        ? schedules.filter(function(s) { return s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority })
-        : schedules
+    readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded)
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
@@ -343,7 +342,7 @@ Item {
     readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
     readonly property bool isTokenSelected: !!(selected && !Logic.isNative(selected.token))
     readonly property var receiverToken: isTokenSelected
-        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured, walletSendJob)
+        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured, walletSendJob, tokenHoldingsError)
         : null
     readonly property var otherDestinations: (isWalletSigner() || isTokenSelected) ? [] : Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
     readonly property string slotTakenText: isTokenSelected && !isWalletSigner() ? Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured) : ""
@@ -406,6 +405,21 @@ Item {
 
     // ── The vesting module ─────────────────────────────────────────────────────────
 
+    function expireStaleUserReads(nowMs) {
+        var expired = Logic.expiredUserReadIds(pendingUserReads, nowMs, Logic.USER_READ_TIMEOUT_MS)
+        for (var i = 0; i < expired.length; i++) {
+            var entry = pendingUserReads[expired[i]]
+            if (entry && entry.finish) entry.finish()
+        }
+    }
+    Timer {
+        id: userReadTimeoutTimer
+        interval: 1000
+        repeat: true
+        running: root.userReadsInFlight > 0
+        onTriggered: root.expireStaleUserReads(Date.now())
+    }
+
     /// One call of the vesting module; every argument is a string (Basecamp's call checker
     /// refuses a QML number for an integer parameter).
     function call(method, args, done, patience) {
@@ -414,24 +428,45 @@ Item {
             return
         }
         var tracksUserRead = Logic.isUserReadMethod(method)
-        if (tracksUserRead) userReadsInFlight += 1
-        var settle = function(raw) {
+        var readKey = ""
+        var settled = false
+        var callPatience = tracksUserRead
+            ? Math.min(patience || Logic.USER_READ_TIMEOUT_MS, Logic.USER_READ_TIMEOUT_MS)
+            : (patience || 60000)
+        var finish = function(r) {
+            if (settled) return
+            settled = true
+            if (readKey !== "") delete pendingUserReads[readKey]
             if (tracksUserRead) userReadsInFlight = Math.max(0, userReadsInFlight - 1)
-            var r = Logic.reply(raw)
             if (!r.ok && r.detail) root.lastDetail = String(r.detail)
+            if (tracksUserRead && !r.ok && Logic.isUserReadTimeoutError(r)) {
+                r = Object.assign({}, r, { timeout: true, error: Logic.USER_READ_TIMEOUT_LINE })
+            }
             done(r)
             if (tracksUserRead && userReadsInFlight === 0 && scanStarted && !scanBusy && !scanDone && !walletWriting)
                 scanNextTimer.restart()
         }
+        if (tracksUserRead) {
+            userReadsInFlight += 1
+            userReadSeq += 1
+            readKey = String(userReadSeq)
+            pendingUserReads[readKey] = {
+                id: readKey,
+                method: method,
+                startedAt: Date.now(),
+                timeout: callPatience,
+                finish: function() {
+                    finish({ ok: false, timeout: true, unclear: true, error: Logic.USER_READ_TIMEOUT_LINE })
+                }
+            }
+        }
+        var settle = function(raw) { finish(Logic.reply(raw)) }
         if (logos.callModuleAsync)
-            logos.callModuleAsync("vesting", method, args, settle, patience || 60000)
+            logos.callModuleAsync("vesting", method, args, settle, callPatience)
         else
             Qt.callLater(function() {
                 try { settle(logos.callModule("vesting", method, args)) }
-                catch (error) {
-                    if (tracksUserRead) userReadsInFlight = Math.max(0, userReadsInFlight - 1)
-                    done({ ok: false, error: String(error.message || error) })
-                }
+                catch (error) { finish({ ok: false, error: String(error.message || error) }) }
             })
     }
 
@@ -683,10 +718,12 @@ Item {
     }
 
     function applyWalletAccounts(list) {
-        accounts = list || []
+        accounts = Logic.stabilizeAccountOrder(accounts, list || [])
         accountsLoaded = true
         accountsRetryCount = 0
         accountsRetryTimer.stop()
+        if (schedules.length > 0 && accounts.length > 0)
+            schedules = Logic.relabelSchedulesForWallet(schedules, accounts)
         // "Paid from" must be an account the active signer holds now.
         if (!findById(publicAccounts, cCreator))
             cCreator = creatorWanted !== "" && findById(publicAccounts, creatorWanted) ? creatorWanted : (publicAccounts.length ? publicAccounts[0].id : "")
@@ -779,6 +816,8 @@ Item {
         stopBalanceRetry()
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
         root.grantedAccounts = Logic.grantedRows(granted)
+        if (schedules.length > 0 && root.grantedAccounts.length > 0)
+            schedules = Logic.relabelSchedulesForWallet(schedules, root.grantedAccounts)
         balanceAccounts = granted || []
         balanceTries = 1
         var gen = balanceGen
@@ -1196,6 +1235,7 @@ Item {
             listQuietLine = ""
             listStale = false
             listRetryTimer.stop()
+            var prevSelectedAddr = selected ? (selected.address_base58 || Logic.base58Of(selected.address || "")) : ""
             schedules = (l.schedules || []).map(Logic.fromModule)
             newFound = Logic.pruneNewFound(newFound, schedules)
             hiddenSchedules = l.hidden || []
@@ -1258,8 +1298,13 @@ Item {
                     Qt.callLater(root.scrollResultIntoView)
                 }
             }
-            if (!findById(recipientSchedules, recipientId))
+            var keptSelected = Logic.findScheduleMatch(recipientSchedules, recipientId, prevSelectedAddr)
+            if (keptSelected) {
+                if (String(keptSelected.id) !== String(recipientId))
+                    pickQuietly(function() { recipientId = keptSelected.id })
+            } else {
                 pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+            }
             Qt.callLater(root.pickWorkingDest)
             if (!autoTabDone && recipientSchedules.length) {
                 autoTabDone = true
@@ -3836,6 +3881,7 @@ Item {
                 text: root.hiddenSchedulesText
             }
             Text {
+                objectName: "vest.scanStatus"
                 textFormat: Text.PlainText
                 visible: root.chainOpen && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
                 Layout.fillWidth: true
@@ -3843,6 +3889,17 @@ Item {
                 color: look.dim
                 font.family: look.sans
                 font.pixelSize: look.px(14)
+                wrapMode: Text.Wrap
+            }
+            Text {
+                objectName: "vest.earlierScanStatus"
+                textFormat: Text.PlainText
+                visible: root.chainOpen && root.earlierScanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
+                Layout.fillWidth: true
+                text: root.earlierScanText
+                color: look.dim
+                font.family: look.sans
+                font.pixelSize: look.px(12)
                 wrapMode: Text.Wrap
             }
             Text {
@@ -4090,8 +4147,17 @@ Item {
                         objectName: "vest.receiverTokenStatusLine"
                         visible: root.isTokenSelected && root.receiverToken !== null && root.receiverToken.line !== ""
                         text: root.receiverToken ? root.receiverToken.line : ""
-                        color: root.receiverToken && (root.receiverToken.needsAddToken || root.receiverToken.blockedByOther) ? look.ink : look.dim
-                        font.weight: root.receiverToken && (root.receiverToken.needsAddToken || root.receiverToken.blockedByOther) ? Font.Medium : Font.Normal
+                        color: root.receiverToken && root.receiverToken.error
+                            ? look.alarm
+                            : (root.receiverToken && (root.receiverToken.needsAddToken || root.receiverToken.blockedByOther) ? look.ink : look.dim)
+                        font.weight: root.receiverToken && (root.receiverToken.needsAddToken || root.receiverToken.blockedByOther || root.receiverToken.error) ? Font.Medium : Font.Normal
+                    }
+                    Link {
+                        objectName: "vest.receiverTokenRetryLink"
+                        look: root.look
+                        visible: root.isTokenSelected && root.receiverToken !== null && root.receiverToken.error === true && !root.tokenHoldingsLoading
+                        text: "Try again"
+                        onPressed: root.readTokenHoldings()
                     }
                     Action {
                         objectName: "vest.receiverAddTokenButton"
@@ -5817,9 +5883,8 @@ Item {
                     color: root.look.ink
                     font.family: root.look.sans
                     font.pixelSize: root.look.px(15)
-                    wrapMode: Text.Wrap
-                    maximumLineCount: choice.narrow ? 8 : 2
-                    elide: choice.narrow ? Text.ElideNone : Text.ElideRight
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    elide: Text.ElideNone
                 }
                 Text {
                     objectName: "vest.choiceMark"

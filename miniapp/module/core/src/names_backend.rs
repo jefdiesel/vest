@@ -336,6 +336,64 @@ pub fn token_definition_rpc(
     }
 }
 
+/// Batch-read `token_state_rpc` for `accounts` under `token_program`, combining up to 10
+/// `getAccountView` calls per JSON-RPC batch when the endpoint supports batching, and falling
+/// back cleanly to single reads when batches are unsupported/rejected.
+fn token_states_batch_rpc(
+    rpc: &RpcClient,
+    accounts: &[AccountId],
+    token_program: &AccountId,
+) -> Result<Vec<Option<TokenState>>, BackendError> {
+    if accounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tp_b58 = base58(token_program);
+    let mut out = Vec::with_capacity(accounts.len());
+    let mut batch_ok = accounts.len() > 1;
+    for chunk in accounts.chunks(10) {
+        if batch_ok && chunk.len() > 1 {
+            let params: Vec<Value> = chunk
+                .iter()
+                .map(|a| json!([{ "account_id": base58(a), "program_account_id": tp_b58 }]))
+                .collect();
+            match rpc.try_batch("getAccountView", &params) {
+                Ok(values) if values.len() == chunk.len() => {
+                    for value in &values {
+                        let bytes =
+                            match vesting_sdk::names::decode_actor_state_value(value, &tp_b58) {
+                                Ok(b) => b,
+                                Err(e) if e.to_string().contains("no state for the program") => {
+                                    Vec::new()
+                                }
+                                Err(e) => return Err(io(e)),
+                            };
+                        if bytes.is_empty() {
+                            out.push(None);
+                        } else {
+                            out.push(borsh::from_slice::<TokenState>(&bytes).map(Some).map_err(
+                                |e| BackendError::Decode(format!("not a token state: {e}")),
+                            )?);
+                        }
+                    }
+                    continue;
+                }
+                Ok(_)
+                | Err(
+                    vesting_sdk::names::RpcError::BatchUnsupported
+                    | vesting_sdk::names::RpcError::BatchRejected,
+                ) => {
+                    batch_ok = false;
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        for acct in chunk {
+            out.push(token_state_rpc(rpc, acct, token_program)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Token holdings of every public account in `accounts` under the canonical token program via `rpc`.
 pub fn token_holdings_rpc(
     rpc: &RpcClient,
@@ -347,10 +405,16 @@ pub fn token_holdings_rpc(
         return Ok(Vec::new());
     };
     let _canonical = canonical_token_program_rpc(rpc, program, token_program)?;
+    let pub_accounts: Vec<AccountId> = accounts
+        .iter()
+        .filter(|a| !a.private)
+        .map(|a| a.id)
+        .collect();
+    let states = token_states_batch_rpc(rpc, &pub_accounts, &tp).map_err(|e| e.to_string())?;
     let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
     let mut out = Vec::new();
-    for account in accounts.iter().filter(|a| !a.private) {
-        let holding = match token_state_rpc(rpc, &account.id, &tp).map_err(|e| e.to_string())? {
+    for (account_id, state) in pub_accounts.into_iter().zip(states.into_iter()) {
+        let holding = match state {
             Some(TokenState::Holding(holding)) => holding,
             _ => continue,
         };
@@ -366,7 +430,7 @@ pub fn token_holdings_rpc(
             .as_ref()
             .and_then(|d| crate::display::clean_token_name(&d.name));
         out.push(AccountTokenHolding {
-            account: account.id,
+            account: account_id,
             definition,
             name,
             balance: holding.balance,
@@ -433,6 +497,7 @@ pub fn token_account_for_rpc(
 
 /// Read existing fixed ATA holdings for each `(owner, definition)` pair under `(ata_program,
 /// token_program)`. Only ATAs that actually exist on chain are returned (`is_ata: true`).
+/// Uses JSON-RPC batching when supported so checking multiple owners × tokens stays fast.
 pub fn ata_holdings_rpc(
     rpc: &RpcClient,
     ata_program: &AccountId,
@@ -442,6 +507,7 @@ pub fn ata_holdings_rpc(
 ) -> Result<Vec<AccountTokenHolding>, String> {
     let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
     let mut out = Vec::new();
+    let mut candidates: Vec<(AccountId, AccountId, AccountId)> = Vec::new();
     let mut seen_atas: Vec<AccountId> = Vec::new();
     for owner in owners {
         for definition in definitions {
@@ -455,32 +521,46 @@ pub fn ata_holdings_rpc(
                 continue;
             }
             seen_atas.push(ata);
-            let holding = match token_state_rpc(rpc, &ata, token_program) {
-                Ok(Some(TokenState::Holding(h))) if *h.definition_id.value() == *definition => h,
-                _ => continue,
-            };
-            let def = if let Some(cached) = defs.get(definition) {
-                cached.clone()
-            } else {
-                let fetched = token_definition_rpc(rpc, token_program, definition)
-                    .ok()
-                    .flatten();
-                defs.insert(*definition, fetched.clone());
-                fetched
-            };
-            let name = def
-                .as_ref()
-                .and_then(|d| crate::display::clean_token_name(&d.name));
-            out.push(AccountTokenHolding {
-                account: ata,
-                definition: *definition,
-                name,
-                balance: holding.balance,
-                total_supply: def.as_ref().map(|d| d.total_supply),
-                is_ata: true,
-                owner: Some(*owner),
-            });
+            candidates.push((ata, *owner, *definition));
         }
+    }
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    let ata_ids: Vec<AccountId> = candidates.iter().map(|(ata, _, _)| *ata).collect();
+    let states = match token_states_batch_rpc(rpc, &ata_ids, token_program) {
+        Ok(states) => states,
+        Err(_) => ata_ids
+            .iter()
+            .map(|ata| token_state_rpc(rpc, ata, token_program).ok().flatten())
+            .collect(),
+    };
+    for ((ata, owner, definition), state) in candidates.into_iter().zip(states.into_iter()) {
+        let holding = match state {
+            Some(TokenState::Holding(h)) if *h.definition_id.value() == definition => h,
+            _ => continue,
+        };
+        let def = if let Some(cached) = defs.get(&definition) {
+            cached.clone()
+        } else {
+            let fetched = token_definition_rpc(rpc, token_program, &definition)
+                .ok()
+                .flatten();
+            defs.insert(definition, fetched.clone());
+            fetched
+        };
+        let name = def
+            .as_ref()
+            .and_then(|d| crate::display::clean_token_name(&d.name));
+        out.push(AccountTokenHolding {
+            account: ata,
+            definition,
+            name,
+            balance: holding.balance,
+            total_supply: def.as_ref().map(|d| d.total_supply),
+            is_ata: true,
+            owner: Some(owner),
+        });
     }
     Ok(out)
 }
@@ -501,8 +581,25 @@ pub fn clock_rpc(rpc: &RpcClient) -> Result<Timestamp, String> {
     Ok(timestamp)
 }
 
+/// Read `(local_id, account)` pairs from an id map JSON file on disk (0 RPCs).
+#[allow(dead_code)]
+pub fn load_id_map_entries(map_path: &Path) -> Vec<(ScheduleId, AccountId)> {
+    let map: IdMap = match std::fs::read(map_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => return Vec::new(),
+    };
+    map.ids
+        .iter()
+        .filter_map(|(&id, hex_addr)| {
+            let addr: AccountId = hex::decode(hex_addr).ok()?.try_into().ok()?;
+            Some((id, addr))
+        })
+        .collect()
+}
+
 /// List known schedules from `map_path` directly via `rpc`, without opening a wallet.
 /// Used while a background wallet job owns `storage.json` so `list()` keeps working.
+/// Uses JSON-RPC batching when the endpoint supports it.
 #[allow(dead_code)]
 pub fn list_checked_rpc(
     rpc: &RpcClient,
@@ -510,55 +607,72 @@ pub fn list_checked_rpc(
     token_program: Option<[u8; 32]>,
     map_path: &Path,
 ) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
-    let map: IdMap = match std::fs::read(map_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
+    let entries = load_id_map_entries(map_path);
     let mut valid = Vec::new();
     let mut hidden = Vec::new();
     let mut cached_canonical: Option<Result<[u8; 32], String>> = None;
-    for (&id, hex_addr) in &map.ids {
-        let Some(address): Option<AccountId> = hex::decode(hex_addr)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-        else {
-            continue;
-        };
-        let Ok(bytes) = actor_state_rpc(rpc, &address, program) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let Ok(state) = borsh::from_slice::<ScheduleState>(&bytes) else {
-            continue;
-        };
-        let Some(schedule) = state.schedule else {
-            continue;
-        };
-        if let Asset::Token {
-            program: tok_prog, ..
-        } = state.asset
-        {
-            let canonical_res = cached_canonical
-                .get_or_insert_with(|| canonical_token_program_rpc(rpc, program, token_program));
-            let reason = match canonical_res {
-                Ok(canonical) if *tok_prog.value() == *canonical => None,
-                Ok(_) => Some(NON_CANONICAL_TOKEN_MSG.to_string()),
-                Err(err) => Some(err.clone()),
-            };
-            if let Some(reason) = reason {
-                hidden.push(json!({
-                    "id": id,
-                    "address": hex::encode(address),
-                    "address_base58": base58(&address),
-                    "token_program": base58(tok_prog.value()),
-                    "reason": reason,
-                }));
-                continue;
+    let mut batch_ok = entries.len() > 1;
+    for chunk in entries.chunks(10) {
+        let states: Vec<Option<ScheduleState>> = if batch_ok && chunk.len() > 1 {
+            let ids: Vec<AccountId> = chunk.iter().map(|(_, a)| *a).collect();
+            match crate::discover::try_read_states_batch(rpc, &ids, program) {
+                Ok(Some(views)) if views.len() == chunk.len() => views,
+                _ => {
+                    batch_ok = false;
+                    chunk
+                        .iter()
+                        .map(|(_, a)| {
+                            actor_state_rpc(rpc, a, program)
+                                .ok()
+                                .filter(|b| !b.is_empty())
+                                .and_then(|b| borsh::from_slice::<ScheduleState>(&b).ok())
+                        })
+                        .collect()
+                }
             }
+        } else {
+            chunk
+                .iter()
+                .map(|(_, a)| {
+                    actor_state_rpc(rpc, a, program)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .and_then(|b| borsh::from_slice::<ScheduleState>(&b).ok())
+                })
+                .collect()
+        };
+        for (&(id, address), state) in chunk.iter().zip(states.into_iter()) {
+            let Some(state) = state else {
+                continue;
+            };
+            let Some(schedule) = state.schedule else {
+                continue;
+            };
+            if let Asset::Token {
+                program: tok_prog, ..
+            } = state.asset
+            {
+                let canonical_res = cached_canonical.get_or_insert_with(|| {
+                    canonical_token_program_rpc(rpc, program, token_program)
+                });
+                let reason = match canonical_res {
+                    Ok(canonical) if *tok_prog.value() == *canonical => None,
+                    Ok(_) => Some(NON_CANONICAL_TOKEN_MSG.to_string()),
+                    Err(err) => Some(err.clone()),
+                };
+                if let Some(reason) = reason {
+                    hidden.push(json!({
+                        "id": id,
+                        "address": hex::encode(address),
+                        "address_base58": base58(&address),
+                        "token_program": base58(tok_prog.value()),
+                        "reason": reason,
+                    }));
+                    continue;
+                }
+            }
+            valid.push((id, schedule, Some(address)));
         }
-        valid.push((id, schedule, Some(address)));
     }
     (valid, hidden)
 }
@@ -848,32 +962,57 @@ impl NamesBackend {
 
     /// List known schedules, separating valid schedules from token schedules hidden because their
     /// token program is not canonical or `(C, V)` is uninitialized (never a silent drop).
+    /// Uses JSON-RPC batching when the endpoint supports it.
     pub fn list_checked(&self) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+        let entries: Vec<(ScheduleId, AccountId)> = self
+            .map
+            .ids
+            .keys()
+            .filter_map(|&id| self.address(id).ok().map(|addr| (id, addr)))
+            .collect();
         let mut valid = Vec::new();
         let mut hidden = Vec::new();
-        for (&id, _) in &self.map.ids {
-            let Ok(address) = self.address(id) else {
-                continue;
-            };
-            let Ok(Some(state)) = self.state_of(&address) else {
-                continue;
-            };
-            let Some(schedule) = state.schedule else {
-                continue;
-            };
-            if let Asset::Token { program, .. } = state.asset {
-                if let Err(reason) = self.verify_asset(&state.asset) {
-                    hidden.push(json!({
-                        "id": id,
-                        "address": hex::encode(address),
-                        "address_base58": base58(&address),
-                        "token_program": base58(program.value()),
-                        "reason": reason,
-                    }));
-                    continue;
+        let mut batch_ok = entries.len() > 1;
+        for chunk in entries.chunks(10) {
+            let states: Vec<Option<ScheduleState>> = if batch_ok && chunk.len() > 1 {
+                let ids: Vec<AccountId> = chunk.iter().map(|(_, a)| *a).collect();
+                match crate::discover::try_read_states_batch(&self.rpc, &ids, &self.program) {
+                    Ok(Some(views)) if views.len() == chunk.len() => views,
+                    _ => {
+                        batch_ok = false;
+                        chunk
+                            .iter()
+                            .map(|(_, a)| self.state_of(a).ok().flatten())
+                            .collect()
+                    }
                 }
+            } else {
+                chunk
+                    .iter()
+                    .map(|(_, a)| self.state_of(a).ok().flatten())
+                    .collect()
+            };
+            for (&(id, address), state) in chunk.iter().zip(states.into_iter()) {
+                let Some(state) = state else {
+                    continue;
+                };
+                let Some(schedule) = state.schedule else {
+                    continue;
+                };
+                if let Asset::Token { program, .. } = state.asset {
+                    if let Err(reason) = self.verify_asset(&state.asset) {
+                        hidden.push(json!({
+                            "id": id,
+                            "address": hex::encode(address),
+                            "address_base58": base58(&address),
+                            "token_program": base58(program.value()),
+                            "reason": reason,
+                        }));
+                        continue;
+                    }
+                }
+                valid.push((id, schedule, Some(address)));
             }
-            valid.push((id, schedule, Some(address)));
         }
         (valid, hidden)
     }
@@ -1846,6 +1985,30 @@ impl ModuleBackend for NamesBackend {
         self.map.ids.insert(id, hex);
         self.persist().map_err(|e| e.to_string())?;
         Ok((id, schedule))
+    }
+
+    fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+        let mut added = 0usize;
+        for account in accounts {
+            if self.knows(account) {
+                continue;
+            }
+            let id = self.next_id();
+            self.map.ids.insert(id, hex::encode(account));
+            added += 1;
+        }
+        if added > 0 {
+            self.persist().map_err(|e| e.to_string())?;
+        }
+        Ok(added)
+    }
+
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        self.map
+            .ids
+            .keys()
+            .filter_map(|&id| self.address(id).ok().map(|addr| (id, addr)))
+            .collect()
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {

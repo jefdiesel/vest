@@ -32,6 +32,15 @@ pub trait ModuleBackend: Backend {
     ) -> Result<(ScheduleId, Option<Schedule>), String> {
         self.import_account(account).map(|id| (id, None))
     }
+    /// Register already-verified canonical schedule accounts from the chain scan into the local
+    /// id map with zero network reads (persisting once). Returns how many new accounts were added.
+    fn register_known_accounts(&mut self, _accounts: &[AccountId]) -> Result<usize, String> {
+        Ok(0)
+    }
+    /// Snapshot of all `(local_id, account)` entries currently in the local id map (0 RPCs).
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        Vec::new()
+    }
     /// The on-chain account of a schedule id, when there is one.
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId>;
     /// The local id of an already-imported schedule account, when known.
@@ -70,6 +79,14 @@ impl ModuleBackend for vesting_sdk::LezBackend {
         account: AccountId,
     ) -> Result<(ScheduleId, Option<Schedule>), String> {
         vesting_sdk::LezBackend::import_with_state(self, account).map_err(|e| e.to_string())
+    }
+
+    fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+        vesting_sdk::LezBackend::register_known(self, accounts).map_err(|e| e.to_string())
+    }
+
+    fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+        vesting_sdk::LezBackend::id_map_entries(self)
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {

@@ -46,7 +46,15 @@ pub const RANGE: u64 = 100;
 /// Between two RPC calls of a scan (safely within rpc_guard's 3 req/s and the public 50/10 s limit).
 pub const GAP: Duration = Duration::from_millis(350);
 /// Schedules one call imports (each reads the account directly via RPC with no wallet sync).
-pub const IMPORTS_PER_CALL: usize = 20;
+/// Kept within [`MAX_READS_PER_CALL`] and [`BUDGET`] so large wallets never starve user reads.
+pub const IMPORTS_PER_CALL: usize = 8;
+/// Maximum network RPC reads one `discover()` call may issue (at `rpc_guard`'s 3 req/s this stays
+/// inside [`BUDGET`] = 4 s whatever the wallet size, and keeps mocked/fast RPC tests bounded too).
+pub const MAX_READS_PER_CALL: usize = 12;
+/// Maximum imported schedules read live per `list()` call when a fresh chain scan already holds
+/// the decoded schedule states; larger wallets serve clean schedules from the scan state in 0 RPCs
+/// and only live-read recently acted or missing schedules.
+pub const LIST_LIVE_THRESHOLD: usize = 10;
 /// Maximum `getAccountView` requests combined into a single JSON-RPC batch call.
 pub const VIEW_BATCH_SIZE: usize = 10;
 /// Wall time one call may spend reading before it answers (the app calls again). Kept short so

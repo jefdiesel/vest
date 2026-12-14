@@ -2461,22 +2461,27 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     between("function askGrave(", "function doGrave()").includes("readChain()") && !between("function askGrave(", "function doGrave()").includes('if (kind === "cancel") readChain()'),
   ], [true, true, true, true]);
 
-  // Item 7: the earlier Vest is said while it is scanned after the current one reached the tip.
-  const earlierScan = { done: false, from_block: 12897, to_block: 12897, tip: 12897, earlier: [{ program: "H4", from_block: 5000, to_block: 6200, floor: 2690, done: false }] };
-  check("vt2 item 7: \"in the earlier Vest (block X of Y)\" once the current Vest is at the tip", [
+  // Item 7 (updated by Job L #4): the headline always reports the current deployment's progress and
+  // count; an earlier deployment is a second, smaller line only while it is still scanning.
+  const earlierScan = { done: false, from_block: 12897, to_block: 12897, tip: 12897, known: 200, own_known: 200, earlier: [{ program: "H4", from_block: 5000, to_block: 6200, floor: 2690, done: false, known: 0 }] };
+  check("vt2 item 7 / Job L #4: headline stays on current Vest; earlier Vest has its own second line only while scanning", [
     L.scanWaitLine(earlierScan),
     L.scanLine(earlierScan),
-    L.scanWaitLine({ ...earlierScan, earlier: [{ from_block: null, to_block: null, done: false }] }),
+    L.earlierScanLine(earlierScan),
+    L.earlierScanLine({ ...earlierScan, earlier: [{ from_block: null, to_block: null, done: false }] }),
     L.scanWaitLine({ ...earlierScan, to_block: 9000 }),
-    L.scanWaitLine({ ...earlierScan, earlier: [{ to_block: 12897, done: true }] }),
+    L.earlierScanLine({ ...earlierScan, earlier: [{ to_block: 12897, done: true }] }),
     L.scanLine({ ...earlierScan, done: true }),
+    L.earlierScanLine({ ...earlierScan, done: true }),
     L.scanWaitLine({ done: false, from_block: 0, to_block: 12000, tip: 345678 }),
   ], [
-    "Up to block 6,200 of 12,897 · 0 found (earlier Vest)",
-    "Up to block 6,200 of 12,897 · 0 found (earlier Vest)",
-    "Still looking for schedules on the chain… in the earlier Vest",
-    "Up to block 9,000 of 12,897 · 0 found",
-    "Up to block 12,897 of 12,897 · 0 found",
+    "Up to block 12,897 of 12,897 · 200 found",
+    "Up to block 12,897 of 12,897 · 200 found",
+    "Earlier Vest: up to block 6,200 of 12,897 · 0 found",
+    "Earlier Vest: looking for schedules on the chain…",
+    "Up to block 9,000 of 12,897 · 200 found",
+    "",
+    "",
     "",
     "Up to block 12,000 of 345,678 · 0 found",
   ]);
@@ -2867,13 +2872,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     cancelBlock.includes("if (setupSent) say(msg, false, \"\", false, setupTx, true)") && cancelBlock.includes("else say(msg)"),
   ], [true, true]);
 
-  // Item 4: Choice label wraps at every width, 2-line max + elide on wide, keeping detail on the right.
+  // Item 4 (updated by Job L #5): Choice label wraps cleanly at every width without eliding amount/payer.
   const choiceBlock = between("component Choice: Rectangle", "component ChoiceInline");
   const choiceLabelBlock = choiceBlock.slice(choiceBlock.indexOf("text: choice.label"), choiceBlock.indexOf('objectName: "vest.choiceMark"'));
-  check("0.10.6 item 4: Choice label wraps at every width with two-line elide on wide screens", [
-    choiceLabelBlock.includes("wrapMode: Text.Wrap"),
-    choiceLabelBlock.includes("maximumLineCount: choice.narrow ? 8 : 2"),
-    choiceLabelBlock.includes("elide: choice.narrow ? Text.ElideNone : Text.ElideRight"),
+  check("0.10.6 item 4 / Job L #5: Choice label wraps at every width without cutting off amount and payer", [
+    choiceLabelBlock.includes("wrapMode: Text.WrapAtWordBoundaryOrAnywhere"),
+    choiceLabelBlock.includes("elide: Text.ElideNone"),
+    !choiceLabelBlock.includes("Text.ElideRight"),
     !choiceLabelBlock.includes("Text.NoWrap"),
   ], [true, true, true, true]);
 
@@ -4720,4 +4725,236 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.addScheduleByCodeShown("claimable", false),
     L.addScheduleByCodeShown("unvested", false),
   ], [true, true, true, false, false, false]);
+}
+
+// ── Job L: Large-wallet responsiveness, no blanking on wallet open, 60 s user-read timeout,
+//           separate earlier scan line, long row wrapping, stable "Acting for …" ─────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (start, end) => qml.slice(qml.indexOf(start), qml.indexOf(end));
+
+  // Item 1 (JS side): list and show are interactive user reads alongside token_setup_plan and pre_claim_summary.
+  check("Job L #1: isUserReadMethod prioritizes token_setup_plan, pre_claim_summary, list, show, and token_holdings over discover", [
+    L.isUserReadMethod("token_setup_plan"),
+    L.isUserReadMethod("pre_claim_summary"),
+    L.isUserReadMethod("list"),
+    L.isUserReadMethod("show"),
+    L.isUserReadMethod("token_holdings"),
+    L.isUserReadMethod("discover"),
+  ], [true, true, true, true, true, false]);
+
+  // Item 2: Opening a wallet on top of read-only schedules keeps them visible while accounts load
+  // and immediately re-labels / filters them when wallet accounts arrive (never blanking to []).
+  const W1 = "11".repeat(32);
+  const W2 = "22".repeat(32);
+  const OTHER = "99".repeat(32);
+  const SADDR1 = "FTCR7N11111111111111111111111111111111111CCa";
+  const SADDR2 = "GUDR8P22222222222222222222222222222222222DDb";
+  const roMine = L.fromModule({
+    id: SADDR1,
+    address: "aa".repeat(32),
+    address_base58: SADDR1,
+    read_only: true,
+    creator: OTHER,
+    beneficiary: W1,
+    cancel_authority: OTHER,
+    milestone_authority: OTHER,
+    token: "00".repeat(32),
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const roOther = L.fromModule({
+    id: SADDR2,
+    address: "bb".repeat(32),
+    address_base58: SADDR2,
+    read_only: true,
+    creator: OTHER,
+    beneficiary: OTHER,
+    cancel_authority: OTHER,
+    milestone_authority: OTHER,
+    token: "00".repeat(32),
+    total: "200",
+    claimed: "0",
+    claimable: "200",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const roList = [roMine, roOther];
+  const relabeled = L.relabelSchedulesForWallet(roList, [{ id: W1, base58: L.base58Of(W1), private: false }]);
+  const walletList = [Object.assign({}, relabeled[0], { id: 7, read_only: false })];
+  check("Job L #2: opening a wallet keeps read-only rows visible until accounts arrive, then re-labels and filters without blanking", [
+    L.visibleSchedules(roList, "claimable", false, false).length,
+    // Wallet just opened (hasSigner=true) before accounts loaded: list does NOT blank to 0!
+    L.visibleSchedules(roList, "claimable", true, false).length,
+    L.visibleRecipientSchedules(roList, true, false).length,
+    L.visibleMenuItems(roList, true, false)[0].count,
+    // Once wallet accounts arrive, relabelSchedulesForWallet marks mine and filters cleanly:
+    relabeled[0].mine.beneficiary,
+    relabeled[1].mine.beneficiary,
+    L.visibleSchedules(relabeled, "claimable", true, true).length,
+    L.visibleMenuItems(relabeled, true, true)[0].count,
+    // When list() replaces base58 read-only id with numeric id, selection follows by address_base58:
+    L.findScheduleMatch(walletList, SADDR1, SADDR1).id,
+    qml.includes("Logic.relabelSchedulesForWallet(schedules, accounts)"),
+    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded)"),
+  ], [2, 2, 2, 2, true, false, 1, 1, 7, true, true]);
+
+  // Item 3: 60 s timeout watchdog for user reads + receiverTokenStatus recovers from timeout with button enabled.
+  const pendingReads = {
+    "1": { id: "1", method: "token_holdings", startedAt: 1000, timeout: 60000 },
+    "2": { id: "2", method: "pre_claim_summary", startedAt: 20000, timeout: 60000 },
+    "3": { id: "3", method: "check_token", startedAt: 1000, timeout: 30000 },
+  };
+  const TOK_N = "c4".repeat(32);
+  const tokSched = L.fromModule({
+    id: 5,
+    beneficiary: W1,
+    token: TOK_N,
+    token_base58: L.base58Of(TOK_N),
+    token_name: "Names",
+    kind: { type: "linear", start: 0, end: 10 },
+    claimable: "100",
+    mine: { beneficiary: true },
+  });
+  const recvLoading = L.receiverTokenStatus(tokSched, [], false, [], "wallet", false, {}, true, null, "");
+  const recvTimedOut = L.receiverTokenStatus(tokSched, [], false, [], "wallet", false, {}, true, null, L.USER_READ_TIMEOUT_LINE);
+  check("Job L #3: 60 s user-read timer expires stalled reads and receiverTokenStatus stops endless Checking… with button enabled", [
+    L.USER_READ_TIMEOUT_MS,
+    L.USER_READ_TIMEOUT_LINE,
+    L.expiredUserReadIds(pendingReads, 30999),
+    L.expiredUserReadIds(pendingReads, 31000),
+    L.expiredUserReadIds(pendingReads, 60999),
+    L.expiredUserReadIds(pendingReads, 61000),
+    L.expiredUserReadIds(pendingReads, 80000),
+    L.userReadErrorText({ ok: false, timeout: true, error: "raw" }),
+    L.userReadErrorText({ ok: false, unclear: true, error: "No answer from module" }),
+    L.userReadErrorText({ ok: false, error: "timed out waiting" }),
+    recvLoading.loading,
+    recvLoading.ready,
+    recvLoading.line,
+    recvTimedOut.loading,
+    recvTimedOut.error,
+    recvTimedOut.ready,
+    recvTimedOut.line,
+    qml.includes("id: userReadTimeoutTimer"),
+    qml.includes("Logic.expiredUserReadIds(pendingUserReads, nowMs, Logic.USER_READ_TIMEOUT_MS)"),
+    qml.includes('objectName: "vest.receiverTokenRetryLink"'),
+  ], [
+    60000,
+    "The network did not answer. Try again.",
+    [],
+    ["3"],
+    ["3"],
+    ["1", "3"],
+    ["1", "2", "3"],
+    "The network did not answer. Try again.",
+    "The network did not answer. Try again.",
+    "The network did not answer. Try again.",
+    true,
+    false,
+    "Checking your wallet for a Names account…",
+    false,
+    true,
+    true,
+    "The network did not answer. Try again.",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Headline scan line is always the current deployment; earlier deployment is a second, smaller line only while scanning.
+  const scanCurAtTipEarlierBusy = {
+    done: false,
+    from_block: 16532,
+    to_block: 16532,
+    tip: 16532,
+    known: 204,
+    pending: 0,
+    own_done: true,
+    own_known: 204,
+    own_pending: 0,
+    earlier: [{ program: "H4", from_block: 2690, to_block: 5410, tip: 16532, done: false, known: 0, pending: 2 }],
+  };
+  const scanBothDone = Object.assign({}, scanCurAtTipEarlierBusy, {
+    done: true,
+    earlier: [{ program: "H4", from_block: 2690, to_block: 16532, done: true, known: 0, pending: 0 }],
+  });
+  check("Job L #4: headline scan line stays on current deployment; earlier deployment has its own smaller line only while scanning", [
+    L.scanLine(scanCurAtTipEarlierBusy),
+    L.scanLine(scanCurAtTipEarlierBusy).includes("earlier Vest"),
+    L.earlierScanLine(scanCurAtTipEarlierBusy),
+    L.earlierScanStatusLine(scanCurAtTipEarlierBusy, null, false),
+    L.earlierScanLine(scanBothDone),
+    L.earlierScanStatusLine(scanBothDone, scanCurAtTipEarlierBusy, true),
+    qml.includes('objectName: "vest.earlierScanStatus"'),
+    qml.includes("font.pixelSize: look.px(12)"),
+  ], [
+    "Up to block 16,532 of 16,532 · 204 found",
+    false,
+    "Earlier Vest: up to block 5,410 of 16,532 · 0 found, 2 still loading",
+    "Earlier Vest: up to block 5,410 of 16,532 · 0 found, 2 still loading",
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 5: Long schedule rows wrap cleanly without eliding amount/payer, and read-only rows don't duplicate a 44-char address.
+  const roLong = L.fromModule({
+    id: SADDR1,
+    address_base58: SADDR1,
+    read_only: true,
+    kind: { type: "linear", start: 0, end: 10 },
+    token: TOK_N,
+    token_base58: L.base58Of(TOK_N),
+    token_name: "Names",
+    total: "137",
+    total_display: "137 Names",
+    creator: W1,
+  });
+  const choiceBlock = between("component Choice: Rectangle", "component ChoiceInline");
+  check("Job L #5: Choice wraps long schedule labels without eliding and read-only rows shorten their address once", [
+    L.scheduleName(roLong),
+    L.scheduleHeading(roLong),
+    L.scheduleTitle(roLong),
+    choiceBlock.includes("wrapMode: Text.WrapAtWordBoundaryOrAnywhere"),
+    choiceBlock.includes("elide: Text.ElideNone"),
+    choiceBlock.includes("Text.ElideRight"),
+    choiceBlock.includes("maximumLineCount:"),
+  ], [
+    "Schedule FTCR7N…1CCa",
+    "Schedule FTCR7N…1CCa",
+    "Schedule FTCR7N…1CCa · evenly · 137 Names",
+    true,
+    true,
+    false,
+    false,
+  ]);
+
+  // Item 6: "Acting for …" stays pinned to the wallet's chosen/default account until the user changes it.
+  const acctA = { id: W1, base58: L.base58Of(W1), private: false, balance: "100" };
+  const acctB = { id: W2, base58: L.base58Of(W2), private: false, balance: "200" };
+  const acctC = { id: OTHER, base58: L.base58Of(OTHER), private: false, balance: "300" };
+  const refreshedShuffled = L.stabilizeAccountOrder([acctA, acctB], [acctB, acctC, Object.assign({}, acctA, { balance: "999" })]);
+  const actingForBlock = between("readonly property string actingForText:", "readonly property string newText:");
+  check("Job L #6: Acting for stays on wallet chosen/default account across selection changes and account refreshes", [
+    refreshedShuffled.map(a => a.id),
+    refreshedShuffled[0].balance,
+    L.actingForLine(refreshedShuffled, {}, [acctA.id]),
+    L.actingForLine(refreshedShuffled, {}, [acctB.id]),
+    actingForBlock.includes("selected.beneficiary"),
+    actingForBlock.includes("cCreator ? [cCreator] : []"),
+    qml.includes("accounts = Logic.stabilizeAccountOrder(accounts, list || [])"),
+  ], [
+    [W1, W2, OTHER],
+    "999",
+    "Acting for " + L.short(acctA.base58) + " and 2 more",
+    "Acting for " + L.short(acctB.base58) + " and 2 more",
+    false,
+    true,
+    true,
+  ]);
 }

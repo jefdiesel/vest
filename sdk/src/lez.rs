@@ -1041,6 +1041,7 @@ mod backend_impl {
 
         /// List known schedules, separating valid schedules from token schedules hidden because
         /// their token program is not canonical or `(C, V)` is uninitialized.
+        /// Reads directly via JSON-RPC (no wallet sync) and uses JSON-RPC batches when supported.
         pub fn list_checked(
             &self,
         ) -> (
@@ -1049,15 +1050,67 @@ mod backend_impl {
         ) {
             let mut valid = Vec::new();
             let mut hidden = Vec::new();
-            let Ok(wallet) = self.wallet() else {
+            let entries: Vec<(ScheduleId, AccountId)> = self
+                .map
+                .ids
+                .keys()
+                .filter_map(|&id| self.address_of(id).ok().map(|addr| (id, addr)))
+                .collect();
+            if entries.is_empty() {
                 return (valid, hidden);
-            };
+            }
+            // Prefetch uncached entries in JSON-RPC batches of 10 when the endpoint supports it.
+            let mut uncached: Vec<AccountId> = Vec::new();
+            for &(_, address) in &entries {
+                let fresh = self.reads.lock().ok().is_some_and(|reads| {
+                    reads
+                        .get(&address)
+                        .is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(3))
+                });
+                if !fresh {
+                    uncached.push(address);
+                }
+            }
+            if uncached.len() > 1 {
+                let client = self.rpc_client();
+                let prog_str = self.program.to_string();
+                'batch: for chunk in uncached.chunks(10) {
+                    let params: Vec<serde_json::Value> = chunk
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!([{
+                                "account_id": a.to_string(),
+                                "program_account_id": prog_str
+                            }])
+                        })
+                        .collect();
+                    match client.try_batch("getAccountView", &params) {
+                        Ok(values) if values.len() == chunk.len() => {
+                            let now = std::time::Instant::now();
+                            for (addr, value) in chunk.iter().zip(values.iter()) {
+                                let bytes =
+                                    match logos_rpc::decode_actor_state_value(value, &prog_str) {
+                                        Ok(b) => b,
+                                        Err(e)
+                                            if e.to_string()
+                                                .contains("no state for the program") =>
+                                        {
+                                            Vec::new()
+                                        }
+                                        Err(_) => continue,
+                                    };
+                                if let (true, Ok(mut reads)) = (self.caching, self.reads.lock()) {
+                                    reads.insert(*addr, (now, bytes));
+                                }
+                            }
+                        }
+                        _ => break 'batch,
+                    }
+                }
+            }
             let mut cached_cfg: Option<Result<Option<ConfigState>, String>> = None;
-            for (&id, _) in &self.map.ids {
-                let Ok(address) = self.address_of(id) else {
-                    continue;
-                };
-                let Ok(Some(chain)) = self.chain_state(&wallet, address) else {
+            for (id, address) in entries {
+                let Ok(Some(chain)) = self.chain_state_rpc(address) else {
                     continue;
                 };
                 let Some(schedule) = chain.schedule else {
@@ -1065,8 +1118,7 @@ mod backend_impl {
                 };
                 if let Asset::Token { program, .. } = chain.asset {
                     let cfg_res = cached_cfg.get_or_insert_with(|| {
-                        self.read_on_chain_config(&wallet)
-                            .map_err(|e| e.to_string())
+                        self.read_on_chain_config_rpc().map_err(|e| e.to_string())
                     });
                     match cfg_res {
                         Err(err) => {
@@ -1116,6 +1168,33 @@ mod backend_impl {
                 valid.push((id, schedule, chain.asset));
             }
             (valid, hidden)
+        }
+
+        /// Snapshot of all `(local_id, account)` entries currently in this backend's id map (0 RPCs).
+        pub fn id_map_entries(&self) -> Vec<(ScheduleId, [u8; 32])> {
+            self.map
+                .ids
+                .keys()
+                .filter_map(|&id| self.address_of(id).ok().map(|a| (id, a.into_value())))
+                .collect()
+        }
+
+        /// Assign local IDs to already-verified canonical schedule accounts from the chain scan
+        /// with zero network reads, persisting the id map once if anything changed.
+        pub fn register_known(&mut self, accounts: &[[u8; 32]]) -> Result<usize, BackendError> {
+            let mut added = 0usize;
+            for account in accounts {
+                if self.id_of(account).is_some() {
+                    continue;
+                }
+                let id = self.next_id();
+                self.map.ids.insert(id, hex::encode(account));
+                added += 1;
+            }
+            if added > 0 {
+                self.persist()?;
+            }
+            Ok(added)
         }
 
         /// Record an existing schedule account under a local id (a beneficiary on another machine).
@@ -2430,8 +2509,13 @@ mod backend_impl {
         pub fn wallet_accounts(&self) -> Result<Vec<([u8; 32], bool, u128)>, BackendError> {
             let wallet = self.wallet()?;
             let chain = wallet.storage().key_chain();
-            let public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
-            let private: Vec<AccountId> = chain.private_account_ids().map(|(id, _)| id).collect();
+            let mut public: Vec<AccountId> = chain.public_account_ids().map(|(id, _)| id).collect();
+            let mut private: Vec<AccountId> =
+                chain.private_account_ids().map(|(id, _)| id).collect();
+            // Sort deterministically so HashMap iteration order in KeyChain never shuffles the
+            // wallet's default account across refreshes ("Acting for …").
+            public.sort_by_key(|a| *a.value());
+            private.sort_by_key(|a| *a.value());
             let mut out = Vec::with_capacity(public.len() + private.len());
             for (ids, is_private) in [(public, false), (private, true)] {
                 for id in ids {

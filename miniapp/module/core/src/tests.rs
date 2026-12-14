@@ -3221,14 +3221,15 @@ fn wallet_mode_check_token_and_token_holdings_read_via_rpc() {
     assert_eq!(good["name"], "GOLD");
     assert_eq!(good["definition"], names::base58(&tok_def));
 
-    // token_holdings reads both public accounts (1 and 2) in wallet-folder mode.
+    // token_holdings reads both public accounts (1 and 2) in wallet-folder mode (batched first,
+    // then token definition lookup).
     rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
     rpc.push_ok(
         "getAccountView",
         token_holding_answer(&tok_prog, tok_def, 750),
     );
-    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
     rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
+    rpc.push_ok("getAccountView", token_definition_answer(&tok_prog, "GOLD"));
     let holdings = parse(module.token_holdings());
     assert_eq!(holdings["ok"], true, "{holdings}");
     assert_eq!(holdings["token_program"], names::base58(&tok_prog));
@@ -5468,12 +5469,12 @@ fn job_k_two_owners_in_one_wallet_never_share_fixed_account_and_holdings_lists_b
     ); // ata_d holding
     rpc.push_ok(
         "getAccountView",
-        token_definition_answer(&tok_prog, "Names"),
-    ); // definition lookup for ata_d
-    rpc.push_ok(
-        "getAccountView",
         token_holding_answer(&tok_prog, tok_def, 180),
     ); // ata_r holding
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    ); // definition lookup (once for both ATAs)
     let holdings_reply = parse(module.token_holdings());
     assert_eq!(holdings_reply["ok"], true, "{holdings_reply}");
     let rows = holdings_reply["holdings"].as_array().unwrap();

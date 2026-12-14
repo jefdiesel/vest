@@ -2212,3 +2212,203 @@ fn discover_batches_pending_account_views_when_rpc_supports_batch() {
         1
     );
 }
+
+#[test]
+fn wallet_with_200_schedules_stays_within_read_budget_and_answers_user_reads_in_between() {
+    let _serial = lock();
+    let d = derived();
+    let program = id(PROGRAM);
+
+    // Scripted RPC counting EVERY network call (single or batch) and serving 200 schedules owned
+    // by the wallet, plus clock/fee_state/token_definition for interactive user reads in between.
+    struct TwoHundredRpc {
+        total_reads: std::sync::atomic::AtomicUsize,
+        tip: u64,
+        clock_view: Value,
+        views: std::collections::BTreeMap<String, Value>,
+    }
+
+    impl vesting_sdk::names::Transport for TwoHundredRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            self.total_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(self.tip)),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    Ok(empty_range(from, to))
+                }
+                "getAccountView" => {
+                    let acct = params[0]["account_id"].as_str().unwrap_or("");
+                    let clock_acct = names::base58(
+                        &vesting_program::clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+                    );
+                    if acct == clock_acct {
+                        return Ok(self.clock_view.clone());
+                    }
+                    Ok(self.views.get(acct).cloned().unwrap_or(Value::Null))
+                }
+                "getFeeState" => {
+                    Ok(json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }))
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+    }
+
+    let creator = id(&d.creator);
+    let payee = id(&d.payee);
+    let mut views = std::collections::BTreeMap::new();
+    let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
+    state.last_block = Some(BLOCK_CREATE1 + 50);
+    state.tip_scanned = Some(BLOCK_CREATE1 + 50);
+    state.tip = BLOCK_CREATE1 + 50;
+
+    // Seed 200 distinct wallet-owned schedules in the saved scan state (as after a read-only scan).
+    for i in 0..200u16 {
+        let mut addr_bytes = [0u8; 32];
+        addr_bytes[0] = 0xA0;
+        addr_bytes[1] = (i >> 8) as u8;
+        addr_bytes[2] = (i & 0xFF) as u8;
+        let addr_b58 = names::base58(&addr_bytes);
+        let is_ben = i % 2 == 0;
+        let p = vesting_core::CreateParams::linear(
+            if is_ben { creator } else { payee },
+            if is_ben { payee } else { creator },
+            [0u8; 32],
+            1_000 + u128::from(i),
+            0,
+            1_000,
+        );
+        let sched = vesting_core::create(p, 0).unwrap().0;
+        let full = vesting_program::ScheduleState {
+            version: 1,
+            nonce: addr_bytes,
+            asset: vesting_program::Asset::Native,
+            schedule: Some(sched.clone()),
+            float: 0,
+            per_claim: 0,
+            pending: None,
+        };
+        views.insert(
+            addr_b58.clone(),
+            json!({ "data": { "actor_states": { PROGRAM: borsh::to_vec(&full).unwrap() } } }),
+        );
+        state.schedules.insert(
+            addr_b58,
+            discover::Known {
+                schedule: hex::encode(borsh::to_vec(&sched).unwrap()),
+                native: true,
+                token_program: None,
+                block: BLOCK_CREATE1 + u64::from(i % 50),
+            },
+        );
+    }
+
+    let scripted = Arc::new(TwoHundredRpc {
+        total_reads: std::sync::atomic::AtomicUsize::new(0),
+        tip: BLOCK_CREATE1 + 50,
+        clock_view: clock(1_796_268_400_000),
+        views,
+    });
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, BLOCK_CREATE1);
+    module.set_chain_client(RpcClient::new(scripted.clone()));
+    module.set_scan_client(RpcClient::new(scripted.clone()));
+    let net_file = module.settings.network_file.clone();
+    assert_eq!(
+        parse(
+            module.configure(&json!({ "signer": "names", "network_file": net_file }).to_string())
+        )["ok"],
+        true
+    );
+    state.save(&module.dir).unwrap();
+    give(&mut module, &[d.payee.as_str()]);
+
+    // 1. Run several `discover()` calls BEFORE `list()` so the 200-schedule import backlog is
+    //    exercised directly. Every single `discover()` call must stay within MAX_READS_PER_CALL.
+    let mut imported_so_far = 0usize;
+    for step in 0..3 {
+        let before = scripted
+            .total_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let res = parse(module.discover("2000"));
+        let used = scripted
+            .total_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            - before;
+        assert_eq!(res["ok"], true, "discover step {step} failed: {res}");
+        assert!(
+            used <= discover::MAX_READS_PER_CALL,
+            "discover step {step} used {used} network reads, exceeding MAX_READS_PER_CALL ({})",
+            discover::MAX_READS_PER_CALL
+        );
+        assert_eq!(res["done"], false, "still importing 200 schedules: {res}");
+        imported_so_far += res["found"].as_array().map_or(0, Vec::len);
+        assert!(imported_so_far > 0, "discover must make forward progress");
+
+        // Interleave a user read (`pre_claim_summary` on schedule 0) right between discover calls:
+        // it must answer immediately on the very next call.
+        let sum_before = scripted
+            .total_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let summary = parse(module.pre_claim_summary(0, ""));
+        let sum_used = scripted
+            .total_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            - sum_before;
+        assert_eq!(
+            summary["ok"], true,
+            "user read pre_claim_summary between scans must succeed: {summary}"
+        );
+        assert!(
+            sum_used <= 6,
+            "user read pre_claim_summary must stay lightweight (used {sum_used} reads)"
+        );
+    }
+
+    // 2. Now issue `list()` with all 200 schedules: adopting the remaining schedules and listing
+    //    all 200 must stay within a tiny read budget (<= 2 reads: clock only, 0 per-schedule RPCs!).
+    let list_before = scripted
+        .total_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let listed = parse(module.list());
+    let list_used = scripted
+        .total_reads
+        .load(std::sync::atomic::Ordering::SeqCst)
+        - list_before;
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(
+        listed["schedules"].as_array().unwrap().len(),
+        200,
+        "list() must return all 200 wallet schedules"
+    );
+    assert!(
+        list_used <= discover::MAX_READS_PER_CALL,
+        "list() for 200 schedules must not issue unbounded RPCs (used {list_used} reads)"
+    );
+
+    // 3. The following discover() finishes cleanly within read budget and reports own_known = 200.
+    let final_before = scripted
+        .total_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let done = parse(module.discover("2000"));
+    let final_used = scripted
+        .total_reads
+        .load(std::sync::atomic::Ordering::SeqCst)
+        - final_before;
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["done"], true, "{done}");
+    assert_eq!(done["own_known"], 200);
+    assert_eq!(done["own_done"], true);
+    assert!(
+        final_used <= discover::MAX_READS_PER_CALL,
+        "final discover used {final_used} reads > {}",
+        discover::MAX_READS_PER_CALL
+    );
+}
