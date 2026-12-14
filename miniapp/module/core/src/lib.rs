@@ -1884,7 +1884,7 @@ impl Module {
         self.wallet_open = false;
         self.wallet_locked = false;
         match self.open_inner(!wallet_action) {
-            Ok(()) => self.settings(),
+            Ok(()) => self.settings_with_cached_schedules(self.wallet_open),
             Err(OpenError::Network(error)) => {
                 // Names mode (and all network/RPC/zone errors) returns exactly what 0.10.6 did.
                 let safe = if self.names_mode() {
@@ -1938,6 +1938,7 @@ impl Module {
         self.scan_chain_cache = None;
         self.scan_batch_supported = None;
         self.last_accounts.clear();
+        self.names_accounts.clear();
         self.wallet_open = false;
         self.wallet_locked = false;
         self.private_claim_jobs.clear();
@@ -1953,10 +1954,244 @@ impl Module {
             return fail(format!("could not save the settings: {e}"));
         }
         match self.open_inner(true) {
-            Ok(()) => self.settings(),
+            Ok(()) => self.settings_with_cached_schedules(true),
             Err(error) => {
                 self.status = error.into_message();
                 self.settings()
+            }
+        }
+    }
+
+    /// Return `settings()` enriched with zero-RPC `cached_schedules` / `cached_names` /
+    /// `cached_time` from the saved `ScanState` files when `include_cached` is true, so wallet
+    /// opens, wallet switches, and "Stop using this folder" populate the list at once without
+    /// waiting for a network `list()` round-trip.
+    fn settings_with_cached_schedules(&mut self, include_cached: bool) -> String {
+        let base = self.settings();
+        if !include_cached {
+            return base;
+        }
+        let mine: Vec<AccountId> = if self.wallet_open {
+            self.last_accounts.iter().map(|a| a.id).collect()
+        } else {
+            Vec::new()
+        };
+        let Some((rows, labels, now)) = self.cached_schedules_from_scan(&mine) else {
+            return base;
+        };
+        let mut answer: Value = serde_json::from_str(&base).unwrap_or_default();
+        answer["cached_schedules"] = json!(rows);
+        answer["cached_names"] = json!(labels);
+        answer["cached_time"] = json!(now);
+        answer.to_string()
+    }
+
+    /// Cached token display label with zero network reads (profile symbol or already-cached name).
+    fn cached_token_name(&self, token: &AccountId) -> Option<String> {
+        if *token == [0u8; 32] {
+            return None;
+        }
+        if let Some(listed) = display::listed(token) {
+            return Some(listed.symbol);
+        }
+        self.token_names.get(token).cloned()
+    }
+
+    /// Build immediate schedule rows directly from saved `vesting-discover*.json` scan files with
+    /// zero network RPCs:
+    /// - When `mine` is non-empty (wallet open / wallet switch): adopts matching canonical
+    ///   schedules into the active deployment id map(s) and returns all matching wallet rows.
+    /// - When `mine` is empty (read-only mode after closing a wallet): returns all canonical
+    ///   schedules found on chain with no wallet filter.
+    fn cached_schedules_from_scan(
+        &mut self,
+        mine: &[AccountId],
+    ) -> Option<(Vec<Value>, serde_json::Map<String, Value>, u64)> {
+        let own = self.network.clone()?;
+        let now = self.last_chain_now.unwrap_or_else(now_epoch_ms);
+        let mut labels = serde_json::Map::new();
+        let mut rows = Vec::new();
+        if mine.is_empty() {
+            self.append_readonly_scanned_cached(&own, now, &mut labels, &mut rows);
+            return Some((rows, labels, now));
+        }
+        if !self.wallet_job_running() {
+            self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, mine);
+        }
+        self.append_wallet_scanned_cached(
+            &own,
+            discover::STATE_FILE,
+            mine,
+            now,
+            None,
+            &mut labels,
+            &mut rows,
+        );
+        for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
+            let Some(program) = earlier.program else {
+                continue;
+            };
+            let file = discover::earlier_state_file(&program);
+            let net = earlier.clone();
+            let _ = self.on_earlier(earlier, |m| {
+                if !m.wallet_job_running() {
+                    m.adopt_known_wallet_schedules(&net, &file, mine);
+                }
+                m.append_wallet_scanned_cached(
+                    &net,
+                    &file,
+                    mine,
+                    now,
+                    Some(slot),
+                    &mut labels,
+                    &mut rows,
+                );
+            });
+        }
+        Some((rows, labels, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_wallet_scanned_cached(
+        &self,
+        dep: &Network,
+        file: &str,
+        mine: &[AccountId],
+        now: u64,
+        earlier_slot: Option<usize>,
+        labels: &mut serde_json::Map<String, Value>,
+        rows: &mut Vec<Value>,
+    ) {
+        let Some(program) = dep.program else {
+            return;
+        };
+        let state = discover::ScanState::load_from(&self.dir, file).filter(|s| {
+            s.program == b58(&program)
+                && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+        });
+        let Some(state) = state else {
+            return;
+        };
+        let canonical_b58 = dep.token_program.map(|p| b58(&p));
+        for (address, known) in &state.schedules {
+            if !known.is_canonical(canonical_b58.as_deref()) {
+                continue;
+            }
+            let (Some(account), Some(schedule)) = (discover::parse_b58(address), known.decoded())
+            else {
+                continue;
+            };
+            if !involves(&schedule, mine) {
+                continue;
+            }
+            let local_id = self
+                .client
+                .as_ref()
+                .and_then(|c| c.backend().schedule_id(&account));
+            for who in [
+                schedule.creator,
+                schedule.beneficiary,
+                schedule.cancel_authority,
+                schedule.milestone_authority,
+            ] {
+                if let Some(name) = self.book.label(&who) {
+                    labels.insert(hex::encode(who), json!(name));
+                }
+            }
+            let token_name = self.cached_token_name(&schedule.token);
+            let mut row = match local_id {
+                Some(local) => {
+                    let iface_id = match earlier_slot {
+                        Some(slot) => earlier_id(slot, local),
+                        None => local,
+                    };
+                    wire::schedule_json_named(iface_id, &schedule, now, token_name.as_deref())
+                }
+                None => {
+                    let mut r = wire::schedule_json_named(0, &schedule, now, token_name.as_deref());
+                    r["id"] = json!(address);
+                    r
+                }
+            };
+            row["address"] = json!(hex::encode(account));
+            row["address_base58"] = json!(address);
+            row["mine"] = json!({
+                "beneficiary": mine.contains(&schedule.beneficiary),
+                "creator": mine.contains(&schedule.creator),
+                "cancel_authority": mine.contains(&schedule.cancel_authority),
+                "milestone_authority": mine.contains(&schedule.milestone_authority),
+            });
+            mark_deployment(&mut row, dep, earlier_slot.and(local_id));
+            rows.push(row);
+        }
+    }
+
+    fn append_readonly_scanned_cached(
+        &self,
+        own: &Network,
+        now: u64,
+        labels: &mut serde_json::Map<String, Value>,
+        rows: &mut Vec<Value>,
+    ) {
+        let mut seen: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter_map(|r| r["address_base58"].as_str().map(str::to_string))
+            .collect();
+        let mut deployments: Vec<(Network, String, bool)> =
+            vec![(own.clone(), discover::STATE_FILE.to_string(), false)];
+        for earlier in self.earlier_networks(own) {
+            if let Some(program) = earlier.program {
+                deployments.push((earlier, discover::earlier_state_file(&program), true));
+            }
+        }
+        for (dep, file, is_earlier) in deployments {
+            let state = discover::ScanState::load_from(&self.dir, &file).filter(|s| {
+                dep.program.map(|p| b58(&p)) == Some(s.program.clone())
+                    && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
+                    && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
+            });
+            let Some(state) = state else {
+                continue;
+            };
+            let canonical_b58 = dep.token_program.map(|p| b58(&p));
+            for (address, known) in &state.schedules {
+                if seen.contains(address) || !known.is_canonical(canonical_b58.as_deref()) {
+                    continue;
+                }
+                let (Some(account), Some(schedule)) =
+                    (discover::parse_b58(address), known.decoded())
+                else {
+                    continue;
+                };
+                for who in [
+                    schedule.creator,
+                    schedule.beneficiary,
+                    schedule.cancel_authority,
+                    schedule.milestone_authority,
+                ] {
+                    if let Some(name) = self.book.label(&who) {
+                        labels.insert(hex::encode(who), json!(name));
+                    }
+                }
+                let token_name = self.cached_token_name(&schedule.token);
+                let mut row = wire::schedule_json_named(0, &schedule, now, token_name.as_deref());
+                row["id"] = json!(address);
+                row["address"] = json!(hex::encode(account));
+                row["address_base58"] = json!(address);
+                row["read_only"] = json!(true);
+                row["mine"] = json!({
+                    "beneficiary": false,
+                    "creator": false,
+                    "cancel_authority": false,
+                    "milestone_authority": false,
+                });
+                mark_deployment(&mut row, &dep, None);
+                if is_earlier {
+                    row["earlier"] = json!(true);
+                }
+                seen.insert(address.clone());
+                rows.push(row);
             }
         }
     }
@@ -3349,7 +3584,7 @@ impl Module {
                     Some(net) => net.clone(),
                     None => self.effective_network()?,
                 };
-                let (mut rows, mut hidden) =
+                let (mut rows, mut hidden, mut partial, mut removed) =
                     self.list_here_rpc(&own, discover::STATE_FILE, &mine, now, &mut labels)?;
                 for row in rows.iter_mut() {
                     mark_deployment(row, &own, None);
@@ -3359,8 +3594,10 @@ impl Module {
                         .program
                         .map(|p| discover::earlier_state_file(&p))
                         .unwrap_or_default();
-                    let (more, more_hidden) =
+                    let (more, more_hidden, more_partial, more_removed) =
                         self.list_here_rpc(&earlier, &earlier_file, &mine, now, &mut labels)?;
+                    partial |= more_partial;
+                    removed.extend(more_removed);
                     for mut row in more {
                         let local = row["id"].as_u64().unwrap_or(0);
                         row["id"] = json!(earlier_id(slot, local));
@@ -3384,6 +3621,8 @@ impl Module {
                     "time": now,
                     "schedules": rows,
                     "hidden": hidden,
+                    "removed": removed,
+                    "partial": partial,
                     "names": labels,
                 })));
             }
@@ -3392,7 +3631,7 @@ impl Module {
             if !mine.is_empty() && !self.wallet_job_running() {
                 self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, &mine);
             }
-            let (mut rows, mut hidden) =
+            let (mut rows, mut hidden, mut partial, mut removed) =
                 self.list_here(&own, discover::STATE_FILE, &mine, now, &mut labels)?;
             for row in rows.iter_mut() {
                 mark_deployment(row, &own, None);
@@ -3400,15 +3639,18 @@ impl Module {
             for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
                 let net = earlier.clone();
                 let earlier_file = net.program.map(|p| discover::earlier_state_file(&p));
-                let (more, more_hidden) = self.on_earlier(earlier, |m| {
-                    if !mine.is_empty() && !m.wallet_job_running() {
-                        if let Some(ref file) = earlier_file {
-                            m.adopt_known_wallet_schedules(&net, file, &mine);
+                let (more, more_hidden, more_partial, more_removed) =
+                    self.on_earlier(earlier, |m| {
+                        if !mine.is_empty() && !m.wallet_job_running() {
+                            if let Some(ref file) = earlier_file {
+                                m.adopt_known_wallet_schedules(&net, file, &mine);
+                            }
                         }
-                    }
-                    let file_str = earlier_file.as_deref().unwrap_or("");
-                    m.list_here(&net, file_str, &mine, now, &mut labels)
-                })??;
+                        let file_str = earlier_file.as_deref().unwrap_or("");
+                        m.list_here(&net, file_str, &mine, now, &mut labels)
+                    })??;
+                partial |= more_partial;
+                removed.extend(more_removed);
                 for mut row in more {
                     let local = row["id"].as_u64().unwrap_or(0);
                     row["id"] = json!(earlier_id(slot, local));
@@ -3432,6 +3674,8 @@ impl Module {
                 "time": now,
                 "schedules": rows,
                 "hidden": hidden,
+                "removed": removed,
+                "partial": partial,
                 "names": labels,
             })))
         })
@@ -3565,15 +3809,30 @@ impl Module {
         }
     }
 
+    fn is_schedule_gone_error(err: &str) -> bool {
+        let low = err.to_ascii_lowercase();
+        low.contains("not found")
+            || low.contains("isn't on the network")
+            || low.contains("not a vesting schedule")
+            || low.contains("no state for the program")
+            || low.contains("does not exist")
+    }
+
     /// Serve a large wallet's schedule list (`entries.len() > LIST_LIVE_THRESHOLD`) from the
     /// saved `ScanState` in 0 RPCs for clean schedules, refreshing only locally-acted (`dirty`)
     /// or scan-missing schedules live within `self.scan_budget` and `MAX_READS_PER_CALL`.
+    #[allow(clippy::type_complexity)]
     fn list_from_scan_state(
         &mut self,
         dep: &Network,
         scan_file: &str,
         entries: &[(u64, AccountId)],
-    ) -> Option<(Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>)> {
+    ) -> Option<(
+        Vec<(u64, Schedule, Option<AccountId>)>,
+        Vec<Value>,
+        bool,
+        Vec<String>,
+    )> {
         if entries.len() <= discover::LIST_LIVE_THRESHOLD || scan_file.is_empty() {
             return None;
         }
@@ -3591,6 +3850,8 @@ impl Module {
         let mut live_reads = 0usize;
         let mut valid = Vec::with_capacity(entries.len());
         let mut hidden = Vec::new();
+        let mut partial = false;
+        let mut removed = Vec::new();
         for &(id, addr) in entries {
             let b58_addr = b58(&addr);
             let is_dirty = self.dirty_schedules.contains(&addr);
@@ -3615,10 +3876,18 @@ impl Module {
             }
             if live_reads < discover::MAX_READS_PER_CALL && std::time::Instant::now() < deadline {
                 live_reads += 1;
-                if let Ok(sched) = self.schedule(id) {
-                    self.dirty_schedules.remove(&addr);
-                    valid.push((id, sched, Some(addr)));
-                    continue;
+                match self.schedule(id) {
+                    Ok(sched) => {
+                        self.dirty_schedules.remove(&addr);
+                        valid.push((id, sched, Some(addr)));
+                        continue;
+                    }
+                    Err(e) if Self::is_schedule_gone_error(&e) => {
+                        self.dirty_schedules.remove(&addr);
+                        removed.push(b58_addr);
+                        continue;
+                    }
+                    Err(_) => {}
                 }
             }
             // Fallback to ScanState snapshot if live refresh ran out of budget or failed.
@@ -3628,12 +3897,16 @@ impl Module {
                         valid.push((id, sched, Some(addr)));
                     }
                 }
+            } else {
+                partial = true;
             }
         }
-        Some((valid, hidden))
+        Some((valid, hidden, partial, removed))
     }
 
-    /// The rows of the deployment open now (`self.client`), at `now`: `(schedules, hidden)`.
+    /// The rows of the deployment open now (`self.client`), at `now`:
+    /// `(schedules, hidden, partial, removed)`.
+    #[allow(clippy::type_complexity)]
     fn list_here(
         &mut self,
         dep: &Network,
@@ -3641,52 +3914,57 @@ impl Module {
         mine: &[AccountId],
         now: u64,
         labels: &mut serde_json::Map<String, Value>,
-    ) -> Result<(Vec<Value>, Vec<Value>), String> {
+    ) -> Result<(Vec<Value>, Vec<Value>, bool, Vec<String>), String> {
         let entries = self.client()?.backend().id_map_entries();
-        let (schedules, hidden): (Vec<(u64, Schedule, Option<AccountId>)>, Vec<Value>) =
-            if let Some(fast) = self.list_from_scan_state(dep, scan_file, &entries) {
-                fast
-            } else {
-                let client = self.client()?;
-                match client.backend() {
-                    AppBackend::Names(backend) => backend.list_checked(),
-                    #[cfg(feature = "lez")]
-                    AppBackend::Wallet(backend) => {
-                        let (valid, skipped) = backend.list_checked();
-                        let valid = valid
-                            .into_iter()
-                            .map(|(id, state, _)| {
-                                let address = backend.schedule_address(id);
-                                (id, state, address)
+        let (schedules, hidden, partial, removed): (
+            Vec<(u64, Schedule, Option<AccountId>)>,
+            Vec<Value>,
+            bool,
+            Vec<String>,
+        ) = if let Some(fast) = self.list_from_scan_state(dep, scan_file, &entries) {
+            fast
+        } else {
+            let client = self.client()?;
+            let (valid, skipped) = match client.backend() {
+                AppBackend::Names(backend) => backend.list_checked(),
+                #[cfg(feature = "lez")]
+                AppBackend::Wallet(backend) => {
+                    let (valid, skipped) = backend.list_checked();
+                    let valid = valid
+                        .into_iter()
+                        .map(|(id, state, _)| {
+                            let address = backend.schedule_address(id);
+                            (id, state, address)
+                        })
+                        .collect();
+                    let skipped = skipped
+                        .into_iter()
+                        .map(|(id, addr, reason)| {
+                            json!({
+                                "id": id,
+                                "address": hex::encode(addr),
+                                "address_base58": b58(&addr),
+                                "reason": reason,
                             })
-                            .collect();
-                        let skipped = skipped
-                            .into_iter()
-                            .map(|(id, addr, reason)| {
-                                json!({
-                                    "id": id,
-                                    "address": hex::encode(addr),
-                                    "address_base58": b58(&addr),
-                                    "reason": reason,
-                                })
-                            })
-                            .collect();
-                        (valid, skipped)
-                    }
-                    #[cfg(not(feature = "lez"))]
-                    AppBackend::Wallet(_) => (
-                        client
-                            .list()
-                            .into_iter()
-                            .map(|(id, state)| {
-                                let address = client.backend().schedule_address(id);
-                                (id, state, address)
-                            })
-                            .collect(),
-                        Vec::new(),
-                    ),
+                        })
+                        .collect();
+                    (valid, skipped)
                 }
+                #[cfg(not(feature = "lez"))]
+                AppBackend::Wallet(_) => (
+                    client
+                        .list()
+                        .into_iter()
+                        .map(|(id, state)| {
+                            let address = client.backend().schedule_address(id);
+                            (id, state, address)
+                        })
+                        .collect(),
+                    Vec::new(),
+                ),
             };
+            (valid, skipped, false, Vec::new())
+        };
         let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
         for (id, state, address) in &schedules {
             for account in [
@@ -3711,12 +3989,13 @@ impl Module {
             });
             rows.push(row);
         }
-        Ok((rows, hidden))
+        Ok((rows, hidden, partial, removed))
     }
 
     /// Read schedules from the chain directly via RPC without opening the wallet folder.
     /// Used under `lez` while a background wallet job owns `storage.json`.
     #[cfg(feature = "lez")]
+    #[allow(clippy::type_complexity)]
     fn list_here_rpc(
         &mut self,
         net: &Network,
@@ -3724,20 +4003,22 @@ impl Module {
         mine: &[AccountId],
         now: u64,
         labels: &mut serde_json::Map<String, Value>,
-    ) -> Result<(Vec<Value>, Vec<Value>), String> {
+    ) -> Result<(Vec<Value>, Vec<Value>, bool, Vec<String>), String> {
         let Some(program) = net.program else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), false, Vec::new()));
         };
         let map_path = self.id_map_path("lez", net, &program);
         let entries = names_backend::load_id_map_entries(&map_path);
-        let (schedules, hidden) =
+        let (schedules, hidden, partial, removed) =
             if let Some(fast) = self.list_from_scan_state(net, scan_file, &entries) {
                 fast
             } else {
                 let Some(rpc) = self.rpc_for_net(net)? else {
-                    return Ok((Vec::new(), Vec::new()));
+                    return Ok((Vec::new(), Vec::new(), false, Vec::new()));
                 };
-                names_backend::list_checked_rpc(&rpc, &program, net.token_program, &map_path)
+                let (valid, skipped) =
+                    names_backend::list_checked_rpc(&rpc, &program, net.token_program, &map_path);
+                (valid, skipped, false, Vec::new())
             };
         let mut rows: Vec<Value> = Vec::with_capacity(schedules.len());
         for (id, state, address) in &schedules {
@@ -3763,7 +4044,7 @@ impl Module {
             });
             rows.push(row);
         }
-        Ok((rows, hidden))
+        Ok((rows, hidden, partial, removed))
     }
 
     /// `Client::now()`: the time all display maths use (the chain's clock on LEZ).
@@ -6775,7 +7056,37 @@ impl Module {
                 tip,
                 max,
             };
-            let own_deadline = started + budget;
+            let total_deadline = started + budget;
+            // When any earlier deployment still has blocks or pending views to scan, reserve 1/3
+            // of the chunk's reads and wall time for earlier deployments (while giving `own` 2/3
+            // first so fresh schedules on the current deployment are still scanned newest-first).
+            // Once `own` finishes early (e.g. already at tip), `earlier` gets 100% of the budget.
+            let earlier_needs_work = earlier.iter().any(|e| {
+                let Some(prog) = e.program else {
+                    return false;
+                };
+                let file = discover::earlier_state_file(&prog);
+                match discover::ScanState::load_from(&self.dir, &file) {
+                    Some(s)
+                        if s.chain_id == served
+                            && s.zone_id == served_zone
+                            && s.program == b58(&prog) =>
+                    {
+                        !s.blocks_done(tip) || !s.pending.is_empty()
+                    }
+                    _ => true,
+                }
+            });
+            let (own_deadline, own_max_reads) = if earlier_needs_work {
+                let rem_reads = max_reads.saturating_sub(reads_used);
+                let own_share = ((rem_reads * 2) / 3).max(1);
+                (
+                    started + budget.mul_f64(2.0 / 3.0),
+                    reads_used.saturating_add(own_share).min(max_reads),
+                )
+            } else {
+                (total_deadline, max_reads)
+            };
             let own = self.scan_deployment(
                 &net,
                 discover::STATE_FILE,
@@ -6784,7 +7095,7 @@ impl Module {
                 &mut pace,
                 own_deadline,
                 &mut reads_used,
-                max_reads,
+                own_max_reads,
             )?;
             let mut found = own.found.clone();
             let mut new_rows = own.new_rows.clone();
@@ -6796,18 +7107,20 @@ impl Module {
             let mut skipped_non_canonical = own.skipped.clone();
             let mut error = own.error.clone();
             let mut others = Vec::new();
-            // Always finish the active deployment (`own`) before spending budget on earlier
-            // deployments, so fresh schedules on the current Vest program are never starved
-            // behind historical blocks of an earlier deployment.
-            if error.is_none() && own.done && !earlier.is_empty() {
-                if reads_used >= max_reads || std::time::Instant::now() >= own_deadline {
-                    done = false;
+            // Give earlier deployments their share of chunks on every call (using the same
+            // `scan_deployment` range reads and JSON-RPC batching as `own`), rather than starving
+            // them whenever `own.done` is false.
+            if error.is_none() && !earlier.is_empty() {
+                if reads_used >= max_reads || std::time::Instant::now() >= total_deadline {
+                    if earlier_needs_work {
+                        done = false;
+                    }
                 } else {
                     for (slot, earlier_net) in earlier.into_iter().enumerate() {
                         let Some(program) = earlier_net.program else {
                             continue;
                         };
-                        if reads_used >= max_reads || std::time::Instant::now() >= own_deadline {
+                        if reads_used >= max_reads || std::time::Instant::now() >= total_deadline {
                             done = false;
                             break;
                         }
@@ -6820,7 +7133,7 @@ impl Module {
                                 &mine,
                                 &chain,
                                 &mut pace,
-                                own_deadline,
+                                total_deadline,
                                 &mut reads_used,
                                 max_reads,
                             )
@@ -6955,11 +7268,7 @@ impl Module {
                 Ok(blocks) => break blocks,
                 Err(e) => {
                     let too_big = discover::is_response_too_big(&e);
-                    let half = (attempt_span / 2).max(1);
-                    state.span = Some(half);
-                    if too_big {
-                        state.span_cap = Some(state.span_cap.map_or(half, |c| c.min(half)));
-                    }
+                    let half = state.record_span_error(attempt_span, too_big);
                     *dirty = true;
                     let can_shrink = cur_end > cur_start;
                     let may_continue = if too_big {
@@ -7016,10 +7325,8 @@ impl Module {
             }
             (cur_start, hi)
         };
-        if let Some(current) = state.span {
-            let ceiling = state.span_cap.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
-            let next_span = current.saturating_mul(2).min(ceiling);
-            state.span = (next_span < RANGE_LEN).then_some(next_span);
+        let returned_span = cov_hi.saturating_sub(cov_lo).saturating_add(1);
+        if state.record_span_ok(returned_span, RANGE_LEN) {
             *dirty = true;
         }
         Ok((blocks, cov_lo, cov_hi))
@@ -7432,9 +7739,15 @@ impl Module {
                 discover::ScanState::fresh_in_zone(served, served_zone, &program, floor)
             }
         };
-        if state.highest_scanned().is_some_and(|hi| tip < hi) {
-            state = discover::ScanState::fresh_in_zone(served, served_zone, &program, floor);
-            dirty = true;
+        match state.reconcile_tip_rollback(tip) {
+            discover::TipRollback::None => {}
+            discover::TipRollback::SteppedBack => {
+                dirty = true;
+            }
+            discover::TipRollback::DeepReset => {
+                state = discover::ScanState::fresh_in_zone(served, served_zone, &program, floor);
+                dirty = true;
+            }
         }
         if state.tip != tip {
             state.tip = tip;

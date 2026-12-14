@@ -1990,7 +1990,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     // vt2 item 2: the `now` read moved to readClock, with the same guard.
     readChainBlock.includes(chainGuard) && readChainBlock.includes("readClock(false)")
       && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + chainGuard + ') return'),
-    readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = (l.schedules || []).map(Logic.fromModule)"),
+    readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = Logic.mergeScheduleList("),
     readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
     qml.includes("readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)"),
@@ -5289,7 +5289,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
   ]);
 
-  // Item 7: Pending claim list row shows "claim sent, waiting for the network".
+  // Item 7 (refined by Job N #5): pending claim row matches the sheet — "preparing the claim"
+  // before a tx id exists, then "claim sent, waiting for the network" once txHash exists.
   const schedNamesClaimable = Object.assign({}, schedNames, { claimable_display: "11 Names" });
   const otherSched = L.fromModule({
     id: 43,
@@ -5305,22 +5306,26 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     locked: "0",
     mine: { beneficiary: true },
   });
-  check("Job M #7: pending claim row shows 'claim sent, waiting for the network' while unconfirmed", [
+  check("Job M #7 + Job N #5: pending claim row shows 'preparing the claim' until txHash, then 'claim sent, waiting for the network'", [
     L.rowState(schedNamesClaimable),
     L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", pendingStart: true } }),
-    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1" } }),
-    L.rowState(otherSched, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1" } }),
-    L.rowState(schedNamesClaimable, { walletPrivateJob: { scheduleId: "42", job: "p1" } }),
-    L.rowState(schedNamesClaimable, { pendingAction: { kind: "claim", scheduleId: "42" } }),
+    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "" } }),
+    L.rowState(schedNamesClaimable, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "a09ad2801065b847" } }),
+    L.rowState(otherSched, { walletSendJob: { kind: "claim", scheduleId: "42", job: "j1", txHash: "a09ad2801065b847" } }),
+    L.rowState(schedNamesClaimable, { walletPrivateJob: { scheduleId: "42", job: "p1", txHash: "" } }),
+    L.rowState(schedNamesClaimable, { walletPrivateJob: { scheduleId: "42", job: "p1", txHash: "b10be3912176c958" } }),
+    L.rowState(schedNamesClaimable, { pendingAction: { kind: "claim", scheduleId: "42", tx: "c21cf4023287d069" } }),
     L.rowState(schedNamesClaimable, { claimRequest: { state: "sent" }, confirm: { id: "42" } }),
     L.rowState(schedNamesClaimable, { claimRequest: { state: "pending" }, confirm: { id: "42" } }),
     qml.includes("walletSendJob: root.walletSendJob,"),
     qml.includes("walletPrivateJob: root.walletPrivateJob,"),
   ], [
     "11 Names to claim",
-    "claim sent, waiting for the network",
+    "preparing the claim",
+    "preparing the claim",
     "claim sent, waiting for the network",
     "50 Names to claim",
+    "preparing the claim",
     "claim sent, waiting for the network",
     "claim sent, waiting for the network",
     "claim sent, waiting for the network",
@@ -5403,5 +5408,214 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     [],
     [],
     [],
+  ]);
+}
+
+// ── Job N: live round 7 fixes ───────────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ACCT_A = "11".repeat(32);
+  const ACCT_B = "22".repeat(32);
+  const ACCT_C = "33".repeat(32);
+  const ADDR_1 = "aa".repeat(32);
+  const ADDR_2 = "bb".repeat(32);
+  const ADDR_3 = "cc".repeat(32);
+  const b = (h) => L.base58Of(h);
+
+  const mkRow = (id, addrHex, benHex, claimable, claimed, total) => L.fromModule({
+    id,
+    address: addrHex,
+    address_base58: b(addrHex),
+    beneficiary: benHex,
+    creator: ACCT_C,
+    kind: { type: "linear", start: 0, end: 10 },
+    total: String(total),
+    claimed: String(claimed),
+    claimable: String(claimable),
+    locked: String(Math.max(0, total - claimed - claimable)),
+    mine: { beneficiary: benHex === ACCT_A },
+  });
+
+  // Item 1: Rescan / partial list reply must never drop rows already on screen; only
+  // explicit chain removal (`removed`/`hidden`) or `walletChanged: true` removes rows.
+  const rows191 = [];
+  for (let i = 0; i < 191; i++) {
+    const hex = i.toString(16).padStart(64, "0");
+    rows191.push(mkRow(i, hex, ACCT_A, 10, 0, 10));
+  }
+  const partial10 = rows191.slice(0, 10).map((r, i) => Object.assign({}, r, { claimed: i === 0 ? "5" : "0", claimable: i === 0 ? "5" : "10" }));
+  const mergedPartial = L.mergeScheduleList(rows191, partial10, { walletChanged: false, removed: [], hidden: [] });
+  const mergedWithRemoved = L.mergeScheduleList(rows191.slice(0, 3), [rows191[0]], {
+    walletChanged: false,
+    removed: [rows191[1].address_base58],
+    hidden: [],
+  });
+  const mergedWalletChanged = L.mergeScheduleList(rows191, partial10, { walletChanged: true });
+  check("Job N #1: mergeScheduleList preserves rows across rescans, updates in place, removes only on chain removal or wallet change", [
+    mergedPartial.length,
+    mergedPartial[0].claimed,
+    mergedPartial[190].id,
+    mergedWithRemoved.map((r) => String(r.id)),
+    mergedWalletChanged.length,
+    qml.includes("schedules = Logic.mergeScheduleList(schedules, incomingRows,"),
+    qml.includes("walletChanged: switched && !l.partial"),
+  ], [
+    191,
+    "5",
+    190,
+    ["0", "2"],
+    10,
+    true,
+    true,
+  ]);
+
+  // Item 2: Switching wallets immediately shows matching schedules already found on chain.
+  const sForA = mkRow(10, ADDR_1, ACCT_A, 50, 0, 50);
+  const sForB = mkRow(11, ADDR_2, ACCT_B, 75, 0, 75);
+  const sForOther = mkRow(12, ADDR_3, ACCT_C, 20, 0, 20);
+  const acctsB = [{ id: ACCT_B, base58: b(ACCT_B), "private": false }];
+  const switchedFromScan = L.schedulesForWalletSwitch([sForA, sForB, sForOther], acctsB, []);
+  const switchedFromCached = L.schedulesForWalletSwitch([], acctsB, [{
+    id: 11,
+    address: ADDR_2,
+    address_base58: b(ADDR_2),
+    beneficiary: ACCT_B,
+    creator: ACCT_C,
+    kind: { type: "linear", start: 0, end: 10 },
+    total: "75",
+    claimed: "0",
+    claimable: "75",
+    locked: "0",
+    mine: { beneficiary: true },
+  }]);
+  check("Job N #2: schedulesForWalletSwitch immediately shows matching schedules for new wallet without stale rows", [
+    switchedFromScan.map((r) => String(r.id)),
+    switchedFromScan[0].mine.beneficiary,
+    switchedFromCached.map((r) => String(r.id)),
+    switchedFromCached[0].mine.beneficiary,
+    L.schedulesForWalletSwitch([sForA], acctsB, []).length,
+    qml.includes("Logic.schedulesForWalletSwitch(allScannedSchedules, accounts, r.cached_schedules)"),
+  ], [
+    ["11"],
+    true,
+    ["11"],
+    true,
+    0,
+    true,
+  ]);
+
+  // Item 3: Pending send (background worker) does NOT pause chain scan; user reads, pending poll,
+  // and one scan chunk take turns cleanly.
+  const sendRunning = { kind: "claim", scheduleId: "10", pendingStart: false, job: "j1", txHash: "a09ad280" };
+  const sendStarting = { kind: "claim", scheduleId: "10", pendingStart: true, job: "", txHash: "" };
+  const privRunning = { scheduleId: "10", job: "p1", txHash: "" };
+  check("Job N #3: background pending send does not block chain scan; strict turn-taking priority works", [
+    L.isBlockingWalletWrite(true, "wallet", sendRunning, null),
+    L.isBlockingWalletWrite(true, "wallet", null, privRunning),
+    L.isBlockingWalletWrite(true, "wallet", sendStarting, null),
+    L.isBlockingWalletWrite(true, "wallet", null, null),
+    L.shouldPauseScan(false, 0, false),
+    L.shouldPauseScan(false, 1, false),
+    L.shouldPauseScan(false, 0, true),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 1, pendingPollInFlight: false, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: true, scanDeferred: true }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: false, pendingPollDue: false, chainOpen: true, scanStarted: true, scanDone: true, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: true, scanBusy: false, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.nextBackgroundTurn({ walletWriting: false, userReadsInFlight: 0, pendingPollInFlight: false, scanBusy: true, pendingPollDue: true, chainOpen: true, scanStarted: true, scanDone: false, scanDeferred: false }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: false }),
+    L.scanTimerAction({ chainOpen: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: true }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: false, scanDone: true, scanDeferred: true }),
+    L.scanResumeAction({ chainOpen: true, scanStarted: true, scanBusy: false, walletWriting: false, userReadsInFlight: 0, pendingPollActive: true, scanDone: false, scanDeferred: true }),
+    qml.includes("readonly property bool walletWriting: Logic.isBlockingWalletWrite(busy, activeSigner, walletSendJob, walletPrivateJob)"),
+    qml.includes("function runNextBackgroundTurn()"),
+    qml.includes("function requestPendingPoll(kind)"),
+  ], [
+    false,
+    false,
+    true,
+    true,
+    false,
+    true,
+    true,
+    "wait",
+    "poll",
+    "scan",
+    "scan",
+    "idle",
+    "wait",
+    "wait",
+    { run: true, defer: false },
+    { run: false, defer: true },
+    "next",
+    "none",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 5: Pending claim row matches sheet state ("preparing the claim" until txHash, then "claim sent, waiting for the network").
+  check("Job N #5: pendingClaimRowPhase distinguishes preparing vs sent for public and private claims", [
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", pendingStart: true } }),
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", phase: "preparing", txHash: "" } }),
+    L.pendingClaimRowPhase(sForA, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", phase: "waiting", txHash: "deadbeef1234" } }),
+    L.pendingClaimRowPhase(sForA, { walletPrivateJob: { scheduleId: "10", job: "p1", phase: "proving", txHash: "" } }),
+    L.pendingClaimRowPhase(sForA, { walletPrivateJob: { scheduleId: "10", job: "p1", phase: "waiting", txHash: "feedface5678" } }),
+    L.pendingClaimRowPhase(sForB, { walletSendJob: { kind: "claim", scheduleId: "10", job: "j1", txHash: "deadbeef1234" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "running", phase: "prove" }, confirm: { id: "10" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "running", phase: "confirm" }, confirm: { id: "10" } }),
+    L.pendingClaimRowPhase(sForA, { claimRequest: { state: "sent" }, confirm: { id: "10" } }),
+  ], [
+    "preparing",
+    "preparing",
+    "sent",
+    "preparing",
+    "sent",
+    "",
+    "preparing",
+    "sent",
+    "sent",
+  ]);
+
+  // Item 6: After a claim lands, keep selection on the claimed schedule (shown as finished) with
+  // no other schedule's Check claim button beside it, until the user picks another schedule.
+  const claimedFinished = mkRow(10, ADDR_1, ACCT_A, 0, 50, 50);
+  const otherClaimable = mkRow(20, ADDR_2, ACCT_A, 30, 0, 30);
+  const stillSelected = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 10, "claim", "10");
+  const afterPickingOther = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 20, "claim", "10");
+  const afterClosingResult = L.resolveSelectedSchedule([otherClaimable], [claimedFinished, otherClaimable], 10, "", "");
+  check("Job N #6: resolveSelectedSchedule keeps claimed finished schedule selected with no Check claim button until user moves on", [
+    stillSelected ? String(stillSelected.id) : "",
+    stillSelected ? L.isClosed(stillSelected) : false,
+    stillSelected ? L.above(stillSelected.claimable, "0") : true,
+    afterPickingOther ? String(afterPickingOther.id) : "",
+    afterClosingResult ? String(afterClosingResult.id) : "",
+    qml.includes("readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor)"),
+  ], [
+    "10",
+    true,
+    false,
+    "20",
+    "20",
+    true,
+  ]);
+
+  // Item 7: After "Stop using this folder", immediately return to read-only list of all schedules
+  // with no leftover wallet filter and without resetting the same-network scan.
+  const roFromAll = L.readOnlySchedulesFromCache([sForA, sForB, sForOther], []);
+  const closeBlock = qml.slice(qml.indexOf("function closeWalletFolder()"), qml.indexOf("function chooseConnectNames()"));
+  check("Job N #7: Stop using this folder returns immediately to full read-only list with no wallet filter", [
+    roFromAll.length,
+    roFromAll.every((r) => r.read_only === true && r.mine_labeled === false && !r.mine.beneficiary && !r.mine.creator),
+    closeBlock.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)"),
+    closeBlock.includes("readChain(true)"),
+    closeBlock.includes("resetScan()"),
+  ], [
+    3,
+    true,
+    true,
+    true,
+    false,
   ]);
 }

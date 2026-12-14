@@ -1903,20 +1903,25 @@ fn list_directly_adopts_known_wallet_schedules_from_existing_scan_and_own_finish
     assert_eq!(rows[0]["address_base58"], d.s1);
     assert_eq!(rows[0]["mine"]["beneficiary"], true);
 
-    // 3. When `own` deployment is not done yet (max_blocks = 1 < range), `discover()` finishes
-    //    `own` first and does not spend time scanning `earlier` deployments in the same call.
+    // 3. When `own` deployment is not done yet (max_blocks = 1 < range), `discover()` scans `own`'s
+    //    tip first AND gives `earlier` its share of chunks on the same call (Job N #4).
     use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
     start(&rpc, BLOCK_CREATE1 + 5);
     rpc.push_ok(
         "getBlockRange",
         empty_range(BLOCK_CREATE1 + 5, BLOCK_CREATE1 + 5),
     ); // 1 newest block for own; 5 older blocks left
+    rpc.push_ok(
+        "getBlockRange",
+        empty_range(BLOCK_CREATE1 + 1, BLOCK_CREATE1 + 1),
+    ); // 1 next block for earlier (adopted scan at BLOCK_CREATE1, gets its chunk share)
     let partial = parse(module.discover("1"));
     assert_eq!(partial["ok"], true, "{partial}");
     assert_eq!(partial["done"], false);
-    assert!(
-        partial.get("earlier").is_none(),
-        "earlier must wait while own deployment is still catching up: {partial}"
+    assert_eq!(
+        partial["earlier"][0]["to_block"],
+        BLOCK_CREATE1 + 1,
+        "earlier must receive its share of chunks while own is catching up: {partial}"
     );
 }
 
@@ -2538,5 +2543,473 @@ fn scan_done_wallet_open_new_block_is_read_by_next_discover_call() {
     assert!(
         found.iter().any(|v| v.as_str() == Some(d.s2.as_str())),
         "new schedule s2 must be discovered on the next call: {follow}"
+    );
+}
+
+#[test]
+fn tip_rollback_1_and_5_blocks_keeps_scan_position_and_found_schedules() {
+    let _serial = lock();
+    let d = derived();
+    let program = id(PROGRAM);
+    let creator = id(&d.creator);
+    let payee = id(&d.payee);
+
+    struct RollbackRpc {
+        tip: std::sync::atomic::AtomicU64,
+        ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+        clock_view: Value,
+    }
+
+    impl vesting_sdk::names::Transport for RollbackRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(self.tip.load(std::sync::atomic::Ordering::SeqCst))),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    self.ranges.lock().unwrap().push((from, to));
+                    Ok(empty_range(from, to))
+                }
+                "getAccountView" => {
+                    let acct = params[0]["account_id"].as_str().unwrap_or("");
+                    let clock_acct = names::base58(
+                        &vesting_program::clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+                    );
+                    if acct == clock_acct {
+                        return Ok(self.clock_view.clone());
+                    }
+                    Ok(Value::Null)
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+    }
+
+    let scripted = Arc::new(RollbackRpc {
+        tip: std::sync::atomic::AtomicU64::new(16_736),
+        ranges: std::sync::Mutex::new(Vec::new()),
+        clock_view: clock(1_796_268_400_000),
+    });
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, 12_900);
+    module.set_chain_client(RpcClient::new(scripted.clone()));
+    module.set_scan_client(RpcClient::new(scripted.clone()));
+    let net_file = module.settings.network_file.clone();
+    assert_eq!(
+        parse(
+            module.configure(&json!({ "signer": "names", "network_file": net_file }).to_string())
+        )["ok"],
+        true
+    );
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Seed a completed scan at tip 16_736 with 15 schedules (above LIST_LIVE_THRESHOLD = 10).
+    let mut state = discover::ScanState::fresh(CHAIN, &program, 12_900);
+    state.last_block = Some(16_736);
+    state.tip_scanned = Some(16_736);
+    state.tip = 16_736;
+    for i in 0..15u8 {
+        let mut addr = [0u8; 32];
+        addr[0] = 0xB1;
+        addr[1] = i;
+        let sched = vesting_core::create(
+            vesting_core::CreateParams::linear(
+                creator,
+                payee,
+                [0u8; 32],
+                1_000 + u128::from(i),
+                0,
+                1_000,
+            ),
+            0,
+        )
+        .unwrap()
+        .0;
+        state.schedules.insert(
+            names::base58(&addr),
+            discover::Known {
+                schedule: hex::encode(borsh::to_vec(&sched).unwrap()),
+                native: true,
+                token_program: None,
+                block: 16_000 + u64::from(i),
+            },
+        );
+    }
+    state.save(&module.dir).unwrap();
+    let initial_list = parse(module.list());
+    assert_eq!(initial_list["schedules"].as_array().unwrap().len(), 15);
+
+    // 1. Tip goes back by 1 block (16_736 -> 16_735): no reset, no rows lost.
+    scripted
+        .tip
+        .store(16_735, std::sync::atomic::Ordering::SeqCst);
+    let back1 = parse(module.discover("2000"));
+    assert_eq!(back1["ok"], true, "{back1}");
+    assert_eq!(back1["done"], true, "{back1}");
+    assert_eq!(back1["to_block"], 16_735, "{back1}");
+    assert_eq!(back1["known"], 15, "{back1}");
+    assert!(
+        scripted.ranges.lock().unwrap().is_empty(),
+        "1-block rollback must not rescan from floor: {:?}",
+        scripted.ranges.lock().unwrap()
+    );
+    let list_after_1 = parse(module.list());
+    assert_eq!(list_after_1["schedules"].as_array().unwrap().len(), 15);
+
+    // 2. Tip goes back by 5 blocks (16_735 -> 16_730): no reset, no rows lost.
+    scripted
+        .tip
+        .store(16_730, std::sync::atomic::Ordering::SeqCst);
+    let back5 = parse(module.discover("2000"));
+    assert_eq!(back5["ok"], true, "{back5}");
+    assert_eq!(back5["done"], true, "{back5}");
+    assert_eq!(back5["to_block"], 16_730, "{back5}");
+    assert_eq!(back5["known"], 15, "{back5}");
+    assert!(
+        scripted.ranges.lock().unwrap().is_empty(),
+        "5-block rollback must not rescan from floor: {:?}",
+        scripted.ranges.lock().unwrap()
+    );
+    let list_after_5 = parse(module.list());
+    assert_eq!(list_after_5["schedules"].as_array().unwrap().len(), 15);
+
+    // 3. When tip advances again (16_730 -> 16_736), only the delta [16_731, 16_736] is scanned.
+    scripted
+        .tip
+        .store(16_736, std::sync::atomic::Ordering::SeqCst);
+    let fwd = parse(module.discover("2000"));
+    assert_eq!(fwd["ok"], true, "{fwd}");
+    assert_eq!(fwd["done"], true, "{fwd}");
+    assert_eq!(fwd["to_block"], 16_736, "{fwd}");
+    assert_eq!(fwd["known"], 15, "{fwd}");
+    assert_eq!(*scripted.ranges.lock().unwrap(), vec![(16_731, 16_736)]);
+}
+
+#[test]
+fn wallet_switch_and_close_return_cached_schedules_at_once_with_zero_rpcs() {
+    let _serial = lock();
+    let d = derived();
+    let program = id(PROGRAM);
+    let creator = id(&d.creator);
+    let wallet_a = id(&d.payee);
+    let wallet_b = id(&d.new_payee);
+    let third = [0x55u8; 32];
+
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+
+    // Pre-populate vesting-discover.json with 1 schedule for wallet_a, 2 for wallet_b, and 1 other.
+    let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
+    state.last_block = Some(BLOCK_CREATE1 + 10);
+    state.tip_scanned = Some(BLOCK_CREATE1 + 10);
+    state.tip = BLOCK_CREATE1 + 10;
+    let add = |st: &mut discover::ScanState, tag: u8, ben: AccountId| -> String {
+        let addr = [tag; 32];
+        let b58_addr = names::base58(&addr);
+        let sched = vesting_core::create(
+            vesting_core::CreateParams::linear(creator, ben, [0u8; 32], 1_000, 0, 1_000),
+            0,
+        )
+        .unwrap()
+        .0;
+        st.schedules.insert(
+            b58_addr.clone(),
+            discover::Known {
+                schedule: hex::encode(borsh::to_vec(&sched).unwrap()),
+                native: true,
+                token_program: None,
+                block: BLOCK_CREATE1,
+            },
+        );
+        b58_addr
+    };
+    let addr_a = add(&mut state, 0xC1, wallet_a);
+    let addr_b1 = add(&mut state, 0xC2, wallet_b);
+    let addr_b2 = add(&mut state, 0xC3, wallet_b);
+    let addr_other = add(&mut state, 0xC4, third);
+    state.save(&module.dir).unwrap();
+
+    // Switch to Wallet A: configure returns Wallet A's matching schedule immediately with 0 RPCs.
+    let calls_before = rpc.calls().len();
+    let open_a = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "accounts": [{ "id": d.payee, "private": false, "balance": "1000000" }]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(open_a["ok"], true, "{open_a}");
+    assert_eq!(
+        rpc.calls().len(),
+        calls_before,
+        "wallet open cached_schedules must issue 0 RPCs"
+    );
+    let cached_a = open_a["cached_schedules"].as_array().unwrap();
+    assert_eq!(cached_a.len(), 1, "{open_a}");
+    assert_eq!(cached_a[0]["address_base58"], addr_a);
+    assert_eq!(cached_a[0]["mine"]["beneficiary"], true);
+
+    // Stop using Wallet A (close_wallet): returns ALL 4 read-only schedules with no wallet filter!
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    let closed = parse(module.close_wallet());
+    assert_eq!(closed["ok"], true, "{closed}");
+    assert_eq!(closed["wallet_open"], false);
+    let cached_ro = closed["cached_schedules"].as_array().unwrap();
+    assert_eq!(
+        cached_ro.len(),
+        4,
+        "close_wallet must return all read-only schedules: {closed}"
+    );
+    let ro_addrs: std::collections::BTreeSet<&str> = cached_ro
+        .iter()
+        .filter_map(|r| r["address_base58"].as_str())
+        .collect();
+    assert!(ro_addrs.contains(addr_a.as_str()));
+    assert!(ro_addrs.contains(addr_b1.as_str()));
+    assert!(ro_addrs.contains(addr_b2.as_str()));
+    assert!(ro_addrs.contains(addr_other.as_str()));
+
+    // Subsequent list() in read-only mode also returns all 4 schedules with no leftover filter.
+    rpc.push_ok("getAccountView", clock(1_796_268_400_000));
+    let ro_list = parse(module.list());
+    assert_eq!(ro_list["ok"], true, "{ro_list}");
+    assert_eq!(
+        ro_list["schedules"].as_array().unwrap().len(),
+        4,
+        "{ro_list}"
+    );
+
+    // Open Wallet B: configure immediately returns Wallet B's 2 schedules (0 RPCs, never empty!).
+    let calls_before_b = rpc.calls().len();
+    let open_b = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "accounts": [{ "id": d.new_payee, "private": false, "balance": "1000000" }]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(open_b["ok"], true, "{open_b}");
+    assert_eq!(rpc.calls().len(), calls_before_b);
+    let cached_b = open_b["cached_schedules"].as_array().unwrap();
+    assert_eq!(cached_b.len(), 2, "{open_b}");
+    let b_addrs: std::collections::BTreeSet<&str> = cached_b
+        .iter()
+        .filter_map(|r| r["address_base58"].as_str())
+        .collect();
+    assert!(b_addrs.contains(addr_b1.as_str()));
+    assert!(b_addrs.contains(addr_b2.as_str()));
+}
+
+#[test]
+fn discover_keeps_following_tip_and_earlier_while_wallet_send_job_is_running() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Initial scan finishes at BLOCK_CREATE1.
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", empty_range(BLOCK_CREATE1, BLOCK_CREATE1));
+    rpc.push_ok("getBlockRange", empty_range(BLOCK_CREATE1, BLOCK_CREATE1));
+    let init = parse(module.discover(""));
+    assert_eq!(init["done"], true, "{init}");
+
+    // Simulate a running wallet-folder send job (e.g., 15-min pending claim).
+    module.wallet_send_jobs.insert(
+        "ws-1".to_string(),
+        WalletSendJob {
+            kind: "claim".into(),
+            schedule_id: Some(0),
+            action_key: "claim:0".into(),
+            signer: Some(d.payee.clone()),
+            definition: None,
+            owner: None,
+            account: None,
+            token_label: None,
+            started_ms: now_epoch_ms(),
+            state: std::sync::Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+                step: None,
+                steps: None,
+                step_label: None,
+                tx_hash: Some("ab".repeat(32)),
+                signer: Some(d.payee.clone()),
+                nonce: Some(1),
+                submitted_at: Some(now_epoch_ms()),
+            })),
+            refreshed_parent: false,
+        },
+    );
+    assert!(module.wallet_job_running());
+
+    // Chain advances 3 blocks while the claim is pending: discover advances BOTH own and earlier!
+    start(&rpc, BLOCK_CREATE1 + 3);
+    rpc.push_ok(
+        "getBlockRange",
+        empty_range(BLOCK_CREATE1 + 1, BLOCK_CREATE1 + 3),
+    );
+    rpc.push_ok(
+        "getBlockRange",
+        empty_range(BLOCK_CREATE1 + 1, BLOCK_CREATE1 + 3),
+    );
+    let while_pending = parse(module.discover(""));
+    assert_eq!(while_pending["ok"], true, "{while_pending}");
+    assert_eq!(while_pending["to_block"], BLOCK_CREATE1 + 3);
+    assert_eq!(while_pending["earlier"][0]["to_block"], BLOCK_CREATE1 + 3);
+}
+
+#[test]
+fn earlier_deployment_uses_range_reads_batching_span_recovery_and_chunk_share() {
+    let _serial = lock();
+    let d = derived();
+
+    // Scripted RPC simulating:
+    // - Own deployment: floor 1000, tip 2600 (1601 blocks of backlog).
+    // - Earlier deployment: floor 1000, tip 2600, with 1 heavy block at 2595 that returns -32008
+    //   when included in a range > 4 blocks (knocking span_cap down to 4), while all other blocks
+    //   are light and fit up to RANGE=100 blocks, plus 5 pending accounts read in a single batch!
+    struct EarlierFastRpc {
+        tip: u64,
+        heavy_block: u64,
+        batch_calls: std::sync::atomic::AtomicUsize,
+        ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+        view_s1: Value,
+        s1_addr: String,
+    }
+
+    impl vesting_sdk::names::Transport for EarlierFastRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(self.tip)),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    self.ranges.lock().unwrap().push((from, to));
+                    let span = to.saturating_sub(from) + 1;
+                    if from <= self.heavy_block && self.heavy_block <= to && span > 4 {
+                        return Err(vesting_sdk::names::RpcError::Server {
+                            code: -32008,
+                            message: "Response is too big".into(),
+                        });
+                    }
+                    Ok(empty_range(from, to))
+                }
+                "getAccountView" => Ok(self.view_s1.clone()),
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+
+        fn call_batch(
+            &self,
+            method: &str,
+            params: &[Value],
+        ) -> Result<Vec<Value>, vesting_sdk::names::RpcError> {
+            assert_eq!(method, "getAccountView");
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(params
+                .iter()
+                .map(|p| {
+                    if p[0]["account_id"].as_str() == Some(self.s1_addr.as_str()) {
+                        self.view_s1.clone()
+                    } else {
+                        Value::Null
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let scripted = Arc::new(EarlierFastRpc {
+        tip: 2_600,
+        heavy_block: 2_595,
+        batch_calls: std::sync::atomic::AtomicUsize::new(0),
+        ranges: std::sync::Mutex::new(Vec::new()),
+        view_s1: view_s1(),
+        s1_addr: d.s1.clone(),
+    });
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, 1_000);
+    let file = two_deployments_file(&module.dir, 1_000, 1_000);
+    module.set_chain_client(RpcClient::new(scripted.clone()));
+    module.set_earlier_chain_client(RpcClient::new(scripted.clone()));
+    module.set_scan_client(RpcClient::new(scripted.clone()));
+    assert_eq!(
+        parse(module.configure(
+            &json!({ "signer": "names", "network_file": file.display().to_string() }).to_string()
+        ))["ok"],
+        true
+    );
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Seed 5 pending accounts on the earlier deployment so batching is proven for earlier too.
+    let earlier_file = discover::earlier_state_file(&id(PROGRAM));
+    let mut earlier_state = discover::ScanState::fresh(CHAIN, &id(PROGRAM), 1_000);
+    earlier_state.pending = vec![
+        d.s1.clone(),
+        names::base58(&[81u8; 32]),
+        names::base58(&[82u8; 32]),
+        names::base58(&[83u8; 32]),
+        names::base58(&[84u8; 32]),
+    ];
+    earlier_state.save_to(&module.dir, &earlier_file).unwrap();
+
+    // Call 1: both own and earlier have work; own has NOT finished yet, yet earlier STILL gets
+    // its share of chunks (shrinking immediately past heavy_block via -32008).
+    let first = parse(module.discover("2000"));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["own_done"], false, "own still has backlog: {first}");
+    assert!(
+        first["earlier"][0]["to_block"].as_u64().is_some(),
+        "earlier must advance on Call 1 even while own is not done: {first}"
+    );
+
+    // Keep calling discover until both deployments finish; verify earlier drains its 5 pending
+    // accounts via JSON-RPC batching AND recovers from the single heavy block (span_cap <= 4)
+    // back to large range reads (>= 50 blocks per request)!
+    let mut finished = false;
+    for _ in 0..40 {
+        let res = parse(module.discover("2000"));
+        assert_eq!(res["ok"], true, "{res}");
+        if res["done"] == true {
+            finished = true;
+            break;
+        }
+    }
+    assert!(
+        finished,
+        "earlier deployment must finish quickly via span recovery (did not finish in 40 chunks)"
+    );
+    assert!(
+        scripted
+            .batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1,
+        "earlier deployment must use JSON-RPC getAccountView batching"
+    );
+    let ranges = scripted.ranges.lock().unwrap().clone();
+    // Verify earlier shrank for the heavy block (<= 4) AND later recovered to >= 50-block ranges.
+    let saw_small = ranges.iter().any(|(a, b)| b - a + 1 <= 4);
+    let saw_recovered = ranges
+        .iter()
+        .skip(ranges.len() / 2)
+        .any(|(a, b)| b - a + 1 >= 50);
+    assert!(saw_small, "expected shrink on heavy block: {ranges:?}");
+    assert!(
+        saw_recovered,
+        "expected span_cap recovery back to large ranges (>= 50) after passing heavy block: {ranges:?}"
     );
 }

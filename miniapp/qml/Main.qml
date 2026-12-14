@@ -26,6 +26,8 @@ Item {
 
     // ── The vesting module ─────────────────────────────────────────────────────────
     property var schedules: []                 // Logic.fromModule rows of `list`
+    property var allScannedSchedules: []       // cached chain schedules across wallet switches / read-only
+    property bool walletSwitchPending: false   // true after wallet open/close/disconnect until next `list`
     property var hiddenSchedules: []           // non-canonical token schedules hidden by `list`
     property var skippedNonCanonical: []       // non-canonical token schedules skipped by `discover`
     property var names: ({})                   // the module's name book: hex account -> name
@@ -219,6 +221,8 @@ Item {
     property bool scanStarted: false
     property bool scanDone: false              // R6-8: a scan reached the chain's tip on this connection
     property bool scanDeferred: false          // Job M #1: a scan tick was paused by a user read or wallet write
+    property bool pendingPollInFlight: false   // Job N #3: wallet_send_status / claim_private_status poll out
+    property string pendingPollDueKind: ""     // Job N #3: "" | "send" | "private" waiting for its turn
     property string scanProblem: ""
     property var newFound: []                  // schedules a scan added: [{id, address, creator}]
     property bool scanFoundUnread: false       // a scan added schedules the list hasn't read yet
@@ -293,7 +297,7 @@ Item {
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded)
-    readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
+    readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor)
     onSelectedChanged: if (selected && hasSigner && receiving) ensureReceiverDest(selected, false)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
@@ -454,16 +458,7 @@ Item {
                 r = Object.assign({}, r, { timeout: true, error: Logic.USER_READ_TIMEOUT_LINE })
             }
             done(r)
-            if (tracksUserRead && Logic.scanResumeAction({
-                chainOpen: root.chainOpen,
-                scanStarted: root.scanStarted,
-                scanBusy: root.scanBusy,
-                scanDone: root.scanDone,
-                scanDeferred: root.scanDeferred,
-                walletWriting: root.walletWriting,
-                userReadsInFlight: root.userReadsInFlight
-            }) === "next")
-                scanNextTimer.restart()
+            if (tracksUserRead) runNextBackgroundTurn()
         }
         if (tracksUserRead) {
             userReadsInFlight += 1
@@ -535,7 +530,7 @@ Item {
     property bool earlyChainRead: false
     Timer {
         id: namesSlowTimer; interval: 3000; repeat: false
-        onTriggered: if (root.namesCheckPending && !root.chainOpen) { root.earlyChainRead = true; root.readChain() }
+        onTriggered: if (root.namesCheckPending && (!root.chainOpen || root.walletSwitchPending)) { root.earlyChainRead = true; root.readChain(true) }
     }
 
     function stopBalanceRetry() {
@@ -893,6 +888,7 @@ Item {
 
     function namesAccountsRead(granted) {
         stopBalanceRetry()
+        walletSwitchPending = true
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
         root.grantedAccounts = Logic.grantedRows(granted)
         if (schedules.length > 0 && root.grantedAccounts.length > 0)
@@ -1084,18 +1080,33 @@ Item {
             accountsRetryCount = 0
             accountsRetryTimer.stop()
             connGen += 1
+            walletSwitchPending = true
             invalidateReceiverDest(false)
-            if (Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
+            var gotWalletAccounts = Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0
+            if (gotWalletAccounts) {
                 applyWalletAccounts(r.wallet_accounts)
             }
             var resetNeeded = Logic.shouldResetScanOnOpen(prevNet, r.network || null, scanAlreadyRan)
-            if (resetNeeded) resetScan()
+            if (resetNeeded) {
+                allScannedSchedules = []
+                resetScan()
+            } else if (gotWalletAccounts) {
+                // Job N #2: show matching schedules already found on the chain at once (zero empty flash).
+                var immediateRows = Logic.schedulesForWalletSwitch(allScannedSchedules, accounts, r.cached_schedules)
+                listGen += 1
+                schedules = immediateRows
+                walletSwitchPending = false
+                if (r.cached_names && typeof r.cached_names === "object")
+                    names = Object.assign({}, names, r.cached_names)
+                if (r.cached_time) setChainTime(r.cached_time)
+                pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+            }
             accountsSent = false
             walletSendResumeChecked = false
             walletSendResumeTries = 0
             walletProvingResumeChecked = false
             walletProvingResumeTries = 0
-            readChain(false)
+            readChain(false, gotWalletAccounts)
             if (receiving && selected && !Logic.isNative(selected.token) && !Logic.isEarlier(selected))
                 ensureReceiverDest(selected, true)
             maybeResumeWalletPrivateClaim()
@@ -1141,11 +1152,14 @@ Item {
             walletSendResumeChecked = false
             walletSendResumeInFlight = false
             walletSendResumeTries = 0
+            pendingPollInFlight = false
+            pendingPollDueKind = ""
             walletCreateSheet = null
             walletTransferSheet = null
             confirm = null
             sheet = null
             connGen += 1
+            walletSwitchPending = true
             accounts = []
             accountsLoaded = false
             cCreator = ""
@@ -1159,8 +1173,21 @@ Item {
             walletDirInput = ""
             walletSetupOpen = false
             if (r.network) info = r
-            resetScan()
+            // Job N #7: return immediately to the read-only list of all schedules (no leftover wallet filter),
+            // keeping the existing scan state on the same network so opening another folder is instant.
+            var roRows = Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)
+            listGen += 1
+            schedules = roRows
+            walletSwitchPending = false
+            if (roRows.length > 0)
+                allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, roRows, { walletChanged: false })
+            if (r.cached_names && typeof r.cached_names === "object")
+                names = Object.assign({}, names, r.cached_names)
+            if (r.cached_time) setChainTime(r.cached_time)
+            pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+            if (chainOpen && !scanStarted) startScan()
             say("Stopped using the wallet folder.")
+            readChain(true)
             readNames()
         }, 60000)
     }
@@ -1200,17 +1227,26 @@ Item {
                 walletSendResumeChecked = false
                 walletSendResumeInFlight = false
                 walletSendResumeTries = 0
+                pendingPollInFlight = false
+                pendingPollDueKind = ""
                 walletCreateSheet = null
                 walletTransferSheet = null
                 confirm = null
                 sheet = null
                 if (r.network) info = r
                 connGen += 1
+                walletSwitchPending = true
                 accounts = []
                 accountsLoaded = false
                 cCreator = ""
                 walletDirInput = ""
-                resetScan()
+                var roRowsNames = Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)
+                if (roRowsNames.length > 0) {
+                    listGen += 1
+                    schedules = roRowsNames
+                    walletSwitchPending = false
+                    allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, roRowsNames, { walletChanged: false })
+                }
                 if (["missing", "none", "unsupported"].indexOf(namesState) >= 0) {
                     refresh()
                     say("Names Wallet wasn't found in Basecamp. Install and open Names Wallet, or use a LEZ wallet folder.")
@@ -1271,8 +1307,8 @@ Item {
 
     function readChain() {
         var bg = arguments.length > 0 && !!arguments[0]
-        readAccounts()
-        readTokenHoldings()
+        var skipAccounts = arguments.length > 1 && !!arguments[1]
+        if (!skipAccounts) readAccounts()
         var gen = connGen
         listGen += 1
         var lGen = listGen
@@ -1320,7 +1356,23 @@ Item {
             listStale = false
             listRetryTimer.stop()
             var prevSelectedAddr = selected ? (selected.address_base58 || Logic.base58Of(selected.address || "")) : ""
-            schedules = (l.schedules || []).map(Logic.fromModule)
+            var incomingRows = (l.schedules || []).map(Logic.fromModule)
+            var switched = walletSwitchPending
+            if (!l.partial) walletSwitchPending = false
+            // Job N #1: preserve rows already on screen across rescans; only remove when chain
+            // says the schedule is gone (`l.removed` / `l.hidden`) or the wallet changed.
+            schedules = Logic.mergeScheduleList(schedules, incomingRows, {
+                walletChanged: switched && !l.partial,
+                removed: l.removed || [],
+                hidden: l.hidden || []
+            })
+            if (incomingRows.length > 0 || !hasSigner) {
+                allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, incomingRows, {
+                    walletChanged: false,
+                    removed: l.removed || [],
+                    hidden: l.hidden || []
+                })
+            }
             newFound = Logic.pruneNewFound(newFound, schedules)
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
@@ -1370,8 +1422,8 @@ Item {
                 }
             }
             if (resultAt === "claim" && resultFor !== "") {
-                var actedOnPage = findById(shownSchedules, resultFor)
-                if (actedOnPage) pickQuietly(function() { recipientId = actedOnPage.id })
+                var actedClaim = findById(recipientSchedules, resultFor)
+                if (actedClaim) pickQuietly(function() { recipientId = actedClaim.id })
                 Qt.callLater(root.scrollResultIntoView)
             }
             var keptSelected = Logic.findScheduleMatch(recipientSchedules, recipientId, prevSelectedAddr)
@@ -1391,6 +1443,7 @@ Item {
                 }
             }
         }, 120000)
+        readTokenHoldings()
     }
     Timer { id: listRetryTimer; repeat: false; onTriggered: root.readChain(true) }
 
@@ -1452,6 +1505,7 @@ Item {
 
     function onDisconnected() {
         connGen += 1
+        walletSwitchPending = true
         grantedAccounts = []
         loading = false
         listPending = false
@@ -1494,23 +1548,46 @@ Item {
     /// last one answers, until the scan reaches the chain's tip; then again every minute. A
     /// schedule it adds or changes is read with the rest (`list`), and new ones paying you are
     /// said in one line.
-    // Vest 0.11.0: the module answers one call at a time, so while it signs and sends for the
-    // wallet folder the scan waits; otherwise a write queues behind scan calls for minutes.
-    readonly property bool walletWriting: busy && activeSigner === "wallet"
-    onWalletWritingChanged: if (Logic.scanResumeAction({
-        chainOpen: root.chainOpen,
-        scanStarted: root.scanStarted,
-        scanBusy: root.scanBusy,
-        scanDone: root.scanDone,
-        scanDeferred: root.scanDeferred,
-        walletWriting: root.walletWriting,
-        userReadsInFlight: root.userReadsInFlight
-    }) === "next") scanNextTimer.restart()
+    // Vest 0.11.0 / Job N #3: only brief synchronous wallet calls pause the scan; a background
+    // pending send (walletSendJob once started, or walletPrivateJob) runs on its own worker thread
+    // and takes turns with the scan (user reads first, then pending-send poll, then one scan chunk).
+    readonly property bool walletWriting: Logic.isBlockingWalletWrite(busy, activeSigner, walletSendJob, walletPrivateJob)
+    onWalletWritingChanged: runNextBackgroundTurn()
+
+    function requestPendingPoll(kind) {
+        if (kind === "send" && !walletSendJob) return
+        if (kind === "private" && !walletPrivateJob) return
+        pendingPollDueKind = kind
+        runNextBackgroundTurn()
+    }
+
+    function runNextBackgroundTurn() {
+        var turn = Logic.nextBackgroundTurn({
+            userReadsInFlight: root.userReadsInFlight,
+            walletWriting: root.walletWriting,
+            pendingPollInFlight: root.pendingPollInFlight,
+            pendingPollDue: root.pendingPollDueKind !== "",
+            scanBusy: root.scanBusy,
+            chainOpen: root.chainOpen,
+            scanStarted: root.scanStarted,
+            scanDone: root.scanDone,
+            scanDeferred: root.scanDeferred
+        })
+        if (turn === "poll") {
+            var kind = root.pendingPollDueKind
+            root.pendingPollDueKind = ""
+            if (kind === "send") root.pollWalletSend()
+            else if (kind === "private") root.pollWalletPrivateClaim()
+        } else if (turn === "scan") {
+            scanNextTimer.restart()
+        }
+    }
 
     function discoverOnce() {
         if (scanBusy || !chainOpen) return
-        if (Logic.shouldPauseScan(walletWriting, userReadsInFlight)) {
+        if (Logic.shouldPauseScan(walletWriting, userReadsInFlight, pendingPollInFlight || pendingPollDueKind !== "")) {
             scanDeferred = true
+            runNextBackgroundTurn()
             return
         }
         scanDeferred = false
@@ -1522,7 +1599,7 @@ Item {
             if (!chainOpen || gen !== scanGen) {
                 if (chainOpen && (activeSigner !== "names" || accountsSent)) {
                     scanStarted = true
-                    scanNextTimer.restart()
+                    runNextBackgroundTurn()
                 }
                 return
             }
@@ -1539,7 +1616,12 @@ Item {
                 // Job J #1b: never show a red line for -32008 / oversized range (shrink and retry
                 // at once); only show a problem line when unreachable for more than a minute.
                 if (Logic.isResponseTooBigError(r.error)) {
-                    scanNextTimer.restart()
+                    if (pendingPollDueKind !== "") {
+                        scanDeferred = true
+                        runNextBackgroundTurn()
+                    } else {
+                        scanNextTimer.restart()
+                    }
                     return
                 }
                 if (scanFirstFailureAt === 0) scanFirstFailureAt = Date.now()
@@ -1549,6 +1631,7 @@ Item {
                     : ""
                 scanRetryTimer.interval = Logic.scanRetryDelay(scanFailures)
                 scanRetryTimer.restart()
+                if (pendingPollDueKind !== "") runNextBackgroundTurn()
                 return
             }
             scanFailures = 0
@@ -1560,8 +1643,13 @@ Item {
             if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
             if (r.done) {
                 scanDone = true
+                if (pendingPollDueKind !== "") runNextBackgroundTurn()
+            } else if (pendingPollDueKind !== "") {
+                scanDeferred = true
+                runNextBackgroundTurn()
+            } else {
+                scanNextTimer.restart()
             }
-            else scanNextTimer.restart()
         }, 120000)
     }
     Timer {
@@ -1574,7 +1662,8 @@ Item {
                 chainOpen: root.chainOpen,
                 scanBusy: root.scanBusy,
                 walletWriting: root.walletWriting,
-                userReadsInFlight: root.userReadsInFlight
+                userReadsInFlight: root.userReadsInFlight,
+                pendingPollActive: root.pendingPollInFlight || root.pendingPollDueKind !== ""
             })
             if (act.defer) {
                 root.scanDeferred = true
@@ -1696,6 +1785,8 @@ Item {
             }
             if (walletPrivateJob === null && walletSendJob === null) { busy = false; workingOn = "" }
             resetScan()
+            allScannedSchedules = []
+            walletSwitchPending = true
             scanSeen = null
             if (r.network) info = r
             if (r.ok) say("Network settings saved.")
@@ -2276,8 +2367,8 @@ Item {
         listGen += 1
         schedules = Logic.applyClaimResultToSchedules(schedules, sid, claimRes, root.nativeDecimals)
         newFound = Logic.pruneNewFound(newFound, schedules)
-        var actedOnPage = findById(shownSchedules, sid)
-        if (actedOnPage) pickQuietly(function() { recipientId = actedOnPage.id })
+        var acted = findById(recipientSchedules, sid)
+        if (acted) pickQuietly(function() { recipientId = acted.id })
     }
 
     /// Start any wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
@@ -2358,6 +2449,8 @@ Item {
 
     function finishWalletSend(j, next, r) {
         walletSendPollTimer.stop()
+        pendingPollInFlight = false
+        if (pendingPollDueKind === "send") pendingPollDueKind = ""
         walletSendJob = null
         busy = false
         workingOn = ""
@@ -2513,11 +2606,15 @@ Item {
     Timer { id: walletSendResumeTimer; interval: 5000; repeat: false; onTriggered: root.maybeResumeWalletSend() }
 
     function pollWalletSend() {
-        if (!walletSendJob) { walletSendPollTimer.stop(); return }
+        if (!walletSendJob) { walletSendPollTimer.stop(); pendingPollInFlight = false; if (pendingPollDueKind === "send") pendingPollDueKind = ""; return }
+        if (pendingPollInFlight) return
+        pendingPollInFlight = true
+        if (pendingPollDueKind === "send") pendingPollDueKind = ""
         var j = walletSendJob
         var arg = j.pendingStart ? "" : j.job
         call("wallet_send_status", [arg], function(r) {
-            if (!walletSendJob || (j.token ? walletSendJob.token !== j.token : walletSendJob.job !== j.job)) return
+            pendingPollInFlight = false
+            if (!walletSendJob || (j.token ? walletSendJob.token !== j.token : walletSendJob.job !== j.job)) { Qt.callLater(root.runNextBackgroundTurn); return }
             if (j.pendingStart) {
                 var recovery = Logic.walletSendStartPollAction(r, {
                     startSentAt: j.startSentAt,
@@ -2547,6 +2644,7 @@ Item {
                     })
                     walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - startedAt)
                     walletSendPollTimer.restart()
+                    Qt.callLater(root.runNextBackgroundTurn)
                     return
                 }
                 if (recovery.action === "retry") {
@@ -2557,9 +2655,11 @@ Item {
                     })
                     walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                     walletSendPollTimer.restart()
+                    Qt.callLater(root.runNextBackgroundTurn)
                     return
                 }
                 finishWalletSend(j, recovery, r)
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             var next = Logic.walletSendPollAction(r, j.pollFailures || 0, !!(j.txHash && String(j.txHash).trim() !== ""))
@@ -2586,6 +2686,7 @@ Item {
                 }
                 walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                 walletSendPollTimer.restart()
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             if (next.action === "retry") {
@@ -2595,12 +2696,14 @@ Item {
                 })
                 walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                 walletSendPollTimer.restart()
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             finishWalletSend(j, next, r)
+            Qt.callLater(root.runNextBackgroundTurn)
         }, 15000)
     }
-    Timer { id: walletSendPollTimer; interval: 3000; repeat: false; onTriggered: root.pollWalletSend() }
+    Timer { id: walletSendPollTimer; interval: 3000; repeat: false; onTriggered: root.requestPendingPoll("send") }
 
     function confirmWalletPublicClaim(c) {
         var sid = String(c.id || "")
@@ -2737,10 +2840,14 @@ Item {
     Timer { id: walletProvingResumeTimer; interval: 5000; repeat: false; onTriggered: root.maybeResumeWalletPrivateClaim() }
 
     function pollWalletPrivateClaim() {
-        if (!walletPrivateJob) { walletPrivatePollTimer.stop(); return }
+        if (!walletPrivateJob) { walletPrivatePollTimer.stop(); pendingPollInFlight = false; if (pendingPollDueKind === "private") pendingPollDueKind = ""; return }
+        if (pendingPollInFlight) return
+        pendingPollInFlight = true
+        if (pendingPollDueKind === "private") pendingPollDueKind = ""
         var j = walletPrivateJob
         call("claim_private_status", [j.job], function(r) {
-            if (!walletPrivateJob || walletPrivateJob.job !== j.job) return
+            pendingPollInFlight = false
+            if (!walletPrivateJob || walletPrivateJob.job !== j.job) { Qt.callLater(root.runNextBackgroundTurn); return }
             var next = Logic.walletClaimPollAction(r, j.pollFailures || 0)
             if (next.action === "running") {
                 var nextTx = r.tx_hash ? String(r.tx_hash) : (j.txHash || "")
@@ -2748,6 +2855,7 @@ Item {
                     walletPrivateJob = Object.assign({}, j, { txHash: nextTx, pollNote: "", pollFailures: 0 })
                 }
                 walletPrivatePollTimer.restart()
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             if (next.action === "retry") {
@@ -2756,6 +2864,7 @@ Item {
                     pollFailures: (j.pollFailures || 0) + 1
                 })
                 walletPrivatePollTimer.restart()
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             walletPrivatePollTimer.stop()
@@ -2768,6 +2877,7 @@ Item {
             if (next.action === "giveup") {
                 say(next.error || Logic.WALLET_WRITE_UNCLEAR_LINE, false, "", false, "", true)
                 refreshAfterWalletWrite()
+                Qt.callLater(root.runNextBackgroundTurn)
                 return
             }
             if (next.action === "done") {
@@ -2786,9 +2896,10 @@ Item {
                 }
                 refreshAfterWalletWrite()
             }
+            Qt.callLater(root.runNextBackgroundTurn)
         }, 30000)
     }
-    Timer { id: walletPrivatePollTimer; interval: 2000; repeat: false; onTriggered: root.pollWalletPrivateClaim() }
+    Timer { id: walletPrivatePollTimer; interval: 2000; repeat: false; onTriggered: root.requestPendingPoll("private") }
 
     /// The module builds the claim call; the person sees it here, then approves it in their
     /// wallet. Claims go to the schedule's (public) beneficiary account, or (0.9.3) to another of

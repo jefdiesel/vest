@@ -957,37 +957,51 @@ export function statusLine(s) {
     return ""
 }
 
-/// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
-/// claim or Names Wallet sent-waiting claim).
-export function hasPendingClaimForSchedule(s, pending) {
-    if (!s || !pending) return false
+/// Phase of an in-flight claim for schedule `s`:
+/// - `"preparing"` while preparing/signing/proving before a transaction id exists;
+/// - `"sent"` once the transaction id exists (or Names Wallet reported the transaction sent);
+/// - `""` when no claim is pending for `s`.
+export function pendingClaimRowPhase(s, pending) {
+    if (!s || !pending) return ""
     var sid = String(s.id == null ? "" : s.id)
-    if (sid === "") return false
+    if (sid === "") return ""
     var sendJob = pending.walletSendJob || null
     if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
         && String(sendJob.scheduleId || "") === sid) {
-        return true
+        return clean(String(sendJob.txHash || "")).trim() !== "" ? "sent" : "preparing"
     }
     var privJob = pending.walletPrivateJob || null
     if (privJob && privJob.job && String(privJob.scheduleId || "") === sid) {
-        return true
+        return clean(String(privJob.txHash || "")).trim() !== "" ? "sent" : "preparing"
     }
     var act = pending.pendingAction || null
     if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
-        return true
+        return "sent"
     }
     var req = pending.claimRequest || null
     var conf = pending.confirm || null
-    if (req && conf && !conf.needsHolding && String(conf.id || "") === sid
-        && (isSentWaiting(req) || (req.state === "running" && (req.phase === "submit" || req.phase === "confirm")))) {
-        return true
+    if (req && conf && !conf.needsHolding && String(conf.id || "") === sid) {
+        if (isSentWaiting(req) || requestTx(req) !== "" || (req.state === "running" && req.phase === "confirm")) {
+            return "sent"
+        }
+        if (req.state === "running" && (req.phase === "submit" || req.phase === "prove" || req.phase === "plan" || req.phase === "simulate")) {
+            return "preparing"
+        }
     }
-    return false
+    return ""
+}
+
+/// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
+/// claim or Names Wallet sent-waiting claim).
+export function hasPendingClaimForSchedule(s, pending) {
+    return pendingClaimRowPhase(s, pending) !== ""
 }
 
 export function rowState(s, pending) {
     s = s || {}
-    if (hasPendingClaimForSchedule(s, pending)) return "claim sent, waiting for the network"
+    var phase = pendingClaimRowPhase(s, pending)
+    if (phase === "preparing") return "preparing the claim"
+    if (phase === "sent") return "claim sent, waiting for the network"
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
     var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountOf("0", s)
@@ -4455,32 +4469,58 @@ export function isUserReadMethod(method) {
         || m === "resolve_name"
 }
 
-/// Whether the background chain scan should defer starting its next chunk so user-requested reads
-/// and wallet-folder writes go first.
-export function shouldPauseScan(walletWriting, userReadsInFlight) {
-    return !!(walletWriting || (Number(userReadsInFlight) || 0) > 0)
+/// Whether a synchronous wallet-folder call (open/close/start) is actively occupying the module
+/// thread. A background pending send (`walletSendJob` once started, or `walletPrivateJob`) runs
+/// on a worker thread and MUST NOT pause the chain scan: its poll and the scan take turns instead.
+export function isBlockingWalletWrite(busy, activeSigner, walletSendJob, walletPrivateJob) {
+    if (!busy || activeSigner !== "wallet") return false
+    if (walletPrivateJob && walletPrivateJob.job) return false
+    if (walletSendJob && walletSendJob.job && !walletSendJob.pendingStart) return false
+    return true
+}
+
+/// Whether the background chain scan should defer starting its next chunk so user-requested reads,
+/// synchronous wallet calls, or a due/in-flight pending-send poll go first.
+export function shouldPauseScan(walletWriting, userReadsInFlight, pendingPollActive) {
+    return !!(walletWriting || (Number(userReadsInFlight) || 0) > 0 || pendingPollActive)
+}
+
+/// Turn-taking priority between interactive user reads, pending-send status polls, and chain scan
+/// chunks (Job N #3):
+/// 1. User reads (or synchronous wallet calls) first -> `"wait"`.
+/// 2. Pending-send poll second (when due and nothing is in flight) -> `"poll"`.
+/// 3. One scan chunk third (when catching up or a tick was deferred) -> `"scan"`.
+/// 4. Otherwise `"idle"`.
+export function nextBackgroundTurn(state) {
+    var s = state || {}
+    if ((Number(s.userReadsInFlight) || 0) > 0 || !!s.walletWriting) return "wait"
+    if (s.pendingPollInFlight || s.scanBusy) return "wait"
+    if (s.pendingPollDue) return "poll"
+    if (s.chainOpen && s.scanStarted && (!s.scanDone || !!s.scanDeferred)) return "scan"
+    return "idle"
 }
 
 /// Decision when the steady-state tip-following timer fires (every `SCAN_FOLLOW_INTERVAL_MS` = 30 s,
 /// whether a wallet is open or closed):
 /// - If disconnected or a discover call is already running, do nothing (`run: false, defer: false`).
-/// - If paused by a wallet write or in-flight user read, defer (`run: false, defer: true`) so
-///   `scanResumeAction` triggers a discover call as soon as the pause clears instead of stopping.
+/// - If paused by a synchronous wallet call, in-flight user read, or pending-send poll, defer
+///   (`run: false, defer: true`) so `scanResumeAction` / turn-taking triggers it right after.
 /// - Otherwise run `discoverOnce()` now (`run: true, defer: false`).
 export function scanTimerAction(state) {
     var s = state || {}
     if (!s.chainOpen || s.scanBusy) return { run: false, defer: false }
-    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight)) return { run: false, defer: true }
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight, s.pendingPollActive)) return { run: false, defer: true }
     return { run: true, defer: false }
 }
 
-/// Decision when a user read finishes or `walletWriting` ends: resume scanning whenever the initial
-/// scan is still catching up (`!scanDone`) OR a tip-follow tick was deferred (`scanDeferred`), so
-/// tip-following never stalls with a wallet open after `scanDone` becomes true.
+/// Decision when a user read finishes, a pending-send poll finishes, or `walletWriting` ends:
+/// resume scanning whenever the initial scan is still catching up (`!scanDone`) OR a tip-follow
+/// tick was deferred (`scanDeferred`), so tip-following never stalls with a wallet open or while
+/// a claim is pending.
 export function scanResumeAction(state) {
     var s = state || {}
     if (!s.chainOpen || !s.scanStarted || s.scanBusy) return "none"
-    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight)) return "none"
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight, s.pendingPollActive)) return "none"
     if (!s.scanDone || !!s.scanDeferred) return "next"
     return "none"
 }
@@ -5130,4 +5170,124 @@ export function addScheduleByCodeShown(tab, chainOpen) {
     if (!chainOpen) return false
     var t = String(tab || "")
     return t === "claimable" || t === "unvested" || t === "pay"
+}
+
+// ── Job N: Row preservation on rescan, instant wallet switch/close, post-claim selection ──
+
+/// Merge a fresh `list()` schedule array into the currently displayed `prevSchedules`.
+/// - When `opts.walletChanged` is true (wallet switched, opened, closed, or network changed):
+///   replaces the list completely with `nextSchedules`.
+/// - Otherwise (same wallet / same read-only session): updates existing rows in place (matched by
+///   `id` or `address_base58`/`address`) and appends new rows. Rows already on screen are ONLY
+///   removed when the chain explicitly says they are gone (`opts.removed`) or hidden (`opts.hidden`),
+///   never dropped by a rescan or partial list reply.
+export function mergeScheduleList(prevSchedules, nextSchedules, opts) {
+    var next = toList(nextSchedules)
+    var o = opts || {}
+    if (o.walletChanged) return next.slice()
+    var prev = toList(prevSchedules)
+    if (!prev.length) return next.slice()
+    var removedKeys = {}
+    toList(o.removed).forEach(function(item) {
+        var raw = typeof item === "object" && item ? (item.address_base58 || item.address || item.id || "") : item
+        var k = normalizeAccountKey(raw)
+        if (k) removedKeys[k] = true
+    })
+    toList(o.hidden).forEach(function(item) {
+        if (!item) return
+        var k = normalizeAccountKey(item.address_base58 || item.address || "")
+        if (k) removedKeys[k] = true
+        if (item.id !== undefined && item.id !== null && String(item.id) !== "") removedKeys["id:" + String(item.id)] = true
+    })
+    var nextById = {}
+    var nextByAddr = {}
+    var usedNext = {}
+    for (var i = 0; i < next.length; i++) {
+        var nr = next[i]
+        if (!nr) continue
+        var nid = nr.id !== undefined && nr.id !== null && String(nr.id) !== "" ? String(nr.id) : ""
+        var naddr = normalizeAccountKey(nr.address_base58 || nr.address || "")
+        if (nid) nextById[nid] = i
+        if (naddr) nextByAddr[naddr] = i
+    }
+    var out = []
+    for (var j = 0; j < prev.length; j++) {
+        var pr = prev[j]
+        if (!pr) continue
+        var pid = pr.id !== undefined && pr.id !== null && String(pr.id) !== "" ? String(pr.id) : ""
+        var paddr = normalizeAccountKey(pr.address_base58 || pr.address || "")
+        var matchIdx = -1
+        if (pid && nextById[pid] !== undefined) matchIdx = nextById[pid]
+        else if (paddr && nextByAddr[paddr] !== undefined) matchIdx = nextByAddr[paddr]
+        if (matchIdx >= 0) {
+            if (!usedNext[matchIdx]) {
+                out.push(next[matchIdx])
+                usedNext[matchIdx] = true
+            }
+        } else {
+            var isRemoved = (paddr && removedKeys[paddr]) || (pid && removedKeys["id:" + pid])
+            if (!isRemoved) out.push(pr)
+        }
+    }
+    for (var k = 0; k < next.length; k++) {
+        if (next[k] && !usedNext[k]) out.push(next[k])
+    }
+    return out
+}
+
+/// Immediate schedules to show when opening or switching to a wallet folder:
+/// 1. If the module already returned `cachedSchedules` (matching schedules from `vesting-discover*.json`),
+///    adapt and use them immediately.
+/// 2. Otherwise, relabel `allScannedSchedules` (from the read-only chain scan) against `newAccounts`
+///    and keep only schedules involving the new wallet's accounts — never leaving the previous wallet's
+///    schedules in the model and never flashing an empty list while matching data exists.
+export function schedulesForWalletSwitch(allScannedSchedules, newAccounts, cachedSchedules) {
+    var fromMod = toList(cachedSchedules)
+    if (fromMod.length > 0) return fromMod.map(fromModule)
+    var pool = toList(allScannedSchedules)
+    if (!pool.length) return []
+    var labeled = relabelSchedulesForWallet(pool, newAccounts)
+    return labeled.filter(function(s) {
+        return s && s.mine && (s.mine.beneficiary || s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
+    })
+}
+
+/// Immediate read-only schedule list after closing a wallet folder ("Stop using this folder"):
+/// prefers `cachedSchedules` from `close_wallet` (all canonical schedules from `vesting-discover*.json`),
+/// else falls back to `allScannedSchedules` with any leftover `mine` wallet filter stripped.
+export function readOnlySchedulesFromCache(allScannedSchedules, cachedSchedules) {
+    var fromMod = toList(cachedSchedules)
+    if (fromMod.length > 0) return fromMod.map(fromModule)
+    return toList(allScannedSchedules).map(function(s) {
+        if (!s) return s
+        return Object.assign({}, s, {
+            read_only: true,
+            mine_labeled: false,
+            mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false }
+        })
+    })
+}
+
+/// Resolve the currently selected schedule on receiving tabs (`claimable` / `unvested`).
+/// Normally picks `recipientId` from `shownSchedules`, falling back to `shownSchedules[0]`.
+/// After a claim lands (`resultAt === "claim"` with `resultFor` matching `recipientId`), keeps
+/// the selection on the claimed schedule (even after it moves to Finished / Unvested) so its
+/// finished state and result line stay in view with NO other schedule's Check claim button
+/// beside it, until the user picks another schedule or closes the result.
+export function resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor) {
+    var shown = toList(shownSchedules)
+    var all = toList(recipientSchedules)
+    var want = recipientId !== undefined && recipientId !== null && String(recipientId) !== "" ? String(recipientId) : ""
+    if (want !== "") {
+        for (var i = 0; i < shown.length; i++) {
+            if (shown[i] && String(shown[i].id) === want) return shown[i]
+        }
+        var rFor = resultFor !== undefined && resultFor !== null ? String(resultFor) : ""
+        if (String(resultAt || "") === "claim" && rFor !== "" && rFor === want) {
+            for (var j = 0; j < all.length; j++) {
+                if (all[j] && String(all[j].id) === want) return all[j]
+            }
+        }
+    }
+    return shown.length ? shown[0] : null
 }

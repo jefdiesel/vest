@@ -57,6 +57,13 @@ pub const MAX_READS_PER_CALL: usize = 12;
 pub const LIST_LIVE_THRESHOLD: usize = 10;
 /// Maximum `getAccountView` requests combined into a single JSON-RPC batch call.
 pub const VIEW_BATCH_SIZE: usize = 10;
+/// Maximum tip step-back (reorg or lagging RPC node) handled by stepping the scan cursor back
+/// in place without resetting or dropping found schedules.
+pub const TIP_ROLLBACK_WINDOW: u64 = 64;
+/// Consecutive successful `getBlockRange` calls at `span_cap` before probing upward toward
+/// [`RANGE`], so a single heavy block never locks thousands of empty historical blocks to a
+/// tiny range size.
+pub const SPAN_RECOVERY_STREAK: u32 = 12;
 /// Wall time one call may spend reading before it answers (the app calls again). Kept short so
 /// user-initiated reads never queue for long behind a scan chunk on the single-threaded module.
 pub const BUDGET: Duration = Duration::from_secs(4);
@@ -104,6 +111,18 @@ impl Known {
     }
 }
 
+/// Result of reconciling a chain tip that is lower than [`ScanState::highest_scanned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipRollback {
+    /// Tip did not move below the scanned cursor.
+    None,
+    /// Tip moved back by at most [`TIP_ROLLBACK_WINDOW`] blocks; cursors stepped back in place
+    /// and all found schedules were preserved.
+    SteppedBack,
+    /// Tip dropped deeper than [`TIP_ROLLBACK_WINDOW`] (e.g., devnet chain reset).
+    DeepReset,
+}
+
 /// The scan state, saved after every block range.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -135,6 +154,10 @@ pub struct ScanState {
     /// so the scan does not immediately bounce back into oversized ranges.
     #[serde(default)]
     pub span_cap: Option<u64>,
+    /// Consecutive successful `getBlockRange` calls at `span_cap` (used to gently recover toward
+    /// [`RANGE`] after passing an isolated heavy block).
+    #[serde(default)]
+    pub span_ok_streak: u32,
     /// Every account the Vest program touched (base58) -> `[block, transaction hash]`.
     pub touched: BTreeMap<String, Vec<(u64, String)>>,
     /// Accounts touched in blocks already read whose view is still to read (a call that ran out
@@ -270,6 +293,84 @@ impl ScanState {
     pub fn effective_span(&self, max_span: u64) -> u64 {
         let ceiling = self.span_cap.unwrap_or(max_span).clamp(1, max_span);
         self.span.unwrap_or(ceiling).clamp(1, ceiling)
+    }
+
+    /// Reconcile a tip that is lower than [`Self::highest_scanned`]:
+    /// - A small rollback or lagging RPC node (`hi - tip <= TIP_ROLLBACK_WINDOW`) steps the scan
+    ///   cursors back at most the difference and NEVER clears found schedules.
+    /// - A deep drop (`hi - tip > TIP_ROLLBACK_WINDOW`, e.g. a devnet reset) signals a reset.
+    pub fn reconcile_tip_rollback(&mut self, tip: u64) -> TipRollback {
+        let Some(hi) = self.highest_scanned() else {
+            return TipRollback::None;
+        };
+        if tip >= hi {
+            return TipRollback::None;
+        }
+        let diff = hi - tip;
+        if diff > TIP_ROLLBACK_WINDOW {
+            return TipRollback::DeepReset;
+        }
+        if let Some(lb) = self.last_block {
+            if lb > tip {
+                self.last_block = (tip >= self.floor).then_some(tip);
+            }
+        }
+        if let Some(ts) = self.tip_scanned {
+            if ts > tip {
+                self.tip_scanned = (tip >= self.floor).then_some(tip);
+            }
+        }
+        if let Some(hf) = self.head_floor {
+            if hf > tip {
+                self.head_floor = None;
+                self.tip_scanned = None;
+            }
+        }
+        self.merge_head_if_contiguous();
+        TipRollback::SteppedBack
+    }
+
+    /// Record a `getBlockRange` failure of `attempt_span` blocks: halve `span`, reset
+    /// `span_ok_streak`, and clamp `span_cap` on `-32008` / oversized-response errors.
+    pub fn record_span_error(&mut self, attempt_span: u64, too_big: bool) -> u64 {
+        let half = (attempt_span / 2).max(1);
+        self.span = Some(half);
+        self.span_ok_streak = 0;
+        if too_big {
+            self.span_cap = Some(self.span_cap.map_or(half, |c| c.min(half)));
+        }
+        half
+    }
+
+    /// Record a successful `getBlockRange` returning `returned_span` blocks. Doubles `span` up to
+    /// `span_cap`, and after [`SPAN_RECOVERY_STREAK`] consecutive clean calls at `span_cap`,
+    /// probes `span_cap` upward toward `max_span` so isolated heavy blocks do not permanently slow
+    /// historical scans.
+    pub fn record_span_ok(&mut self, returned_span: u64, max_span: u64) -> bool {
+        let mut changed = false;
+        if let Some(cap) = self.span_cap {
+            if returned_span >= cap && cap < max_span {
+                self.span_ok_streak = self.span_ok_streak.saturating_add(1);
+                changed = true;
+                if self.span_ok_streak >= SPAN_RECOVERY_STREAK {
+                    let raised = cap.saturating_mul(2).min(max_span);
+                    self.span_cap = (raised < max_span).then_some(raised);
+                    self.span = (raised < max_span).then_some(raised);
+                    self.span_ok_streak = 0;
+                    return true;
+                }
+            }
+        }
+        if let Some(current) = self.span {
+            let ceiling = self.span_cap.unwrap_or(max_span).clamp(1, max_span);
+            let next_span = current.saturating_mul(2).min(ceiling);
+            let next_opt = (next_span < max_span).then_some(next_span);
+            if self.span != next_opt {
+                self.span = next_opt;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn touch(&mut self, account: &str, block: u64, tx: &str) {
