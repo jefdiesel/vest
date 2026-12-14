@@ -1954,7 +1954,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.0");
+  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.1");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2084,7 +2084,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.10.0", ">=0.10.0"]);
+  ], [true, "0.10.1", ">=0.10.1"]);
 
   // Item 4 (updated for Job G ATA): with ATA configured (default), a beneficiary holding another
   // token NEVER blocks public claims (they go to the fixed ATA). Only when a custom network has
