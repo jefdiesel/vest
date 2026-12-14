@@ -559,7 +559,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   check("until: a milestone has no date", L.untilLine(row({ kind: "milestone" }), NOW), "Nothing to claim until the creator says the next milestone is reached.");
   check("unvested row: from the LNS name", L.unvestedRow(later, { ["0a".repeat(32)]: "alice" }, NOW), { label: "Schedule 3 · 1,000 LEZ from alice", detail: "until " + L.dateText(NOW + DAY) });
   check("unvested row: from a short address without a name", /^Schedule 3 · 1,000 LEZ from \w{6}…\w{4}$/.test(L.unvestedRow(later, {}, NOW).label), true);
-  check("scan line: block X of Y while reading", L.scanLine({ to_block: 40000, tip: 45883, done: false }), "Looking for schedules on the chain… block 40,000 of 45,883");
+  check("scan line: Up to block N of M · K found while reading", L.scanLine({ to_block: 40000, tip: 45883, known: 12, pending: 4, done: false }), "Up to block 40,000 of 45,883 · 12 found, 4 still loading");
   check("scan line: quiet once at the tip, or before the first answer", [L.scanLine({ to_block: 45883, tip: 45883, done: true }), L.scanLine(null), L.scanLine({ done: false })], ["", "", "Looking for schedules on the chain…"]);
   const names = { ["0a".repeat(32)]: "alice", ["0b".repeat(32)]: "bob" };
   check("new line: one schedule", L.newLine([{ creator: "0a".repeat(32) }], names), "New: 1 schedule from alice");
@@ -1849,7 +1849,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("text: root.actingForText"),
   ], [
     "Still looking for schedules on the chain…",
-    "Still looking for schedules on the chain… block 12,000 of 345,678",
+    "Up to block 12,000 of 345,678 · 0 found",
     "",
     "",
     "Acting for alice · " + L.short(L.base58Of(A1)),
@@ -2126,7 +2126,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("if (r.tip) scanSeen = r"),
     qml.slice(qml.indexOf("function resetScan()"), qml.indexOf("function startScan()")).includes("scanSeen"),
     qml.slice(qml.indexOf("function saveNetwork()"), qml.indexOf("function doImport()")).includes("scanSeen = null"),
-  ], ["Still looking for schedules on the chain… block 7,989 of 10,282", true, false, true]);
+  ], ["Up to block 7,989 of 10,282 · 0 found", true, false, true]);
   const disclosure = "Privacy disclosure — claim to a private account\nClaiming 611,061 LEZ from schedule 0.\nVisible on-chain: the claim amount (611,061 LEZ), the beneficiary address (4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND), and the vesting schedule address.\nThe fee is paid in public from alice (4gqTip…).\nNot traceable: the destination private account (Private/E4nLMPqtAXS9yS7HBzAHwDwNYK9zmShAFDny7FzLY) and any subsequent movements of the claimed tokens.\nA one-time address receives it; only your wallet can link it to your account.";
   check("privacy disclosure: a title and paragraphs, long ids shortened", L.disclosureParts(disclosure), {
     title: "Privacy disclosure — claim to a private account",
@@ -2472,13 +2472,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.scanLine({ ...earlierScan, done: true }),
     L.scanWaitLine({ done: false, from_block: 0, to_block: 12000, tip: 345678 }),
   ], [
-    "Still looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
-    "Looking for schedules on the chain… in the earlier Vest (block 6,200 of 12,897)",
+    "Up to block 6,200 of 12,897 · 0 found (earlier Vest)",
+    "Up to block 6,200 of 12,897 · 0 found (earlier Vest)",
     "Still looking for schedules on the chain… in the earlier Vest",
-    "Still looking for schedules on the chain… block 9,000 of 12,897",
-    "Still looking for schedules on the chain… block 12,897 of 12,897",
+    "Up to block 9,000 of 12,897 · 0 found",
+    "Up to block 12,897 of 12,897 · 0 found",
     "",
-    "Still looking for schedules on the chain… block 12,000 of 345,678",
+    "Up to block 12,000 of 345,678 · 0 found",
   ]);
 
   // Item 5: every Copy says it copied next to the link pressed, not at the page's bottom.
@@ -4336,4 +4336,146 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Acting for " + L.short(activeAcct.base58) + " and 1 more",
     "Acting for " + L.short(activeAcct.base58) + " and 1 more",
   ]);
+
+  // ── Job J: scan progress, -32008 suppression, check token elapsed, scroll anchor, instant claim/import, holdings & intro ──
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const between = (start, end) => qml.slice(qml.indexOf(start), qml.indexOf(end));
+  // 1b: Never show a red line for -32008 / "Response is too big"; only after > 60 s unreachable.
+  check("Job J #1b: isResponseTooBigError and shouldShowScanProblem gate red errors cleanly", [
+    L.isResponseTooBigError("getBlockRange: RPC error -32008: Response is too big"),
+    L.isResponseTooBigError("The network's answer was too large."),
+    L.isResponseTooBigError("Can't reach the network right now."),
+    L.shouldShowScanProblem("getBlockRange: RPC error -32008: Response is too big", 1000, 120000),
+    L.shouldShowScanProblem("Can't reach the network right now.", 1000, 30000),
+    L.shouldShowScanProblem("Can't reach the network right now.", 1000, 61000),
+    qml.includes("Logic.isResponseTooBigError(r.error)"),
+    qml.includes("Logic.shouldShowScanProblem("),
+  ], [true, true, false, false, false, true, true, true]);
+
+  // 1d & 8: Progress line shows "Up to block N of M · K found, P still loading" and keeps numbers after "Stop using this folder".
+  const savedScan = { to_block: 16242, tip: 16452, known: 14, pending: 38, done: false };
+  check("Job J #1d/#8: scanLine and scanStatusLine show real progress and preserve numbers after Stop using this folder", [
+    L.scanLine(savedScan),
+    L.scanLine({ to_block: 16452, tip: 16452, known: 14, pending: 12, done: false }),
+    L.scanStatusLine(null, savedScan, true, false),
+    L.scanStatusLine(null, savedScan, false, false),
+    L.scanStatusLine(null, null, true, false),
+    L.scanStatusLine({ to_block: 16452, tip: 16452, known: 14, pending: 0, done: true }, savedScan, false, true),
+    qml.includes("readonly property string scanText: Logic.scanStatusLine(scan, scanSeen, scanBusy, scanDone)"),
+  ], [
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Up to block 16,452 of 16,452 · 14 found, 12 still loading",
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Up to block 16,242 of 16,452 · 14 found, 38 still loading",
+    "Looking for schedules on the chain…",
+    "",
+    true,
+  ]);
+
+  // 2: token_setup_plan is a user read (pauses scan) and AddTokenSheet shows a live elapsed counter.
+  check("Job J #2: token_setup_plan is a user read and AddTokenSheet shows an elapsed wait line", [
+    L.isUserReadMethod("token_setup_plan"),
+    L.checkTokenWaitLine(1000, 9000),
+    qml.includes('objectName: ats.visible ? "vest.addTokenCheckWaitLine" : ""'),
+    qml.includes("Logic.checkTokenWaitLine(root.addTokenSheet.checkStartedAt, root.tick)"),
+  ], [true, "Checking the token on the network… Elapsed: 8 s.", true, true]);
+
+  // 3: Scroll position stays anchored when rows grow above an open schedule sheet.
+  check("Job J #3: anchoredScrollY keeps an open claim sheet stationary when rows insert above it", [
+    L.anchoredScrollY(200, 104, 600, 1204),
+    L.anchoredScrollY(0, 104, 600, 1204),
+    L.anchoredScrollY(550, 104, 600, 1204),
+    L.anchoredScrollY(200, 0, 600, 1200),
+    qml.includes("id: receiveDetailCard"),
+    qml.includes("Logic.anchoredScrollY(page.contentY, delta, page.height, page.contentHeight)"),
+  ], [304, 104, 604, null, true, true]);
+
+  // 4: Wallet-folder public claim applies result immediately (including explicit claimable/locked or fallbackAmount)
+  //    and readChain guards against older pre-claim list responses with listGen.
+  const sched120 = {
+    id: 9,
+    address: "bb".repeat(32),
+    token: "00".repeat(32),
+    total: "120",
+    total_display: "120 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "120",
+    claimable_display: "120 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    mine: { beneficiary: true },
+  };
+  const updatedDirect = L.applyClaimResultToSchedules([sched120], "9", {
+    amount: "120",
+    claimed_total: "120",
+    claimed_total_display: "120 LEZ",
+    claimable: "0",
+    claimable_display: "0 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+  }, 0);
+  const updatedResumed = L.applyClaimResultToSchedules([sched120], "9", {
+    resumed: true,
+    fallbackAmount: "120",
+  }, 0);
+  check("Job J #4: applyClaimResultToSchedules updates immediately and readChain drops stale list replies via listGen", [
+    updatedDirect[0].claimed,
+    updatedDirect[0].claimable,
+    updatedDirect[0].locked,
+    L.receiveCategory(updatedDirect[0]),
+    updatedResumed[0].claimed,
+    updatedResumed[0].claimable,
+    qml.includes("property int listGen: 0"),
+    qml.includes("if (lGen !== root.listGen) return"),
+    between("function applyImmediateClaimUpdate(", "function startWalletSend(").includes("listGen += 1"),
+  ], ["120", "0", "0", "closed", "120", "0", true, true, true]);
+
+  // 5: upsertScheduleRow inserts the imported schedule immediately BEFORE say() in doImport.
+  const importedRaw = {
+    id: 12,
+    address: "cc".repeat(32),
+    address_base58: L.base58Of("cc".repeat(32)),
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    token: "00".repeat(32),
+    total: "500",
+    total_display: "500 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "500",
+    claimable_display: "500 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    kind: { type: "linear", start: 0, end: 100 },
+    mine: { beneficiary: true },
+  };
+  const afterUpsert = L.upsertScheduleRow([sched120], importedRaw);
+  const afterReplace = L.upsertScheduleRow(afterUpsert, Object.assign({}, importedRaw, { claimed: "500", claimable: "0" }));
+  const doImportFn = between("function doImport()", "// ── Claiming");
+  check("Job J #5: upsertScheduleRow inserts immediately and doImport inserts before say()", [
+    afterUpsert.length,
+    afterUpsert[1].id,
+    afterUpsert[1].kind,
+    afterReplace.length,
+    afterReplace[1].claimed,
+    doImportFn.indexOf("applyImportedSchedule(r)") >= 0 && doImportFn.indexOf("applyImportedSchedule(r)") < doImportFn.indexOf('say("Added schedule '),
+  ], [2, 12, "linear", 2, "500", true]);
+
+  // 6: Pay-page token holdings show last known holdings + small "Updating…" note on refresh.
+  check("Job J #6: tokenHoldingsStatusLine shows Updating… over known holdings and Reading… only initially", [
+    L.tokenHoldingsStatusLine(true, false, ""),
+    L.tokenHoldingsStatusLine(true, true, ""),
+    L.tokenHoldingsStatusLine(false, true, ""),
+    L.tokenHoldingsStatusLine(false, true, "timeout"),
+    qml.includes("Logic.tokenHoldingsStatusLine(root.tokenHoldingsLoading, root.tokenHoldingsLoaded, root.tokenHoldingsError)"),
+  ], ["Reading tokens held by your accounts…", "Updating…", "", "Couldn't read token holdings: timeout", true]);
+
+  // 7: Add token sheet intro hides the 1-transaction set-up text once an existing account is found.
+  check("Job J #7: addTokenIntroLine keeps pre-check copy and hides it once alreadyReady is true", [
+    L.addTokenIntroLine(null).includes("sets up your fixed receive account for it in 1 transaction"),
+    L.addTokenIntroLine({ alreadyReady: false }).includes("sets up your fixed receive account for it in 1 transaction"),
+    L.addTokenIntroLine({ alreadyReady: true }),
+    qml.includes("Logic.addTokenIntroLine(ats.view)"),
+  ], [true, true, "", true]);
 }

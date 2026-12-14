@@ -5221,3 +5221,158 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
     let _ = server.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn import_schedule_returns_immediate_schedule_row_with_zero_extra_rpcs() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = names_module(rpc.clone());
+    let program = module.effective_network().unwrap().program.unwrap();
+    let schedule = linear_schedule();
+    let s_addr = [0x66u8; 32];
+    parse(module.set_accounts(
+        &json!([{ "account": format!("Public/{}", names::base58(&[2; 32])), "account_kind": "public", "balance": "5" }]).to_string(),
+    ));
+    // Exactly ONE getAccountView response: import_schedule must return the full `schedule` row
+    // from the state it just decoded without making any extra RPC calls.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
+    let imported = parse(module.import_schedule(&names::base58(&s_addr)));
+    assert_eq!(imported["ok"], true, "{imported}");
+    assert_eq!(imported["id"], 0);
+    assert_eq!(imported["address_base58"], names::base58(&s_addr));
+    let row = &imported["schedule"];
+    assert_eq!(
+        row["id"], 0,
+        "schedule row must be present immediately: {imported}"
+    );
+    assert_eq!(row["address_base58"], names::base58(&s_addr));
+    assert_eq!(row["total"], schedule.total.to_string());
+    assert_eq!(row["claimed"], "0");
+    assert_eq!(row["mine"]["beneficiary"], true);
+    assert_eq!(row["program"], names::base58(&program));
+    assert_eq!(row["earlier"], false);
+    assert_eq!(rpc.call_count("getAccountView"), 1);
+}
+
+#[test]
+fn wallet_public_claim_returns_updated_claimable_locked_and_status() {
+    let _serial = lock();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-j-claim-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut module = Module::new(&dir);
+    let alice = hex_id(1);
+    let bob = hex_id(2);
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "now": 1_000,
+                "accounts": [
+                    { "id": alice, "private": false, "balance": "10000" },
+                    { "id": bob, "private": false, "balance": "10000" }
+                ]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    // Fully unlocked linear schedule (0..1000 at now=1000).
+    let created = parse(
+        module.create(
+            &json!({
+                "creator": alice,
+                "beneficiary": bob,
+                "token": "LEZ",
+                "total": "120",
+                "kind": { "type": "linear", "start": 0, "end": 1_000 }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let id = created["id"].as_u64().unwrap();
+    let claimed = parse(module.claim_public(id));
+    assert_eq!(claimed["ok"], true, "{claimed}");
+    assert_eq!(claimed["amount"], "120");
+    assert_eq!(claimed["claimed_total"], "120");
+    assert_eq!(claimed["claimable"], "0");
+    assert_eq!(claimed["locked"], "0");
+    assert_eq!(claimed["status"], "closed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn token_setup_plan_uses_minimal_rpc_reads_and_skips_fee_read_when_ready() {
+    let _serial = lock();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-j-token-setup-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = [0x71u8; 32];
+    let tok_prog = [0x72u8; 32];
+    let tok_def = [0x73u8; 32];
+    let owner = [0x74u8; 32];
+    let def_b58 = names::base58(&tok_def);
+
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": names::base58(&own), "floor_block": 1 },
+                "token": names::base58(&tok_prog),
+                "ata": "6mQ47y5C6cH5a4T2kQ2cN5Q8r3p6L9m2N5p8Q1r4S7t"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = Module::new(&dir);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(module.configure(
+        &json!({
+            "signer": "wallet",
+            "network_file": net_file.display().to_string(),
+            "accounts": [{ "id": names::base58(&owner), "private": false, "balance": "10000000" }]
+        })
+        .to_string(),
+    ));
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // When owner already holds the token: only 3 getAccountView calls (config, definition, owner)
+    // and 0 getFeeState calls!
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 500),
+    );
+    let ready = parse(module.token_setup_plan(&def_b58));
+    assert_eq!(ready["ok"], true, "{ready}");
+    assert_eq!(ready["ready"], true, "{ready}");
+    assert_eq!(ready["account"], names::base58(&owner));
+    assert_eq!(rpc.call_count("getAccountView"), 3);
+    assert_eq!(rpc.call_count("getFeeState"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

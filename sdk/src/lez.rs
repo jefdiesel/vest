@@ -1121,27 +1121,34 @@ mod backend_impl {
         /// Record an existing schedule account under a local id (a beneficiary on another machine).
         /// An account already imported keeps its id; one that holds no schedule of this program
         /// (or a token schedule from a non-canonical token program) is refused before it gets one.
+        /// Reads directly via JSON-RPC (no wallet sync).
         pub fn import(&mut self, account: [u8; 32]) -> Result<ScheduleId, BackendError> {
+            self.import_with_state(account).map(|(id, _)| id)
+        }
+
+        /// Like [`Self::import`], also returning the decoded [`Schedule`] already read during
+        /// import (zero extra RPC calls) when newly imported.
+        pub fn import_with_state(
+            &mut self,
+            account: [u8; 32],
+        ) -> Result<(ScheduleId, Option<Schedule>), BackendError> {
             if let Some(id) = self.id_of(&account) {
-                return Ok(id);
+                return Ok((id, None));
             }
-            let wallet = self.wallet()?;
-            let found = self.chain_state(&wallet, AccountId::new(account))?;
+            let found = self.chain_state_rpc(AccountId::new(account))?;
             let Some(chain) = found.filter(|chain| chain.schedule.is_some()) else {
-                drop(wallet);
                 return Err(BackendError::Io(format!(
                     "{} is not a schedule of this vesting program",
                     hex::encode(account)
                 )));
             };
             if let Asset::Token { program, .. } = chain.asset {
-                self.verify_token_program(&wallet, program)?;
+                self.verify_token_program_rpc(program)?;
             }
-            drop(wallet);
             let id = self.next_id();
             self.map.ids.insert(id, hex::encode(account));
             self.persist()?;
-            Ok(id)
+            Ok((id, chain.schedule))
         }
 
         /// The local id of an imported (or created) schedule account, when it has one.

@@ -140,6 +140,12 @@ impl ModuleBackend for AppBackend {
     fn import_account(&mut self, a: AccountId) -> Result<u64, String> {
         each!(self, b => b.import_account(a))
     }
+    fn import_account_with_state(
+        &mut self,
+        a: AccountId,
+    ) -> Result<(u64, Option<Schedule>), String> {
+        each!(self, b => b.import_account_with_state(a))
+    }
     fn schedule_address(&self, id: u64) -> Option<AccountId> {
         each!(self, b => b.schedule_address(id))
     }
@@ -381,6 +387,8 @@ pub struct Module {
     is_worker: bool,
     /// Last known wallet accounts (used to answer reads without opening the wallet during a job).
     last_accounts: Vec<WalletAccount>,
+    /// Last chain clock timestamp read (used to render immediate rows without an extra clock RPC).
+    last_chain_now: Option<u64>,
     book: NameBook,
     /// LNS lookups; tests put a mock here.
     lns_client: Option<RpcClient>,
@@ -400,6 +408,11 @@ pub struct Module {
     /// `discover`'s pacing between RPC calls and its wall-time budget per call.
     scan_gap: std::time::Duration,
     scan_budget: std::time::Duration,
+    /// Cached `(rpc_url, checked_at, served_chain_id, served_zone_id)` for live scans so
+    /// immutable chain/zone checks do not burn 2 RPCs on every 4 s chunk.
+    scan_chain_cache: Option<(String, std::time::Instant, String, String)>,
+    /// Whether the scan RPC endpoint supports JSON-RPC batching (`None` = not probed yet).
+    scan_batch_supported: Option<bool>,
     /// Cached on-chain token definition names (`definition` -> cleaned name), learned from
     /// `token_holdings`, `create_call`, and on-demand definition reads so `list()` and summaries
     /// label token schedules with their name.
@@ -615,6 +628,7 @@ impl Module {
             wallet_send_jobs: std::collections::BTreeMap::new(),
             is_worker: false,
             last_accounts: Vec::new(),
+            last_chain_now: None,
             book,
             lns_client: None,
             guard: None,
@@ -626,6 +640,8 @@ impl Module {
             scan_client: None,
             scan_gap: discover::GAP,
             scan_budget: discover::BUDGET,
+            scan_chain_cache: None,
+            scan_batch_supported: None,
             token_names: std::collections::BTreeMap::new(),
             earlier: std::collections::BTreeMap::new(),
             earlier_chain_client: None,
@@ -1373,16 +1389,23 @@ impl Module {
     }
 
     fn chain_now(&mut self) -> Result<u64, String> {
-        if cfg!(feature = "lez") && !self.names_mode() && self.wallet_job_running() {
+        let now = if cfg!(feature = "lez") && !self.names_mode() && self.wallet_job_running() {
             let net = match &self.network {
                 Some(net) => net.clone(),
                 None => self.effective_network()?,
             };
             if let Some(rpc) = self.rpc_for_net(&net)? {
-                return names_backend::clock_rpc(&rpc);
+                names_backend::clock_rpc(&rpc)?
+            } else {
+                self.client()?.try_now().map_err(|e| e.message())?
             }
+        } else {
+            self.client()?.try_now().map_err(|e| e.message())?
+        };
+        if now > 0 {
+            self.last_chain_now = Some(now);
         }
-        self.client()?.try_now().map_err(|e| e.message())
+        Ok(now)
     }
 
     fn require_wallet_open(&self) -> Result<(), String> {
@@ -1822,6 +1845,8 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.accounts_cache = None;
+        self.scan_chain_cache = None;
+        self.scan_batch_supported = None;
         self.last_accounts.clear();
         self.wallet_open = false;
         self.wallet_locked = false;
@@ -1876,6 +1901,8 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.accounts_cache = None;
+        self.scan_chain_cache = None;
+        self.scan_batch_supported = None;
         self.last_accounts.clear();
         self.wallet_open = false;
         self.wallet_locked = false;
@@ -2321,6 +2348,28 @@ impl Module {
         token_program: &AccountId,
         ata_program: Option<&AccountId>,
     ) -> Result<(AccountId, bool, bool, u128), String> {
+        let accounts = if !self.names_mode() && !self.last_accounts.is_empty() {
+            self.last_accounts.clone()
+        } else {
+            self.wallet_accounts().unwrap_or_default()
+        };
+        self.resolve_token_account_with_accounts(
+            owner,
+            definition,
+            token_program,
+            ata_program,
+            &accounts,
+        )
+    }
+
+    fn resolve_token_account_with_accounts(
+        &mut self,
+        owner: &AccountId,
+        definition: &AccountId,
+        token_program: &AccountId,
+        ata_program: Option<&AccountId>,
+        accounts: &[WalletAccount],
+    ) -> Result<(AccountId, bool, bool, u128), String> {
         let net = match &self.network {
             Some(net) => net.clone(),
             None => self.effective_network()?,
@@ -2368,7 +2417,6 @@ impl Module {
                     );
                     return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
                 }
-                let accounts = self.wallet_accounts().unwrap_or_default();
                 let mut wallet_holdings = Vec::new();
                 for a in accounts
                     .iter()
@@ -2415,8 +2463,10 @@ impl Module {
     /// (and optional `owner` via JSON `{"definition", "owner"}`).
     /// Same rule on ALL wallets: if the wallet already holds the token (on `owner`, on the fixed
     /// ATA, or on an existing ordinary account), reports `ready: true`; otherwise shows the token
-    /// id, the deterministic fixed address, and the fee (via a live dry run in wallet-folder mode
-    /// with `lez`, or live head base fees in Names Wallet mode / tests).
+    /// id, the deterministic fixed address, and the fee from live head base fees (`getFeeState`).
+    /// Uses direct RPC reads only (0 wallet syncs, 0 dry-run simulations) so interactive "Check
+    /// token" presses answer in ~1–2 s instead of timing out at 26–30 s; `setup_token_worker`
+    /// still runs a live simulation before submitting the transaction.
     pub fn token_setup_plan(&mut self, definition: &str) -> String {
         self.reload_added_tokens_from_disk();
         answer(|| {
@@ -2455,7 +2505,17 @@ impl Module {
                     .err()
                     .unwrap_or_else(|| "Open a LEZ wallet folder first.".into()));
             }
-            let accounts = self.wallet_accounts()?;
+            // Reuse known wallet accounts without triggering a full WalletCore::new_update_chain
+            // sync; native balances are refreshed via lightweight direct RPC below only if needed.
+            let cache_fresh = self
+                .accounts_cache
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(10));
+            let accounts = if !is_names && !self.last_accounts.is_empty() {
+                self.last_accounts.clone()
+            } else {
+                self.wallet_accounts()?
+            };
             let owner =
                 explicit_owner.or_else(|| accounts.iter().find(|a| !a.private).map(|a| a.id));
 
@@ -2481,8 +2541,14 @@ impl Module {
                 })));
             };
 
-            let (target_account, exists, is_ata, _balance) =
-                self.resolve_token_account_for(&owner, &id, &canonical, ata_program.as_ref())?;
+            let (target_account, exists, is_ata, _balance) = self
+                .resolve_token_account_with_accounts(
+                    &owner,
+                    &id,
+                    &canonical,
+                    ata_program.as_ref(),
+                    &accounts,
+                )?;
 
             if exists {
                 return Ok(ok(json!({
@@ -2519,9 +2585,10 @@ impl Module {
                 );
             };
 
-            let (base_exec, base_stor) = self
-                .rpc_for_net(&net)?
-                .map(|rpc| names_backend::head_base_fees_rpc(&rpc))
+            let rpc_opt = self.rpc_for_net(&net)?;
+            let (base_exec, base_stor) = rpc_opt
+                .as_ref()
+                .map(|rpc| names_backend::head_base_fees_rpc(rpc))
                 .unwrap_or((
                     names_backend::MEASURED_BASE_FEE_EXEC,
                     names_backend::MEASURED_BASE_FEE_STOR,
@@ -2563,44 +2630,44 @@ impl Module {
                 })));
             }
 
-            // Wallet-folder mode: pick fee payer (owner if it covers the reserve, else highest-LEZ
-            // public account in the wallet), then quote the fee via a live dry run when available.
+            // Wallet-folder mode: read only the native LEZ balance(s) needed via direct RPC
+            // (0 wallet syncs, 0 dry-run simulations). Check `owner` first; only read other
+            // public accounts if `owner` cannot cover `est_reserve`.
+            let fresh_balance = |acct: &WalletAccount| -> u128 {
+                if cfg!(feature = "lez") && !cache_fresh {
+                    if let Some(ref rpc) = rpc_opt {
+                        if let Ok(bal) = names_backend::native_balance_rpc(rpc, &acct.id) {
+                            return bal;
+                        }
+                    }
+                }
+                acct.balance.unwrap_or(0)
+            };
             let owner_acct = accounts
                 .iter()
                 .find(|a| !a.private && a.id == owner)
                 .cloned();
-            let richest = accounts
-                .iter()
-                .filter(|a| !a.private)
-                .max_by_key(|a| a.balance.unwrap_or(0))
-                .cloned();
-            let fee_payer_acct = match (&owner_acct, &richest) {
-                (Some(o), _) if o.balance.unwrap_or(0) >= est_reserve => Some(o.clone()),
-                (_, Some(r)) => Some(r.clone()),
-                (Some(o), None) => Some(o.clone()),
-                (None, None) => None,
+            let owner_bal = owner_acct.as_ref().map(&fresh_balance).unwrap_or(0);
+            let (fee_payer_acct, fee_payer_balance) = match &owner_acct {
+                Some(o) if owner_bal >= est_reserve => (Some(o.clone()), owner_bal),
+                _ => {
+                    let mut best: Option<(WalletAccount, u128)> =
+                        owner_acct.clone().map(|o| (o, owner_bal));
+                    for a in accounts.iter().filter(|a| !a.private && a.id != owner) {
+                        let bal = fresh_balance(a);
+                        if best.as_ref().is_none_or(|(_, b)| bal > *b) {
+                            best = Some((a.clone(), bal));
+                        }
+                    }
+                    match best {
+                        Some((acct, bal)) => (Some(acct), bal),
+                        None => (None, 0),
+                    }
+                }
             };
 
-            let (setup_fee, setup_reserve, fee_payer_balance, fee_simulated, revert_reason) =
-                match &fee_payer_acct {
-                    Some(payer) => match self.wallet_estimate_ata_create_fee(owner, id, payer.id) {
-                        Ok(Some(fee)) => (
-                            fee.fee,
-                            fee.needed(),
-                            fee.available.unwrap_or_else(|| payer.balance.unwrap_or(0)),
-                            true,
-                            fee.revert_reason,
-                        ),
-                        _ => (
-                            est_fee,
-                            est_reserve,
-                            payer.balance.unwrap_or(0),
-                            false,
-                            None,
-                        ),
-                    },
-                    None => (est_fee, est_reserve, 0, false, None),
-                };
+            let (setup_fee, setup_reserve, fee_simulated, revert_reason) =
+                (est_fee, est_reserve, false, None::<String>);
 
             let covered = fee_payer_acct.is_some()
                 && revert_reason.is_none()
@@ -3776,12 +3843,24 @@ impl Module {
     }
 
     fn claimed(&self, next: &Schedule, amount: u128) -> String {
+        let now = if cfg!(feature = "lez") {
+            self.last_chain_now.unwrap_or_else(now_epoch_ms)
+        } else {
+            self.client.as_ref().map_or_else(now_epoch_ms, |c| c.now())
+        };
         let token_name = self.token_names.get(&next.token).map(String::as_str);
+        let claimable = next.claimable_at(now);
+        let locked = next.total.saturating_sub(next.vested_at(now));
         ok(json!({
             "amount": amount.to_string(),
             "amount_display": display::amount_of_named(amount, &next.token, token_name),
             "claimed_total": next.claimed.to_string(),
             "claimed_total_display": display::amount_of_named(next.claimed, &next.token, token_name),
+            "claimable": claimable.to_string(),
+            "claimable_display": display::amount_of_named(claimable, &next.token, token_name),
+            "locked": locked.to_string(),
+            "locked_display": display::amount_of_named(locked, &next.token, token_name),
+            "status": discover::status(next, now),
             "tx": self.tx(),
         }))
     }
@@ -4418,6 +4497,37 @@ impl Module {
                 "tx": tx,
                 "tx_hash": rec.tx_hash,
             });
+        }
+        if rec.kind == "claim" {
+            let mut reply = json!({
+                "ok": true,
+                "schedule_id": rec.schedule_id,
+                "resumed": true,
+                "tx": tx,
+                "tx_hash": rec.tx_hash,
+            });
+            if let Some(sid) = rec.schedule_id {
+                if let Ok(next) = self.load_schedule_for_send(sid) {
+                    let now = self.chain_now().unwrap_or_else(|_| now_epoch_ms());
+                    let token_name = self.token_names.get(&next.token).map(String::as_str);
+                    let claimable = next.claimable_at(now);
+                    let locked = next.total.saturating_sub(next.vested_at(now));
+                    reply["claimed_total"] = json!(next.claimed.to_string());
+                    reply["claimed_total_display"] = json!(display::amount_of_named(
+                        next.claimed,
+                        &next.token,
+                        token_name
+                    ));
+                    reply["claimable"] = json!(claimable.to_string());
+                    reply["claimable_display"] =
+                        json!(display::amount_of_named(claimable, &next.token, token_name));
+                    reply["locked"] = json!(locked.to_string());
+                    reply["locked_display"] =
+                        json!(display::amount_of_named(locked, &next.token, token_name));
+                    reply["status"] = json!(discover::status(&next, now));
+                }
+            }
+            return reply;
         }
         json!({
             "ok": true,
@@ -5541,10 +5651,59 @@ impl Module {
         (first, token)
     }
 
+    /// Build one `list()`-format schedule row from an already-decoded [`Schedule`] with zero
+    /// extra RPC calls (uses cached `token_names`, `display::listed`, `last_accounts`, and `book`).
+    fn imported_schedule_row(
+        &self,
+        id: u64,
+        account: AccountId,
+        schedule: &Schedule,
+        net: &Network,
+        earlier_local: Option<u64>,
+    ) -> (Value, u64, serde_json::Map<String, Value>) {
+        let now = self.last_chain_now.unwrap_or_else(now_epoch_ms);
+        let mine: Vec<AccountId> = if self.names_mode() {
+            self.names_accounts.iter().map(|a| a.id).collect()
+        } else {
+            self.last_accounts.iter().map(|a| a.id).collect()
+        };
+        let mut labels = serde_json::Map::new();
+        for who in [
+            schedule.creator,
+            schedule.beneficiary,
+            schedule.cancel_authority,
+            schedule.milestone_authority,
+        ] {
+            if let Some(name) = self.book.label(&who) {
+                labels.insert(hex::encode(who), json!(name));
+            }
+        }
+        let token_name = if schedule.token == [0u8; 32] {
+            None
+        } else {
+            display::listed(&schedule.token)
+                .map(|t| t.symbol)
+                .or_else(|| self.token_names.get(&schedule.token).cloned())
+        };
+        let mut row = wire::schedule_json_named(id, schedule, now, token_name.as_deref());
+        row["address"] = json!(hex::encode(account));
+        row["address_base58"] = json!(b58(&account));
+        row["mine"] = json!({
+            "beneficiary": mine.contains(&schedule.beneficiary),
+            "creator": mine.contains(&schedule.creator),
+            "cancel_authority": mine.contains(&schedule.cancel_authority),
+            "milestone_authority": mine.contains(&schedule.milestone_authority),
+        });
+        mark_deployment(&mut row, net, earlier_local);
+        (row, now, labels)
+    }
+
     /// Give an on-chain schedule account (made elsewhere) a local id, so its beneficiary sees it.
     /// Accepts either a bare schedule address (old codes) or `<schedule> token:<token_id>`.
     /// A schedule of an earlier deployment gets that deployment's id (`earlier`, `number`,
     /// `program`); the network's own program is tried first.
+    /// Includes the immediate `schedule` row built from the imported state (zero extra RPC calls)
+    /// so the UI inserts it into the list at once before confirming from the chain.
     pub fn import_schedule(&mut self, account: &str) -> String {
         if self.wallet_job_running() {
             return self.fail_wallet_busy();
@@ -5554,11 +5713,24 @@ impl Module {
             let (sched_part, hinted_token) = Self::parse_schedule_code_input(account);
             let (account, _) = self.resolve(sched_part)?;
             let hinted_token = hinted_token.map(str::to_string);
-            let refused = match self.client()?.backend_mut().import_account(account) {
-                Ok(id) => {
+            let refused = match self
+                .client()?
+                .backend_mut()
+                .import_account_with_state(account)
+            {
+                Ok((id, imported_state)) => {
                     let mut reply = json!({ "id": id, "address_base58": b58(&account) });
                     if let Some(tok) = hinted_token {
                         reply["token_base58"] = json!(tok);
+                    }
+                    if let (Some(state), Some(net)) = (imported_state, self.network.clone()) {
+                        let (row, now, labels) =
+                            self.imported_schedule_row(id, account, &state, &net, None);
+                        reply["schedule"] = row;
+                        reply["time"] = json!(now);
+                        if !labels.is_empty() {
+                            reply["names"] = Value::Object(labels);
+                        }
                     }
                     return Ok(ok(reply));
                 }
@@ -5567,12 +5739,14 @@ impl Module {
             let own = self.network.clone().ok_or("not connected")?;
             for (slot, earlier) in self.earlier_networks(&own).into_iter().enumerate() {
                 let program = earlier.program;
+                let dep_net = earlier.clone();
                 let imported = self.on_earlier(earlier, |m| {
-                    m.client()?.backend_mut().import_account(account)
+                    m.client()?.backend_mut().import_account_with_state(account)
                 })?;
-                if let Ok(local) = imported {
+                if let Ok((local, imported_state)) = imported {
+                    let ext_id = earlier_id(slot, local);
                     let mut reply = json!({
-                        "id": earlier_id(slot, local),
+                        "id": ext_id,
                         "number": local,
                         "earlier": true,
                         "program": program.map(|p| b58(&p)),
@@ -5580,6 +5754,20 @@ impl Module {
                     });
                     if let Some(tok) = hinted_token {
                         reply["token_base58"] = json!(tok);
+                    }
+                    if let Some(state) = imported_state {
+                        let (row, now, labels) = self.imported_schedule_row(
+                            ext_id,
+                            account,
+                            &state,
+                            &dep_net,
+                            Some(local),
+                        );
+                        reply["schedule"] = row;
+                        reply["time"] = json!(now);
+                        if !labels.is_empty() {
+                            reply["names"] = Value::Object(labels);
+                        }
                     }
                     return Ok(ok(reply));
                 }
@@ -6277,39 +6465,66 @@ impl Module {
             let started = std::time::Instant::now();
             let budget = self.scan_budget;
             let mut pace = discover::Pacer::new(self.scan_gap);
-            let served = match pace.call(&client, "getChannelId", json!([]))? {
-                Value::String(id) => id.trim_start_matches("0x").to_lowercase(),
-                other => return Err(format!("getChannelId: unexpected answer {other}")),
-            };
-            if !net.chain_id.is_empty() && served != net.chain_id {
-                return Err(format!(
-                    "{} serves chain {served}, not {}: check the RPC and the network",
-                    net.rpc, net.chain_id
-                ));
-            }
-            let served_zone = if !net.zone_id.is_empty() {
-                let z: String = match pace.call(&client, "getZoneId", json!([]))? {
-                    Value::String(id) => id
-                        .trim()
-                        .trim_start_matches("0x")
-                        .trim_start_matches("0X")
-                        .to_lowercase(),
-                    Value::Array(bytes) => bytes
-                        .iter()
-                        .filter_map(Value::as_u64)
-                        .map(|b| format!("{:02x}", b as u8))
-                        .collect(),
-                    other => return Err(format!("getZoneId: unexpected answer {other}")),
-                };
-                if z != net.zone_id {
-                    return Err(format!(
-                        "{} serves zone {z}, not {}: check the RPC and the network",
-                        net.rpc, net.zone_id
-                    ));
-                }
-                z
+            let cached_chain = if self.scan_client.is_none() {
+                self.scan_chain_cache
+                    .as_ref()
+                    .filter(|(url, at, c, z)| {
+                        url == &net.rpc
+                            && at.elapsed() < std::time::Duration::from_secs(300)
+                            && (net.chain_id.is_empty() || c == &net.chain_id)
+                            && (net.zone_id.is_empty() || z == &net.zone_id)
+                    })
+                    .map(|(_, _, c, z)| (c.clone(), z.clone()))
             } else {
-                String::new()
+                None
+            };
+            let (served, served_zone) = match cached_chain {
+                Some(pair) => pair,
+                None => {
+                    let served = match pace.call(&client, "getChannelId", json!([]))? {
+                        Value::String(id) => id.trim_start_matches("0x").to_lowercase(),
+                        other => return Err(format!("getChannelId: unexpected answer {other}")),
+                    };
+                    if !net.chain_id.is_empty() && served != net.chain_id {
+                        return Err(format!(
+                            "{} serves chain {served}, not {}: check the RPC and the network",
+                            net.rpc, net.chain_id
+                        ));
+                    }
+                    let served_zone = if !net.zone_id.is_empty() {
+                        let z: String = match pace.call(&client, "getZoneId", json!([]))? {
+                            Value::String(id) => id
+                                .trim()
+                                .trim_start_matches("0x")
+                                .trim_start_matches("0X")
+                                .to_lowercase(),
+                            Value::Array(bytes) => bytes
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .map(|b| format!("{:02x}", b as u8))
+                                .collect(),
+                            other => return Err(format!("getZoneId: unexpected answer {other}")),
+                        };
+                        if z != net.zone_id {
+                            return Err(format!(
+                                "{} serves zone {z}, not {}: check the RPC and the network",
+                                net.rpc, net.zone_id
+                            ));
+                        }
+                        z
+                    } else {
+                        String::new()
+                    };
+                    if self.scan_client.is_none() {
+                        self.scan_chain_cache = Some((
+                            net.rpc.clone(),
+                            std::time::Instant::now(),
+                            served.clone(),
+                            served_zone.clone(),
+                        ));
+                    }
+                    (served, served_zone)
+                }
             };
             let earlier = self.earlier_networks(&net);
             self.adopt_earlier_scans(&earlier);
@@ -6411,6 +6626,7 @@ impl Module {
                 "chain_id": served,
                 "from_block": own.from_block,
                 "to_block": own.to_block,
+                "tip_scanned": own.tip_scanned,
                 "tip": tip,
                 "done": done,
                 "found": found,
@@ -6454,9 +6670,463 @@ impl Module {
         }
     }
 
+    /// Fetch a contiguous block slice from `[start ..= end]`, shrinking on failure.
+    ///
+    /// - For `-32008` / "Response is too big" (`discover::is_response_too_big`), halves the range
+    ///   down to 1 block and retries immediately within the same call (never bailing on `deadline`
+    ///   while `span > 1` so the caller never sees a red error or waits a minute), and remembers
+    ///   the working `span_cap` so subsequent ranges do not bounce back into oversized replies.
+    /// - When `shrink_from_right` is true (newest-first tip/backlog), shrinking keeps `end` fixed
+    ///   and moves `start` upward so the freshest block `end` is always scanned first.
+    fn fetch_scan_range(
+        state: &mut discover::ScanState,
+        client: &RpcClient,
+        pace: &mut discover::Pacer,
+        start: u64,
+        end: u64,
+        shrink_from_right: bool,
+        deadline: std::time::Instant,
+        dirty: &mut bool,
+    ) -> Result<(Vec<common::block::Block>, u64, u64), String> {
+        let mut cur_start = start;
+        let mut cur_end = end;
+        let blocks = loop {
+            let attempt_span =
+                (u128::from(cur_end) - u128::from(cur_start) + 1).min(u128::from(u64::MAX)) as u64;
+            match pace
+                .call(client, "getBlockRange", json!([cur_start, cur_end]))
+                .and_then(|answer| discover::decode_blocks(&answer))
+            {
+                Ok(blocks) => break blocks,
+                Err(e) => {
+                    let too_big = discover::is_response_too_big(&e);
+                    let half = (attempt_span / 2).max(1);
+                    state.span = Some(half);
+                    if too_big {
+                        state.span_cap = Some(state.span_cap.map_or(half, |c| c.min(half)));
+                    }
+                    *dirty = true;
+                    let can_shrink = cur_end > cur_start;
+                    let may_continue = if too_big {
+                        // Always shrink `-32008` down to a working size (down to 1 block) at once;
+                        // never fail and wait a minute on the same oversized range.
+                        can_shrink
+                    } else {
+                        can_shrink && std::time::Instant::now() < deadline
+                    };
+                    if may_continue {
+                        if shrink_from_right {
+                            cur_start = cur_end.saturating_sub(half - 1);
+                        } else {
+                            cur_end = cur_start.saturating_add(half - 1);
+                        }
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let mut returned = std::collections::BTreeSet::new();
+        for block in &blocks {
+            let id = block.header.block_id;
+            if id < cur_start || id > cur_end {
+                return Err(format!(
+                    "getBlockRange [{cur_start}, {cur_end}] answered block {id}"
+                ));
+            }
+            returned.insert(id);
+        }
+        let (cov_lo, cov_hi) = if shrink_from_right {
+            if !returned.contains(&cur_end) {
+                return Err(format!(
+                    "getBlockRange [{cur_start}, {cur_end}] did not return block {cur_end}"
+                ));
+            }
+            let mut lo = cur_end;
+            while lo > cur_start && returned.contains(&(lo - 1)) {
+                lo -= 1;
+            }
+            (lo, cur_end)
+        } else {
+            if !returned.contains(&cur_start) {
+                return Err(format!(
+                    "getBlockRange [{cur_start}, {cur_end}] did not return block {cur_start}"
+                ));
+            }
+            let mut hi = cur_start;
+            while hi < cur_end && returned.contains(&(hi + 1)) {
+                hi += 1;
+            }
+            (cur_start, hi)
+        };
+        if let Some(current) = state.span {
+            let ceiling = state.span_cap.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
+            let next_span = current.saturating_mul(2).min(ceiling);
+            state.span = (next_span < RANGE_LEN).then_some(next_span);
+            *dirty = true;
+        }
+        Ok((blocks, cov_lo, cov_hi))
+    }
+
+    fn record_touched_blocks(
+        state: &mut discover::ScanState,
+        blocks: &[common::block::Block],
+        cov_lo: u64,
+        cov_hi: u64,
+        program: &AccountId,
+        mine: &[AccountId],
+        force_priority: bool,
+    ) {
+        for block in blocks {
+            let id = block.header.block_id;
+            if id >= cov_lo && id <= cov_hi {
+                for (account, tx, wallet_hit) in
+                    discover::vest_accounts_with_priority(block, program, mine)
+                {
+                    state.touch_with_priority(
+                        &b58(&account),
+                        id,
+                        &tx,
+                        force_priority || wallet_hit,
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_scanned_view(
+        state: &mut discover::ScanState,
+        account: &str,
+        found: Option<vesting_program::ScheduleState>,
+        mine: &[AccountId],
+        changed: &mut bool,
+    ) {
+        let prev = state.schedules.get(account).cloned();
+        let was_involved = prev
+            .as_ref()
+            .and_then(discover::Known::decoded)
+            .is_some_and(|s| involves(&s, mine));
+        let block = state
+            .touched
+            .get(account)
+            .and_then(|t| t.last())
+            .map_or(0, |t| t.0);
+        match found.as_ref().and_then(|s| discover::known_of(s, block)) {
+            Some(known) => {
+                let now_involved = known.decoded().is_some_and(|s| involves(&s, mine));
+                let same = prev
+                    .as_ref()
+                    .is_some_and(|p| p.schedule == known.schedule && p.native == known.native);
+                if (was_involved || now_involved || mine.is_empty()) && !same {
+                    *changed = true;
+                }
+                state.schedules.insert(account.to_string(), known);
+            }
+            // Being created (no schedule yet): read again when touched again.
+            None if found.is_some() => {}
+            None => {
+                if was_involved || (mine.is_empty() && prev.is_some()) {
+                    *changed = true;
+                }
+                state.schedules.remove(account);
+            }
+        }
+    }
+
+    /// Drain `state.pending` (priority/wallet-relevant accounts first) using JSON-RPC batches when
+    /// the endpoint supports them, falling back cleanly to paced single `getAccountView` reads.
+    #[allow(clippy::too_many_arguments)]
+    fn drain_scan_pending(
+        &mut self,
+        state: &mut discover::ScanState,
+        file: &str,
+        program: &AccountId,
+        mine: &[AccountId],
+        client: &RpcClient,
+        pace: &mut discover::Pacer,
+        deadline: std::time::Instant,
+        priority_only: bool,
+        dirty: &mut bool,
+        changed: &mut bool,
+    ) -> Result<(), String> {
+        state.prioritize_pending(mine);
+        let mut drained = false;
+        while !state.pending.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if priority_only && !state.priority_pending.contains(&state.pending[0]) {
+                break;
+            }
+            // Drop any malformed addresses at the front.
+            if discover::parse_b58(&state.pending[0]).is_none() {
+                let bad = state.pending.remove(0);
+                state.priority_pending.remove(&bad);
+                *dirty = true;
+                drained = true;
+                continue;
+            }
+            // Collect a batch of up to VIEW_BATCH_SIZE valid accounts from the front.
+            let mut batch_accts: Vec<(String, AccountId)> = Vec::new();
+            for acct in &state.pending {
+                if batch_accts.len() >= discover::VIEW_BATCH_SIZE {
+                    break;
+                }
+                if priority_only && !state.priority_pending.contains(acct) {
+                    break;
+                }
+                let Some(id) = discover::parse_b58(acct) else {
+                    break;
+                };
+                batch_accts.push((acct.clone(), id));
+            }
+            if batch_accts.len() > 1 && self.scan_batch_supported != Some(false) {
+                let ids: Vec<AccountId> = batch_accts.iter().map(|(_, id)| *id).collect();
+                pace.wait();
+                let batch_res = discover::try_read_states_batch(client, &ids, program);
+                pace.mark();
+                match batch_res {
+                    Ok(Some(views)) if views.len() == batch_accts.len() => {
+                        self.scan_batch_supported = Some(true);
+                        for ((acct, _), view) in batch_accts.iter().zip(views.into_iter()) {
+                            Self::apply_scanned_view(state, acct, view, mine, changed);
+                            state.priority_pending.remove(acct);
+                        }
+                        state.pending.drain(0..batch_accts.len());
+                        *dirty = true;
+                        drained = true;
+                        continue;
+                    }
+                    Ok(None) | Ok(Some(_)) => {
+                        self.scan_batch_supported = Some(false);
+                    }
+                    Err(e) => {
+                        if drained {
+                            state.save_to(&self.dir, file)?;
+                            *dirty = false;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            // Single-account read (either 1 item left or endpoint does not support batches).
+            let (acct, id) = batch_accts.remove(0);
+            pace.wait();
+            let view = discover::read_state(client, &id, program);
+            pace.mark();
+            match view {
+                Ok(found) => {
+                    Self::apply_scanned_view(state, &acct, found, mine, changed);
+                    state.pending.remove(0);
+                    state.priority_pending.remove(&acct);
+                    *dirty = true;
+                    drained = true;
+                }
+                Err(e) => {
+                    if drained {
+                        state.save_to(&self.dir, file)?;
+                        *dirty = false;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if drained {
+            state.save_to(&self.dir, file)?;
+            *dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Import known canonical schedules involving `mine` (beneficiary -> creator -> authority
+    /// first), without re-syncing the wallet. Returns `(incoming, unimported_wallet, skipped)`.
+    #[allow(clippy::too_many_arguments)]
+    fn import_known_schedules(
+        &mut self,
+        net: &Network,
+        program: &AccountId,
+        state: &mut discover::ScanState,
+        mine: &[AccountId],
+        client: &RpcClient,
+        pace: &mut discover::Pacer,
+        deadline: std::time::Instant,
+        canonical_cache: &mut Option<Option<String>>,
+        found: &mut Vec<Value>,
+        new_rows: &mut Vec<Value>,
+        imports: &mut usize,
+        dirty: &mut bool,
+        changed: &mut bool,
+        error: &mut Option<String>,
+    ) -> Result<(usize, usize, Vec<Value>), String> {
+        let out_of_time = || std::time::Instant::now() >= deadline;
+        let has_tokens = state.schedules.values().any(|k| !k.native);
+        let canonical_b58: Option<String> = if has_tokens {
+            if let Some(cached) = canonical_cache.as_ref() {
+                cached.clone()
+            } else {
+                pace.wait();
+                let cfg_read = discover::read_config(client, program);
+                pace.mark();
+                let resolved = match cfg_read {
+                    Ok(Some(cfg)) => {
+                        let on_chain = cfg.token_program.into_value();
+                        // This deployment's own token program (an earlier one keeps its own).
+                        if net.token_program.map_or(true, |p| p == on_chain) {
+                            Some(b58(&on_chain))
+                        } else {
+                            None
+                        }
+                    }
+                    // Fail closed when config is uninitialized or unreadable.
+                    Ok(None) | Err(_) => None,
+                };
+                *canonical_cache = Some(resolved.clone());
+                resolved
+            }
+        } else {
+            None
+        };
+        let mut candidates: Vec<(String, discover::Known, Schedule)> = state
+            .schedules
+            .iter()
+            .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
+            .collect();
+        // Wallet-owned schedules first: beneficiary, then creator, then authority, then others.
+        candidates.sort_by_key(|(_, _, s)| {
+            if mine.contains(&s.beneficiary) {
+                0u8
+            } else if mine.contains(&s.creator) {
+                1u8
+            } else if mine.contains(&s.cancel_authority) || mine.contains(&s.milestone_authority) {
+                2u8
+            } else {
+                3u8
+            }
+        });
+        let mut incoming = 0usize;
+        let mut unimported_wallet = 0usize;
+        let mut skipped_non_canonical = Vec::new();
+        for (address, known, schedule) in candidates {
+            if !known.is_canonical(canonical_b58.as_deref()) {
+                if involves(&schedule, mine) {
+                    skipped_non_canonical.push(json!(address));
+                }
+                if state.announced.remove(&address) {
+                    *dirty = true;
+                }
+                continue;
+            }
+            let pays_me = mine.contains(&schedule.beneficiary);
+            if pays_me {
+                incoming += 1;
+            } else if state.announced.remove(&address) {
+                *dirty = true;
+            }
+            let roles = involves(&schedule, mine);
+            let Some(account) = discover::parse_b58(&address) else {
+                continue;
+            };
+            if !roles {
+                continue;
+            }
+            if !self.names_mode() && self.wallet_job_running() {
+                if let Some(local_id) = self
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.backend().schedule_id(&account))
+                {
+                    let previously_imported = state.imported.contains(&address);
+                    if state.imported.insert(address.clone()) {
+                        *dirty = true;
+                    }
+                    if pays_me && !state.announced.contains(&address) {
+                        state.announced.insert(address.clone());
+                        *dirty = true;
+                        if previously_imported {
+                            *changed = true;
+                            found.push(json!(address));
+                            new_rows.push(json!({
+                                "id": local_id,
+                                "address": hex::encode(account),
+                                "address_base58": address,
+                                "creator": hex::encode(schedule.creator),
+                            }));
+                        }
+                    }
+                } else {
+                    unimported_wallet += 1;
+                }
+                continue;
+            }
+            let backend = self.client()?.backend_mut();
+            if backend.knows(&account) {
+                let local_id = backend.schedule_id(&account);
+                let previously_imported = state.imported.contains(&address);
+                if state.imported.insert(address.clone()) {
+                    *dirty = true;
+                }
+                if pays_me && !state.announced.contains(&address) {
+                    state.announced.insert(address.clone());
+                    *dirty = true;
+                    if previously_imported {
+                        *changed = true;
+                        found.push(json!(address));
+                        new_rows.push(json!({
+                            "id": local_id,
+                            "address": hex::encode(account),
+                            "address_base58": address,
+                            "creator": hex::encode(schedule.creator),
+                        }));
+                    }
+                }
+                continue;
+            }
+            if *imports >= discover::IMPORTS_PER_CALL || out_of_time() {
+                unimported_wallet += 1;
+                continue;
+            }
+            *imports += 1;
+            pace.wait();
+            let imported = self.client()?.backend_mut().import_account(account);
+            pace.mark();
+            match imported {
+                Ok(id) => {
+                    *changed = true;
+                    if state.imported.insert(address.clone()) {
+                        *dirty = true;
+                    }
+                    if pays_me && !state.announced.contains(&address) {
+                        state.announced.insert(address.clone());
+                        *dirty = true;
+                        found.push(json!(address));
+                        new_rows.push(json!({
+                            "id": id,
+                            "address": hex::encode(account),
+                            "address_base58": address,
+                            "creator": hex::encode(schedule.creator),
+                        }));
+                    }
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                    unimported_wallet += 1;
+                    break;
+                }
+            }
+        }
+        Ok((incoming, unimported_wallet, skipped_non_canonical))
+    }
+
     /// One deployment's scan (`net`, saved in `file` in the module's folder), with the open
-    /// client being that deployment's (see [`Self::on_earlier`]): its blocks from its own first
-    /// block up to the tip until `deadline`, its touched accounts, then its imports.
+    /// client being that deployment's (see [`Self::on_earlier`]):
+    /// 1. **Newest first:** cover blocks from the last scanned tip to `tip` (or the newest window
+    ///    at `tip`), immediately decoding freshly touched accounts;
+    /// 2. **Wallet-owned imports first:** import known schedules involving the wallet before
+    ///    spending budget on unrelated historical pending accounts or older backlog;
+    /// 3. **Batched pending views:** drain remaining `state.pending` (wallet-priority first);
+    /// 4. **Older backlog:** close any remaining gap newest-first, shrinking immediately on `-32008`
+    ///    and remembering the working span;
+    /// 5. **Final import pass** for any wallet schedules discovered in steps 3–4.
     fn scan_deployment(
         &mut self,
         net: &Network,
@@ -6488,7 +7158,7 @@ impl Module {
                 discover::ScanState::fresh_in_zone(served, served_zone, &program, floor)
             }
         };
-        if state.last_block.is_some_and(|last| tip < last) {
+        if state.highest_scanned().is_some_and(|hi| tip < hi) {
             state = discover::ScanState::fresh_in_zone(served, served_zone, &program, floor);
             dirty = true;
         }
@@ -6502,314 +7172,319 @@ impl Module {
         let mut read = 0u64;
         let mut changed = false;
 
-        // Views first (left over from a call that stopped), then block ranges, each range's
-        // views read before the next range; the state is saved only when it changed.
-        'scan: loop {
-            let mut drained = false;
-            while let Some(account) = state.pending.first().cloned() {
-                if out_of_time() {
-                    break 'scan;
-                }
-                let Some(id) = discover::parse_b58(&account) else {
-                    state.pending.remove(0);
-                    dirty = true;
-                    drained = true;
-                    continue;
-                };
-                pace.wait();
-                let view = discover::read_state(client, &id, &program);
-                pace.mark();
-                match view {
-                    Ok(found) => {
-                        let prev = state.schedules.get(&account).cloned();
-                        let was_involved = prev
-                            .as_ref()
-                            .and_then(discover::Known::decoded)
-                            .is_some_and(|s| involves(&s, mine));
-                        let block = state
-                            .touched
-                            .get(&account)
-                            .and_then(|t| t.last())
-                            .map_or(0, |t| t.0);
-                        match found.as_ref().and_then(|s| discover::known_of(s, block)) {
-                            Some(known) => {
-                                let now_involved =
-                                    known.decoded().is_some_and(|s| involves(&s, mine));
-                                let same = prev.as_ref().is_some_and(|p| {
-                                    p.schedule == known.schedule && p.native == known.native
-                                });
-                                if (was_involved || now_involved || mine.is_empty()) && !same {
-                                    changed = true;
+        // ── Phase 1: Newest first (tip catch-up) ────────────────────────────────────────
+        // Always cover blocks from the last scanned tip to `tip` before draining older pending
+        // accounts or historical backlog so newly created schedules appear within ~1 minute.
+        if !out_of_time() && read < max {
+            match state.tip_scanned {
+                Some(ts) if tip > ts => {
+                    while state.tip_scanned.is_some_and(|h| h < tip) && read < max && !out_of_time()
+                    {
+                        let cur = state.tip_scanned.unwrap().saturating_add(1);
+                        let req_span = state.effective_span(RANGE_LEN);
+                        let want_len = req_span.min(max - read);
+                        let end = cur.saturating_add(want_len - 1).min(tip);
+                        match Self::fetch_scan_range(
+                            &mut state, client, pace, cur, end, false, deadline, &mut dirty,
+                        ) {
+                            Ok((blocks, cov_lo, cov_hi)) => {
+                                Self::record_touched_blocks(
+                                    &mut state, &blocks, cov_lo, cov_hi, &program, mine, true,
+                                );
+                                read = read.saturating_add(cov_hi - cov_lo + 1);
+                                state.tip_scanned = Some(cov_hi);
+                                if state.head_floor.is_none() && state.next_block() == Some(cov_lo)
+                                {
+                                    state.last_block = Some(cov_hi);
                                 }
-                                state.schedules.insert(account.clone(), known);
+                                state.merge_head_if_contiguous();
+                                state.save_to(&self.dir, file)?;
+                                dirty = false;
                             }
-                            // Being created (no schedule yet): read again when touched again.
-                            None if found.is_some() => {}
-                            None => {
-                                if was_involved || (mine.is_empty() && prev.is_some()) {
-                                    changed = true;
-                                }
-                                state.schedules.remove(&account);
+                            Err(e) => {
+                                error = Some(e);
+                                break;
                             }
                         }
-                        state.pending.remove(0);
-                        dirty = true;
-                        drained = true;
-                    }
-                    Err(e) => {
-                        error = Some(e);
-                        break 'scan;
                     }
                 }
+                None => {
+                    if let Some(next_low) = state.next_block() {
+                        if next_low <= tip {
+                            let req_span = state.effective_span(RANGE_LEN);
+                            let want_len = req_span.min(max - read);
+                            let gap = u128::from(tip) - u128::from(next_low) + 1;
+                            if gap <= u128::from(want_len) {
+                                match Self::fetch_scan_range(
+                                    &mut state, client, pace, next_low, tip, false, deadline,
+                                    &mut dirty,
+                                ) {
+                                    Ok((blocks, cov_lo, cov_hi)) => {
+                                        Self::record_touched_blocks(
+                                            &mut state,
+                                            &blocks,
+                                            cov_lo,
+                                            cov_hi,
+                                            &program,
+                                            mine,
+                                            cov_hi == tip,
+                                        );
+                                        read = read.saturating_add(cov_hi - cov_lo + 1);
+                                        state.last_block = Some(cov_hi);
+                                        if cov_hi == tip {
+                                            state.tip_scanned = Some(tip);
+                                        }
+                                        state.save_to(&self.dir, file)?;
+                                        dirty = false;
+                                    }
+                                    Err(e) => {
+                                        error = Some(e);
+                                    }
+                                }
+                            } else {
+                                // Tip is ahead of the backlog: jump to the newest window ending at
+                                // `tip` first, shrinking toward `tip` on `-32008`.
+                                let start = tip.saturating_sub(want_len - 1).max(next_low);
+                                match Self::fetch_scan_range(
+                                    &mut state, client, pace, start, tip, true, deadline,
+                                    &mut dirty,
+                                ) {
+                                    Ok((blocks, cov_lo, cov_hi)) => {
+                                        Self::record_touched_blocks(
+                                            &mut state, &blocks, cov_lo, cov_hi, &program, mine,
+                                            true,
+                                        );
+                                        read = read.saturating_add(cov_hi - cov_lo + 1);
+                                        state.head_floor = Some(cov_lo);
+                                        state.tip_scanned = Some(cov_hi);
+                                        state.merge_head_if_contiguous();
+                                        state.save_to(&self.dir, file)?;
+                                        dirty = false;
+                                    }
+                                    Err(e) => {
+                                        error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
             }
-            if drained {
+        }
+        // Immediately decode views touched in Phase 1 (priority_pending) so a fresh schedule at
+        // the tip is known and imported right away.
+        if error.is_none() && !state.priority_pending.is_empty() {
+            if let Err(e) = self.drain_scan_pending(
+                &mut state,
+                file,
+                &program,
+                mine,
+                client,
+                pace,
+                deadline,
+                true,
+                &mut dirty,
+                &mut changed,
+            ) {
+                error = Some(e);
+            }
+        }
+
+        // ── Phase 2: Wallet-owned imports FIRST when a wallet is open ───────────────────
+        let mut found = Vec::new();
+        let mut new_rows = Vec::new();
+        let mut imports = 0usize;
+        let mut canonical_cache: Option<Option<String>> = None;
+        let mut incoming = 0usize;
+        let mut unimported_wallet = 0usize;
+        let mut skipped_non_canonical = Vec::new();
+        if error.is_none() && !mine.is_empty() {
+            let (inc, unimp, skipped) = self.import_known_schedules(
+                net,
+                &program,
+                &mut state,
+                mine,
+                client,
+                pace,
+                deadline,
+                &mut canonical_cache,
+                &mut found,
+                &mut new_rows,
+                &mut imports,
+                &mut dirty,
+                &mut changed,
+                &mut error,
+            )?;
+            incoming = inc;
+            unimported_wallet = unimp;
+            skipped_non_canonical = skipped;
+            if dirty {
                 state.save_to(&self.dir, file)?;
                 dirty = false;
             }
-            let Some(next) = state.next_block() else {
-                break;
-            };
-            if next > tip || read >= max || out_of_time() {
-                break;
+        }
+
+        // ── Phase 3: Drain remaining pending views (batched) ────────────────────────────
+        if error.is_none() && !state.pending.is_empty() && !out_of_time() {
+            if let Err(e) = self.drain_scan_pending(
+                &mut state,
+                file,
+                &program,
+                mine,
+                client,
+                pace,
+                deadline,
+                false,
+                &mut dirty,
+                &mut changed,
+            ) {
+                error = Some(e);
             }
-            let req_span = state.span.unwrap_or(RANGE_LEN).clamp(1, RANGE_LEN);
-            let mut end = next
-                .saturating_add(req_span - 1)
-                .min(tip)
-                .min(next.saturating_add(max - read - 1));
-            let blocks = loop {
-                let attempt_span = end - next + 1;
-                match pace
-                    .call(client, "getBlockRange", json!([next, end]))
-                    .and_then(|answer| discover::decode_blocks(&answer))
-                {
-                    Ok(blocks) => break blocks,
+        }
+
+        // ── Phase 4: Older backlog (newest-first downward when head_floor is set) ───────
+        while error.is_none() && !state.blocks_done(tip) && read < max && !out_of_time() {
+            if !state.pending.is_empty() {
+                if let Err(e) = self.drain_scan_pending(
+                    &mut state,
+                    file,
+                    &program,
+                    mine,
+                    client,
+                    pace,
+                    deadline,
+                    false,
+                    &mut dirty,
+                    &mut changed,
+                ) {
+                    error = Some(e);
+                    break;
+                }
+                if !state.pending.is_empty() || out_of_time() {
+                    break;
+                }
+            }
+            if let Some(hf) = state.head_floor {
+                let next_low = state.next_block().unwrap_or(state.floor);
+                if next_low >= hf {
+                    state.merge_head_if_contiguous();
+                    dirty = true;
+                    continue;
+                }
+                let end = hf - 1;
+                let req_span = state.effective_span(RANGE_LEN);
+                let want_len = req_span.min(max - read).min(hf - next_low);
+                let start = end.saturating_sub(want_len - 1);
+                match Self::fetch_scan_range(
+                    &mut state, client, pace, start, end, true, deadline, &mut dirty,
+                ) {
+                    Ok((blocks, cov_lo, cov_hi)) => {
+                        Self::record_touched_blocks(
+                            &mut state, &blocks, cov_lo, cov_hi, &program, mine, false,
+                        );
+                        read = read.saturating_add(cov_hi - cov_lo + 1);
+                        state.head_floor = Some(cov_lo);
+                        state.merge_head_if_contiguous();
+                        state.save_to(&self.dir, file)?;
+                        dirty = false;
+                    }
                     Err(e) => {
-                        let half = (attempt_span / 2).max(1);
-                        state.span = Some(half);
-                        dirty = true;
-                        if end > next && !out_of_time() {
-                            end = next + half - 1;
-                        } else {
-                            error = Some(e);
-                            break 'scan;
+                        error = Some(e);
+                        break;
+                    }
+                }
+            } else {
+                let Some(next) = state.next_block() else {
+                    break;
+                };
+                if next > tip {
+                    break;
+                }
+                let req_span = state.effective_span(RANGE_LEN);
+                let want_len = req_span.min(max - read);
+                let end = next.saturating_add(want_len - 1).min(tip);
+                match Self::fetch_scan_range(
+                    &mut state, client, pace, next, end, false, deadline, &mut dirty,
+                ) {
+                    Ok((blocks, cov_lo, cov_hi)) => {
+                        Self::record_touched_blocks(
+                            &mut state, &blocks, cov_lo, cov_hi, &program, mine, false,
+                        );
+                        read = read.saturating_add(cov_hi - cov_lo + 1);
+                        state.last_block = Some(cov_hi);
+                        if cov_hi == tip {
+                            state.tip_scanned = Some(tip);
                         }
+                        state.save_to(&self.dir, file)?;
+                        dirty = false;
                     }
-                }
-            };
-            let mut returned = std::collections::BTreeSet::new();
-            for block in &blocks {
-                let id = block.header.block_id;
-                if id < next || id > end {
-                    error = Some(format!("getBlockRange [{next}, {end}] answered block {id}"));
-                    break 'scan;
-                }
-                returned.insert(id);
-            }
-            if !returned.contains(&next) {
-                error = Some(format!(
-                    "getBlockRange [{next}, {end}] did not return block {next}"
-                ));
-                break 'scan;
-            }
-            let mut hi = next;
-            while hi < end && returned.contains(&(hi + 1)) {
-                hi += 1;
-            }
-            for block in &blocks {
-                let id = block.header.block_id;
-                if id <= hi {
-                    for (account, tx) in discover::vest_accounts(block, &program) {
-                        state.touch(&b58(&account), id, &tx);
+                    Err(e) => {
+                        error = Some(e);
+                        break;
                     }
                 }
             }
-            read = read.saturating_add(hi - next + 1);
-            state.last_block = Some(hi);
-            if let Some(current) = state.span {
-                let next_span = current.saturating_mul(2).min(RANGE_LEN);
-                state.span = (next_span < RANGE_LEN).then_some(next_span);
+            if !state.pending.is_empty() && !out_of_time() {
+                if let Err(e) = self.drain_scan_pending(
+                    &mut state,
+                    file,
+                    &program,
+                    mine,
+                    client,
+                    pace,
+                    deadline,
+                    false,
+                    &mut dirty,
+                    &mut changed,
+                ) {
+                    error = Some(e);
+                    break;
+                }
             }
-            state.save_to(&self.dir, file)?;
-            dirty = false;
         }
         if dirty {
             state.save_to(&self.dir, file)?;
             dirty = false;
         }
 
-        // Every known schedule against the accounts of now: one shared since, or one that
-        // moved to you, is imported even when no new block mentions it. Non-canonical token
-        // schedules are skipped (never imported or announced) and reported so the UI explains.
-        let mut found = Vec::new();
-        let mut new_rows = Vec::new();
-        let mut skipped_non_canonical = Vec::new();
-        let mut incoming = 0;
-        let mut imports = 0;
-        let mut imports_left = false;
+        // ── Phase 5: Final import pass & exact counts ───────────────────────────────────
         if error.is_none() {
-            let has_tokens = state.schedules.values().any(|k| !k.native);
-            let canonical_b58: Option<String> = if has_tokens {
-                pace.wait();
-                let cfg_read = discover::read_config(client, &program);
-                pace.mark();
-                match cfg_read {
-                    Ok(Some(cfg)) => {
-                        let on_chain = cfg.token_program.into_value();
-                        // This deployment's own token program (an earlier one keeps its own).
-                        if net.token_program.map_or(true, |p| p == on_chain) {
-                            Some(b58(&on_chain))
-                        } else {
-                            None
-                        }
-                    }
-                    // Fail closed when config is uninitialized or unreadable.
-                    Ok(None) | Err(_) => None,
-                }
-            } else {
-                None
-            };
-            let mut candidates: Vec<(String, discover::Known, Schedule)> = state
-                .schedules
-                .iter()
-                .filter_map(|(a, k)| k.decoded().map(|s| (a.clone(), k.clone(), s)))
-                .collect();
-            // Look up schedules whose beneficiary or creator is a wallet account first.
-            candidates.sort_by_key(|(_, _, s)| {
-                if mine.contains(&s.beneficiary) {
-                    0u8
-                } else if mine.contains(&s.creator) {
-                    1u8
-                } else {
-                    2u8
-                }
-            });
-            for (address, known, schedule) in candidates {
-                if !known.is_canonical(canonical_b58.as_deref()) {
-                    if involves(&schedule, mine) {
-                        skipped_non_canonical.push(json!(address));
-                    }
-                    if state.announced.remove(&address) {
-                        dirty = true;
-                    }
-                    continue;
-                }
-                let pays_me = mine.contains(&schedule.beneficiary);
-                if pays_me {
-                    incoming += 1;
-                } else if state.announced.remove(&address) {
-                    dirty = true;
-                }
-                let roles = involves(&schedule, mine);
-                let Some(account) = discover::parse_b58(&address) else {
-                    continue;
-                };
-                if !roles {
-                    continue;
-                }
-                if !self.names_mode() && self.wallet_job_running() {
-                    if let Some(local_id) = self
-                        .client
-                        .as_ref()
-                        .and_then(|c| c.backend().schedule_id(&account))
-                    {
-                        let previously_imported = state.imported.contains(&address);
-                        if state.imported.insert(address.clone()) {
-                            dirty = true;
-                        }
-                        if pays_me && !state.announced.contains(&address) {
-                            state.announced.insert(address.clone());
-                            dirty = true;
-                            if previously_imported {
-                                changed = true;
-                                found.push(json!(address));
-                                new_rows.push(json!({
-                                    "id": local_id,
-                                    "address": hex::encode(account),
-                                    "address_base58": address,
-                                    "creator": hex::encode(schedule.creator),
-                                }));
-                            }
-                        }
-                    } else {
-                        imports_left = true;
-                    }
-                    continue;
-                }
-                let backend = self.client()?.backend_mut();
-                if backend.knows(&account) {
-                    let local_id = backend.schedule_id(&account);
-                    let previously_imported = state.imported.contains(&address);
-                    if state.imported.insert(address.clone()) {
-                        dirty = true;
-                    }
-                    if pays_me && !state.announced.contains(&address) {
-                        state.announced.insert(address.clone());
-                        dirty = true;
-                        if previously_imported {
-                            changed = true;
-                            found.push(json!(address));
-                            new_rows.push(json!({
-                                "id": local_id,
-                                "address": hex::encode(account),
-                                "address_base58": address,
-                                "creator": hex::encode(schedule.creator),
-                            }));
-                        }
-                    }
-                    continue;
-                }
-                // An import reads the account once more: paced like the scan, a few per call.
-                if imports >= discover::IMPORTS_PER_CALL || out_of_time() {
-                    imports_left = true;
-                    continue;
-                }
-                imports += 1;
-                pace.wait();
-                let imported = self.client()?.backend_mut().import_account(account);
-                pace.mark();
-                match imported {
-                    Ok(id) => {
-                        changed = true;
-                        if state.imported.insert(address.clone()) {
-                            dirty = true;
-                        }
-                        if pays_me && !state.announced.contains(&address) {
-                            state.announced.insert(address.clone());
-                            dirty = true;
-                            found.push(json!(address));
-                            new_rows.push(json!({
-                                "id": id,
-                                "address": hex::encode(account),
-                                "address_base58": address,
-                                "creator": hex::encode(schedule.creator),
-                            }));
-                        }
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e);
-                        imports_left = true;
-                        break;
-                    }
-                }
-            }
+            let (inc, unimp, skipped) = self.import_known_schedules(
+                net,
+                &program,
+                &mut state,
+                mine,
+                client,
+                pace,
+                deadline,
+                &mut canonical_cache,
+                &mut found,
+                &mut new_rows,
+                &mut imports,
+                &mut dirty,
+                &mut changed,
+                &mut error,
+            )?;
+            incoming = inc;
+            unimported_wallet = unimp;
+            skipped_non_canonical = skipped;
         }
         if dirty {
             state.save_to(&self.dir, file)?;
         }
         Ok(DeploymentScan {
             from_block,
-            to_block: state.last_block,
+            to_block: state.progress_block(),
+            tip_scanned: state.tip_scanned,
             floor: state.floor,
-            done: state.pending.is_empty()
-                && state.next_block().map_or(true, |n| n > tip)
-                && !imports_left,
+            done: state.pending.is_empty() && state.blocks_done(tip) && unimported_wallet == 0,
             found,
             new_rows,
             changed,
             incoming,
             known: state.schedules.len(),
-            pending: state.pending.len(),
+            pending: state.pending.len().saturating_add(unimported_wallet),
             skipped: skipped_non_canonical,
             error,
         })
@@ -6940,6 +7615,7 @@ struct ScanChain<'a> {
 struct DeploymentScan {
     from_block: Option<u64>,
     to_block: Option<u64>,
+    tip_scanned: Option<u64>,
     floor: u64,
     done: bool,
     found: Vec<Value>,

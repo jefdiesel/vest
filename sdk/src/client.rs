@@ -262,8 +262,14 @@ impl<B: Backend> Client<B> {
             self.backend.set_claim_target(target);
         }
         self.record(id, &next, event.clone())?;
-        // What the ledger did, which on LEZ is what the chain paid.
-        let after = self.schedule(id)?;
+        // What the ledger did, which on LEZ is what the chain paid. If an RPC node serves a
+        // lagging view right after inclusion, fall back to the confirmed local transition.
+        let loaded = self.schedule(id)?;
+        let after = if loaded.claimed < next.claimed {
+            next
+        } else {
+            loaded
+        };
         let amount = after.claimed.saturating_sub(state.claimed);
         Ok((after, amount, event))
     }
@@ -346,7 +352,12 @@ impl<B: Backend> Client<B> {
             self.backend.clear_public_claim_target();
         }
         self.record(id, &next, event.clone())?;
-        let after = self.schedule(id)?;
+        let loaded = self.schedule(id)?;
+        let after = if loaded.claimed < next.claimed {
+            next
+        } else {
+            loaded
+        };
         let amount = after.claimed.saturating_sub(state.claimed);
         Ok((after, amount, event))
     }

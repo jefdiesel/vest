@@ -43,13 +43,25 @@ pub const DEFAULT_MAX_BLOCKS: u64 = 2000;
 pub const MAX_BLOCKS_CAP: u64 = 10_000;
 /// Blocks per `getBlockRange`.
 pub const RANGE: u64 = 100;
-/// Between two RPC calls of a scan.
-pub const GAP: Duration = Duration::from_millis(1000);
-/// Schedules one call imports (each reads the account once more); the rest wait for the next call.
-pub const IMPORTS_PER_CALL: usize = 5;
+/// Between two RPC calls of a scan (safely within rpc_guard's 3 req/s and the public 50/10 s limit).
+pub const GAP: Duration = Duration::from_millis(350);
+/// Schedules one call imports (each reads the account directly via RPC with no wallet sync).
+pub const IMPORTS_PER_CALL: usize = 20;
+/// Maximum `getAccountView` requests combined into a single JSON-RPC batch call.
+pub const VIEW_BATCH_SIZE: usize = 10;
 /// Wall time one call may spend reading before it answers (the app calls again). Kept short so
 /// user-initiated reads never queue for long behind a scan chunk on the single-threaded module.
 pub const BUDGET: Duration = Duration::from_secs(4);
+
+/// Whether an RPC error means the requested `getBlockRange` response exceeded the server/relay
+/// size limit (e.g. JSON-RPC `-32008: Response is too big` or relay `TOO_LARGE`).
+pub fn is_response_too_big(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("-32008")
+        || lower.contains("response is too big")
+        || lower.contains("too big")
+        || lower.contains("too large")
+}
 
 /// What the scan remembers of one schedule account.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,19 +108,34 @@ pub struct ScanState {
     pub program: String,
     /// Where this chain's scan started.
     pub floor: u64,
-    /// The last block read; `None` before the first.
+    /// The last block read contiguously from `floor`; `None` before the first.
     pub last_block: Option<u64>,
+    /// Lowest block of the tip-first scanned window `[head_floor ..= tip_scanned]` when older
+    /// backlog `[next_block ..= head_floor - 1]` still remains. `None` once merged into `last_block`.
+    #[serde(default)]
+    pub head_floor: Option<u64>,
+    /// Highest block already scanned near the tip (advanced newest-first on every call).
+    #[serde(default)]
+    pub tip_scanned: Option<u64>,
     /// The chain's tip at the last call.
     pub tip: u64,
-    /// Current `getBlockRange` span (blocks per request); halved on failure and doubled on
-    /// success up to [`RANGE`]. `None` uses [`RANGE`].
+    /// Current `getBlockRange` span (blocks per request); halved on failure and grown up to
+    /// `span_cap` (or [`RANGE`]). `None` uses [`RANGE`].
     #[serde(default)]
     pub span: Option<u64>,
+    /// Working `getBlockRange` size remembered after a `-32008` / "Response is too big" failure
+    /// so the scan does not immediately bounce back into oversized ranges.
+    #[serde(default)]
+    pub span_cap: Option<u64>,
     /// Every account the Vest program touched (base58) -> `[block, transaction hash]`.
     pub touched: BTreeMap<String, Vec<(u64, String)>>,
     /// Accounts touched in blocks already read whose view is still to read (a call that ran out
-    /// of time or met an RPC error); the next call reads them first.
+    /// of time or met an RPC error); priority accounts sit at the front.
     pub pending: Vec<String>,
+    /// Accounts in `pending` touched at the tip or in transactions involving the wallet; drained
+    /// ahead of unrelated historical pending accounts.
+    #[serde(default)]
+    pub priority_pending: BTreeSet<String>,
     /// Schedule accounts (base58) with their last decoded state.
     pub schedules: BTreeMap<String, Known>,
     /// Schedules this scan imported (base58), so it never imports one twice.
@@ -170,7 +197,7 @@ impl ScanState {
         std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("could not save the scan: {e}"))
     }
 
-    /// The first block the next call reads, or `None` after block `u64::MAX`.
+    /// The first block the next backlog call reads, or `None` after block `u64::MAX`.
     pub fn next_block(&self) -> Option<u64> {
         match self.last_block {
             None => Some(self.floor),
@@ -178,14 +205,110 @@ impl ScanState {
         }
     }
 
+    /// Highest block scanned so far (either the tip-first cursor or the contiguous low cursor).
+    pub fn highest_scanned(&self) -> Option<u64> {
+        match (self.tip_scanned, self.last_block) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Merge `[head_floor ..= tip_scanned]` into `last_block` once no gap remains between them.
+    pub fn merge_head_if_contiguous(&mut self) {
+        if let (Some(hf), Some(ts)) = (self.head_floor, self.tip_scanned) {
+            let next_low = self.next_block().unwrap_or(self.floor);
+            if hf <= next_low {
+                self.last_block = Some(self.last_block.map_or(ts, |lb| lb.max(ts)));
+                self.head_floor = None;
+            }
+        }
+    }
+
+    /// True when every block in `[floor ..= tip]` has been scanned (both tip and backlog).
+    pub fn blocks_done(&self, tip: u64) -> bool {
+        self.head_floor.is_none() && self.next_block().map_or(true, |n| n > tip)
+    }
+
+    /// Total number of blocks scanned within `[floor ..= tip]`.
+    pub fn scanned_blocks(&self) -> u64 {
+        let low = match self.last_block {
+            Some(lb) if lb >= self.floor => lb - self.floor + 1,
+            _ => 0,
+        };
+        let head = match (self.head_floor, self.tip_scanned) {
+            (Some(hf), Some(ts)) if ts >= hf => ts - hf + 1,
+            _ => 0,
+        };
+        low.saturating_add(head)
+    }
+
+    /// Monotonically advancing progress pointer (`to_block`) that increases on both tip scans
+    /// and backlog scans, reaching `tip` once every block in `[floor ..= tip]` is covered.
+    pub fn progress_block(&self) -> Option<u64> {
+        if self.head_floor.is_none() {
+            return self.last_block;
+        }
+        let count = self.scanned_blocks();
+        if count == 0 {
+            return None;
+        }
+        let cap = self.tip_scanned.unwrap_or(self.tip).max(self.floor);
+        Some(self.floor.saturating_add(count - 1).min(cap))
+    }
+
+    /// Working `getBlockRange` span clamped to `[1, max_span]` and any remembered `span_cap`.
+    pub fn effective_span(&self, max_span: u64) -> u64 {
+        let ceiling = self.span_cap.unwrap_or(max_span).clamp(1, max_span);
+        self.span.unwrap_or(ceiling).clamp(1, ceiling)
+    }
+
     pub fn touch(&mut self, account: &str, block: u64, tx: &str) {
+        self.touch_with_priority(account, block, tx, false);
+    }
+
+    pub fn touch_with_priority(&mut self, account: &str, block: u64, tx: &str, priority: bool) {
         let seen = self.touched.entry(account.to_string()).or_default();
         if !seen.iter().any(|(b, t)| *b == block && t == tx) {
             seen.push((block, tx.to_string()));
         }
+        if priority {
+            self.priority_pending.insert(account.to_string());
+        }
         if !self.pending.iter().any(|p| p == account) {
             self.pending.push(account.to_string());
         }
+    }
+
+    /// Move priority and wallet-relevant pending accounts ahead of unrelated accounts while
+    /// preserving relative order within each group.
+    pub fn prioritize_pending(&mut self, mine: &[AccountId]) {
+        if self.pending.len() <= 1 {
+            return;
+        }
+        let mut front = Vec::new();
+        let mut back = Vec::new();
+        for acct in self.pending.drain(..) {
+            let is_wallet_known = !mine.is_empty()
+                && self
+                    .schedules
+                    .get(&acct)
+                    .and_then(Known::decoded)
+                    .is_some_and(|s| {
+                        mine.contains(&s.beneficiary)
+                            || mine.contains(&s.creator)
+                            || mine.contains(&s.cancel_authority)
+                            || mine.contains(&s.milestone_authority)
+                    });
+            if self.priority_pending.contains(&acct) || is_wallet_known {
+                front.push(acct);
+            } else {
+                back.push(acct);
+            }
+        }
+        front.extend(back);
+        self.pending = front;
     }
 }
 
@@ -195,22 +318,69 @@ pub fn vest_accounts(
     block: &common::block::Block,
     program: &AccountId,
 ) -> Vec<(AccountId, String)> {
-    let mut out = Vec::new();
+    vest_accounts_with_priority(block, program, &[])
+        .into_iter()
+        .map(|(a, h, _)| (a, h))
+        .collect()
+}
+
+/// Like [`vest_accounts`], also flagging (`true`) accounts touched in transactions that involve
+/// any account in `mine` (as a transaction actor, or as beneficiary/authority in a Vest
+/// `Create` / `TransferBeneficiary` instruction).
+pub fn vest_accounts_with_priority(
+    block: &common::block::Block,
+    program: &AccountId,
+    mine: &[AccountId],
+) -> Vec<(AccountId, String, bool)> {
+    let mut out: Vec<(AccountId, String, bool)> = Vec::new();
     for tx in &block.body.transactions {
         let context = match tx {
             common::transaction::LeeTransaction::Public(t) => &t.message.public_context,
             common::transaction::LeeTransaction::PrivacyPreserving(t) => &t.message.public_context,
         };
         let hash = hex::encode(tx.hash().0);
+        let mut wallet_hit = !mine.is_empty()
+            && context
+                .actors
+                .iter()
+                .any(|(actor, _)| mine.contains(actor.account_id.value()));
+        if !wallet_hit && !mine.is_empty() {
+            if let Some((to, msg)) = tx.public_call() {
+                if to.program_account_id.value() == program {
+                    if let Ok(instr) = borsh::from_slice::<vesting_program::Instruction>(msg) {
+                        wallet_hit = match instr {
+                            vesting_program::Instruction::Create { schedules } => {
+                                schedules.iter().any(|n| {
+                                    mine.contains(n.beneficiary.value())
+                                        || n.cancel_authority
+                                            .as_ref()
+                                            .is_some_and(|a| mine.contains(a.value()))
+                                        || n.milestone_authority
+                                            .as_ref()
+                                            .is_some_and(|a| mine.contains(a.value()))
+                                })
+                            }
+                            vesting_program::Instruction::TransferBeneficiary {
+                                new_beneficiary,
+                                ..
+                            } => mine.contains(new_beneficiary.value()),
+                            _ => false,
+                        };
+                    }
+                }
+            }
+        }
         // LEZ v0.4.1: the public context maps each actor to its authority.
         for (actor, _) in &context.actors {
             if actor.program_account_id.value() == program {
                 let account = *actor.account_id.value();
-                if !out
-                    .iter()
-                    .any(|(a, h): &(AccountId, String)| *a == account && *h == hash)
+                if let Some(existing) = out
+                    .iter_mut()
+                    .find(|(a, h, _): &&mut (AccountId, String, bool)| *a == account && *h == hash)
                 {
-                    out.push((account, hash.clone()));
+                    existing.2 |= wallet_hit;
+                } else {
+                    out.push((account, hash.clone(), wallet_hit));
                 }
             }
         }
@@ -229,6 +399,46 @@ pub fn decode_blocks(answer: &Value) -> Result<Vec<common::block::Block>, String
                 .map_err(|e| format!("getBlockRange: a block this build can't read: {e}"))
         })
         .collect()
+}
+
+/// Batch-read the Vest state of `accounts` in a single JSON-RPC batch call.
+/// Returns `Ok(None)` when the endpoint does not support JSON-RPC batches (so the caller can
+/// fall back to individual `read_state` calls incrementally within its time budget).
+pub fn try_read_states_batch(
+    client: &RpcClient,
+    accounts: &[AccountId],
+    program: &AccountId,
+) -> Result<Option<Vec<Option<ScheduleState>>>, String> {
+    if accounts.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let prog_b58 = base58(program);
+    let params: Vec<Value> = accounts
+        .iter()
+        .map(|a| json!([{ "account_id": base58(a), "program_account_id": prog_b58 }]))
+        .collect();
+    let results = match client.try_batch("getAccountView", &params) {
+        Ok(vals) => vals,
+        Err(
+            vesting_sdk::names::RpcError::BatchUnsupported
+            | vesting_sdk::names::RpcError::BatchRejected,
+        ) => return Ok(None),
+        Err(error) => return Err(format!("getAccountView: {error}")),
+    };
+    let mut out = Vec::with_capacity(results.len());
+    for value in &results {
+        let bytes = match vesting_sdk::names::decode_actor_state_value(value, &prog_b58) {
+            Ok(bytes) => bytes,
+            Err(error) if error.to_string().contains("no state for the program") => Vec::new(),
+            Err(error) => return Err(format!("getAccountView: {error}")),
+        };
+        if bytes.is_empty() {
+            out.push(None);
+        } else {
+            out.push(borsh::from_slice::<ScheduleState>(&bytes).ok());
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The Vest state of `account`, `None` when it holds none (a creator's or a payee's own account,

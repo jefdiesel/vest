@@ -104,7 +104,7 @@ pub fn http_client(url: &str) -> Client {
     Client::new(std::sync::Arc::new(logos_rpc::HttpTransport::new(url)))
 }
 
-pub use logos_rpc::Client as RpcClient;
+pub use logos_rpc::{decode_actor_state_value, Client as RpcClient};
 #[doc(hidden)]
 pub use logos_rpc::{MockRpc, RpcError, Transport};
 

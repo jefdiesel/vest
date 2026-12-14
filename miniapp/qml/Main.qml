@@ -104,6 +104,8 @@ Item {
     readonly property bool publicTokenClaimBlocked: !isWalletSigner() && !!selected && Logic.tokenWriteProblem(wallet.features, !Logic.isNative(selected.token), "claim") !== ""
     property var customTokenCheck: null        // R5-5: {text, checking, ok, error, name} for the typed token
     property int scanFailures: 0               // discover calls failed in a row (retried with backoff)
+    property real scanFirstFailureAt: 0        // epoch ms of the first consecutive scan failure (red line only > 60 s)
+    property int listGen: 0                    // bumped on readChain & immediate local schedule updates so stale list replies drop
     readonly property bool connected: hasSigner && chainOpen
     onConnectedChanged: {
         if (connected) {
@@ -270,7 +272,7 @@ Item {
     // A wide window has the menu on the left; a narrow one has it as a row at the top.
     readonly property bool wide: width >= 860
     readonly property bool menuShown: chainOpen || hasSigner
-    readonly property string scanText: scanBusy && scan === null ? "Looking for schedules on the chain…" : Logic.scanLine(scan)
+    readonly property string scanText: Logic.scanStatusLine(scan, scanSeen, scanBusy, scanDone)
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
     readonly property bool receiveScanWaiting: receiving && chainOpen && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
@@ -503,6 +505,7 @@ Item {
             source: source || "settings",
             input: pre,
             checking: false,
+            checkStartedAt: 0,
             plan: null,
             error: "",
             fallbackLine: "",
@@ -523,18 +526,18 @@ Item {
         var t = String(defText !== undefined ? defText : addTokenSheet.input).trim()
         var prob = Logic.tokenAddressProblem(t)
         if (prob !== "") {
-            addTokenSheet = Object.assign({}, addTokenSheet, { input: t, checking: false, plan: null, error: prob })
+            addTokenSheet = Object.assign({}, addTokenSheet, { input: t, checking: false, checkStartedAt: 0, plan: null, error: prob })
             return
         }
-        addTokenSheet = Object.assign({}, addTokenSheet, { input: t, checking: true, plan: null, error: "" })
+        addTokenSheet = Object.assign({}, addTokenSheet, { input: t, checking: true, checkStartedAt: Date.now(), plan: null, error: "" })
         call("token_setup_plan", [t], function(r) {
             if (!addTokenSheet || addTokenSheet.input !== t) return
             if (!r.ok) {
-                addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, plan: null, error: r.error || "Couldn't check this token." })
+                addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, checkStartedAt: 0, plan: null, error: r.error || "Couldn't check this token." })
                 return
             }
-            addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, plan: r, error: "" })
-        }, 30000)
+            addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, checkStartedAt: 0, plan: r, error: "" })
+        }, 60000)
     }
 
     function confirmAddToken() {
@@ -1148,6 +1151,8 @@ Item {
         readAccounts()
         readTokenHoldings()
         var gen = connGen
+        listGen += 1
+        var lGen = listGen
         var current = function() { return Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading) }
         readClock(false)
         call("list", [], function(l) {
@@ -1165,8 +1170,9 @@ Item {
                     if (again.connected) startScan()
                 }
             })
-            // C1: a list asked before a disconnect must not bring the old schedules back.
+            // C1 + Job J #4: drop replies from before a disconnect or a newer immediate local update.
             if (!current()) return
+            if (lGen !== root.listGen) return
             var listOutcome = Logic.listRefreshOutcome(l, {
                 background: bg,
                 scanRunning: scanBusy || (scanStarted && !scanDone),
@@ -1272,6 +1278,7 @@ Item {
         scanRetryTimer.stop()
         scanNextTimer.stop()
         scanFailures = 0
+        scanFirstFailureAt = 0
         scanGen += 1
         scanStarted = false
         scanDone = false
@@ -1306,11 +1313,12 @@ Item {
                 if (imp.ok) {
                     pendingAction = null
                     pendingPollTimer.stop()
+                    applyImportedSchedule(imp)
                     resultAt = "create"
                     resultFor = ""
                     var createdCode = Logic.scheduleCodeShort(pa.scheduleAddress)
                     say("Created schedule " + imp.id + (createdCode ? " · " + createdCode : "") + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id, code: pa.scheduleAddress }), false, pa.tx, true)
-                    readChain()
+                    readChain(true)
                 } else if (connected && pa.tries < 36) {
                     pendingPollTimer.restart()
                 }
@@ -1393,14 +1401,23 @@ Item {
                 readChain(true)
             }
             if (!r.ok) {
-                // One RPC error doesn't end the scan: it is asked again soon, then less often.
-                scanProblem = r.error || "no answer"
+                // Job J #1b: never show a red line for -32008 / oversized range (shrink and retry
+                // at once); only show a problem line when unreachable for more than a minute.
+                if (Logic.isResponseTooBigError(r.error)) {
+                    scanNextTimer.restart()
+                    return
+                }
+                if (scanFirstFailureAt === 0) scanFirstFailureAt = Date.now()
                 scanFailures += 1
+                scanProblem = Logic.shouldShowScanProblem(r.error || "no answer", scanFirstFailureAt, Date.now())
+                    ? (r.error || "no answer")
+                    : ""
                 scanRetryTimer.interval = Logic.scanRetryDelay(scanFailures)
                 scanRetryTimer.restart()
                 return
             }
             scanFailures = 0
+            scanFirstFailureAt = 0
             scanProblem = ""
             scan = r
             if (r.tip) scanSeen = r
@@ -1532,6 +1549,17 @@ Item {
         }, 60000)
     }
 
+    function applyImportedSchedule(r) {
+        if (!r || !r.schedule) return null
+        listGen += 1
+        schedules = Logic.upsertScheduleRow(schedules, r.schedule)
+        if (r.time) setChainTime(r.time)
+        if (r.names && typeof r.names === "object") {
+            names = Object.assign({}, names, r.names)
+        }
+        return findById(schedules, r.id)
+    }
+
     function doImport() {
         resultAt = "import"
         resultFor = ""
@@ -1554,10 +1582,23 @@ Item {
                 return
             }
             importField.text = ""
+            // Job J #5: insert the row immediately from the imported state, then say it's in the list.
+            var inserted = applyImportedSchedule(r)
+            if (inserted) {
+                var cat = Logic.receiveCategory(inserted)
+                if (tab === "claimable" || tab === "unvested") {
+                    var targetTab = cat === "claimable" ? "claimable" : "unvested"
+                    if (tab !== targetTab) {
+                        autoTabSwitching = true
+                        tab = targetTab
+                        autoTabSwitching = false
+                    }
+                }
+            }
             recipientId = r.id
             var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
             say("Added schedule " + Logic.scheduleNumber(r) + (importCode ? " · " + importCode : "") + (Logic.isEarlier(r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
-            refresh()
+            readChain(true)
         }, 60000)
     }
 
@@ -2059,6 +2100,7 @@ Item {
 
     function applyImmediateClaimUpdate(sid, claimRes) {
         if (!sid) return
+        listGen += 1
         schedules = Logic.applyClaimResultToSchedules(schedules, sid, claimRes, root.nativeDecimals)
         newFound = Logic.pruneNewFound(newFound, schedules)
         var nextTab = Logic.postClaimTab(schedules, sid, tab, hasSigner)
@@ -2406,7 +2448,7 @@ Item {
             onDone: function(r) {
                 var tx = (r.tx && r.tx.hash ? String(r.tx.hash) : "") || (r.tx_hash ? String(r.tx_hash) : "")
                 setupDone = null
-                applyImmediateClaimUpdate(sid, r)
+                applyImmediateClaimUpdate(sid, Object.assign({}, r, { fallbackAmount: c.amount || "" }))
                 say("Claimed " + (r.amount_display || c.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
                     Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
             }
@@ -3256,6 +3298,7 @@ Item {
             trancheEdits += 1
             var tx = Logic.requestTx(v)
             call("import_schedule", [built.schedule_address], function(imp) {
+                if (imp.ok) applyImportedSchedule(imp)
                 var id = imp.ok ? imp.id : ""
                 var payerAcct = payer
                     var shown = function(nm) {
@@ -3917,7 +3960,38 @@ Item {
             }
 
             Card {
+                id: receiveDetailCard
                 visible: root.receiving && root.selected !== null
+                // Job J #3: while a sheet is open for this schedule, anchor scroll position so new
+                // rows added to the list above never push the sheet or its Sending… button down.
+                property real lastAnchoredY: -1
+                property real pendingAnchorDelta: 0
+                readonly property bool anchorSheetActive: visible && (
+                    (root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id))
+                    || (root.walletTransferSheet !== null && !!root.selected && String(root.walletTransferSheet.id) === String(root.selected.id))
+                    || (root.addTokenSheet !== null && root.addTokenSheet.source === "receive")
+                )
+                function flushSheetAnchor() {
+                    var delta = pendingAnchorDelta
+                    pendingAnchorDelta = 0
+                    if (!anchorSheetActive || Math.abs(delta) < 0.5) return
+                    var targetY = Logic.anchoredScrollY(page.contentY, delta, page.height, page.contentHeight)
+                    if (targetY !== null) page.contentY = targetY
+                }
+                onAnchorSheetActiveChanged: {
+                    pendingAnchorDelta = 0
+                    lastAnchoredY = anchorSheetActive ? y : -1
+                }
+                onYChanged: {
+                    if (anchorSheetActive && lastAnchoredY >= 0) {
+                        var delta = y - lastAnchoredY
+                        if (Math.abs(delta) >= 0.5) {
+                            pendingAnchorDelta += delta
+                            Qt.callLater(receiveDetailCard.flushSheetAnchor)
+                        }
+                    }
+                    if (anchorSheetActive) lastAnchoredY = y
+                }
                 Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : "" }
                 Body { objectName: "vest.detailMark"; visible: !!root.selected && Logic.deploymentLabel(root.selected) !== ""; text: root.selected ? Logic.deploymentLabel(root.selected) : "" }
                 Body { visible: !!root.selected && Logic.isClosed(root.selected); text: root.selected ? Logic.statusLine(root.selected) : ""; color: look.ink }
@@ -4602,9 +4676,8 @@ Item {
                     objectName: "vest.tokenHoldingsStatus"
                     visible: root.tokenHoldingsLoading || root.tokenHoldingsError !== ""
                     color: root.tokenHoldingsError !== "" ? look.alarm : look.dim
-                    text: root.tokenHoldingsLoading
-                        ? "Reading tokens held by your accounts…"
-                        : "Couldn't read token holdings: " + Logic.clean(root.tokenHoldingsError)
+                    font.pixelSize: root.tokenHoldingsLoading && root.tokenHoldingsLoaded ? look.px(12) : look.px(14)
+                    text: Logic.tokenHoldingsStatusLine(root.tokenHoldingsLoading, root.tokenHoldingsLoaded, root.tokenHoldingsError)
                 }
                 Action {
                     objectName: "vest.refreshTokensButton"
@@ -5834,7 +5907,9 @@ Item {
         readonly property bool runningHere: root.walletSendJob !== null && root.walletSendJob.kind === "add_token"
         Heading { text: ats.view ? ats.view.title : "Add token" }
         Body {
-            text: "Paste the token's definition address. Vest checks it on the chain and sets up your fixed receive account for it in 1 transaction."
+            objectName: ats.visible ? "vest.addTokenIntroLine" : ""
+            visible: Logic.addTokenIntroLine(ats.view) !== ""
+            text: Logic.addTokenIntroLine(ats.view)
         }
         Label { text: "Token definition address" }
         Field {
@@ -5859,6 +5934,13 @@ Item {
             busyLabel: "Checking…"
             working: !!(root.addTokenSheet && root.addTokenSheet.checking)
             onPressed: root.checkAddToken(atsField.text)
+        }
+        Body {
+            objectName: ats.visible ? "vest.addTokenCheckWaitLine" : ""
+            visible: !!(root.addTokenSheet && root.addTokenSheet.checking && root.addTokenSheet.checkStartedAt > 0)
+            text: root.addTokenSheet && root.addTokenSheet.checkStartedAt > 0
+                ? Logic.checkTokenWaitLine(root.addTokenSheet.checkStartedAt, root.tick) : ""
+            color: look.dim
         }
         Body {
             objectName: ats.visible ? "vest.addTokenErrorLine" : ""

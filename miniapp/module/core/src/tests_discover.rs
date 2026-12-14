@@ -595,43 +595,47 @@ fn discover_resumes_and_reads_at_most_max_blocks() {
     let rpc = Arc::new(MockRpc::new());
     let mut module = scan_module(&rpc, BLOCK_CREATE1);
     give(&mut module, &[d.payee.as_str()]);
-    // 150 blocks of a far tip: two ranges, 100 then 50.
+    // 150 blocks of a far tip (newest first): two ranges, 100 at the tip then 50 older.
     start(&rpc, 50_000);
     rpc.push_ok(
         "getBlockRange",
-        range_with(2776, 2875, BLOCK_CREATE1, block_2776()),
+        range_with(49_901, 50_000, 50_000, block_with_id(&block_2776(), 50_000)),
     );
     rpc.push_ok("getAccountView", view_s1());
     rpc.push_ok("getAccountView", view_creator());
-    rpc.push_ok("getBlockRange", empty_range(2876, 2925));
     rpc.push_ok("getAccountView", view_s1()); // import
+    rpc.push_ok("getBlockRange", empty_range(49_851, 49_900));
     let first = parse(module.discover("150"));
     assert_eq!(first["ok"], true, "{first}");
-    assert_eq!(first["to_block"], 2925);
+    assert_eq!(first["to_block"], BLOCK_CREATE1 + 149);
+    assert_eq!(first["tip_scanned"], 50_000);
     assert_eq!(first["done"], false);
     assert_eq!(first["found"], json!([d.s1]));
     assert_eq!(
         calls(&rpc, "getBlockRange"),
-        vec![json!([2776, 2875]), json!([2876, 2925])]
+        vec![json!([49_901, 50_000]), json!([49_851, 49_900])]
     );
-    // A new module on the same folder (Basecamp restarted) carries on where it stopped.
+    // A new module on the same folder (Basecamp restarted) carries on where it stopped,
+    // covering any new tip advance first, then older backlog.
     let dir = module.dir.clone();
     let mut again = Module::new(&dir);
     again.set_chain_client(RpcClient::new(rpc.clone()));
     again.set_scan_client(RpcClient::new(rpc.clone()));
     again.set_scan_pacing(Duration::ZERO, Duration::from_secs(60));
     give(&mut again, &[d.payee.as_str()]);
-    start(&rpc, 2940);
-    rpc.push_ok("getBlockRange", empty_range(2926, 2940));
-    let second = parse(again.discover("2000"));
-    assert_eq!(second["from_block"], 2926, "{second}");
-    assert_eq!(second["to_block"], 2940);
-    assert_eq!(second["done"], true);
+    start(&rpc, 50_015);
+    rpc.push_ok("getBlockRange", empty_range(50_001, 50_015));
+    rpc.push_ok("getBlockRange", empty_range(49_841, 49_850));
+    let second = parse(again.discover("25"));
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["tip_scanned"], 50_015);
+    assert_eq!(second["to_block"], BLOCK_CREATE1 + 174);
+    assert_eq!(second["done"], false);
     assert_eq!(second["found"], json!([]));
     assert_eq!(second["incoming"], 1);
     assert_eq!(
-        calls(&rpc, "getBlockRange").last().unwrap(),
-        &json!([2926, 2940])
+        calls(&rpc, "getBlockRange")[2..],
+        [json!([50_001, 50_015]), json!([49_841, 49_850])]
     );
     // The default is 2000 blocks; more than the cap is cut to it; 0 and words are refused.
     assert_eq!(discover::parse_max_blocks("").unwrap(), 2000);
@@ -900,9 +904,12 @@ fn imports_are_a_few_per_call() {
     let mut module = scan_module(&rpc, BLOCK_CREATE1);
     give(&mut module, &[d.payee.as_str()]);
     let program = id(PROGRAM);
-    // Seven known schedules paying `payee`, already scanned up to the tip.
+    // IMPORTS_PER_CALL + 2 known schedules paying `payee`, already scanned up to the tip.
+    let per_call = discover::IMPORTS_PER_CALL;
+    let total_known = per_call + 2;
     let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
     state.last_block = Some(BLOCK_CREATE1);
+    state.tip_scanned = Some(BLOCK_CREATE1);
     let p =
         vesting_core::CreateParams::linear(id(&d.creator), id(&d.payee), [0; 32], 1_000, 0, 1_000);
     let schedule = vesting_core::create(p, 0).unwrap().0;
@@ -918,7 +925,7 @@ fn imports_are_a_few_per_call() {
         };
         json!({ "data": { "actor_states": { PROGRAM: borsh::to_vec(&full).unwrap() } } })
     };
-    for i in 0..7u8 {
+    for i in 0..(total_known as u8) {
         state.schedules.insert(
             names::base58(&[40 + i; 32]),
             discover::Known {
@@ -931,12 +938,17 @@ fn imports_are_a_few_per_call() {
     }
     state.save(&module.dir).unwrap();
     start(&rpc, BLOCK_CREATE1);
-    for _ in 0..5 {
+    for _ in 0..per_call {
         rpc.push_ok("getAccountView", answer.clone());
     }
     let first = parse(module.discover(""));
-    assert_eq!(first["found"].as_array().unwrap().len(), 5, "{first}");
-    assert_eq!(first["incoming"], 7);
+    assert_eq!(
+        first["found"].as_array().unwrap().len(),
+        per_call,
+        "{first}"
+    );
+    assert_eq!(first["incoming"], total_known);
+    assert_eq!(first["pending"], 2);
     assert_eq!(first["done"], false);
     start(&rpc, BLOCK_CREATE1);
     for _ in 0..2 {
@@ -944,6 +956,7 @@ fn imports_are_a_few_per_call() {
     }
     let second = parse(module.discover(""));
     assert_eq!(second["found"].as_array().unwrap().len(), 2, "{second}");
+    assert_eq!(second["pending"], 0);
     assert_eq!(second["done"], true);
     assert_eq!(calls(&rpc, "getBlockRange").len(), 0);
 }
@@ -1054,24 +1067,26 @@ fn discover_persists_halved_span_across_budget_exceeded_calls_and_advances() {
     module.set_scan_pacing(Duration::ZERO, Duration::from_millis(40));
     give(&mut module, &[d.payee.as_str()]);
 
-    // Calls 1..=3 fail at spans 100 -> 50 -> 25, saving the halved span each time.
-    for expected_saved_span in [50u64, 25, 12] {
-        let res = parse(module.discover(""));
-        assert_eq!(res["ok"], false, "{res}");
-        let saved = discover::ScanState::load(&module.dir).unwrap();
-        assert_eq!(saved.span, Some(expected_saved_span), "{saved:?}");
-        assert_eq!(saved.last_block, None);
-    }
+    // Job J #1b: oversized ("too large" / -32008) failures shrink immediately down to a working
+    // size within the first call (never returning a red error or waiting a minute), remember the
+    // working span (12) so later calls never bounce back into oversized ranges, and advance to tip.
+    let first = parse(module.discover(""));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["tip_scanned"], tip, "{first}");
+    assert_eq!(first["to_block"], 3811, "{first}");
+    let saved = discover::ScanState::load(&module.dir).unwrap();
+    assert_eq!(saved.span, Some(12), "{saved:?}");
+    assert_eq!(saved.span_cap, Some(12), "{saved:?}");
 
-    // Call 4 starts at span 12 (<= max_span), succeeds, and advances last_block to 3811.
-    let fourth = parse(module.discover(""));
-    assert_eq!(fourth["to_block"], 3811, "{fourth}");
-
-    // Subsequent calls keep advancing last_block until tip is reached.
+    // Subsequent calls keep advancing to_block at the remembered working span until tip is reached.
     let mut last_seen = 3811u64;
     let mut reached_tip = false;
     for _ in 0..40 {
         let res = parse(module.discover(""));
+        assert_eq!(
+            res["ok"], true,
+            "never fails with TOO_LARGE once shrunk: {res}"
+        );
         if let Some(to_block) = res["to_block"].as_u64() {
             assert!(to_block >= last_seen);
             last_seen = to_block;
@@ -1084,10 +1099,13 @@ fn discover_persists_halved_span_across_budget_exceeded_calls_and_advances() {
     assert!(reached_tip, "scan did not reach tip; stuck at {last_seen}");
     assert_eq!(last_seen, tip);
     let seen_ranges = fake.ranges.lock().unwrap().clone();
-    assert_eq!(seen_ranges[0], (3800, 3899));
-    assert_eq!(seen_ranges[1], (3800, 3849));
-    assert_eq!(seen_ranges[2], (3800, 3824));
-    assert_eq!(seen_ranges[3], (3800, 3811));
+    // Call 1 shrank newest-first from tip (3900): 100 -> 50 -> 25 -> 12.
+    assert_eq!(seen_ranges[0], (3801, 3900));
+    assert_eq!(seen_ranges[1], (3851, 3900));
+    assert_eq!(seen_ranges[2], (3876, 3900));
+    assert_eq!(seen_ranges[3], (3889, 3900));
+    // Every subsequent request respected the remembered working size (<= 12).
+    assert!(seen_ranges[4..].iter().all(|(a, b)| b - a + 1 <= 12));
 }
 
 #[test]
@@ -1889,12 +1907,308 @@ fn list_directly_adopts_known_wallet_schedules_from_existing_scan_and_own_finish
     //    `own` first and does not spend time scanning `earlier` deployments in the same call.
     use_two_deployments(&mut module, &rpc, BLOCK_CREATE1, BLOCK_CREATE1);
     start(&rpc, BLOCK_CREATE1 + 5);
-    rpc.push_ok("getBlockRange", block_2776()); // 1 block for own; own still has 5 blocks left
+    rpc.push_ok(
+        "getBlockRange",
+        empty_range(BLOCK_CREATE1 + 5, BLOCK_CREATE1 + 5),
+    ); // 1 newest block for own; 5 older blocks left
     let partial = parse(module.discover("1"));
     assert_eq!(partial["ok"], true, "{partial}");
     assert_eq!(partial["done"], false);
     assert!(
         partial.get("earlier").is_none(),
         "earlier must wait while own deployment is still catching up: {partial}"
+    );
+}
+
+#[test]
+fn newest_first_tip_shrinks_32008_advances_pointer_and_imports_wallet_first() {
+    let _serial = lock();
+    let d = derived();
+    let program = id(PROGRAM);
+
+    // Scripted RPC simulating the live testnet bug:
+    // - Tip starts at 16_430 (with a freshly created schedule for the wallet at block 16_430),
+    //   then advances to 16_433 on call 2.
+    // - Any getBlockRange with span > 8 fails with JSON-RPC -32008: "Response is too big".
+    // - Old pending accounts exist from an earlier stalled scan at block 16_242.
+    struct LiveLikeRpc {
+        tip: std::sync::atomic::AtomicU64,
+        max_span: u64,
+        ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+        views_read: std::sync::Mutex<Vec<String>>,
+        fresh_block: Value,
+        fresh_block_id: u64,
+        views: std::collections::BTreeMap<String, Value>,
+    }
+
+    impl vesting_sdk::names::Transport for LiveLikeRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(self.tip.load(std::sync::atomic::Ordering::SeqCst))),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    self.ranges.lock().unwrap().push((from, to));
+                    let span = to.saturating_sub(from) + 1;
+                    if span > self.max_span {
+                        return Err(vesting_sdk::names::RpcError::Server {
+                            code: -32008,
+                            message: "Response is too big".into(),
+                        });
+                    }
+                    let blocks: Vec<Value> = (from..=to)
+                        .map(|id| {
+                            if id == self.fresh_block_id {
+                                self.fresh_block.as_array().unwrap()[0].clone()
+                            } else {
+                                empty_block(id)
+                            }
+                        })
+                        .collect();
+                    Ok(Value::Array(blocks))
+                }
+                "getAccountView" => {
+                    let acct = params[0]["account_id"].as_str().unwrap_or("").to_string();
+                    self.views_read.lock().unwrap().push(acct.clone());
+                    Ok(self.views.get(&acct).cloned().unwrap_or(Value::Null))
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+    }
+
+    let other_payee = names::base58(&[91u8; 32]);
+    let other_sched_addr = names::base58(&[92u8; 32]);
+    let wallet_known_addr = names::base58(&[93u8; 32]);
+    let wallet_known_view = view_s1_paying(&d.payee);
+    let other_sched_view = view_s1_paying(&other_payee);
+
+    let mut views = std::collections::BTreeMap::new();
+    views.insert(d.s1.clone(), view_s1());
+    views.insert(d.creator.clone(), view_creator());
+    views.insert(wallet_known_addr.clone(), wallet_known_view.clone());
+    views.insert(other_sched_addr.clone(), other_sched_view.clone());
+
+    let scripted = Arc::new(LiveLikeRpc {
+        tip: std::sync::atomic::AtomicU64::new(16_430),
+        max_span: 8,
+        ranges: std::sync::Mutex::new(Vec::new()),
+        views_read: std::sync::Mutex::new(Vec::new()),
+        fresh_block: block_with_id(&block_2776(), 16_430),
+        fresh_block_id: 16_430,
+        views,
+    });
+
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, 16_000);
+    module.set_chain_client(RpcClient::new(scripted.clone()));
+    module.set_scan_client(RpcClient::new(scripted.clone()));
+    // Re-open Names client with the scripted RPC so imports read from `scripted`.
+    let net_file = module.settings.network_file.clone();
+    assert_eq!(
+        parse(
+            module.configure(&json!({ "signer": "names", "network_file": net_file }).to_string())
+        )["ok"],
+        true
+    );
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Seed a stalled scan state at block 16_242 with 10 unrelated old pending accounts and
+    // 2 already-known schedules (1 non-wallet, 1 wallet-owned not yet imported).
+    let mut state = discover::ScanState::fresh(CHAIN, &program, 16_000);
+    state.last_block = Some(16_242);
+    state.tip = 16_426;
+    for i in 0..10u8 {
+        state.pending.push(names::base58(&[100 + i; 32]));
+    }
+    let decoded_wallet = decode_view_state(wallet_known_view, &id(&wallet_known_addr));
+    let decoded_other = decode_view_state(other_sched_view, &id(&other_sched_addr));
+    state.schedules.insert(
+        wallet_known_addr.clone(),
+        discover::known_of(&decoded_wallet, 16_200).unwrap(),
+    );
+    state.schedules.insert(
+        other_sched_addr.clone(),
+        discover::known_of(&decoded_other, 16_200).unwrap(),
+    );
+    state.save(&module.dir).unwrap();
+
+    // Limit Call 1 to 10 blocks so it exercises tip-first shrink + wallet import priority
+    // without draining the entire 188-block backlog in one go.
+    let first = parse(module.discover("8"));
+    assert_eq!(
+        first["ok"], true,
+        "-32008 must shrink immediately and never return a red error: {first}"
+    );
+    assert_eq!(first["tip"], 16_430);
+    assert_eq!(first["tip_scanned"], 16_430);
+    // Block pointer strictly advanced beyond 16_242.
+    assert!(
+        first["to_block"].as_u64().unwrap() > 16_242,
+        "pointer must advance: {first}"
+    );
+    // Both the fresh schedule in block 16_430 AND the pre-existing wallet-owned known schedule
+    // were imported on Call 1!
+    let found_list: Vec<&str> = first["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        found_list.contains(&d.s1.as_str()),
+        "fresh tip schedule must be found on Call 1: {first}"
+    );
+    assert!(
+        found_list.contains(&wallet_known_addr.as_str()),
+        "wallet-owned known schedule must import on Call 1: {first}"
+    );
+    // Verify the fresh tip accounts and wallet import were read BEFORE the 10 unrelated old pending accounts!
+    let read_order = scripted.views_read.lock().unwrap().clone();
+    let s1_pos = read_order.iter().position(|a| a == &d.s1).unwrap();
+    let wallet_known_pos = read_order
+        .iter()
+        .position(|a| a == &wallet_known_addr)
+        .unwrap();
+    let old_pending_0 = names::base58(&[100u8; 32]);
+    if let Some(old_pos) = read_order.iter().position(|a| a == &old_pending_0) {
+        assert!(
+            s1_pos < old_pos && wallet_known_pos < old_pos,
+            "fresh tip and wallet-owned schedules must be read/imported before old unrelated pending: {read_order:?}"
+        );
+    }
+
+    // Call 2: tip advances 16_430 -> 16_433. The first getBlockRange covers [16_431, 16_433]
+    // immediately, and backlog chunks stay within the remembered working span (<= 8).
+    let ranges_before_call2 = scripted.ranges.lock().unwrap().len();
+    scripted
+        .tip
+        .store(16_433, std::sync::atomic::Ordering::SeqCst);
+    let second = parse(module.discover("11"));
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["tip_scanned"], 16_433);
+    assert!(
+        second["to_block"].as_u64().unwrap() > first["to_block"].as_u64().unwrap(),
+        "pointer must keep advancing: first={first}, second={second}"
+    );
+    let call2_ranges = scripted.ranges.lock().unwrap()[ranges_before_call2..].to_vec();
+    assert_eq!(
+        call2_ranges[0],
+        (16_431, 16_433),
+        "Call 2 must scan the new tip blocks first: {call2_ranges:?}"
+    );
+    assert!(
+        call2_ranges.iter().all(|(a, b)| b - a + 1 <= 8),
+        "must remember working span <= 8 and never hit -32008 again: {call2_ranges:?}"
+    );
+}
+
+#[test]
+fn discover_batches_pending_account_views_when_rpc_supports_batch() {
+    let _serial = lock();
+    let d = derived();
+    let program = id(PROGRAM);
+
+    struct BatchRpc {
+        batch_calls: std::sync::atomic::AtomicUsize,
+        single_views: std::sync::atomic::AtomicUsize,
+        view_s1: Value,
+        s1_addr: String,
+    }
+
+    impl vesting_sdk::names::Transport for BatchRpc {
+        fn call(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getLastBlockId" => Ok(json!(BLOCK_CREATE1)),
+                "getAccountView" => {
+                    self.single_views
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(self.view_s1.clone())
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+
+        fn call_batch(
+            &self,
+            method: &str,
+            params: &[Value],
+        ) -> Result<Vec<Value>, vesting_sdk::names::RpcError> {
+            assert_eq!(method, "getAccountView");
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(params
+                .iter()
+                .map(|p| {
+                    if p[0]["account_id"].as_str() == Some(self.s1_addr.as_str()) {
+                        self.view_s1.clone()
+                    } else {
+                        Value::Null
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let batch_rpc = Arc::new(BatchRpc {
+        batch_calls: std::sync::atomic::AtomicUsize::new(0),
+        single_views: std::sync::atomic::AtomicUsize::new(0),
+        view_s1: view_s1(),
+        s1_addr: d.s1.clone(),
+    });
+    let rpc_dummy = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc_dummy, BLOCK_CREATE1);
+    module.set_chain_client(RpcClient::new(batch_rpc.clone()));
+    module.set_scan_client(RpcClient::new(batch_rpc.clone()));
+    let net_file = module.settings.network_file.clone();
+    assert_eq!(
+        parse(
+            module.configure(&json!({ "signer": "names", "network_file": net_file }).to_string())
+        )["ok"],
+        true
+    );
+    give(&mut module, &[d.payee.as_str()]);
+
+    let mut state = discover::ScanState::fresh(CHAIN, &program, BLOCK_CREATE1);
+    state.last_block = Some(BLOCK_CREATE1);
+    state.tip_scanned = Some(BLOCK_CREATE1);
+    state.pending = vec![
+        d.s1.clone(),
+        names::base58(&[61u8; 32]),
+        names::base58(&[62u8; 32]),
+        names::base58(&[63u8; 32]),
+        names::base58(&[64u8; 32]),
+    ];
+    state.save(&module.dir).unwrap();
+
+    let res = parse(module.discover(""));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["done"], true, "{res}");
+    assert_eq!(res["found"], json!([d.s1]));
+    assert_eq!(
+        batch_rpc
+            .batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "5 pending accounts should be read in 1 JSON-RPC batch call"
+    );
+    // Only the 1 import_account read used a single getAccountView call.
+    assert_eq!(
+        batch_rpc
+            .single_views
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
     );
 }

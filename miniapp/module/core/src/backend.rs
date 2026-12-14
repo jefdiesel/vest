@@ -6,7 +6,7 @@
 //!   with a fixed clock and a list of "wallet" accounts from the settings. It moves nothing and
 //!   exists for the module's tests.
 
-use vesting_core::AccountId;
+use vesting_core::{AccountId, Schedule};
 use vesting_sdk::{Backend, ScheduleId};
 
 /// One account of the connected wallet.
@@ -24,6 +24,14 @@ pub trait ModuleBackend: Backend {
     fn accounts(&self) -> Result<Vec<WalletAccount>, String>;
     /// Give an existing on-chain schedule account a local id.
     fn import_account(&mut self, account: AccountId) -> Result<ScheduleId, String>;
+    /// Like [`Self::import_account`], also returning the decoded [`Schedule`] already read during
+    /// import so callers can surface the new row immediately with zero extra RPC calls.
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
+        self.import_account(account).map(|id| (id, None))
+    }
     /// The on-chain account of a schedule id, when there is one.
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId>;
     /// The local id of an already-imported schedule account, when known.
@@ -55,6 +63,13 @@ impl ModuleBackend for vesting_sdk::LezBackend {
         // The SDK keeps a known account's id and refuses one that holds no schedule of this
         // program before it gets an id (nothing is saved for it).
         vesting_sdk::LezBackend::import(self, account).map_err(|e| e.to_string())
+    }
+
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
+        vesting_sdk::LezBackend::import_with_state(self, account).map_err(|e| e.to_string())
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {

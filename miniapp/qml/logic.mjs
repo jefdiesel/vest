@@ -2799,40 +2799,80 @@ export function unvestedRow(s, names, now) {
     }
 }
 
-/// Where a scan stands: {where, at, tip}. `where` is "" for the current Vest, or " in the earlier
-/// Vest" once the current one is at the tip and an earlier deployment (the answer's `earlier`:
-/// [{to_block, from_block, done}]) is still read (Vest 0.10.2, vt2 item 7: the counter showed
-/// "block 12,897 of 12,897" for minutes while the earlier Vest was scanned). `at` is null when the
-/// part being read has no block yet.
+/// Where a scan stands: {where, at, tip, known, pending}. `where` is "" for the current Vest, or
+/// " in the earlier Vest" once the current one is at the tip and an earlier deployment (the
+/// answer's `earlier`: [{to_block, from_block, done, known, pending}]) is still read.
 function scanProgress(scan) {
     var s = scan || {}
     var blockOf = function(p) { var b = p.to_block === null || p.to_block === undefined ? p.from_block : p.to_block; return b === undefined ? null : b }
     var at = blockOf(s)
     var tip = s.tip
-    var ownAtTip = !!tip && at !== null && Number(at) >= Number(tip)
+    var known = Math.max(0, Number(s.known) || 0)
+    var pending = Math.max(0, Number(s.pending) || 0)
+    var ownAtTip = !!tip && at !== null && Number(at) >= Number(tip) && pending === 0
     var later = (s.earlier || []).filter(function(e) { return e && e.done === false })
-    if (!s.done && ownAtTip && later.length) return { where: " in the earlier Vest", at: blockOf(later[0]), tip: tip }
-    return { where: "", at: at, tip: tip }
+    if (!s.done && ownAtTip && later.length) {
+        var e = later[0]
+        return {
+            where: " in the earlier Vest",
+            at: blockOf(e),
+            tip: tip,
+            known: e.known !== undefined ? Math.max(0, Number(e.known) || 0) : known,
+            pending: e.pending !== undefined ? Math.max(0, Number(e.pending) || 0) : pending
+        }
+    }
+    return { where: "", at: at, tip: tip, known: known, pending: pending }
 }
 
 function scanWords(lead, scan) {
     var p = scanProgress(scan)
     if (p.at === null || !p.tip) return lead + "…" + p.where
-    var blocks = "block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
-    return p.where ? lead + "…" + p.where + " (" + blocks + ")" : lead + "… " + blocks
+    var line = "Up to block " + grouped(String(p.at)) + " of " + grouped(String(p.tip))
+        + " · " + grouped(String(p.known)) + " found"
+        + (p.pending > 0 ? ", " + grouped(String(p.pending)) + " still loading" : "")
+    return p.where ? line + " (earlier Vest)" : line
 }
 
-/// The quiet line while Vest reads the chain: "Looking for schedules on the chain… block X of Y",
-/// or "… in the earlier Vest (block X of Y)". `scan`: the last discover answer (`to_block`, `tip`,
-/// `done`, `earlier`) or null. "" once at the tip.
+/// The quiet progress line while Vest reads the chain:
+/// "Up to block N of M · K found, P still loading" (or "(earlier Vest)" when reading an earlier
+/// deployment). "" once at the tip with nothing left to load.
 export function scanLine(scan) {
     if (!scan || scan.done) return ""
     return scanWords("Looking for schedules on the chain", scan)
 }
 
+/// Scan progress line for the header, keeping the last seen numbers (`scanSeen`) across
+/// signer switches (e.g. "Stop using this folder") so it never regresses to bare
+/// "Looking for schedules on the chain…" with no numbers.
+export function scanStatusLine(scan, scanSeen, scanBusy, scanDone) {
+    if (scan) return scanLine(scan)
+    if (scanDone) return ""
+    if (scanSeen && scanSeen.tip) return scanLine(Object.assign({}, scanSeen, { done: false }))
+    return scanBusy ? "Looking for schedules on the chain…" : ""
+}
+
 /// R6-8: the card on Claimable or Unvested while the first scan of this connection still runs.
 export function scanWaitLine(scan) {
     return scanWords("Still looking for schedules on the chain", scan)
+}
+
+/// Whether a `discover` error is `-32008` / "Response is too big" (handled by shrinking the
+/// block range; never shown as a red error line).
+export function isResponseTooBigError(err) {
+    var text = String(err || "").toLowerCase()
+    return text.indexOf("-32008") >= 0
+        || text.indexOf("response is too big") >= 0
+        || text.indexOf("too big") >= 0
+        || text.indexOf("too large") >= 0
+}
+
+/// Whether a scan error should show the problem line: never for `-32008` / oversized ranges,
+/// and only after the network has been unreachable for more than 60 seconds.
+export function shouldShowScanProblem(err, firstFailureAt, nowMs) {
+    if (!err || isResponseTooBigError(err)) return false
+    var first = Number(firstFailureAt) || 0
+    var now = Number(nowMs) || 0
+    return first > 0 && (now - first) >= 60000
 }
 
 function normalizeAccountKey(id) {
@@ -4232,26 +4272,40 @@ export function applyClaimResultToSchedules(schedules, scheduleId, claimResult, 
         if (!s || String(s.id) !== sid) return s
         var prevClaimed = norm(s.claimed || "0")
         var total = norm(s.total || "0")
-        var delta = res.amount !== undefined && res.amount !== null && String(res.amount) !== ""
-            ? norm(String(res.amount))
-            : ""
+        var rawDelta = res.amount !== undefined && res.amount !== null && String(res.amount) !== ""
+            ? String(res.amount)
+            : (res.fallbackAmount !== undefined && res.fallbackAmount !== null && String(res.fallbackAmount) !== ""
+                ? String(res.fallbackAmount) : "")
+        var delta = rawDelta !== "" ? norm(rawDelta) : ""
         var nextClaimed = res.claimed_total !== undefined && res.claimed_total !== null && String(res.claimed_total) !== ""
             ? norm(String(res.claimed_total))
             : (delta !== "" ? fromLimbs(addLimbs(limbs(prevClaimed), limbs(delta))) : prevClaimed)
         if (above(nextClaimed, total) && above(total, "0")) nextClaimed = total
         var actuallyDelta = above(nextClaimed, prevClaimed) ? subBig(nextClaimed, prevClaimed) : (delta || "0")
         var prevClaimable = norm(s.claimable || "0")
-        var nextClaimable = above(prevClaimable, actuallyDelta) ? subBig(prevClaimable, actuallyDelta) : "0"
+        var nextClaimable = res.claimable !== undefined && res.claimable !== null && String(res.claimable) !== ""
+            ? norm(String(res.claimable))
+            : (above(prevClaimable, actuallyDelta) ? subBig(prevClaimable, actuallyDelta) : "0")
         if (norm(nextClaimed) === total) nextClaimable = "0"
+        var nextLocked = res.locked !== undefined && res.locked !== null && String(res.locked) !== ""
+            ? norm(String(res.locked))
+            : (norm(nextClaimed) === total ? "0" : norm(s.locked || "0"))
         var claimedDisplay = res.claimed_total_display
             ? String(res.claimed_total_display)
             : formatAmount(nextClaimed, s, dec)
-        var claimableDisplay = formatAmount(nextClaimable, s, dec)
+        var claimableDisplay = res.claimable_display
+            ? String(res.claimable_display)
+            : formatAmount(nextClaimable, s, dec)
+        var lockedDisplay = res.locked_display
+            ? String(res.locked_display)
+            : (norm(nextClaimed) === total ? formatAmount("0", s, dec) : (s.locked_display || formatAmount(nextLocked, s, dec)))
         var next = Object.assign({}, s, {
             claimed: nextClaimed,
             claimed_display: claimedDisplay,
             claimable: nextClaimable,
-            claimable_display: claimableDisplay
+            claimable_display: claimableDisplay,
+            locked: nextLocked,
+            locked_display: lockedDisplay
         })
         if (isFullyClaimed(next)) {
             next.status = "fully claimed"
@@ -4282,4 +4336,62 @@ export function pruneNewFound(newFound, schedules) {
         }
         return true
     })
+}
+
+// ── Job J: Check-token elapsed, sheet scroll anchoring, instant import, holdings & intro ──
+
+/// Live elapsed wait line on the Add token sheet while `token_setup_plan` checks the chain.
+export function checkTokenWaitLine(startedAt, nowMs) {
+    return checkClaimWaitLine(startedAt, nowMs, "Checking the token on the network…")
+}
+
+/// Adjust scroll `contentY` when items above an open schedule sheet grow or shrink by `deltaY`,
+/// keeping the open sheet and its action button stationary on screen. Returns null when unchanged.
+export function anchoredScrollY(contentY, deltaY, viewHeight, contentHeight) {
+    var d = Number(deltaY)
+    if (!isFinite(d) || Math.abs(d) < 0.5) return null
+    var y = Number(contentY) || 0
+    var maxY = Math.max(0, (Number(contentHeight) || 0) - (Number(viewHeight) || 0))
+    var target = Math.max(0, Math.min(y + d, maxY))
+    return Math.abs(target - y) >= 0.5 ? target : null
+}
+
+/// Insert or update a single schedule row (from `import_schedule`) in `schedules` immediately so
+/// the row appears before a full `list()` refresh completes.
+export function upsertScheduleRow(schedules, rawRow) {
+    var list = Array.isArray(schedules) ? schedules.slice() : []
+    if (!rawRow || typeof rawRow !== "object") return list
+    var adapted = fromModule(rawRow)
+    var rowId = adapted.id !== undefined && adapted.id !== null ? String(adapted.id) : ""
+    var rowAddr = normalizeAccountKey(adapted.address_base58 || adapted.address || "")
+    var replaced = false
+    for (var i = 0; i < list.length; i++) {
+        var cur = list[i]
+        if (!cur) continue
+        var sameId = rowId !== "" && String(cur.id) === rowId
+        var sameAddr = rowAddr !== "" && normalizeAccountKey(cur.address_base58 || cur.address || "") === rowAddr
+        if (sameId || sameAddr) {
+            list[i] = adapted
+            replaced = true
+            break
+        }
+    }
+    if (!replaced) list.push(adapted)
+    return list
+}
+
+/// Status line for token holdings on the Paying out page: shows a small `"Updating…"` note when
+/// refreshing over last-known holdings, and `"Reading tokens held by your accounts…"` only on the
+/// first load before any holdings are known.
+export function tokenHoldingsStatusLine(loading, loaded, error) {
+    if (loading) return loaded ? "Updating…" : "Reading tokens held by your accounts…"
+    if (error) return "Couldn't read token holdings: " + clean(error)
+    return ""
+}
+
+/// Intro line on the Add token sheet: pre-check explains the 1-transaction set-up; once the check
+/// finds an existing account (`alreadyReady`), omit it so it is never repeated.
+export function addTokenIntroLine(view) {
+    if (view && view.alreadyReady) return ""
+    return "Paste the token's definition address. Vest checks it on the chain and sets up your fixed receive account for it in 1 transaction."
 }

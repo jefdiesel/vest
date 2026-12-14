@@ -257,6 +257,15 @@ pub fn actor_state_rpc(
     }
 }
 
+/// Native LEZ balance of `account`, read directly from the chain's native token actor via `rpc`
+/// (zero wallet syncs).
+pub fn native_balance_rpc(rpc: &RpcClient, account: &AccountId) -> Result<u128, String> {
+    let native_prog = lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value();
+    let bytes = actor_state_rpc(rpc, account, &native_prog).map_err(|e| e.to_string())?;
+    lee_core::native_token::decode_balance(&bytes)
+        .map_err(|e| format!("could not read native LEZ balance: {e}"))
+}
+
 /// Read the vesting program's write-once config PDA `(C, V)` directly via `rpc`.
 pub fn read_on_chain_config_rpc(
     rpc: &RpcClient,
@@ -1810,13 +1819,21 @@ impl ModuleBackend for NamesBackend {
     }
 
     fn import_account(&mut self, account: AccountId) -> Result<ScheduleId, String> {
+        self.import_account_with_state(account).map(|(id, _)| id)
+    }
+
+    fn import_account_with_state(
+        &mut self,
+        account: AccountId,
+    ) -> Result<(ScheduleId, Option<Schedule>), String> {
         let hex = hex::encode(account);
         if let Some((id, _)) = self.map.ids.iter().find(|(_, known)| **known == hex) {
-            return Ok(*id);
+            return Ok((*id, None));
         }
-        match self.state_of(&account).map_err(|e| e.to_string())? {
+        let schedule = match self.state_of(&account).map_err(|e| e.to_string())? {
             Some(state) if state.schedule.is_some() => {
                 self.verify_asset(&state.asset)?;
+                state.schedule
             }
             _ => {
                 return Err(format!(
@@ -1824,11 +1841,11 @@ impl ModuleBackend for NamesBackend {
                     base58(&account)
                 ))
             }
-        }
+        };
         let id = self.next_id();
         self.map.ids.insert(id, hex);
         self.persist().map_err(|e| e.to_string())?;
-        Ok(id)
+        Ok((id, schedule))
     }
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
