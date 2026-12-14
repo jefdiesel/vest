@@ -336,9 +336,13 @@ pub fn token_definition_rpc(
     }
 }
 
-/// Batch-read `token_state_rpc` for `accounts` under `token_program`, combining up to 10
-/// `getAccountView` calls per JSON-RPC batch when the endpoint supports batching, and falling
-/// back cleanly to single reads when batches are unsupported/rejected.
+/// Maximum `getAccountView` requests combined into a single JSON-RPC batch call when reading
+/// ordinary or fixed (ATA) token holdings.
+pub const TOKEN_VIEW_BATCH_SIZE: usize = 10;
+
+/// Batch-read `token_state_rpc` for `accounts` under `token_program`, combining up to
+/// [`TOKEN_VIEW_BATCH_SIZE`] `getAccountView` calls per JSON-RPC batch when the endpoint supports
+/// batching, and falling back cleanly to single reads when batches are unsupported/rejected.
 fn token_states_batch_rpc(
     rpc: &RpcClient,
     accounts: &[AccountId],
@@ -350,7 +354,7 @@ fn token_states_batch_rpc(
     let tp_b58 = base58(token_program);
     let mut out = Vec::with_capacity(accounts.len());
     let mut batch_ok = accounts.len() > 1;
-    for chunk in accounts.chunks(10) {
+    for chunk in accounts.chunks(TOKEN_VIEW_BATCH_SIZE) {
         if batch_ok && chunk.len() > 1 {
             let params: Vec<Value> = chunk
                 .iter()
@@ -1129,15 +1133,24 @@ impl NamesBackend {
     /// with each token definition's name (when readable). Fails closed if `(C, V)` is uninitialized
     /// or disagrees with the network profile.
     pub fn token_holdings(&self) -> Result<Vec<AccountTokenHolding>, String> {
-        if self.token_program.is_none() {
+        let Some(tp) = self.token_program else {
             return Ok(Vec::new());
-        }
+        };
         let _canonical = self.canonical_token_program()?;
+        let pub_accounts: Vec<AccountId> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.private)
+            .map(|a| a.id)
+            .collect();
+        let states =
+            token_states_batch_rpc(&self.rpc, &pub_accounts, &tp).map_err(|e| e.to_string())?;
         let mut defs: BTreeMap<AccountId, Option<TokenDefinition>> = BTreeMap::new();
         let mut out = Vec::new();
-        for account in self.accounts.iter().filter(|a| !a.private) {
-            let Some(holding) = self.token_holding_of(&account.id)? else {
-                continue;
+        for (account_id, state) in pub_accounts.into_iter().zip(states.into_iter()) {
+            let holding = match state {
+                Some(TokenState::Holding(holding)) => holding,
+                _ => continue,
             };
             let definition = *holding.definition_id.value();
             let def = if let Some(cached) = defs.get(&definition) {
@@ -1151,7 +1164,7 @@ impl NamesBackend {
                 .as_ref()
                 .and_then(|d| crate::display::clean_token_name(&d.name));
             out.push(AccountTokenHolding {
-                account: account.id,
+                account: account_id,
                 definition,
                 name,
                 balance: holding.balance,

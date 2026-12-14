@@ -2515,22 +2515,32 @@ impl Module {
             if let Some(name) = &name {
                 self.token_names.insert(id, name.clone());
             }
-            let listed = display::listed(&id);
+            let net = match &self.network {
+                Some(net) => net.clone(),
+                None => self.effective_network()?,
+            };
+            let listed = net
+                .tokens
+                .iter()
+                .find(|t| t.definition == id)
+                .map(|t| display::Listed {
+                    definition: t.definition,
+                    symbol: t.symbol.clone(),
+                    decimals: t.decimals,
+                })
+                .or_else(|| display::listed(&id));
             let label = listed
                 .as_ref()
                 .map(|t| t.symbol.clone())
                 .or_else(|| name.clone())
                 .unwrap_or_else(|| short_code(&def_b58));
-            let supply_display = display::amount_of_named(def.total_supply, &id, name.as_deref());
+            let supply_display =
+                display::amount_of_token(def.total_supply, &id, name.as_deref(), listed.as_ref());
             let already_added = self.settings.added_tokens.iter().any(|t| {
                 !t.hidden
                     && t.definition == def_b58
                     && (t.token_program.is_empty() || t.token_program == tp_b58)
             });
-            let net = match &self.network {
-                Some(net) => net.clone(),
-                None => self.effective_network()?,
-            };
             let ata_program = net.ata_program;
             let is_names = self.names_mode();
             if !is_names && !self.wallet_open {
@@ -2575,7 +2585,7 @@ impl Module {
                 })));
             };
 
-            let (target_account, exists, is_ata, _balance) = self
+            let (target_account, exists, is_ata, balance) = self
                 .resolve_token_account_with_accounts(
                     &owner,
                     &id,
@@ -2599,7 +2609,11 @@ impl Module {
                     "ready": true,
                     "is_ata": is_ata,
                     "owner": b58(&owner),
+                    "owner_hex": hex::encode(owner),
                     "account": b58(&target_account),
+                    "account_hex": hex::encode(target_account),
+                    "balance": balance.to_string(),
+                    "balance_display": display::amount_of_token(balance, &id, name.as_deref(), listed.as_ref()),
                     "setup_fee": "0",
                     "setup_fee_display": display::amount(0),
                     "setup_reserve": "0",
@@ -3174,8 +3188,9 @@ impl Module {
             .collect()
     }
 
-    fn known_token_definitions_for(&self, token_program: Option<AccountId>) -> Vec<AccountId> {
+    fn known_token_definitions_for(&self, net: &Network) -> Vec<AccountId> {
         let mut defs: Vec<AccountId> = Vec::new();
+        let token_program = net.token_program;
         let tp_b58 = token_program.map(|p| b58(&p));
         for t in &self.settings.added_tokens {
             if t.hidden {
@@ -3189,14 +3204,49 @@ impl Module {
                 continue;
             }
             if let Some(id) = names::parse_address(&t.definition) {
-                if !defs.contains(&id) {
+                if id != [0u8; 32] && !defs.contains(&id) {
                     defs.push(id);
                 }
             }
         }
-        for &id in self.token_names.keys() {
-            if id != [0u8; 32] && !defs.contains(&id) {
-                defs.push(id);
+        // Include tokens listed in the network profile (e.g. Names on official testnet) and
+        // any cached token names for the current deployment so every wallet owner's fixed
+        // account is discovered on first open even before any claim or Add-token click.
+        if net.earlier_than.is_none() {
+            for listed in &net.tokens {
+                if listed.definition != [0u8; 32] && !defs.contains(&listed.definition) {
+                    defs.push(listed.definition);
+                }
+            }
+            for &id in self.token_names.keys() {
+                if id != [0u8; 32] && !defs.contains(&id) {
+                    defs.push(id);
+                }
+            }
+        }
+        // Also include canonical token definitions seen in discovered schedules for this
+        // deployment so unlisted tokens with schedules have all owners' fixed accounts read.
+        if let Some(program) = net.program {
+            let file = if net.earlier_than.is_some() {
+                discover::earlier_state_file(&program)
+            } else {
+                discover::STATE_FILE.to_string()
+            };
+            if let Some(state) = discover::ScanState::load_from(&self.dir, &file).filter(|s| {
+                s.program == b58(&program)
+                    && (net.chain_id.is_empty() || net.chain_id == s.chain_id)
+                    && (net.zone_id.is_empty() || net.zone_id == s.zone_id)
+            }) {
+                for known in state.schedules.values() {
+                    if known.native || !known.is_canonical(tp_b58.as_deref()) {
+                        continue;
+                    }
+                    if let Some(sched) = known.decoded() {
+                        if sched.token != [0u8; 32] && !defs.contains(&sched.token) {
+                            defs.push(sched.token);
+                        }
+                    }
+                }
             }
         }
         defs
@@ -3222,7 +3272,7 @@ impl Module {
                 .filter(|a| !a.private)
                 .map(|a| a.id)
                 .collect();
-            let mut defs = self.known_token_definitions_for(Some(tp));
+            let mut defs = self.known_token_definitions_for(net);
             for h in &holdings {
                 if h.definition != [0u8; 32] && !defs.contains(&h.definition) {
                     defs.push(h.definition);
@@ -3242,8 +3292,11 @@ impl Module {
     /// The holdings rows of the shared public accounts under the token program of the
     /// deployment open now (`self.client`), and that token program.
     fn holdings_here(&mut self) -> Result<(Option<AccountId>, Vec<Value>), String> {
-        let mut defs_snapshot =
-            self.known_token_definitions_for(self.network.as_ref().and_then(|n| n.token_program));
+        let net_snapshot = self.network.clone();
+        let mut defs_snapshot = net_snapshot
+            .as_ref()
+            .map(|net| self.known_token_definitions_for(net))
+            .unwrap_or_default();
         let backend = self.names_backend()?;
         let token_program = backend.token_program();
         let ata_program = backend.ata_program();
@@ -3742,7 +3795,8 @@ impl Module {
             } else {
                 (Some(self.resolve(trimmed)?.0), None)
             };
-            let (summary, resolved_dest) = self.summary_for_state_with_dest(id, &state, trimmed)?;
+            let (summary, resolved_dest, dest_is_ata) =
+                self.summary_for_state_with_dest(id, &state, trimmed)?;
             let token_name = self.token_name(&state.token, None);
             let claimable_display =
                 display::amount_of_named(summary.claimable, &state.token, token_name.as_deref());
@@ -3776,6 +3830,7 @@ impl Module {
                 "beneficiary": hex::encode(state.beneficiary),
                 "beneficiary_base58": b58(&state.beneficiary),
                 "destination": dest_label,
+                "destination_is_ata": !is_private && dest_is_ata,
                 "estimated_fee": summary.estimated_fee.to_string(),
                 "estimated_fee_display": display::amount(summary.estimated_fee),
                 "fee_simulated": fee.is_some(),
@@ -3806,20 +3861,20 @@ impl Module {
         id: u64,
         state: &Schedule,
         private_target: &str,
-    ) -> Result<(PreClaimSummary, AccountId), String> {
+    ) -> Result<(PreClaimSummary, AccountId, bool), String> {
         let trimmed = private_target.trim();
-        let (caller, destination, resolved_dest) = if trimmed.is_empty() {
-            let dest = if state.token != [0u8; 32] {
+        let (caller, destination, resolved_dest, dest_is_ata) = if trimmed.is_empty() {
+            let (dest, is_ata) = if state.token != [0u8; 32] {
                 self.client()?
                     .token_account_for(state.beneficiary, state.token)
                     .ok()
                     .flatten()
                     .filter(|ta| ta.exists)
-                    .map_or(state.beneficiary, |ta| ta.account)
+                    .map_or((state.beneficiary, false), |ta| (ta.account, ta.is_ata))
             } else {
-                state.beneficiary
+                (state.beneficiary, false)
             };
-            (state.beneficiary, AccountRef::public(dest), dest)
+            (state.beneficiary, AccountRef::public(dest), dest, is_ata)
         } else if trimmed.starts_with("Public/") {
             let (acct, _) = self.resolve(trimmed)?;
             if self.names_mode() {
@@ -3827,19 +3882,39 @@ impl Module {
                     acct,
                     AccountRef::public(state.beneficiary),
                     state.beneficiary,
+                    false,
                 )
             } else {
-                (state.beneficiary, AccountRef::public(acct), acct)
+                let is_ata = state.token != [0u8; 32]
+                    && self
+                        .network
+                        .as_ref()
+                        .and_then(|n| Some((n.ata_program?, n.token_program?)))
+                        .is_some_and(|(ata_prog, tp)| {
+                            let (ata, _) = vesting_sdk::lez::derive_token_account(
+                                ata_prog,
+                                tp,
+                                state.beneficiary,
+                                state.token,
+                            );
+                            ata == acct
+                        });
+                (state.beneficiary, AccountRef::public(acct), acct, is_ata)
             }
         } else {
             let (target, _) = self.resolve(trimmed)?;
-            (state.beneficiary, AccountRef::private(target), target)
+            (
+                state.beneficiary,
+                AccountRef::private(target),
+                target,
+                false,
+            )
         };
         let summary = self
             .client()?
             .pre_claim_summary(id, caller, destination)
             .map_err(|e| e.message())?;
-        Ok((summary, resolved_dest))
+        Ok((summary, resolved_dest, dest_is_ata))
     }
 
     /// `Client::create`. Input: one schedule (`creator`, `beneficiary`, `token` ("LEZ" or a

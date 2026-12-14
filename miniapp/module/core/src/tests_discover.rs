@@ -2412,3 +2412,131 @@ fn wallet_with_200_schedules_stays_within_read_budget_and_answers_user_reads_in_
         discover::MAX_READS_PER_CALL
     );
 }
+
+#[test]
+fn scan_done_wallet_open_new_block_is_read_by_next_discover_call() {
+    let _serial = lock();
+    let d = derived();
+
+    // Scripted RPC whose tip advances AFTER the scan has already finished with a wallet open.
+    struct AdvancingTipRpc {
+        tip: std::sync::atomic::AtomicU64,
+        blocks: std::sync::Mutex<std::collections::BTreeMap<u64, Value>>,
+        views: std::collections::BTreeMap<String, Value>,
+        clock_view: Value,
+    }
+
+    impl vesting_sdk::names::Transport for AdvancingTipRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getChannelId" => Ok(chain_id()),
+                "getZoneId" => Ok(zone_id()),
+                "getLastBlockId" => Ok(json!(self.tip.load(std::sync::atomic::Ordering::SeqCst))),
+                "getBlockRange" => {
+                    let from = params[0].as_u64().unwrap();
+                    let to = params[1].as_u64().unwrap();
+                    let map = self.blocks.lock().unwrap();
+                    let list: Vec<Value> = (from..=to)
+                        .map(|id| map.get(&id).cloned().unwrap_or_else(|| empty_block(id)))
+                        .collect();
+                    Ok(Value::Array(list))
+                }
+                "getAccountView" => {
+                    let acct = params[0]["account_id"].as_str().unwrap_or("");
+                    let clock_acct = names::base58(
+                        &vesting_program::clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+                    );
+                    if acct == clock_acct {
+                        return Ok(self.clock_view.clone());
+                    }
+                    Ok(self.views.get(acct).cloned().unwrap_or(Value::Null))
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+    }
+
+    let mut initial_blocks = std::collections::BTreeMap::new();
+    initial_blocks.insert(BLOCK_CREATE1, block_2776().as_array().unwrap()[0].clone());
+    let mut views = std::collections::BTreeMap::new();
+    views.insert(d.s1.clone(), view_s1());
+    views.insert(d.s2.clone(), view_s2_before_transfer());
+    views.insert(d.creator.clone(), view_creator());
+    views.insert(d.payee.clone(), view_payee());
+
+    let rpc = Arc::new(AdvancingTipRpc {
+        tip: std::sync::atomic::AtomicU64::new(BLOCK_CREATE1 + 5),
+        blocks: std::sync::Mutex::new(initial_blocks),
+        views,
+        clock_view: clock(1_796_268_400_000),
+    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-discover-follow-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Scripted",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": { "vesting": { "id": PROGRAM, "floor_block": BLOCK_CREATE1 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut module = Module::new(&dir);
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    module.set_scan_client(RpcClient::new(rpc.clone()));
+    module.set_scan_pacing(Duration::ZERO, Duration::from_secs(60));
+    let answer = parse(module.configure(
+        &json!({ "signer": "names", "network_file": net_file.display().to_string() }).to_string(),
+    ));
+    assert_eq!(answer["ok"], true, "{answer}");
+    // Open wallet with the payee account.
+    give(&mut module, &[d.payee.as_str()]);
+
+    // 1. Initial scan finishes at tip = BLOCK_CREATE1 + 5 (`done = true`, 1 schedule found).
+    let first = parse(module.discover("2000"));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["done"], true, "{first}");
+    assert_eq!(first["to_block"], BLOCK_CREATE1 + 5, "{first}");
+    assert_eq!(first["tip"], BLOCK_CREATE1 + 5, "{first}");
+    assert_eq!(first["known"], 1, "{first}");
+
+    // 2. Chain advances to a new block containing schedule s2 paying the open wallet.
+    let new_tip = BLOCK_CREATE1 + 6;
+    {
+        let shifted = block_with_id(&block_2784(), new_tip)
+            .as_array()
+            .unwrap()
+            .first()
+            .unwrap()
+            .clone();
+        rpc.blocks.lock().unwrap().insert(new_tip, shifted);
+    }
+    rpc.tip.store(new_tip, std::sync::atomic::Ordering::SeqCst);
+
+    // 3. The very next `discover` call with the wallet open reads the new block, finds s2,
+    //    advances `to_block` to `new_tip`, and reports `changed = true`.
+    let follow = parse(module.discover("2000"));
+    assert_eq!(follow["ok"], true, "{follow}");
+    assert_eq!(follow["done"], true, "{follow}");
+    assert_eq!(follow["to_block"], new_tip, "{follow}");
+    assert_eq!(follow["tip"], new_tip, "{follow}");
+    assert_eq!(follow["changed"], true, "{follow}");
+    assert_eq!(follow["known"], 2, "{follow}");
+    let found = follow["found"].as_array().unwrap();
+    assert!(
+        found.iter().any(|v| v.as_str() == Some(d.s2.as_str())),
+        "new schedule s2 must be discovered on the next call: {follow}"
+    );
+}

@@ -14,6 +14,7 @@ import * as SDK from "./NamesWalletSDK.mjs"
 export const NETWORK_WAIT_TIME = "10+ minutes on this network"
 export const USER_READ_TIMEOUT_MS = 60000
 export const USER_READ_TIMEOUT_LINE = "The network did not answer. Try again."
+export const SCAN_FOLLOW_INTERVAL_MS = 30000
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -956,8 +957,37 @@ export function statusLine(s) {
     return ""
 }
 
-export function rowState(s) {
+/// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
+/// claim or Names Wallet sent-waiting claim).
+export function hasPendingClaimForSchedule(s, pending) {
+    if (!s || !pending) return false
+    var sid = String(s.id == null ? "" : s.id)
+    if (sid === "") return false
+    var sendJob = pending.walletSendJob || null
+    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+        && String(sendJob.scheduleId || "") === sid) {
+        return true
+    }
+    var privJob = pending.walletPrivateJob || null
+    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid) {
+        return true
+    }
+    var act = pending.pendingAction || null
+    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
+        return true
+    }
+    var req = pending.claimRequest || null
+    var conf = pending.confirm || null
+    if (req && conf && !conf.needsHolding && String(conf.id || "") === sid
+        && (isSentWaiting(req) || (req.state === "running" && (req.phase === "submit" || req.phase === "confirm")))) {
+        return true
+    }
+    return false
+}
+
+export function rowState(s, pending) {
     s = s || {}
+    if (hasPendingClaimForSchedule(s, pending)) return "claim sent, waiting for the network"
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
     var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountOf("0", s)
@@ -2186,6 +2216,8 @@ export function payTokenChoices(holdings, addedTokens, signer) {
                 hasAtaHolding: !!pickedAta,
                 ataAccount: pickedAta ? String(pickedAta.account || "") : "",
                 ataAccountBase58: pickedAta ? String(pickedAta.account_base58 || base58Of(pickedAta.account || "")) : "",
+                ataOwner: pickedAta ? String(pickedAta.owner || "") : "",
+                ataOwnerBase58: pickedAta ? String(pickedAta.owner_base58 || base58Of(pickedAta.owner || "")) : "",
                 ataBalance: pickedAta ? String(pickedAta.balance || "0") : "0",
                 ataBalanceDisplay: pickedAta ? (pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)) : ""
             })
@@ -2202,6 +2234,8 @@ export function payTokenChoices(holdings, addedTokens, signer) {
                 hasAtaHolding: true,
                 ataAccount: String(pickedAta.account || ""),
                 ataAccountBase58: String(pickedAta.account_base58 || base58Of(pickedAta.account || "")),
+                ataOwner: String(pickedAta.owner || ""),
+                ataOwnerBase58: String(pickedAta.owner_base58 || base58Of(pickedAta.owner || "")),
                 ataBalance: String(pickedAta.balance || "0"),
                 ataBalanceDisplay: pickedAta.balance_display || tokenAmountOf(pickedAta.balance, pickedAta)
             })
@@ -4211,18 +4245,23 @@ export function walletActionSheet(kind, opts, names) {
 
 // ── Job H: UX, refresh, wallet status, and scan scheduling helpers ───────────────────
 
-/// After a claim refreshes `schedules`, keep the user on the schedule they acted on:
-/// if they were on `"claimable"` and the schedule moved to `"unvested"` or `"closed"` (nothing
-/// left claimable right now), follow it to `"unvested"` instead of jumping to another schedule.
+/// After a claim refreshes `schedules`, stay on the page the user is on (never auto-jump from
+/// Claimable to Finished/Unvested). The result line offers a `"See it under Finished"` link
+/// whenever the claimed schedule moved to Finished.
 export function postClaimTab(schedules, scheduleId, currentTab, hasSigner) {
-    var sid = String(scheduleId == null ? "" : scheduleId)
-    if (currentTab !== "claimable" || sid === "") return currentTab
-    var inClaimable = visibleSchedules(schedules || [], "claimable", !!hasSigner).some(function(s) { return String(s.id) === sid })
-    if (inClaimable) return "claimable"
-    var inUnvested = visibleSchedules(schedules || [], "unvested", !!hasSigner).some(function(s) { return String(s.id) === sid })
-    var inClosed = visibleSchedules(schedules || [], "closed", !!hasSigner).some(function(s) { return String(s.id) === sid })
-    if (inUnvested || inClosed) return "unvested"
     return currentTab
+}
+
+/// Whether the result line should offer a `"See it under Finished"` link: shown after a claim
+/// succeeded and moved `resultFor` into Finished (`closed`) while the user stayed on another tab
+/// (e.g. Claimable).
+export function showSeeInFinishedLink(resultAt, resultFor, resultBad, resultSent, tab, schedules, hasSigner, accountsLoaded) {
+    if (String(resultAt || "") !== "claim" || resultBad || !resultSent) return false
+    var sid = String(resultFor == null ? "" : resultFor).trim()
+    if (sid === "" || String(tab || "") === "unvested") return false
+    return visibleSchedules(schedules || [], "closed", !!hasSigner, accountsLoaded).some(function(s) {
+        return s && String(s.id) === sid
+    })
 }
 
 /// Target `contentY` to scroll an item (`top..bottom`) into view inside a Flickable viewport
@@ -4420,6 +4459,30 @@ export function isUserReadMethod(method) {
 /// and wallet-folder writes go first.
 export function shouldPauseScan(walletWriting, userReadsInFlight) {
     return !!(walletWriting || (Number(userReadsInFlight) || 0) > 0)
+}
+
+/// Decision when the steady-state tip-following timer fires (every `SCAN_FOLLOW_INTERVAL_MS` = 30 s,
+/// whether a wallet is open or closed):
+/// - If disconnected or a discover call is already running, do nothing (`run: false, defer: false`).
+/// - If paused by a wallet write or in-flight user read, defer (`run: false, defer: true`) so
+///   `scanResumeAction` triggers a discover call as soon as the pause clears instead of stopping.
+/// - Otherwise run `discoverOnce()` now (`run: true, defer: false`).
+export function scanTimerAction(state) {
+    var s = state || {}
+    if (!s.chainOpen || s.scanBusy) return { run: false, defer: false }
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight)) return { run: false, defer: true }
+    return { run: true, defer: false }
+}
+
+/// Decision when a user read finishes or `walletWriting` ends: resume scanning whenever the initial
+/// scan is still catching up (`!scanDone`) OR a tip-follow tick was deferred (`scanDeferred`), so
+/// tip-following never stalls with a wallet open after `scanDone` becomes true.
+export function scanResumeAction(state) {
+    var s = state || {}
+    if (!s.chainOpen || !s.scanStarted || s.scanBusy) return "none"
+    if (shouldPauseScan(s.walletWriting, s.userReadsInFlight)) return "none"
+    if (!s.scanDone || !!s.scanDeferred) return "next"
+    return "none"
 }
 
 /// Whether opening a wallet folder needs to reset scan state: never restart a scan that already
@@ -4710,18 +4773,36 @@ function settingsAmountOnly(holding, tokLabel) {
 /// - "Names · held by D…: 250 (fixed account BsYQ…)"
 /// - "held by R…: 180 (fixed account EZ66…)"
 /// Never says "holds" / "held" at 0 balance (says "set up, empty").
-export function settingsTokenAccountLines(tokenRow, names) {
+export function settingsTokenAccountLines(tokenRow, names, allHoldings) {
     if (!tokenRow) return []
-    var tokLabel = tokenNameOf(tokenRow) || short(tokenRow.definition || "")
-    var atas = Array.isArray(tokenRow.ataHoldings) ? tokenRow.ataHoldings : []
-    var ords = Array.isArray(tokenRow.ordinaryHoldings) ? tokenRow.ordinaryHoldings : []
+    var defB58 = String(tokenRow.definition || base58Of(tokenRow.definition_hex || "")).trim()
+    var tokLabel = tokenNameOf(tokenRow) || short(defB58)
+    var atas = toList(tokenRow.ataHoldings)
+    var ords = toList(tokenRow.ordinaryHoldings)
+    // When `allHoldings` (top-level `root.tokenHoldings`) is passed, read directly from it so
+    // Qt/QML Repeater `modelData` proxy conversion can never strip nested arrays or owner fields.
+    var rawAll = toList(allHoldings)
+    if (rawAll.length > 0 && defB58 !== "") {
+        var directAtas = []
+        var directOrds = []
+        for (var k = 0; k < rawAll.length; k++) {
+            var item = rawAll[k]
+            if (!item) continue
+            var itemDef = String(item.definition || base58Of(item.definition_hex || "")).trim()
+            if (itemDef !== defB58) continue
+            if (item.is_ata) directAtas.push(item)
+            else directOrds.push(item)
+        }
+        if (directAtas.length >= atas.length) atas = directAtas
+        if (directOrds.length >= ords.length) ords = directOrds
+    }
     // Backwards-compatible fallback when a caller constructs a synthetic tokenRow without arrays.
     if (!atas.length && tokenRow.hasAtaHolding && tokenRow.ataAccountBase58) {
         atas = [{
             account: tokenRow.ataAccount || tokenRow.ataAccountBase58,
             account_base58: tokenRow.ataAccountBase58,
-            owner: tokenRow.owner || "",
-            owner_base58: tokenRow.owner_base58 || "",
+            owner: tokenRow.ataOwner || tokenRow.owner || "",
+            owner_base58: tokenRow.ataOwnerBase58 || tokenRow.owner_base58 || "",
             balance: tokenRow.ataBalance || "0",
             balance_display: tokenRow.ataBalanceDisplay || "",
             name: tokenRow.name || "",
@@ -4817,6 +4898,230 @@ export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
 export function shouldClearClaimCheckStatus(resultText, resultBad) {
     if (resultBad) return true
     return /Checking the claim/i.test(String(resultText || ""))
+}
+
+/// Convert a JS array OR a Qt/QML QVariantList (array-like with `.length` where `Array.isArray`
+/// can return `false` inside QV4) into a plain JS Array.
+function toList(v) {
+    if (!v) return []
+    if (Array.isArray(v)) return v
+    if (typeof v === "object" && typeof v.length === "number" && v.length >= 0) {
+        var out = []
+        for (var i = 0; i < v.length; i++) out.push(v[i])
+        return out
+    }
+    return []
+}
+
+/// Cache key for the per-beneficiary destination read (`token_setup_plan`) of schedule `s`.
+export function receiverDestKey(s) {
+    if (!s || isNative(s.token)) return ""
+    var ben = base58Of(s.beneficiary || "")
+    var tok = base58Of(s.token_base58 || s.token || "")
+    if (!ben || !tok) return ""
+    return ben + ":" + tok
+}
+
+/// Whether the authoritative per-beneficiary destination read for schedule `s` has answered.
+/// For current-deployment token schedules this waits on `destPlan` (`token_setup_plan`, the exact
+/// same chain read as the confirmation sheet) so the detail page shows `"Checking your wallet for
+/// a <token> account…"` instead of falsely claiming `"You don't have a <token> account yet."`.
+export function isDestPlanLoaded(s, destPlan, holdingsLoaded) {
+    if (!s || isNative(s.token) || isEarlier(s)) return !!holdingsLoaded
+    return !!(destPlan && destPlan.loaded === true)
+}
+
+/// Error text for the destination read of schedule `s`, or `""` while loading / ok.
+export function destPlanError(s, destPlan, holdingsError) {
+    if (!s || isNative(s.token) || isEarlier(s)) return String(holdingsError || "")
+    if (destPlan && !destPlan.loaded && destPlan.error) return String(destPlan.error)
+    return ""
+}
+
+/// Combine `holdings` with the authoritative per-beneficiary `destPlan` (`token_setup_plan` reply)
+/// so the schedule detail page always agrees with the confirm sheet.
+export function holdingsWithDestPlan(s, holdings, destPlan) {
+    var list = toList(holdings)
+    if (!s || isNative(s.token) || isEarlier(s)) return list
+    if (!destPlan || destPlan.loaded !== true) return []
+    var defB58 = base58Of(s.token_base58 || s.token || "")
+    var benB58 = base58Of(s.beneficiary || "")
+    if (destPlan.ready === true && destPlan.account) {
+        var acctB58 = String(destPlan.account || "")
+        var acctHex = String(destPlan.account_hex || "")
+        var ownerB58 = String(destPlan.owner || benB58)
+        var ownerHex = String(destPlan.owner_hex || s.beneficiary || "")
+        var isAta = destPlan.is_ata === true
+        var bal = destPlan.balance !== undefined && destPlan.balance !== null ? String(destPlan.balance) : "0"
+        var auth = {
+            account: acctHex || acctB58,
+            account_base58: acctB58,
+            definition: String(destPlan.definition || defB58),
+            definition_hex: String(s.token || ""),
+            name: destPlan.name || s.token_name || "",
+            symbol: destPlan.symbol || s.symbol || "",
+            decimals: destPlan.decimals !== undefined && destPlan.decimals !== null ? destPlan.decimals : s.decimals,
+            balance: bal,
+            balance_display: destPlan.balance_display ? String(destPlan.balance_display) : "",
+            is_ata: isAta,
+            owner: isAta ? ownerHex : null,
+            owner_base58: isAta ? ownerB58 : null
+        }
+        var rest = list.filter(function(h) {
+            if (!h) return false
+            var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+            return hB58 !== acctB58
+        })
+        return [auth].concat(rest)
+    }
+    // Authoritatively ready=false: exclude any stale holding that would falsely match this beneficiary/token.
+    return list.filter(function(h) {
+        if (!h) return false
+        var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+        if (hDef !== defB58) return true
+        if (!h.is_ata) return false
+        var hOwner = String(h.owner_base58 || base58Of(h.owner || "")).trim()
+        return hOwner !== benB58
+    })
+}
+
+/// Merge a fresh `ready: true` `token_setup_plan` reply into `holdings` so Settings → Tokens and
+/// the schedule detail page share the exact same fresh balance after a claim or set-up lands.
+export function mergeResolvedHolding(holdings, plan) {
+    var list = toList(holdings).slice()
+    if (!plan || plan.ready !== true || !plan.account || !plan.definition) return list
+    var acctB58 = String(plan.account || "").trim()
+    var defB58 = String(plan.definition || "").trim()
+    var isAta = plan.is_ata === true
+    var bal = plan.balance !== undefined && plan.balance !== null ? String(plan.balance) : "0"
+    var balDisp = plan.balance_display ? String(plan.balance_display) : ""
+    var ownerB58 = isAta ? String(plan.owner || "").trim() : ""
+    var ownerHex = isAta ? String(plan.owner_hex || "").trim() : ""
+    var updated = false
+    for (var i = 0; i < list.length; i++) {
+        var h = list[i]
+        if (!h) continue
+        var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+        var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+        if (hB58 === acctB58 && hDef === defB58) {
+            list[i] = Object.assign({}, h, {
+                balance: bal,
+                balance_display: balDisp || h.balance_display || "",
+                is_ata: isAta,
+                owner: isAta ? (ownerHex || h.owner || null) : null,
+                owner_base58: isAta ? (ownerB58 || h.owner_base58 || null) : null
+            })
+            updated = true
+            break
+        }
+    }
+    if (!updated) {
+        list.push({
+            account: String(plan.account_hex || acctB58),
+            account_base58: acctB58,
+            definition: defB58,
+            definition_hex: "",
+            name: plan.name || "",
+            symbol: plan.symbol || "",
+            decimals: plan.decimals !== undefined ? plan.decimals : null,
+            balance: bal,
+            balance_display: balDisp,
+            is_ata: isAta,
+            owner: isAta ? (ownerHex || ownerB58 || null) : null,
+            owner_base58: isAta ? (ownerB58 || null) : null
+        })
+    }
+    return list
+}
+
+/// Sync loaded entries in `destCache` with fresh balances from `token_holdings` so the detail page
+/// and Settings → Tokens always show the same fresh balance after a claim lands.
+export function syncDestCacheFromHoldings(destCache, holdings) {
+    if (!destCache || typeof destCache !== "object") return {}
+    var list = toList(holdings)
+    var keys = Object.keys(destCache)
+    if (!keys.length) return destCache
+    var changed = false
+    var out = Object.assign({}, destCache)
+    for (var i = 0; i < keys.length; i++) {
+        var key = keys[i]
+        var entry = destCache[key]
+        if (!entry || !entry.loaded) continue
+        var parts = key.split(":")
+        if (parts.length !== 2) continue
+        var benB58 = parts[0]
+        var defB58 = parts[1]
+        if (entry.ready && entry.account) {
+            for (var j = 0; j < list.length; j++) {
+                var h = list[j]
+                if (!h) continue
+                var hB58 = String(h.account_base58 || base58Of(h.account || "")).trim()
+                var hDef = String(h.definition || base58Of(h.definition_hex || "")).trim()
+                if (hB58 === entry.account && hDef === defB58) {
+                    var nextBal = String(h.balance || "0")
+                    var nextDisp = String(h.balance_display || "")
+                    if (nextBal !== String(entry.balance || "0") || nextDisp !== String(entry.balance_display || "")) {
+                        out[key] = Object.assign({}, entry, { balance: nextBal, balance_display: nextDisp })
+                        changed = true
+                    }
+                    break
+                }
+            }
+        } else if (!entry.ready) {
+            var fakeSched = { beneficiary: benB58, token: defB58, token_base58: defB58 }
+            var found = findTokenHoldingForSchedule(fakeSched, list)
+            if (found) {
+                out[key] = Object.assign({}, entry, {
+                    ready: true,
+                    account: String(found.account_base58 || base58Of(found.account || "")),
+                    account_hex: String(found.account || ""),
+                    is_ata: !!found.is_ata,
+                    owner: String(found.owner_base58 || benB58),
+                    owner_hex: String(found.owner || ""),
+                    balance: String(found.balance || "0"),
+                    balance_display: String(found.balance_display || "")
+                })
+                changed = true
+            }
+        }
+    }
+    return changed ? out : destCache
+}
+
+/// Plain-words value for the confirm sheet's "Receives" row:
+/// - Private claim: `"<short> (private)"`.
+/// - Public token claim to another ordinary account in the open wallet that already holds the
+///   token (distinct from the beneficiary/signer and not a fixed ATA): explains why in plain words:
+///   `"<acct>: the account in this wallet that already holds <token>"`.
+/// - Any other public claim: `"<acct> (public)"`.
+export function claimSheetReceivesValue(confirm, names) {
+    if (!confirm) return ""
+    if (confirm.isPrivate) {
+        return short(String(confirm.destAccount || "").replace(/^Private\//, "")) + " (private)"
+    }
+    var destLabel = labelled(confirm.destAccount, names)
+    var destKey = normalizeAccountKey(confirm.destAccount || "")
+    var signerKey = normalizeAccountKey(confirm.feePayer || confirm.signerHex || confirm.signer || "")
+    if (confirm.isToken && !confirm.isAta && destKey !== "" && signerKey !== "" && destKey !== signerKey) {
+        var tok = clean(confirm.tokenName || "").trim() || "this token"
+        return destLabel + ": the account in this wallet that already holds " + tok
+    }
+    return destLabel + " (public)"
+}
+
+/// Destination label for `nextLine("claim", { toLabel })`: names the receiving account whenever
+/// a public claim lands in a different account than the beneficiary/signer (e.g. an ordinary
+/// account in the wallet that already holds the token, or a fixed account), so the result line
+/// says `"The tokens are in DSW6CC…Yrck."` instead of `"your account"`.
+export function claimResultToLabel(confirm, names) {
+    if (!confirm || confirm.isPrivate) return ""
+    if (confirm.to) return labelled(confirm.destAccount || confirm.to, names)
+    var destKey = normalizeAccountKey(confirm.destAccount || "")
+    var signerKey = normalizeAccountKey(confirm.feePayer || confirm.signerHex || confirm.signer || "")
+    if (destKey !== "" && signerKey !== "" && destKey !== signerKey) {
+        return labelled(confirm.destAccount, names)
+    }
+    return ""
 }
 
 /// Whether the "Add a schedule by code" card is shown on `tab`: shown on every schedule list page

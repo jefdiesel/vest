@@ -1647,6 +1647,7 @@ fn token_holdings_reads_public_holdings_and_definitions() {
             }),
         ),
     );
+    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
     rpc.push_ok(
         "getAccountView",
         token_state_answer(
@@ -1658,7 +1659,6 @@ fn token_holdings_reads_public_holdings_and_definitions() {
             }),
         ),
     );
-    rpc.push_ok("getAccountView", json!({ "data": { "actor_states": {} } }));
 
     let got = parse(module.token_holdings());
     assert_eq!(got["ok"], true, "{got}");
@@ -3069,17 +3069,17 @@ fn token_holdings_also_reads_each_earlier_deployment_s_own_token_program() {
     rpc.push_ok("getAccountView", empty());
     rpc.push_ok("getAccountView", empty());
     // The earlier deployment: its config pins its own token program; account 1 holds VESTTEST
-    // there (then its definition is read), account 2 nothing.
+    // there, account 2 nothing, then VESTTEST's definition is read.
     rpc.push_ok("getAccountView", config_answer(&old, &old_token));
     rpc.push_ok(
         "getAccountView",
         token_holding_answer(&old_token, tok_def, 1_000),
     );
+    rpc.push_ok("getAccountView", empty());
     rpc.push_ok(
         "getAccountView",
         token_definition_answer(&old_token, "VESTTEST"),
     );
-    rpc.push_ok("getAccountView", empty());
 
     let got = parse(module.token_holdings());
     assert_eq!(got["ok"], true, "{got}");
@@ -5491,6 +5491,220 @@ fn job_k_two_owners_in_one_wallet_never_share_fixed_account_and_holdings_lists_b
     assert_eq!(rows[1]["owner_base58"], names::base58(&owner_r));
     assert_eq!(rows[1]["balance"], "180");
     assert_eq!(rows[1]["is_ata"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_m_holdings_lists_all_owners_on_first_open_in_bounded_batches_and_setup_plan_returns_fresh_balance(
+) {
+    let _serial = lock();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-m-holdings-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_names = [0x93u8; 32];
+    let tok_extra = [0x94u8; 32];
+    let def_names_b58 = names::base58(&tok_names);
+    let def_extra_b58 = names::base58(&tok_extra);
+
+    // 6 public owners × 2 known tokens = 12 ATAs (> TOKEN_VIEW_BATCH_SIZE = 10) -> must split into
+    // bounded batches of <= 10 views each, with ZERO prior claims and empty `added_tokens`.
+    let owners: Vec<[u8; 32]> = (0..6u8).map(|i| [0xA0 + i; 32]).collect();
+
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": names::base58(&own), "floor_block": 1 },
+                "token": names::base58(&tok_prog),
+                "ata": "6mQ47y5C6cH5a4T2kQ2cN5Q8r3p6L9m2N5p8Q1r4S7t"
+            },
+            "tokens": [
+                { "symbol": "Names", "name": "Names", "definitionId": def_names_b58, "decimals": 0 },
+                { "symbol": "EXTRA", "name": "Extra", "definitionId": def_extra_b58, "decimals": 0 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Scripted RPC supporting JSON-RPC batching and recording every batch size.
+    struct BatchHoldingsRpc {
+        batch_sizes: std::sync::Mutex<Vec<usize>>,
+        views: std::collections::BTreeMap<String, Value>,
+    }
+
+    impl vesting_sdk::names::Transport for BatchHoldingsRpc {
+        fn call(&self, method: &str, params: Value) -> Result<Value, vesting_sdk::names::RpcError> {
+            match method {
+                "getAccountView" => {
+                    let acct = params[0]["account_id"].as_str().unwrap_or("");
+                    Ok(self.views.get(acct).cloned().unwrap_or(Value::Null))
+                }
+                other => Err(vesting_sdk::names::RpcError::Server {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                }),
+            }
+        }
+
+        fn call_batch(
+            &self,
+            method: &str,
+            params: &[Value],
+        ) -> Result<Vec<Value>, vesting_sdk::names::RpcError> {
+            assert_eq!(method, "getAccountView");
+            self.batch_sizes.lock().unwrap().push(params.len());
+            Ok(params
+                .iter()
+                .map(|p| {
+                    let acct = p[0]["account_id"].as_str().unwrap_or("");
+                    self.views.get(acct).cloned().unwrap_or(Value::Null)
+                })
+                .collect())
+        }
+    }
+
+    let mut module = Module::new(&dir);
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "network_file": net_file.display().to_string(),
+                "accounts": owners.iter().map(|o| json!({
+                    "id": names::base58(o),
+                    "private": false,
+                    "balance": "10000000"
+                })).collect::<Vec<_>>()
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    let cfg_addr =
+        vesting_program::config_address(&lee_core::account::AccountId::new(own)).into_value();
+
+    let (ata_0, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owners[0], tok_names);
+    let (ata_1, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owners[1], tok_names);
+    let (ata_2, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owners[2], tok_names);
+
+    let mut views = std::collections::BTreeMap::new();
+    views.insert(names::base58(&cfg_addr), config_answer(&own, &tok_prog));
+    views.insert(
+        def_names_b58.clone(),
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    views.insert(
+        def_extra_b58.clone(),
+        token_definition_answer(&tok_prog, "Extra"),
+    );
+    // Owner 5 holds an ordinary Names account (997,872); owners 0, 1, 2 hold fixed Names accounts.
+    views.insert(
+        names::base58(&owners[5]),
+        token_holding_answer(&tok_prog, tok_names, 997_872),
+    );
+    views.insert(
+        names::base58(&ata_0),
+        token_holding_answer(&tok_prog, tok_names, 261),
+    );
+    views.insert(
+        names::base58(&ata_1),
+        token_holding_answer(&tok_prog, tok_names, 180),
+    );
+    views.insert(
+        names::base58(&ata_2),
+        token_holding_answer(&tok_prog, tok_names, 1_001),
+    );
+
+    let batch_rpc = Arc::new(BatchHoldingsRpc {
+        batch_sizes: std::sync::Mutex::new(Vec::new()),
+        views,
+    });
+    module.set_wallet_rpc(RpcClient::new(batch_rpc.clone()));
+
+    // First call on fresh open (no claims, no added_tokens): must return ordinary holding AND all
+    // three fixed accounts, each with its exact owner_base58 and balance, using bounded batches.
+    let reply = parse(module.token_holdings());
+    assert_eq!(reply["ok"], true, "{reply}");
+    let rows = reply["holdings"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        4,
+        "must list ordinary + all 3 fixed accounts: {rows:?}"
+    );
+    let find_acct = |acct: &[u8; 32]| {
+        let want = names::base58(acct);
+        rows.iter()
+            .find(|r| r["account_base58"].as_str() == Some(want.as_str()))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing account {want} in {rows:?}"))
+    };
+    let r_ord = find_acct(&owners[5]);
+    assert_eq!(r_ord["is_ata"], false);
+    assert_eq!(r_ord["balance"], "997872");
+    let r_0 = find_acct(&ata_0);
+    assert_eq!(r_0["is_ata"], true);
+    assert_eq!(r_0["owner_base58"], names::base58(&owners[0]));
+    assert_eq!(r_0["balance"], "261");
+    let r_1 = find_acct(&ata_1);
+    assert_eq!(r_1["is_ata"], true);
+    assert_eq!(r_1["owner_base58"], names::base58(&owners[1]));
+    assert_eq!(r_1["balance"], "180");
+    let r_2 = find_acct(&ata_2);
+    assert_eq!(r_2["is_ata"], true);
+    assert_eq!(r_2["owner_base58"], names::base58(&owners[2]));
+    assert_eq!(r_2["balance"], "1001");
+
+    let sizes = batch_rpc.batch_sizes.lock().unwrap().clone();
+    assert!(
+        sizes.len() >= 3,
+        "expected ordinary batch (6) + 2 bounded ATA batches (10, 2), got {sizes:?}"
+    );
+    assert!(
+        sizes
+            .iter()
+            .all(|&sz| sz <= names_backend::TOKEN_VIEW_BATCH_SIZE),
+        "every batch must stay within TOKEN_VIEW_BATCH_SIZE ({}): {sizes:?}",
+        names_backend::TOKEN_VIEW_BATCH_SIZE
+    );
+
+    // `token_setup_plan` for owner 0 returns ready=true with its fixed account and fresh balance,
+    // and for owner 3 (whose fixed ATA does not exist) returns the wallet's ordinary holding with
+    // fresh balance 997,872 (matching the destination rule and Settings -> Tokens).
+    let plan_0 = parse(module.token_setup_plan(
+        &json!({ "definition": def_names_b58, "owner": names::base58(&owners[0]) }).to_string(),
+    ));
+    assert_eq!(plan_0["ok"], true, "{plan_0}");
+    assert_eq!(plan_0["ready"], true, "{plan_0}");
+    assert_eq!(plan_0["account"], names::base58(&ata_0), "{plan_0}");
+    assert_eq!(plan_0["is_ata"], true, "{plan_0}");
+    assert_eq!(plan_0["balance"], "261", "{plan_0}");
+    assert_eq!(plan_0["balance_display"], "261 Names", "{plan_0}");
+
+    let plan_3 = parse(module.token_setup_plan(
+        &json!({ "definition": def_names_b58, "owner": names::base58(&owners[3]) }).to_string(),
+    ));
+    assert_eq!(plan_3["ok"], true, "{plan_3}");
+    assert_eq!(plan_3["ready"], true, "{plan_3}");
+    assert_eq!(plan_3["account"], names::base58(&owners[5]), "{plan_3}");
+    assert_eq!(plan_3["is_ata"], false, "{plan_3}");
+    assert_eq!(plan_3["balance"], "997872", "{plan_3}");
+    assert_eq!(plan_3["balance_display"], "997,872 Names", "{plan_3}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

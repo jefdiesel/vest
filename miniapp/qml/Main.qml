@@ -59,6 +59,7 @@ Item {
     // "" (read-only) | "names" | "wallet"
     readonly property string activeSigner: walletFolderOpen ? "wallet" : (namesState === "connected" && !walletFolderMode ? "names" : "")
     readonly property bool hasSigner: activeSigner !== ""
+    onHasSignerChanged: invalidateReceiverDest(hasSigner)
     function isWalletSigner() { return activeSigner === "wallet" }
     property bool walletSetupOpen: false       // inline folder setup inside the top banner
     property bool settingsWalletExpanded: false // LEZ wallet folder panel open in Settings
@@ -217,6 +218,7 @@ Item {
     property bool scanBusy: false              // a discover call is out (one at a time)
     property bool scanStarted: false
     property bool scanDone: false              // R6-8: a scan reached the chain's tip on this connection
+    property bool scanDeferred: false          // Job M #1: a scan tick was paused by a user read or wallet write
     property string scanProblem: ""
     property var newFound: []                  // schedules a scan added: [{id, address, creator}]
     property bool scanFoundUnread: false       // a scan added schedules the list hasn't read yet
@@ -236,6 +238,8 @@ Item {
     property bool tokenHoldingsLoading: false
     property string tokenHoldingsError: ""
     property bool tokenHoldingsLoaded: false
+    property var receiverDestCache: ({})       // Job M #2: "benB58:tokB58" -> authoritative token_setup_plan result
+    property int receiverDestGen: 0            // bumped on signer change / refresh / write landing
     property string cCreator: ""
     onCCreatorChanged: clearCreateError()
     property string cAssetMode: "lez"          // "lez" | "holding" | "custom"
@@ -267,6 +271,7 @@ Item {
     readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded)
     readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner, accountsLoaded)
     readonly property bool receiving: tab === "claimable" || tab === "unvested"
+    onReceivingChanged: if (receiving && hasSigner && selected) ensureReceiverDest(selected, false)
     // The schedules of the menu entry on screen; the detail shows the chosen one (or the first).
     readonly property var shownSchedules: tab === "claimable" ? claimableSchedules
         : tab === "unvested" ? unvestedSchedules.concat(closedSchedules) : []
@@ -289,6 +294,7 @@ Item {
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded)
     readonly property var selected: findById(shownSchedules, recipientId) || (shownSchedules.length ? shownSchedules[0] : null)
+    onSelectedChanged: if (selected && hasSigner && receiving) ensureReceiverDest(selected, false)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
     // One account per token: "What to pay" lists tokens across all wallet accounts + added tokens.
@@ -341,8 +347,13 @@ Item {
     // Vt1 item 1: an earlier schedule's holdings are its own token program's (null: not known yet).
     readonly property var selectedHoldings: Logic.holdingsForSchedule(selected, tokenHoldings, tokenHoldingsEarlier, tokenHoldingsLoaded, tokenHoldingsProgram)
     readonly property bool isTokenSelected: !!(selected && !Logic.isNative(selected.token))
+    readonly property var selectedDestPlan: (hasSigner && isTokenSelected && !Logic.isEarlier(selected))
+        ? (receiverDestCache[Logic.receiverDestKey(selected)] || null) : null
+    readonly property var effectiveSelectedHoldings: Logic.holdingsWithDestPlan(selected, selectedHoldings, selectedDestPlan)
+    readonly property bool effectiveSelectedLoaded: Logic.isDestPlanLoaded(selected, selectedDestPlan, selectedHoldings !== null)
+    readonly property string effectiveSelectedError: Logic.destPlanError(selected, selectedDestPlan, tokenHoldingsError)
     readonly property var receiverToken: isTokenSelected
-        ? Logic.receiverTokenStatus(selected, selectedHoldings || [], selectedHoldings !== null, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured, walletSendJob, tokenHoldingsError)
+        ? Logic.receiverTokenStatus(selected, effectiveSelectedHoldings, effectiveSelectedLoaded, addedTokens, activeSigner, publicTokenClaimBlocked, names, ataConfigured, walletSendJob, effectiveSelectedError)
         : null
     readonly property var otherDestinations: (isWalletSigner() || isTokenSelected) ? [] : Logic.claimDestinations(selected, accounts, selectedHoldings || [], selectedHoldings !== null, publicTokenClaimBlocked, names)
     readonly property string slotTakenText: isTokenSelected && !isWalletSigner() ? Logic.slotTakenLine(selected, selectedHoldings || [], ataConfigured) : ""
@@ -443,7 +454,15 @@ Item {
                 r = Object.assign({}, r, { timeout: true, error: Logic.USER_READ_TIMEOUT_LINE })
             }
             done(r)
-            if (tracksUserRead && userReadsInFlight === 0 && scanStarted && !scanBusy && !scanDone && !walletWriting)
+            if (tracksUserRead && Logic.scanResumeAction({
+                chainOpen: root.chainOpen,
+                scanStarted: root.scanStarted,
+                scanBusy: root.scanBusy,
+                scanDone: root.scanDone,
+                scanDeferred: root.scanDeferred,
+                walletWriting: root.walletWriting,
+                userReadsInFlight: root.userReadsInFlight
+            }) === "next")
                 scanNextTimer.restart()
         }
         if (tracksUserRead) {
@@ -789,6 +808,7 @@ Item {
             tokenHoldings = r.holdings || []
             tokenHoldingsEarlier = r.earlier || []
             tokenHoldingsProgram = r.token_program || ""
+            receiverDestCache = Logic.syncDestCacheFromHoldings(receiverDestCache, tokenHoldings)
             if (Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
             syncSelectedToken()
             Qt.callLater(root.pickWorkingDest)
@@ -799,6 +819,65 @@ Item {
                 if (ataFound) Qt.callLater(root.recheckOpenAtaSheet)
             }
         }, 60000)
+    }
+
+    function invalidateReceiverDest(recheck) {
+        receiverDestGen += 1
+        receiverDestCache = ({})
+        if (recheck && hasSigner && receiving && selected && !Logic.isNative(selected.token) && !Logic.isEarlier(selected))
+            ensureReceiverDest(selected, true)
+    }
+
+    function ensureReceiverDest(s, force) {
+        if (!hasSigner || !s || Logic.isNative(s.token) || Logic.isEarlier(s)) return
+        var key = Logic.receiverDestKey(s)
+        if (key === "") return
+        var cur = receiverDestCache[key]
+        if (!force && cur && (cur.loading || cur.loaded)) return
+        var tokB58 = Logic.base58Of(s.token_base58 || s.token)
+        var ownerB58 = Logic.base58Of(s.beneficiary)
+        if (!tokB58 || !ownerB58) return
+        var gen = receiverDestGen
+        var cGen = connGen
+        var next = Object.assign({}, receiverDestCache)
+        next[key] = { loading: true, loaded: false, error: "" }
+        receiverDestCache = next
+        call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
+            if (gen !== root.receiverDestGen || !Logic.answerCurrent(cGen, root.connGen, root.hasSigner)) return
+            var updated = Object.assign({}, root.receiverDestCache)
+            if (!r.ok) {
+                updated[key] = { loading: false, loaded: false, error: r.error || Logic.USER_READ_TIMEOUT_LINE }
+                root.receiverDestCache = updated
+                return
+            }
+            updated[key] = {
+                loading: false,
+                loaded: true,
+                error: "",
+                ready: r.ready === true,
+                account: r.account || "",
+                account_hex: r.account_hex || "",
+                is_ata: r.is_ata === true,
+                owner: r.owner || ownerB58,
+                owner_hex: r.owner_hex || s.beneficiary || "",
+                balance: r.balance !== undefined && r.balance !== null ? String(r.balance) : "0",
+                balance_display: r.balance_display || "",
+                name: r.name || "",
+                symbol: r.symbol || "",
+                decimals: r.decimals,
+                definition: r.definition || tokB58
+            }
+            root.receiverDestCache = updated
+            if (r.ready === true && r.account) {
+                root.tokenHoldings = Logic.mergeResolvedHolding(root.tokenHoldings, r)
+            }
+        }, 60000)
+    }
+
+    function retryReceiverToken() {
+        if (selected && !Logic.isNative(selected.token) && !Logic.isEarlier(selected))
+            ensureReceiverDest(selected, true)
+        readTokenHoldings()
     }
 
     function scheduleBalanceRetry(gen) {
@@ -1005,6 +1084,7 @@ Item {
             accountsRetryCount = 0
             accountsRetryTimer.stop()
             connGen += 1
+            invalidateReceiverDest(false)
             if (Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
                 applyWalletAccounts(r.wallet_accounts)
             }
@@ -1016,6 +1096,8 @@ Item {
             walletProvingResumeChecked = false
             walletProvingResumeTries = 0
             readChain(false)
+            if (receiving && selected && !Logic.isNative(selected.token) && !Logic.isEarlier(selected))
+                ensureReceiverDest(selected, true)
             maybeResumeWalletPrivateClaim()
             maybeResumeWalletSend()
             if (resetNeeded || !scanAlreadyRan) startScan()
@@ -1073,6 +1155,7 @@ Item {
             tokenHoldingsLoading = false
             tokenHoldingsError = ""
             tokenHoldingsLoaded = false
+            invalidateReceiverDest(false)
             walletDirInput = ""
             walletSetupOpen = false
             if (r.network) info = r
@@ -1157,6 +1240,7 @@ Item {
     function refresh() {
         loading = true
         if (resultBad) say("")
+        invalidateReceiverDest(true)
         call("settings", [], function(r) {
             if (!r.ok) { loading = false; if (r.missing) say(r.error, true); return }
             info = r
@@ -1286,17 +1370,9 @@ Item {
                 }
             }
             if (resultAt === "claim" && resultFor !== "") {
-                var acted = findById(recipientSchedules, resultFor)
-                if (acted) {
-                    var nextTab = Logic.postClaimTab(schedules, resultFor, tab, hasSigner)
-                    if (nextTab !== tab) {
-                        autoTabSwitching = true
-                        tab = nextTab
-                        autoTabSwitching = false
-                    }
-                    pickQuietly(function() { recipientId = acted.id })
-                    Qt.callLater(root.scrollResultIntoView)
-                }
+                var actedOnPage = findById(shownSchedules, resultFor)
+                if (actedOnPage) pickQuietly(function() { recipientId = actedOnPage.id })
+                Qt.callLater(root.scrollResultIntoView)
             }
             var keptSelected = Logic.findScheduleMatch(recipientSchedules, recipientId, prevSelectedAddr)
             if (keptSelected) {
@@ -1319,7 +1395,6 @@ Item {
     Timer { id: listRetryTimer; repeat: false; onTriggered: root.readChain(true) }
 
     function resetScan() {
-        scanTimer.stop()
         scanRetryTimer.stop()
         scanNextTimer.stop()
         scanFailures = 0
@@ -1327,6 +1402,7 @@ Item {
         scanGen += 1
         scanStarted = false
         scanDone = false
+        scanDeferred = false
         scan = null
         newFound = []
         skippedNonCanonical = []
@@ -1405,6 +1481,7 @@ Item {
         tokenHoldingsLoading = false
         tokenHoldingsError = ""
         tokenHoldingsLoaded = false
+        invalidateReceiverDest(false)
         cAssetMode = "lez"
         cTokenDef = ""
         cSponsorOn = false
@@ -1420,10 +1497,23 @@ Item {
     // Vest 0.11.0: the module answers one call at a time, so while it signs and sends for the
     // wallet folder the scan waits; otherwise a write queues behind scan calls for minutes.
     readonly property bool walletWriting: busy && activeSigner === "wallet"
-    onWalletWritingChanged: if (!walletWriting && userReadsInFlight === 0 && scanStarted && !scanBusy && !scanDone) scanNextTimer.restart()
+    onWalletWritingChanged: if (Logic.scanResumeAction({
+        chainOpen: root.chainOpen,
+        scanStarted: root.scanStarted,
+        scanBusy: root.scanBusy,
+        scanDone: root.scanDone,
+        scanDeferred: root.scanDeferred,
+        walletWriting: root.walletWriting,
+        userReadsInFlight: root.userReadsInFlight
+    }) === "next") scanNextTimer.restart()
 
     function discoverOnce() {
-        if (scanBusy || !chainOpen || Logic.shouldPauseScan(walletWriting, userReadsInFlight)) return
+        if (scanBusy || !chainOpen) return
+        if (Logic.shouldPauseScan(walletWriting, userReadsInFlight)) {
+            scanDeferred = true
+            return
+        }
+        scanDeferred = false
         scanBusy = true
         var gen = scanGen
         call("discover", ["2000"], function(r) {
@@ -1470,12 +1560,32 @@ Item {
             if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
             if (r.done) {
                 scanDone = true
-                scanTimer.restart()
             }
             else scanNextTimer.restart()
         }, 120000)
     }
-    Timer { id: scanTimer; interval: 60000; onTriggered: { root.refreshBalances(); root.discoverOnce() } }
+    Timer {
+        id: scanTimer
+        interval: Logic.SCAN_FOLLOW_INTERVAL_MS
+        repeat: true
+        running: root.chainOpen && root.scanStarted && root.scanDone && !root.scanBusy && root.scanFailures === 0
+        onTriggered: {
+            var act = Logic.scanTimerAction({
+                chainOpen: root.chainOpen,
+                scanBusy: root.scanBusy,
+                walletWriting: root.walletWriting,
+                userReadsInFlight: root.userReadsInFlight
+            })
+            if (act.defer) {
+                root.scanDeferred = true
+                return
+            }
+            if (act.run) {
+                root.discoverOnce()
+                root.refreshBalances()
+            }
+        }
+    }
     Timer { id: scanRetryTimer; repeat: false; onTriggered: root.discoverOnce() }
     Timer { id: scanNextTimer; interval: 400; repeat: false; onTriggered: root.discoverOnce() }
 
@@ -1656,7 +1766,7 @@ Item {
         if (connected) tab = role === "pay" ? "pay" : (claimableSchedules.length || !unvestedSchedules.length ? "claimable" : "unvested")
     }
     onTabChanged: {
-        if (tab === "pay") refreshBalances()
+        if (tab === "pay" || tab === "settings") refreshBalances()
         if (tab !== "settings") guideRole = tab === "pay" ? "pay" : "receive"
         if (!claimRequest && !walletPrivateJob && !(walletSendJob && walletSendJob.kind === "claim")) confirm = null
         if (tab !== "pay") { sheet = null; walletCreateSheet = null }
@@ -1676,6 +1786,13 @@ Item {
         resultAt = ""
         resultFor = ""
         say("")
+    }
+
+    /// Job M #6: explicit user click on "See it under Finished" after a claim lands.
+    function goToFinishedSchedule(sid) {
+        tab = "unvested"
+        var target = findById(closedSchedules, sid) || findById(unvestedSchedules, sid)
+        if (target) pickQuietly(function() { recipientId = target.id })
     }
 
     /// Re-open Names Wallet's access sheet so the person can also share a private account.
@@ -1983,14 +2100,19 @@ Item {
                 ? { label: setupDone.tokenLabel || tokLabel, tx: setupDone.tx || "", account: setupDone.account || tokDest || "" }
                 : null)
             var sumDest = sum.destination ? String(sum.destination).replace(/^Public\//, "") : ""
-            var resolvedDest = tokDest !== ""
-                ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
-                : (sumDest !== "" ? sumDest : s.beneficiary)
+            var resolvedDest = sumDest !== ""
+                ? sumDest
+                : (tokDest !== ""
+                    ? (receiverToken && receiverToken.destAccount === tokDest && receiverToken.destHex ? receiverToken.destHex : tokDest)
+                    : s.beneficiary)
+            var destIsAta = sum.destination_is_ata === true
+                || (sum.destination_is_ata === undefined && !!(receiverToken && receiverToken.isAta && Logic.base58Of(resolvedDest) === receiverToken.destAccount))
             confirm = {
                 id: String(s.id),
                 walletSigner: true,
                 isPrivate: false,
                 isToken: isTok,
+                isAta: destIsAta,
                 tokenName: tokLabel,
                 setupJustDone: justDone,
                 vestsOverTime: Logic.vestsOverTime(s),
@@ -2077,6 +2199,7 @@ Item {
                 confirm = null
                 setupDone = { id: sid, tokenLabel: label, tx: tx, account: acct, line: Logic.setupDoneLine(acct ? Logic.short(acct) : "your fixed account", label) }
                 say("Set up your " + label + " account" + (acct ? " (" + Logic.short(acct) + ")" : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                invalidateReceiverDest(true)
                 readAccounts()
                 readTokenHoldings()
                 if (root.selected && String(root.selected.id) === sid) {
@@ -2144,6 +2267,7 @@ Item {
     function refreshAfterWalletWrite() {
         loading = true
         listStale = true
+        invalidateReceiverDest(true)
         readChain(true)
     }
 
@@ -2152,14 +2276,8 @@ Item {
         listGen += 1
         schedules = Logic.applyClaimResultToSchedules(schedules, sid, claimRes, root.nativeDecimals)
         newFound = Logic.pruneNewFound(newFound, schedules)
-        var nextTab = Logic.postClaimTab(schedules, sid, tab, hasSigner)
-        if (nextTab !== tab) {
-            autoTabSwitching = true
-            tab = nextTab
-            autoTabSwitching = false
-        }
-        var acted = findById(recipientSchedules, sid)
-        if (acted) pickQuietly(function() { recipientId = acted.id })
+        var actedOnPage = findById(shownSchedules, sid)
+        if (actedOnPage) pickQuietly(function() { recipientId = actedOnPage.id })
     }
 
     /// Start any wallet-folder send (`create`, `claim`, `cancel`, `make_irrevocable`,
@@ -2499,7 +2617,7 @@ Item {
                 setupDone = null
                 applyImmediateClaimUpdate(sid, Object.assign({}, r, { fallbackAmount: c.amount || "" }))
                 say("Claimed " + (r.amount_display || c.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false,
-                    Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
+                    Logic.nextLine("claim", { toLabel: Logic.claimResultToLabel(c, root.names), native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
             }
         })
     }
@@ -2743,7 +2861,9 @@ Item {
             var namesJustDone = setupDone && setupDone.id === String(s.id)
                 ? { label: setupDone.tokenLabel || s.tokenLabel || "token", tx: setupDone.tx || "", account: setupDone.account || "" }
                 : null
-            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), tokenName: s.tokenLabel || "",
+            var namesIsAta = !!(r.ata_account && Logic.base58Of(dest) === r.ata_account)
+                || !!(receiverToken && receiverToken.isAta && Logic.base58Of(dest) === receiverToken.destAccount)
+            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), isAta: namesIsAta, tokenName: s.tokenLabel || "",
                         setupJustDone: namesJustDone,
                         vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
@@ -2919,7 +3039,7 @@ Item {
                     root.failedAction = null
                     root.setupDone = null
                     root.applyImmediateClaimUpdate(sid, { amount: c.amount || "", claimed_total: "" })
-                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: c.to ? Logic.labelled(c.destAccount || c.to, root.names) : "", native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
+                    root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: Logic.claimResultToLabel(c, root.names), native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
@@ -3976,7 +4096,13 @@ Item {
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData)
+                        detail: Logic.rowState(modelData, {
+                            walletSendJob: root.walletSendJob,
+                            walletPrivateJob: root.walletPrivateJob,
+                            pendingAction: root.pendingAction,
+                            claimRequest: root.claimRequest,
+                            confirm: root.confirm
+                        })
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
@@ -4015,7 +4141,13 @@ Item {
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData)
+                        detail: Logic.rowState(modelData, {
+                            walletSendJob: root.walletSendJob,
+                            walletPrivateJob: root.walletPrivateJob,
+                            pendingAction: root.pendingAction,
+                            claimRequest: root.claimRequest,
+                            confirm: root.confirm
+                        })
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
@@ -4155,9 +4287,9 @@ Item {
                     Link {
                         objectName: "vest.receiverTokenRetryLink"
                         look: root.look
-                        visible: root.isTokenSelected && root.receiverToken !== null && root.receiverToken.error === true && !root.tokenHoldingsLoading
+                        visible: root.isTokenSelected && root.receiverToken !== null && root.receiverToken.error === true && !root.tokenHoldingsLoading && !(root.selectedDestPlan && root.selectedDestPlan.loading)
                         text: "Try again"
-                        onPressed: root.readTokenHoldings()
+                        onPressed: root.retryReceiverToken()
                     }
                     Action {
                         objectName: "vest.receiverAddTokenButton"
@@ -4186,7 +4318,7 @@ Item {
                         enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: root.isTokenSelected ? ("Public · " + Logic.scheduleTokenName(root.selected) + " account") : "My public account"
-                        detail: Logic.ownDestinationDetail(root.selected, root.selectedHoldings || [], root.selectedHoldings !== null, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)
+                        detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && (root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === "")
                         opacity: root.publicTokenClaimBlocked || (root.isTokenSelected ? !(root.receiverToken && root.receiverToken.ready) : root.slotTakenText !== "") ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -4371,13 +4503,10 @@ Item {
                             : "This is the amount now. It grows every minute, so Names Wallet may show slightly more."
                     }
                     FactRow {
+                        objectName: "vest.claimSheetReceives"
                         visible: !(root.confirm && root.confirm.needsAtaSetup)
                         look: root.look; key: "Receives"
-                        value: root.confirm
-                            ? (root.confirm.isPrivate
-                                ? Logic.short(String(root.confirm.destAccount || "").replace(/^Private\//, "")) + " (private)"
-                                : Logic.labelled(root.confirm.destAccount, root.names) + " (public)")
-                            : ""
+                        value: Logic.claimSheetReceivesValue(root.confirm, root.names)
                     }
                     FactRow {
                         look: root.look; key: "Signs and pays the fee"
@@ -5468,7 +5597,7 @@ Item {
                             value: Logic.tokenFullLine(Logic.tokenNameOf(tokRow.modelData), tokRow.modelData.definition)
                         }
                         Repeater {
-                            model: Logic.settingsTokenAccountLines(tokRow.modelData, root.names)
+                            model: Logic.settingsTokenAccountLines(tokRow.modelData, root.names, root.tokenHoldings)
                             delegate: Body {
                                 required property string modelData
                                 required property int index
@@ -5637,6 +5766,7 @@ Item {
         id: rl
         property bool active: false
         property bool copiedTx: false
+        readonly property bool seeFinished: Logic.showSeeInFinishedLink(root.resultAt, root.resultFor, root.resultBad, root.resultSent, root.tab, root.schedules, root.hasSigner, root.accountsLoaded)
         readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy
         Connections {
             target: root
@@ -5658,9 +5788,16 @@ Item {
             wrapMode: Text.Wrap
         }
         Flow {
-            visible: (!root.resultBad && root.resultTx !== "") || rl.closable
+            visible: (!root.resultBad && root.resultTx !== "") || rl.seeFinished || rl.closable
             Layout.fillWidth: true
             spacing: 12
+            Link {
+                objectName: rl.active ? "vest.resultSeeFinishedLink" : ""
+                visible: rl.seeFinished
+                look: root.look
+                text: "See it under Finished"
+                onPressed: root.goToFinishedSchedule(root.resultFor)
+            }
             Link {
                 objectName: rl.active ? "vest.resultCopyTxLink" : ""
                 visible: !root.resultBad && root.resultTx !== ""
