@@ -2233,7 +2233,19 @@ mod tests {
         });
 
         let url = format!("http://{addr}");
-        let cli_missing = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+        // Its own names file: the shared default one may be mid-write by another test.
+        let names_dir = tempfile::tempdir().unwrap();
+        let names_path = names_dir.path().join("names.json");
+        let names_arg = names_path.to_str().unwrap();
+        let cli_missing = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_arg,
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
         let err = execute(&cli_missing).unwrap_err();
         assert_eq!(exit_code_for_error(&err), 2);
         assert!(
@@ -2241,7 +2253,15 @@ mod tests {
             "{err}"
         );
 
-        let cli_found = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+        let cli_found = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_arg,
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
         let lines = execute(&cli_found).unwrap();
         let text = lines.join("\n");
         assert!(
@@ -2286,7 +2306,18 @@ mod tests {
         });
 
         let url = format!("http://{addr}");
-        let cli = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+        // Its own names file: the shared default one may be mid-write by another test.
+        let names_dir = tempfile::tempdir().unwrap();
+        let names_path = names_dir.path().join("names.json");
+        let cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "--network",
+            &url,
+            "show-tx",
+            "abc123",
+        ]);
 
         let out_0 = execute(&cli).unwrap().join("\n");
         assert!(
