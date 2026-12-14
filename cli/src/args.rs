@@ -149,12 +149,24 @@ pub enum Command {
         cancel_authority: Option<AccountArg>,
         #[arg(long)]
         milestone_authority: Option<AccountArg>,
+        /// Skip the confirmation prompt (required for LNS names when not in a terminal).
+        #[arg(long)]
+        yes: bool,
+        /// Override safety refusals (end in the past, >90% vested at creation, or times before 2001).
+        #[arg(long)]
+        yes_really: bool,
     },
 
     /// Create several schedules from a JSON file.
     CreateBatch {
         #[arg(value_name = "FILE")]
         file: PathBuf,
+        /// Skip the confirmation prompt (required for LNS names when not in a terminal).
+        #[arg(long)]
+        yes: bool,
+        /// Override safety refusals (end in the past, >90% vested at creation, or times before 2001).
+        #[arg(long)]
+        yes_really: bool,
     },
 
     /// Show how much is claimable now, and when the next unlock is.

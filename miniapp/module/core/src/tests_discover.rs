@@ -835,6 +835,7 @@ fn incoming_sorts_schedules_into_unvested_claimable_and_closed() {
                 native: true,
                 token_program: None,
                 block: 1,
+                ..Default::default()
             },
         );
     }
@@ -930,6 +931,7 @@ fn imports_are_a_few_per_call() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
     }
@@ -1178,6 +1180,7 @@ fn imports_skip_after_scan_error_respect_budget_and_stop_on_first_error() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
     }
@@ -1226,6 +1229,7 @@ fn tip_below_last_block_resets_scan_state() {
             native: true,
             token_program: None,
             block: 39_000,
+            ..Default::default()
         },
     );
     old.save(&module.dir).unwrap();
@@ -1426,6 +1430,7 @@ fn near_u64_max_blocks_and_overflowing_milestone_do_not_panic() {
             native: true,
             token_program: None,
             block: 1,
+            ..Default::default()
         },
     );
     state.save(&module.dir).unwrap();
@@ -1515,6 +1520,7 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
             native: true,
             token_program: None,
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     saved.save(&module.dir).unwrap();
@@ -1586,6 +1592,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: true,
             token_program: None,
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -1595,6 +1602,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: false,
             token_program: Some(names::base58(&canonical_tp)),
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -1604,6 +1612,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: false,
             token_program: Some(names::base58(&rogue_tp)),
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.save(&module.dir).unwrap();
@@ -2300,6 +2309,7 @@ fn wallet_with_200_schedules_stays_within_read_budget_and_answers_user_reads_in_
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1 + u64::from(i % 50),
+                ..Default::default()
             },
         );
     }
@@ -2617,6 +2627,7 @@ fn tip_rollback_1_and_5_blocks_keeps_scan_position_and_found_schedules() {
                 native: true,
                 token_program: None,
                 block: 16_000 + u64::from(i),
+                ..Default::default()
             },
         );
     }
@@ -2704,6 +2715,7 @@ fn wallet_switch_and_close_return_cached_schedules_at_once_with_zero_rpcs() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
         b58_addr
@@ -2832,6 +2844,8 @@ fn discover_keeps_following_tip_and_earlier_while_wallet_send_job_is_running() {
                 needs_chain_refresh: false,
             })),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     assert!(module.wallet_job_running());
@@ -3250,6 +3264,7 @@ fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_li
             native: true,
             token_program: None,
             block: 100,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -3259,6 +3274,7 @@ fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_li
             native: true,
             token_program: None,
             block: 200,
+            ..Default::default()
         },
     );
     state.save(&dir).unwrap();
@@ -3569,6 +3585,8 @@ fn job_q_new_schedules_land_immediately_during_pending_wallet_send() {
                 needs_chain_refresh: false,
             })),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     assert!(module.wallet_job_running());
@@ -3740,7 +3758,7 @@ fn job_r_untracked_claim_on_known_schedule_updates_numbers_from_chain() {
         .expect("list_from_scan_state active above threshold");
     let row_s1 = valid
         .iter()
-        .find(|(sid, _, _)| *sid == 0)
+        .find(|(sid, _, _, _)| *sid == 0)
         .expect("S1 present in large-wallet list");
     assert_eq!(row_s1.1.claimed, after_claimed);
 

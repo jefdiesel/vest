@@ -247,3 +247,40 @@ fn chained_create_from_pda_vault_without_escrow_grant_emits_unauthorized_transfe
         "without a grant over (vault, native) in input.grants, .with_lent_grant attaches nothing"
     );
 }
+
+/// V-15 #9: documents V-03 at program level — a calling program `LAUNCHPAD` that holds a lent
+/// grant over `(BENE_1, V)` can forward instructions other than `Create` (such as `ClaimAsOf` to
+/// an attacker-chosen destination), because Vest authorizes any instruction carrying a grant over
+/// the receiving actor `(X, V)`.
+#[test]
+fn v15_chained_call_from_other_program_forwarding_claim_as_of_documents_v03() {
+    let schedule = schedule_address(&V, &PAYER, &[0x55; 32]);
+    let attacker_dest = AccountId::new([0xEE; 32]);
+
+    let resp = handle(&ReceiveInput {
+        receiver: Actor::new(BENE_1, V),
+        from: Some(Actor::new(BENE_1, LAUNCHPAD)),
+        grants: BTreeSet::from([Actor::new(BENE_1, V)]),
+        pre_state: ActorState::from(Vec::new()),
+        message: borsh::to_vec(&Instruction::ClaimAsOf {
+            schedule,
+            to: attacker_dest,
+            to_private: false,
+            as_of: 6_000,
+        })
+        .unwrap(),
+    });
+
+    assert_eq!(resp.sync_messages.len(), 1);
+    assert_eq!(resp.sync_messages[0].to, Actor::new(schedule, V));
+    let forwarded: vesting_program::Internal =
+        borsh::from_slice(&resp.sync_messages[0].message).expect("decode Internal");
+    assert_eq!(
+        forwarded,
+        vesting_program::Internal::ClaimAsOf {
+            to: attacker_dest,
+            to_private: false,
+            as_of: 6_000,
+        }
+    );
+}

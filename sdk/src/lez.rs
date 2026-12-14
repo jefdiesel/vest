@@ -880,6 +880,174 @@ impl WalletSyncStamp {
     }
 }
 
+/// Refuse a beneficiary address that nobody can sign for (V-05): the zero address, the
+/// schedule's own account, or any of the program's own accounts (program, config PDA, token
+/// program, ATA program, native token, or clock).
+pub fn check_sink_beneficiary(
+    beneficiary: [u8; 32],
+    schedule_addr: Option<[u8; 32]>,
+    program_accounts: &[[u8; 32]],
+) -> Result<(), crate::BackendError> {
+    if beneficiary == [0u8; 32] {
+        return Err(crate::BackendError::Io(
+            "beneficiary cannot be the zero address: nobody can sign for it and the funds would be locked permanently"
+                .into(),
+        ));
+    }
+    if schedule_addr == Some(beneficiary) {
+        return Err(crate::BackendError::Io(
+            "beneficiary cannot be the schedule's own account: nobody can sign for a schedule account and the funds would be locked permanently"
+                .into(),
+        ));
+    }
+    if program_accounts.contains(&beneficiary) {
+        return Err(crate::BackendError::Io(
+            "beneficiary cannot be one of the program's own accounts (program, config, token program, ATA program, or system program): funds would be locked permanently"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a claim destination that would permanently lock the claimed funds (V-05): the
+/// schedule's own account or the zero address.
+pub fn check_sink_claim_destination(
+    destination: [u8; 32],
+    schedule_addr: Option<[u8; 32]>,
+) -> Result<(), crate::BackendError> {
+    if destination == [0u8; 32] {
+        return Err(crate::BackendError::Io(
+            "claim destination cannot be the zero address: funds would be locked permanently"
+                .into(),
+        ));
+    }
+    if schedule_addr == Some(destination) {
+        return Err(crate::BackendError::Io(
+            "claim destination cannot be the schedule's own account: claiming to the schedule itself would consume the claim and lock the funds in escrow"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parsed mode for `vesting wallet <args...>` (V-09): explicit wallet creation (`wallet init`)
+/// versus forwarding to an already-existing wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum WalletInitArgs {
+    Init { allow_empty_password: bool },
+    Forward,
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_wallet_init_args(args: &[String]) -> Result<WalletInitArgs, String> {
+    if args.first().map(String::as_str) != Some("init") {
+        return Ok(WalletInitArgs::Forward);
+    }
+    let mut allow_empty_password = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--allow-empty-password" => allow_empty_password = true,
+            "-h" | "--help" => {
+                return Err(
+                    "usage: vesting --network <url> --wallet <dir> wallet init [--allow-empty-password]"
+                        .into(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for `wallet init`: {other} (only --allow-empty-password is supported)"
+                ));
+            }
+        }
+    }
+    Ok(WalletInitArgs::Init {
+        allow_empty_password,
+    })
+}
+
+/// Plain error shown when `vesting wallet ...` is run against a folder that has no wallet yet.
+/// Vest never creates a wallet implicitly (V-09).
+#[allow(dead_code)]
+pub(crate) fn missing_wallet_message(wallet_dir: &std::path::Path, sequencer: &str) -> String {
+    format!(
+        "no LEZ wallet found at {}: Vest will not create a wallet implicitly. \
+         Create one explicitly with:\n  vesting --network {sequencer} --wallet {} wallet init\n\
+         (This prints the recovery phrase once with a warning to write it down and asks for a password; \
+         pass --allow-empty-password only if you deliberately want an unencrypted wallet.)",
+        wallet_dir.display(),
+        wallet_dir.display()
+    )
+}
+
+/// Resolve the password for an explicit `wallet init` (V-09):
+/// - empty passwords are refused unless `allow_empty` (`--allow-empty-password`) is set;
+/// - non-empty `LEE_WALLET_PASSWORD` is accepted without prompting;
+/// - otherwise an interactive terminal prompts for a non-empty password.
+#[allow(dead_code)]
+pub(crate) fn resolve_new_wallet_password<F>(
+    allow_empty: bool,
+    env_password: Option<String>,
+    interactive: bool,
+    prompt: F,
+) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if let Some(pw) = env_password {
+        if !pw.is_empty() {
+            return Ok(pw);
+        }
+        if allow_empty {
+            return Ok(String::new());
+        }
+        return Err(
+            "refusing to create a wallet with an empty password (LEE_WALLET_PASSWORD is empty); \
+             set a non-empty password or pass --allow-empty-password if you deliberately want an unencrypted wallet"
+                .into(),
+        );
+    }
+    if allow_empty {
+        return Ok(String::new());
+    }
+    if interactive {
+        let pw = prompt()?;
+        if pw.is_empty() {
+            return Err("empty password is not allowed without --allow-empty-password".into());
+        }
+        return Ok(pw);
+    }
+    Err(
+        "no password provided for new wallet: run in a terminal to be prompted, \
+         set LEE_WALLET_PASSWORD, or pass --allow-empty-password if you deliberately want an unencrypted wallet"
+            .into(),
+    )
+}
+
+/// Notice printed once by `wallet init` showing the recovery phrase and a clear warning (V-09).
+#[allow(dead_code)]
+pub(crate) fn format_wallet_init_notice(
+    phrase: &str,
+    wallet_dir: &std::path::Path,
+    encrypted: bool,
+) -> String {
+    let lines = [
+        format!("Created a new LEZ wallet at {}.", wallet_dir.display()),
+        if encrypted {
+            "Wallet encryption: enabled (password-protected).".to_string()
+        } else {
+            "WARNING: Wallet encryption is disabled (--allow-empty-password). Anyone who can read this folder can spend its funds.".to_string()
+        },
+        String::new(),
+        "WARNING: Write down this recovery phrase now and store it safely offline.".to_string(),
+        "It is shown ONLY ONCE and cannot be recovered if you lose this wallet folder:".to_string(),
+        String::new(),
+        format!("  {phrase}"),
+        String::new(),
+    ];
+    lines.join("\n")
+}
+
 /// How long the wallet waits for a transaction to land: blocks polled, and retries on errors.
 /// The official testnet makes a block a minute and its sequencers take turns, so inclusion can
 /// take several minutes (the wallet's own defaults, 5 and 5, give up too early there).
@@ -1224,6 +1392,14 @@ mod backend_impl {
         /// The on-chain account of a schedule id.
         pub fn address(&self, id: ScheduleId) -> Result<[u8; 32], BackendError> {
             Ok(self.address_of(id)?.into_value())
+        }
+
+        /// The on-chain 32-byte nonce stored in `ScheduleState` for `id`, reading from the warm
+        /// 3-second RPC cache when available (0 extra RPCs right after `list_checked`).
+        pub fn schedule_nonce(&self, id: ScheduleId) -> Option<[u8; 32]> {
+            let address = self.address_of(id).ok()?;
+            let chain = self.chain_state_rpc(address).ok()??;
+            Some(chain.nonce)
         }
 
         /// The vesting program account id.
@@ -2454,6 +2630,24 @@ mod backend_impl {
             }
         }
 
+        /// Known program and system accounts that must never be named as a schedule beneficiary (V-05).
+        fn own_program_accounts(&self) -> Vec<[u8; 32]> {
+            let mut accounts = vec![
+                self.program.into_value(),
+                config_address(&self.program).into_value(),
+                NATIVE_TOKEN_PROGRAM_ID.into_value(),
+                clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+                clock::clock_account_id().into_value(),
+            ];
+            if let Some(tp) = self.token_program {
+                accounts.push(tp.into_value());
+            }
+            if let Some(ata) = self.ata_program {
+                accounts.push(ata.into_value());
+            }
+            accounts
+        }
+
         /// One Create transaction for every item (all from the same creator).
         ///
         /// When `preflight_batch` is true and not in `--dry-run` mode, simulates the batch first
@@ -2493,6 +2687,14 @@ mod backend_impl {
                         (addr, addr.to_string())
                     })
                     .collect();
+                let program_accounts = self.own_program_accounts();
+                for ((_, state), (addr, _)) in items.iter().zip(target_addrs.iter()) {
+                    super::check_sink_beneficiary(
+                        state.beneficiary,
+                        Some(addr.into_value()),
+                        &program_accounts,
+                    )?;
+                }
                 let addr_strings: Vec<String> =
                     target_addrs.iter().map(|(_, s)| s.clone()).collect();
                 let mut idx = 0usize;
@@ -2727,7 +2929,21 @@ mod backend_impl {
             let public_target = self.public_claim_target.take();
             let claim_target = self.claim_target.take();
             let claim_as_of = self.claim_as_of.take();
+            let queued_caller = self.caller.take();
             let address = self.address_of(id)?;
+            if let Event::Claimed {
+                to_private: false, ..
+            } = event
+            {
+                let planned_dest = public_target
+                    .map(AccountId::into_value)
+                    .unwrap_or(state.beneficiary);
+                super::check_sink_claim_destination(planned_dest, Some(address.into_value()))?;
+            }
+            if let Event::BeneficiaryTransferred { new, .. } = event {
+                let program_accounts = self.own_program_accounts();
+                super::check_sink_beneficiary(*new, Some(address.into_value()), &program_accounts)?;
+            }
             if wallet_slot.is_none() {
                 *wallet_slot = Some(self.wallet()?);
             }
@@ -2737,9 +2953,7 @@ mod backend_impl {
                 .ok_or(BackendError::NotFound(id))?;
             let asset = chain.asset;
             let escrow = Self::escrow_program(asset);
-            let caller = self
-                .caller
-                .take()
+            let caller = queued_caller
                 .map(AccountId::new)
                 .unwrap_or_else(|| AccountId::new(state.beneficiary));
             Self::ensure_public_role(wallet, caller, "caller")?;
@@ -2818,6 +3032,10 @@ mod backend_impl {
                                 }
                                 None => target,
                             };
+                            super::check_sink_claim_destination(
+                                dest.into_value(),
+                                Some(address.into_value()),
+                            )?;
                             if dest == caller {
                                 accounts.push(
                                     Self::identity(wallet, dest).select_program_actor_state(escrow),
@@ -3325,16 +3543,121 @@ mod backend_impl {
         }
     }
 
+    fn prompt_new_wallet_password() -> Result<String, String> {
+        use std::io::Write as _;
+        print!("New wallet password (required): ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut first = String::new();
+        std::io::stdin()
+            .read_line(&mut first)
+            .map_err(|e| e.to_string())?;
+        let first = first.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if first.is_empty() {
+            return Err("empty password is not allowed without --allow-empty-password".into());
+        }
+        print!("Confirm password: ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut second = String::new();
+        std::io::stdin()
+            .read_line(&mut second)
+            .map_err(|e| e.to_string())?;
+        let second = second.trim_end_matches(&['\r', '\n'][..]);
+        if first != second {
+            return Err("passwords did not match; wallet was not created".into());
+        }
+        Ok(first)
+    }
+
     /// The LEZ wallet's own command line (accounts, transfers, `program-loader deploy`, ...), on the
     /// wallet in `LEE_WALLET_HOME_DIR`, against `sequencer` (with optional pinned `zone_id`).
+    ///
+    /// Never creates a wallet implicitly (V-09): if no wallet exists, returns an error naming the
+    /// explicit `wallet init` command, which prints the recovery phrase once with a warning and
+    /// requires a password unless `--allow-empty-password` is passed.
     pub fn wallet_cli(
         sequencer: &str,
         zone_id: Option<[u8; 32]>,
         args: Vec<String>,
     ) -> Result<(), String> {
         use clap::Parser as _;
+        use std::io::IsTerminal as _;
         use wallet::cli::{execute_subcommand, Args};
         use wallet::utils::{fetch_config_path, fetch_persistent_storage_path};
+        let config_path = fetch_config_path().map_err(|e| e.to_string())?;
+        let storage_path = fetch_persistent_storage_path().map_err(|e| e.to_string())?;
+        let wallet_dir = storage_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        if let super::WalletInitArgs::Init {
+            allow_empty_password,
+        } = super::parse_wallet_init_args(&args)?
+        {
+            if storage_path.exists() {
+                return Err(format!(
+                    "a wallet already exists at {}; refusing to overwrite it",
+                    wallet_dir.display()
+                ));
+            }
+            let password = super::resolve_new_wallet_password(
+                allow_empty_password,
+                std::env::var(wallet::PASSWORD_ENV_VAR).ok(),
+                std::io::stdin().is_terminal(),
+                prompt_new_wallet_password,
+            )?;
+            if let Some(expected) = zone_id {
+                let served = super::fetch_zone_id(sequencer)?;
+                if served != expected {
+                    return Err(format!(
+                        "{sequencer} serves zone {}, not {}: refusing to run on the wrong zone",
+                        hex::encode(served),
+                        hex::encode(expected)
+                    ));
+                }
+            }
+            if let Some(parent) = config_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            return runtime.block_on(async move {
+                let overrides = WalletConfigOverrides {
+                    sequencer: Some(SequencerConnectionData {
+                        sequencer_addr: url::Url::parse(sequencer).map_err(|e| e.to_string())?,
+                        basic_auth: None,
+                    }),
+                    zone_id: Some(zone_id.map(sequencer_service_protocol::ZoneId)),
+                    seq_tx_poll_max_blocks: Some(SEQ_TX_POLL_MAX_BLOCKS),
+                    seq_poll_max_retries: Some(SEQ_POLL_MAX_RETRIES),
+                    ..WalletConfigOverrides::default()
+                };
+                let (mut wallet, mnemonic) = WalletCore::new_init_storage(
+                    config_path,
+                    storage_path,
+                    Some(overrides),
+                    &password,
+                )
+                .map_err(|e| e.to_string())?;
+                wallet.start_at_chain_tip().await.ok();
+                wallet.store_persistent_data().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    super::format_wallet_init_notice(
+                        &mnemonic.to_string(),
+                        &wallet_dir,
+                        !password.is_empty(),
+                    )
+                );
+                Ok(())
+            });
+        }
+
+        if !storage_path.exists() {
+            return Err(super::missing_wallet_message(&wallet_dir, sequencer));
+        }
         if let Some(expected) = zone_id {
             let served = super::fetch_zone_id(sequencer)?;
             if served != expected {
@@ -3372,30 +3695,11 @@ mod backend_impl {
                 refund_to,
                 ..
             } = Args::parse_from(std::iter::once("vesting wallet".to_owned()).chain(args));
-            let config_path = fetch_config_path().map_err(|e| e.to_string())?;
-            let storage_path = fetch_persistent_storage_path().map_err(|e| e.to_string())?;
-            if let Some(parent) = config_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
             let command = command.ok_or("give a wallet command")?;
-            let mut wallet = if storage_path.exists() {
-                let password = read_password(&storage_path).map_err(|e| e.to_string())?;
+            let password = read_password(&storage_path).map_err(|e| e.to_string())?;
+            let mut wallet =
                 WalletCore::new_update_chain(config_path, storage_path, Some(overrides), &password)
-                    .map_err(|e| e.to_string())?
-            } else {
-                let password = std::env::var(wallet::PASSWORD_ENV_VAR).unwrap_or_default();
-                let (mut wallet, _mnemonic) = WalletCore::new_init_storage(
-                    config_path,
-                    storage_path,
-                    Some(overrides),
-                    &password,
-                )
-                .map_err(|e| e.to_string())?;
-                wallet.start_at_chain_tip().await.ok();
-                wallet.store_persistent_data().map_err(|e| e.to_string())?;
-                println!("created a new wallet (recovery phrase not shown)");
-                wallet
-            };
+                    .map_err(|e| e.to_string())?;
             wallet.set_dry_run(dry_run);
             wallet.set_allow_revert(allow_revert);
             wallet.set_fee_params(wallet::FeeParams {
@@ -3504,6 +3808,10 @@ mod backend_impl {
             self.claim_target = Some(AccountId::new(target));
         }
 
+        fn clear_claim_target(&mut self) {
+            self.claim_target = None;
+        }
+
         fn set_public_claim_target(&mut self, target: [u8; 32]) {
             self.public_claim_target = Some(AccountId::new(target));
         }
@@ -3550,20 +3858,44 @@ mod backend_impl {
             state: &Schedule,
             event: &Event,
         ) -> Result<Option<FeeEstimate>, BackendError> {
+            struct EstimateFeeGuard<'a> {
+                backend: &'a mut LezBackend,
+                was_dry_run: bool,
+            }
+            impl Drop for EstimateFeeGuard<'_> {
+                fn drop(&mut self) {
+                    self.backend.dry_run = self.was_dry_run;
+                    self.backend.public_claim_target = None;
+                    self.backend.claim_target = None;
+                    self.backend.claim_as_of = None;
+                    self.backend.caller = None;
+                    self.backend.dry_report = None;
+                    self.backend.dry_estimate = None;
+                }
+            }
+
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
             self.dry_estimate = None;
-            let (wallet, stamp) = self.wallet_for_dry_run()?;
+            let mut guard = EstimateFeeGuard {
+                backend: self,
+                was_dry_run: was,
+            };
+            let (wallet, stamp) = guard.backend.wallet_for_dry_run()?;
             let mut wallet_opt: Option<WalletCore<SequencerClient>> = Some(wallet);
             let sent = match event {
-                Event::Created { .. } => {
-                    self.send_create_with_opt_wallet(&[(id, state.clone())], false, &mut wallet_opt)
-                }
-                _ => self.send_op_with_opt_wallet(id, state, event, &mut wallet_opt),
+                Event::Created { .. } => guard.backend.send_create_with_opt_wallet(
+                    &[(id, state.clone())],
+                    false,
+                    &mut wallet_opt,
+                ),
+                _ => guard
+                    .backend
+                    .send_op_with_opt_wallet(id, state, event, &mut wallet_opt),
             };
-            self.dry_run = was;
-            let report = match (self.dry_report.take(), sent) {
+            guard.backend.dry_run = guard.was_dry_run;
+            let report = match (guard.backend.dry_report.take(), sent) {
                 (Some(report), _) => report,
                 (None, Err(error)) => return Err(error),
                 (None, Ok(())) => {
@@ -3572,13 +3904,13 @@ mod backend_impl {
             };
             let wallet = match wallet_opt {
                 Some(wallet) => wallet,
-                None => self.wallet()?,
+                None => guard.backend.wallet()?,
             };
-            let est = match self.dry_estimate.take() {
+            let est = match guard.backend.dry_estimate.take() {
                 Some(est) => est,
-                None => self.fee_estimate_with_wallet(&wallet, &report)?,
+                None => guard.backend.fee_estimate_with_wallet(&wallet, &report)?,
             };
-            self.return_dry_run_wallet(wallet, stamp);
+            guard.backend.return_dry_run_wallet(wallet, stamp);
             Ok(Some(est))
         }
 
@@ -3708,6 +4040,50 @@ mod backend_impl {
         }
 
         #[test]
+        fn estimate_fee_error_resets_dry_run_and_clears_queued_targets() {
+            let (mut backend, dir) = temp_lez_backend("estimate-fee-guard");
+            let state = dummy_schedule([0; 32]);
+            let event = Event::Claimed {
+                amount: 500,
+                claimed_total: 500,
+                at: 500,
+                to_private: false,
+            };
+
+            backend.dry_run = false;
+            backend.set_public_claim_target([0x33; 32]);
+            backend.set_claim_target([0x44; 32]);
+            backend.set_claim_as_of(500);
+            backend.set_caller([0x02; 32]);
+
+            // `storage.json` is `{}` so `wallet_for_dry_run` fails before `send_op` runs.
+            let err = backend.estimate_fee(1, &state, &event).unwrap_err();
+            assert!(matches!(err, BackendError::Io(_)), "{err:?}");
+            assert!(
+                !backend.dry_run,
+                "dry_run must be restored when estimate_fee exits early"
+            );
+            assert!(
+                backend.public_claim_target.is_none(),
+                "public_claim_target must be cleared on estimate_fee error"
+            );
+            assert!(
+                backend.claim_target.is_none(),
+                "claim_target must be cleared on estimate_fee error"
+            );
+            assert!(
+                backend.claim_as_of.is_none(),
+                "claim_as_of must be cleared on estimate_fee error"
+            );
+            assert!(
+                backend.caller.is_none(),
+                "caller must be cleared on estimate_fee error"
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
         fn send_create_statically_refuses_token_batch_over_60() {
             let (mut backend, dir) = temp_lez_backend("token-batch");
             let tok = dummy_schedule([0x77; 32]);
@@ -3717,6 +4093,98 @@ mod backend_impl {
                 err.to_string(),
                 format!("backend I/O error: {}", crate::MAX_TOKEN_BATCH_MSG)
             );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn wallet_cli_never_creates_wallet_implicitly() {
+            let dir = std::env::temp_dir().join(format!(
+                "vest-sdk-v09-missing-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prev = std::env::var_os("LEE_WALLET_HOME_DIR");
+            std::env::set_var("LEE_WALLET_HOME_DIR", &dir);
+            let res = wallet_cli(
+                "http://127.0.0.1:9",
+                None,
+                vec!["account".into(), "list".into()],
+            );
+            match prev {
+                Some(v) => std::env::set_var("LEE_WALLET_HOME_DIR", v),
+                None => std::env::remove_var("LEE_WALLET_HOME_DIR"),
+            }
+            let err = res.unwrap_err();
+            assert!(
+                err.contains("will not create a wallet implicitly") && err.contains("wallet init"),
+                "{err}"
+            );
+            assert!(
+                !dir.join("storage.json").exists(),
+                "storage.json must not be created implicitly"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn v05_send_create_refuses_beneficiary_equal_to_schedule_or_program_accounts() {
+            let (mut backend, dir) = temp_lez_backend("v05-create-sink");
+            backend.set_token_program([0xBB; 32]);
+            backend.set_ata_program([0xCC; 32]);
+
+            // Beneficiary == schedule's own derived PDA.
+            let mut sched_self = dummy_schedule([0; 32]);
+            let schedule_pda = schedule_address(
+                &backend.program,
+                &AccountId::new(sched_self.creator),
+                &backend.nonce(0),
+            );
+            sched_self.beneficiary = schedule_pda.into_value();
+            let err = backend.send_create(&[(0, sched_self)], false).unwrap_err();
+            assert!(err.to_string().contains("schedule's own account"), "{err}");
+
+            // Beneficiary == program id, config PDA, token program, ATA program, or zero.
+            let bad_beneficiaries = [
+                [0u8; 32],
+                backend.program.into_value(),
+                config_address(&backend.program).into_value(),
+                [0xBB; 32],
+                [0xCC; 32],
+            ];
+            for bad in bad_beneficiaries {
+                let mut s = dummy_schedule([0; 32]);
+                s.beneficiary = bad;
+                let err = backend.send_create(&[(0, s)], false).unwrap_err();
+                assert!(
+                    err.to_string().contains("locked permanently"),
+                    "bad beneficiary {bad:?}: {err}"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn v05_send_op_refuses_claim_to_schedule_own_account() {
+            let (mut backend, dir) = temp_lez_backend("v05-claim-sink");
+            let state = dummy_schedule([0; 32]);
+            let sched_addr = [0x99u8; 32];
+            backend.map.ids.insert(0, hex::encode(sched_addr));
+            let claim_event = Event::Claimed {
+                amount: 500,
+                claimed_total: 500,
+                at: 500,
+                to_private: false,
+            };
+
+            backend.set_public_claim_target(sched_addr);
+            let err = backend.send_op(0, &state, &claim_event).unwrap_err();
+            assert!(err.to_string().contains("schedule's own account"), "{err}");
+
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -4612,5 +5080,127 @@ mod tests {
                 definition: lee_core::account::AccountId::new(def),
             }
         );
+    }
+
+    #[test]
+    fn v09_wallet_init_policy_refuses_implicit_creation_and_empty_password_without_flag() {
+        use super::{
+            format_wallet_init_notice, missing_wallet_message, parse_wallet_init_args,
+            resolve_new_wallet_password, WalletInitArgs,
+        };
+        use std::path::Path;
+
+        // Missing wallet message refuses implicit creation and names `wallet init`.
+        let msg =
+            missing_wallet_message(Path::new("/tmp/my-wallet"), "https://testnet.lez.logos.co");
+        assert!(msg.contains("will not create a wallet implicitly"), "{msg}");
+        assert!(msg.contains("wallet init"), "{msg}");
+        assert!(msg.contains("--allow-empty-password"), "{msg}");
+
+        // Parsing `wallet init` args.
+        assert_eq!(
+            parse_wallet_init_args(&["account".into(), "new".into()]).unwrap(),
+            WalletInitArgs::Forward
+        );
+        assert_eq!(
+            parse_wallet_init_args(&["init".into()]).unwrap(),
+            WalletInitArgs::Init {
+                allow_empty_password: false
+            }
+        );
+        assert_eq!(
+            parse_wallet_init_args(&["init".into(), "--allow-empty-password".into()]).unwrap(),
+            WalletInitArgs::Init {
+                allow_empty_password: true
+            }
+        );
+        assert!(parse_wallet_init_args(&["init".into(), "--bogus".into()]).is_err());
+
+        // Empty password via env or prompt is refused without --allow-empty-password.
+        let err = resolve_new_wallet_password(false, Some(String::new()), false, || {
+            panic!("must not prompt")
+        })
+        .unwrap_err();
+        assert!(err.contains("--allow-empty-password"), "{err}");
+
+        let err = resolve_new_wallet_password(false, None, false, || panic!("no tty")).unwrap_err();
+        assert!(err.contains("--allow-empty-password"), "{err}");
+
+        let err = resolve_new_wallet_password(false, None, true, || Ok(String::new())).unwrap_err();
+        assert!(err.contains("--allow-empty-password"), "{err}");
+
+        // Non-empty password from prompt or env succeeds.
+        assert_eq!(
+            resolve_new_wallet_password(false, Some("s3cr3t".into()), false, || {
+                panic!("env overrides prompt")
+            })
+            .unwrap(),
+            "s3cr3t"
+        );
+        assert_eq!(
+            resolve_new_wallet_password(false, None, true, || Ok("typed-pw".into())).unwrap(),
+            "typed-pw"
+        );
+
+        // Empty password succeeds ONLY when --allow-empty-password is set.
+        assert_eq!(
+            resolve_new_wallet_password(true, Some(String::new()), false, || {
+                panic!("must not prompt")
+            })
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_new_wallet_password(true, None, false, || panic!("must not prompt")).unwrap(),
+            ""
+        );
+
+        // Recovery phrase notice prints the phrase once with a clear write-it-down warning.
+        let phrase = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let enc = format_wallet_init_notice(phrase, Path::new("/tmp/w"), true);
+        assert!(enc.contains(phrase), "{enc}");
+        assert!(
+            enc.contains("ONLY ONCE") && enc.contains("Write down"),
+            "{enc}"
+        );
+        assert!(enc.contains("enabled"), "{enc}");
+
+        let unenc = format_wallet_init_notice(phrase, Path::new("/tmp/w"), false);
+        assert!(unenc.contains(phrase), "{unenc}");
+        assert!(unenc.contains("--allow-empty-password"), "{unenc}");
+    }
+
+    #[test]
+    fn v05_sink_checks_refuse_zero_schedule_and_program_accounts() {
+        use super::{check_sink_beneficiary, check_sink_claim_destination};
+
+        let prog = [0xAA; 32];
+        let cfg = [0xAB; 32];
+        let sched = [0xCC; 32];
+        let normal = [0x22; 32];
+
+        // Zero beneficiary refused.
+        let err = check_sink_beneficiary([0u8; 32], Some(sched), &[prog, cfg]).unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
+
+        // Beneficiary == schedule account refused.
+        let err = check_sink_beneficiary(sched, Some(sched), &[prog, cfg]).unwrap_err();
+        assert!(err.to_string().contains("schedule's own account"), "{err}");
+
+        // Beneficiary == program or config account refused.
+        let err = check_sink_beneficiary(prog, Some(sched), &[prog, cfg]).unwrap_err();
+        assert!(err.to_string().contains("program's own accounts"), "{err}");
+        let err = check_sink_beneficiary(cfg, Some(sched), &[prog, cfg]).unwrap_err();
+        assert!(err.to_string().contains("program's own accounts"), "{err}");
+
+        // Normal beneficiary accepted.
+        assert!(check_sink_beneficiary(normal, Some(sched), &[prog, cfg]).is_ok());
+
+        // Claim destination == schedule account or zero refused; normal accepted.
+        let err = check_sink_claim_destination(sched, Some(sched)).unwrap_err();
+        assert!(err.to_string().contains("schedule's own account"), "{err}");
+        let err = check_sink_claim_destination([0u8; 32], Some(sched)).unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
+        assert!(check_sink_claim_destination(normal, Some(sched)).is_ok());
     }
 }

@@ -43,6 +43,10 @@ pub trait ModuleBackend: Backend {
     }
     /// The on-chain account of a schedule id, when there is one.
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId>;
+    /// The on-chain schedule id decoded from `ScheduleState.nonce[24..32]`, when known.
+    fn schedule_chain_id(&self, _id: ScheduleId) -> Option<u64> {
+        None
+    }
     /// The local id of an already-imported schedule account, when known.
     fn schedule_id(&self, _account: &AccountId) -> Option<ScheduleId> {
         None
@@ -91,6 +95,11 @@ impl ModuleBackend for vesting_sdk::LezBackend {
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
         vesting_sdk::LezBackend::address(self, id).ok()
+    }
+
+    fn schedule_chain_id(&self, id: ScheduleId) -> Option<u64> {
+        vesting_sdk::LezBackend::schedule_nonce(self, id)
+            .and_then(|nonce| crate::discover::chain_id_from_nonce(&nonce))
     }
 
     fn schedule_id(&self, account: &AccountId) -> Option<ScheduleId> {
@@ -295,6 +304,10 @@ mod json {
 
         fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
             self.id_map.get(&id).copied()
+        }
+
+        fn schedule_chain_id(&self, id: ScheduleId) -> Option<u64> {
+            self.state.schedules.contains_key(&id).then_some(id)
         }
 
         fn schedule_id(&self, account: &AccountId) -> Option<ScheduleId> {

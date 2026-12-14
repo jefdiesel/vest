@@ -141,14 +141,19 @@ pub fn pre_claim_summary<B: Backend>(
             backend.clear_public_claim_target();
         } else if destination.id != caller {
             backend.set_public_claim_target(destination.id);
+            backend.clear_claim_target();
         } else {
             backend.clear_public_claim_target();
+            backend.clear_claim_target();
         }
         backend.set_caller(caller);
         backend.set_claim_as_of(now);
-        fee = backend
+        let fee_res = backend
             .estimate_fee(id, &next, &event)
-            .map_err(|error| SdkError::Backend(error.to_string()))?;
+            .map_err(|error| SdkError::Backend(error.to_string()));
+        backend.clear_public_claim_target();
+        backend.clear_claim_target();
+        fee = fee_res?;
     }
     let fee_covered = fee.as_ref().and_then(FeeEstimate::covered);
     Ok(PreClaimSummary {
@@ -205,6 +210,8 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: CreateParams,
     ) -> Result<(ScheduleId, Schedule, Event), SdkError> {
+        crate::lez::check_sink_beneficiary(params.beneficiary, None, &[])
+            .map_err(|error| SdkError::Backend(error.to_string()))?;
         let now = self.try_now()?;
         let (state, event) = create(params, now)?;
         let id = self.backend.next_id();
@@ -219,6 +226,10 @@ impl<B: Backend> Client<B> {
         params: Vec<CreateParams>,
     ) -> Result<Vec<(ScheduleId, Schedule, Event)>, SdkError> {
         check_token_batch_limit(&params)?;
+        for item in &params {
+            crate::lez::check_sink_beneficiary(item.beneficiary, None, &[])
+                .map_err(|error| SdkError::Backend(error.to_string()))?;
+        }
         let now = self.try_now()?;
         let (states, events) = create_batch(params, now)?;
         let mut created = Vec::with_capacity(states.len());
@@ -288,8 +299,11 @@ impl<B: Backend> Client<B> {
         let (next, _local, event) = claim(&state, caller, now, to_private)?;
         self.backend.set_caller(caller);
         self.backend.set_claim_as_of(now);
+        self.backend.clear_public_claim_target();
         if let Some(target) = target {
             self.backend.set_claim_target(target);
+        } else {
+            self.backend.clear_claim_target();
         }
         self.record(id, &next, event.clone())?;
         // What the ledger did, which on LEZ is what the chain paid. If an RPC node serves a
@@ -371,11 +385,14 @@ impl<B: Backend> Client<B> {
         caller: AccountId,
         destination: AccountId,
     ) -> Result<(Schedule, Amount, Event), SdkError> {
+        crate::lez::check_sink_claim_destination(destination, None)
+            .map_err(|error| SdkError::Backend(error.to_string()))?;
         let state = self.schedule(id)?;
         let now = self.try_now()?;
         let (next, _local, event) = claim(&state, caller, now, false)?;
         self.backend.set_caller(caller);
         self.backend.set_claim_as_of(now);
+        self.backend.clear_claim_target();
         if destination != caller {
             self.backend.set_public_claim_target(destination);
         } else {
@@ -458,11 +475,218 @@ impl<B: Backend> Client<B> {
         caller: AccountId,
         new_beneficiary: AccountId,
     ) -> Result<(Schedule, Event), SdkError> {
+        crate::lez::check_sink_beneficiary(new_beneficiary, None, &[])
+            .map_err(|error| SdkError::Backend(error.to_string()))?;
         let state = self.schedule(id)?;
         let now = self.try_now()?;
         let (next, event) = transfer_beneficiary(&state, caller, new_beneficiary, now)?;
         self.backend.set_caller(caller);
         self.record(id, &next, event.clone())?;
         Ok((next, event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendError;
+    use std::collections::BTreeMap;
+    use vesting_core::ScheduleKind;
+
+    struct RecordingBackend {
+        now: Timestamp,
+        next: ScheduleId,
+        schedules: BTreeMap<ScheduleId, Schedule>,
+        fail_estimate: bool,
+        public_target: Option<AccountId>,
+        private_target: Option<AccountId>,
+        submitted_public_targets: Vec<Option<AccountId>>,
+        submitted_private_targets: Vec<Option<AccountId>>,
+    }
+
+    impl RecordingBackend {
+        fn new(now: Timestamp) -> Self {
+            Self {
+                now,
+                next: 1,
+                schedules: BTreeMap::new(),
+                fail_estimate: false,
+                public_target: None,
+                private_target: None,
+                submitted_public_targets: Vec::new(),
+                submitted_private_targets: Vec::new(),
+            }
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn now(&self) -> Timestamp {
+            self.now
+        }
+
+        fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+            self.schedules
+                .get(&id)
+                .cloned()
+                .ok_or(BackendError::NotFound(id))
+        }
+
+        fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+            self.schedules.insert(id, schedule.clone());
+            Ok(())
+        }
+
+        fn next_id(&mut self) -> ScheduleId {
+            let id = self.next;
+            self.next += 1;
+            id
+        }
+
+        fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+            self.schedules
+                .iter()
+                .map(|(id, s)| (*id, s.clone()))
+                .collect()
+        }
+
+        fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
+            if matches!(event, Event::Claimed { .. }) {
+                self.submitted_public_targets
+                    .push(self.public_target.take());
+                self.submitted_private_targets
+                    .push(self.private_target.take());
+            }
+            Ok(())
+        }
+
+        fn set_claim_target(&mut self, target: [u8; 32]) {
+            self.private_target = Some(target);
+        }
+
+        fn clear_claim_target(&mut self) {
+            self.private_target = None;
+        }
+
+        fn set_public_claim_target(&mut self, target: [u8; 32]) {
+            self.public_target = Some(target);
+        }
+
+        fn clear_public_claim_target(&mut self) {
+            self.public_target = None;
+        }
+
+        fn estimate_fee(
+            &mut self,
+            _id: ScheduleId,
+            _state: &Schedule,
+            _event: &Event,
+        ) -> Result<Option<FeeEstimate>, BackendError> {
+            if self.fail_estimate {
+                // Intentionally does NOT take queued targets, simulating an early wallet error.
+                return Err(BackendError::Io("wallet locked".into()));
+            }
+            self.public_target = None;
+            self.private_target = None;
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn failed_estimate_does_not_steer_later_claim_destination() {
+        let creator = [0x01; 32];
+        let beneficiary = [0x02; 32];
+        let earlier_dest = [0x33; 32];
+        let backend = RecordingBackend::new(500);
+        let mut client = Client::new(backend);
+
+        let params = CreateParams {
+            creator,
+            beneficiary,
+            token: [0; 32],
+            total: 1_000,
+            kind: ScheduleKind::Linear {
+                start: 0,
+                end: 1_000,
+            },
+            cancelable: Some(true),
+            transferable: Some(false),
+            cancel_authority: None,
+            milestone_authority: None,
+        };
+        let (id1, _, _) = client.create(params.clone()).unwrap();
+        let (id2, _, _) = client.create(params).unwrap();
+
+        // Estimate fails after queueing public destination `earlier_dest`.
+        client.backend_mut().fail_estimate = true;
+        let err = client
+            .pre_claim_summary(id1, beneficiary, AccountRef::public(earlier_dest))
+            .unwrap_err();
+        assert!(matches!(err, SdkError::Backend(_)), "{err:?}");
+
+        // A subsequent plain claim with no explicit destination must go to the default (`None`),
+        // not `earlier_dest`.
+        client.claim(id2, beneficiary, false).unwrap();
+        assert_eq!(client.backend().submitted_public_targets, vec![None]);
+        assert_eq!(client.backend().submitted_private_targets, vec![None]);
+
+        // Same check for a failed private estimate followed by a claim with no private target.
+        let private_dest = [0x44; 32];
+        let err = client
+            .pre_claim_summary(id1, beneficiary, AccountRef::private(private_dest))
+            .unwrap_err();
+        assert!(matches!(err, SdkError::Backend(_)), "{err:?}");
+        client.claim(id1, beneficiary, true).unwrap();
+        assert_eq!(client.backend().submitted_public_targets, vec![None, None]);
+        assert_eq!(client.backend().submitted_private_targets, vec![None, None]);
+    }
+
+    #[test]
+    fn v05_client_refuses_zero_beneficiary_and_zero_claim_destination() {
+        let creator = [0x01; 32];
+        let beneficiary = [0x02; 32];
+        let mut client = Client::new(RecordingBackend::new(500));
+
+        let bad_params = CreateParams {
+            creator,
+            beneficiary: [0u8; 32],
+            token: [0; 32],
+            total: 1_000,
+            kind: ScheduleKind::Linear {
+                start: 0,
+                end: 1_000,
+            },
+            cancelable: Some(true),
+            transferable: Some(true),
+            cancel_authority: None,
+            milestone_authority: None,
+        };
+        let err = client.create(bad_params.clone()).unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
+        let err = client.create_batch(vec![bad_params]).unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
+
+        let ok_params = CreateParams {
+            creator,
+            beneficiary,
+            token: [0; 32],
+            total: 1_000,
+            kind: ScheduleKind::Linear {
+                start: 0,
+                end: 1_000,
+            },
+            cancelable: Some(true),
+            transferable: Some(true),
+            cancel_authority: None,
+            milestone_authority: None,
+        };
+        let (id, _, _) = client.create(ok_params).unwrap();
+        let err = client
+            .transfer_beneficiary(id, beneficiary, [0u8; 32])
+            .unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
+        let err = client
+            .claim_public_to(id, beneficiary, [0u8; 32])
+            .unwrap_err();
+        assert!(err.to_string().contains("zero address"), "{err}");
     }
 }

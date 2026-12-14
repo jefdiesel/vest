@@ -34,9 +34,11 @@ CHANNEL=$(curl -sf -X POST "$RPC" -H 'Content-Type: application/json' -d '{"json
 
 # 2. a funder (LEZ's published local-test key) and the deployer wallet with its payer
 KEY=$("$HERE/../scripts/lez-test-key.sh") || exit 1
+vc "$DIR/funder" wallet init --allow-empty-password > "$DIR/funder-init.out" 2>&1
 vc "$DIR/funder" wallet account import public --secret "$KEY" > "$DIR/funder.out" 2>&1; unset KEY
 FUNDER=$(b58 Public < "$DIR/funder.out")
 mkdir -p "$DIR/deployer"; chmod 700 "$DIR/deployer"
+vc "$DIR/deployer" wallet init --allow-empty-password > "$DIR/deployer-init.out" 2>&1
 vc "$DIR/deployer" wallet account new public > "$DIR/payer.out" 2>&1
 PAYER=$(b58 Public < "$DIR/payer.out"); PIK=$(ikey < "$DIR/payer.out")
 [ -n "$FUNDER" ] && [ -n "$PAYER" ] && [ -n "$PIK" ] || { bad "wallets (funder '$FUNDER', payer '$PAYER')"; exit 1; }
@@ -95,6 +97,7 @@ K --send > "$DIR/rerun.log" 2>&1 && grep -q 'vesting already deployed' "$DIR/rer
 ok "spent on the deploy: $((B0 - B1)) (payer $B0 -> $B1)$([ -n "${TOKEN_ELF:-}" ] && echo ', vesting + token')"
 
 # 7. smoke: a native schedule created by the payer and claimed by a new beneficiary
+vc "$DIR/bene" wallet init --allow-empty-password > "$DIR/bene-init.out" 2>&1
 vc "$DIR/bene" wallet account new public > "$DIR/bene.out" 2>&1
 BENE=$(b58 Public < "$DIR/bene.out"); BIK=$(ikey < "$DIR/bene.out")
 vc "$DIR/deployer" wallet auth-transfer send --from "Public/$PAYER" --to-initial-key "$BIK" --amount 20000000 > /dev/null 2>&1

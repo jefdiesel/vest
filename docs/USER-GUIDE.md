@@ -272,11 +272,43 @@ One thing remains CLI-only:
 - **Several schedules in one transaction (batch create)**: the app makes one schedule per
   transaction. Use the `vesting` CLI for batch creation.
 
+## Who you trust
+
+On the current `lez-testnet` deployment, **Vest is updatable by its deployer key**: the holder of
+that single key can replace the on-chain Vest program code with `program-loader update`, and a
+replacement program could move every escrowed native LEZ balance, token escrow, and fee float (as
+well as spend balances of users who sign new transactions against it afterwards). This is
+deliberate on testnet so fixes can ship. **Before any deployment that holds real value**, the Vest
+program must be locked immutable in `program_loader` (after `InitConfig`), and the pinned token
+program and ATA program headers must be verified immutable on chain.
+
+Exactly which programs and keys you trust today on `lez-testnet`:
+
+- **Vest program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`) and its deployer header key**
+  (same key that ran `InitConfig`; and earlier Vest `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN`
+  with its deployer header key): currently updatable; its key holder can replace the program and
+  take all escrowed funds.
+- **Canonical token program (`FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`) and its header key**
+  (and `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` on earlier Vest): holds every token escrow.
+  Its on-chain immutability flag must be verified before real value is held; if updatable, its
+  upgrade key holder has the same power over all token escrows.
+- **ATA program (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`) and its header key**: owns every
+  fixed receive account (ATA) that receives public token claims. Same immutability requirement
+  before real value is held.
+- **LEZ system clock program and block producers (sequencers)**: the clock is a system program
+  governed by chain upgrades, and block producers supply the block timestamps Vest uses for vesting
+  time.
+- **RPC endpoint (`https://testnet.lez.logos.co`) and LNS registry
+  (`7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`)**: clients read schedule state and LNS name
+  resolutions over unauthenticated JSON-RPC; verify full resolved addresses before confirming.
+
 ## Known limits
 
+- **Chain clock trust (V-02).** Vest trusts the chain's block timestamps for vesting time. A wrongly stamped or manipulated block could unlock a time-based schedule early (if stamped forward) or let a `Cancel` take back tokens that had already vested since the last operation (if stamped backward). What bounds the chain puts on block timestamps relative to parent blocks or wall time is an open question for LEZ.
 - **Shared wallet folders (CLI or LEZ wallet folder).** A public token claim goes to an account in the same wallet that already holds the token. If the payer and the beneficiary are accounts of the same wallet folder, that can be the payer's account — the destination is always printed before sending. Give the beneficiary its own token account first (`vesting token-account <definition> --owner <beneficiary> --create` or `vesting token-init`) to keep them apart.
 - **Claims right after a cliff.** The chain's clock runs behind the wall clock (by up to about a block), so a claim made within about a minute after a cliff can still be refused; try again a minute later.
-- **Moving claim fees and fixed fee floats.** Fees are paid by the claimer at the price on the day of the claim, and the network's price per step moves over time. A fee float set at creation is a fixed LEZ amount and cannot be topped up after creation on the deployed program.
+- **Moving claim fees and fixed / stuck fee floats (V-04).** Fees are paid by the claimer at the price on the day of the claim, and the network's price per step moves over time. A fee float set at creation is a fixed LEZ amount, cannot be topped up, and returns to the creator only once nothing more can be claimed; if a schedule is cancelled with vested tokens left unclaimed or the beneficiary never makes the final claim, the unused float stays locked in the schedule on the deployed program.
+- **Unsignable beneficiaries, claim sinks, and stray deposits (V-05).** Vest's SDK and CLI refuse zero addresses, the schedule's own account, and Vest's program/config accounts as beneficiaries or claim destinations. Naming an irrevocable beneficiary nobody holds a key for, or sending extra tokens directly to a schedule account outside `Create`, locks those funds permanently on the deployed program.
 
 ## When something goes wrong
 
@@ -329,6 +361,11 @@ the message.
 The command line (`vesting`, in `cli/`) does everything the app does, against a JSON file for
 practice or the network with `--profile lez-testnet` (or `--network`) and `--wallet`; `README.md`
 has every command.
+
+**Claiming without Basecamp or the Vest app:** schedules never expire, only the beneficiary's key
+can claim, and nothing of ours has to be running. Exact `vesting` CLI commands and raw IDL
+instructions (`idl/vesting.spel.json`) for claiming with any other LEZ tool are in
+[`docs/CLAIM-WITHOUT-VEST.md`](CLAIM-WITHOUT-VEST.md).
 
 Sending LEZ to a never-used public account with the LEZ wallet CLI needs the receiver's initial key
 (`--to-initial-key`), not only the account id. A new receiver should share their account's payment

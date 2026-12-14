@@ -3,6 +3,18 @@
 Who can do what in Vest, what they cannot do, and which code or test backs each claim.
 Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, official token program `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`, ATA program `CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`).
 
+## 0. Who you trust
+
+On the current `lez-testnet` deployment, **Vest is updatable by one key** — the program header key of `V` (which is also the `InitConfig` authority). That is deliberate on testnet so fixes can ship without abandoning test schedules. **Consequence:** the holder of that key (or anyone who obtains the deploying wallet folder) can send `program-loader update` with replacement code and move every escrowed native LEZ balance, token escrow, and fee float under every schedule (because LEZ seed grants bind to the program id, not the code hash), and can spend the whole native or token balance of any user who subsequently signs a `Create` or `Claim` naming those actors. **Before any deployment that holds real value**, `V` must be locked immutable in `program_loader` after `InitConfig`, and the pinned token program and ATA program headers must be verified immutable on chain (`deploy/RUNBOOK.md`, "Before mainnet").
+
+Programs and keys a user trusts today on `lez-testnet`:
+
+1. **Vest program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`) & its deployer header key** (and earlier deployment `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` & its deployer header key): currently updatable.
+2. **Canonical token program (`FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`) & its header key** (and `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` for earlier Vest): holds every token escrow. Its on-chain immutability flag has not yet been verified; if updatable, its header key holder has the same power over all token escrows, and Vest cannot detect a code change.
+3. **ATA program (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`) & its header key**: owns every fixed receive account (ATA) receiving public token claims. Same immutability requirement before real value is held.
+4. **LEZ system clock program & LEZ block producers (sequencers)**: the clock is a system program governed by chain upgrades; block producers supply the block header timestamps Vest uses for vesting time.
+5. **RPC endpoint (`https://testnet.lez.logos.co`) & LNS registry (`7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`)**: unauthenticated JSON-RPC serves account views and LNS name resolutions.
+
 ## 1. Actors: who can do what
 
 ### Creator
@@ -10,7 +22,8 @@ Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79c
 **Can do:**
 - Create one schedule or a batch of schedules (`MAX_BATCH = 120` native, `MAX_TOKEN_BATCH = 60` token) by locking native LEZ or canonical tokens in a per-schedule escrow PDA `(S, native)` or `(S, T)`.
 - Set all schedule terms at creation: beneficiary, total, kind (linear, cliff+linear, milestone), cancelable (default `true`), transferable (default `false`), separate `cancel_authority`, separate `milestone_authority`, and optional native LEZ fee float (`Sponsor { deposit, per_claim }`) for token schedules.
-- Cancel or make irrevocable when `cancel_authority` was left at the default (`creator`), and receive the unvested refund (and unused fee float once nothing more can be claimed).
+- Cancel when `cancel_authority` was left at the default (`creator`), and receive the unvested refund (and unused fee float once nothing more can be claimed).
+- Make a cancelable schedule irrevocable — **even when a separate `cancel_authority` was nominated** (`core/src/ops.rs:256`, V-10). Because refunds always go to the creator, the creator only gives up its own refund, but a design that relies on a third-party compliance/escrow authority retaining unilateral cancel power cannot rely on this rule without a program change.
 - Signal milestones when `milestone_authority` was left at the default (`creator`).
 
 **Cannot do:**
@@ -54,6 +67,7 @@ Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79c
 - Convert a cancelable schedule to irrevocable (one-way).
 
 **Cannot do:**
+- **Cannot stop the creator from making the schedule irrevocable (V-10):** `MakeIrrevocable` accepts either `cancel_authority` or `creator`.
 - Redirect the unvested refund or unused fee float to itself; the program always pays `state.creator`.
 - Cancel an irrevocable schedule, cancel twice, or claw back tokens already vested at cancellation.
 - Claim tokens, signal milestones, or transfer the beneficiary.
@@ -98,6 +112,7 @@ Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79c
 
 **Can do:**
 - Order transactions, delay or censor inclusion, and include a transaction in a block that the network later un-does (reorgs).
+- Stamp block header timestamps (V-02): Vest trusts the chain's clock in both directions. A forward-stamped block lets a beneficiary unlock and claim a whole time-based schedule early via `ClaimAsOf` (and permanently raises `last_time` so a later `Cancel` refunds 0). A backward-stamped block makes the clock actor return a low value in the following block, so a `Cancel` runs at `max(low, last_time) = last_time` and claws back tokens that vested since the last operation. Whether LEZ consensus bounds block timestamps against parent blocks or wall time is an open question for the LEZ team.
 - Observe all public transaction data: sender, schedule id, claim amount, timestamp, `to_private` flag, and one-time blinded alias.
 - Execute a public transaction that reverts and still charge its gas fee.
 
@@ -106,7 +121,7 @@ Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79c
 - Steal funds from `(S, native)` or `(S, T)` without a valid authorized transition from `(S, V)`.
 - Learn which private account owns a private claim's one-time alias `P.blinded(o)` or trace private moves after the claim.
 - Trick Vest into accepting a wrong chain or zone: clients verify `getZoneId` against the pinned profile `zone_id` before signing.
-- Trick a schedule into paying twice by stepping block timestamps backwards: `Schedule.last_time` is a monotonic high-water mark, and `ClaimAsOf` sets `validity.timestamps.start() = Some(as_of)` so a claim cannot execute before `as_of`.
+- Trick a schedule into double-paying on a backward clock step: `Schedule.last_time` is a monotonic high-water mark so already-claimed tokens are never paid twice (note: this prevents double payment only; it does not prevent an under-timed `Cancel` from reclaiming vested-but-unclaimed tokens, see V-02).
 
 **Backed by:** `core/src/types.rs` (`effective_time`), `program/src/lib.rs` (`Internal::ClaimAsOf` `.timestamp_window(as_of..)`), `sdk/src/lez.rs` (`verify_zone`, `check_batch_simulation_revert`, `poll_for_tx_finality`, `TX_FINALITY_DEPTH`), `core/tests/unit.rs` (`time_backwards_uses_a_high_water_mark`), `sdk/src/lez.rs` (`poll_for_tx_finality_handles_included_gone_re_included_and_final_at_6_blocks`, `batch_simulation_revert_refuses_submission_with_clear_message`).
 
@@ -168,7 +183,8 @@ Token schedules may include an optional native LEZ fee float (`Sponsor { deposit
 - On LEZ v0.4.1, the vesting program cannot tell a one-time blinded alias of a private account from a public account the beneficiary signs for (both are 32-byte account ids).
 - Because `to_private` is stated by the claimant, a beneficiary can send a `ClaimAsOf { to_private: true }` to a public account they control and draw `min(per_claim, float)` as plain native LEZ, repeating this with small claims.
 - **Bound on loss:** the creator's maximum loss is strictly capped by the `deposit` the creator chose at schedule creation (which was budgeted for that beneficiary's claim fees). Size `deposit` as `expected_private_claims × fee`.
-- **Refund of remainder:** once nothing more can ever be claimed (`claimed >= total`, or `claimed >= vested_at_cancel` after cancel), any unused float in `(S, native)` returns automatically to the creator in the same transaction (`program/src/lib.rs:796-810`).
+- **Refund of remainder and stuck-float limit (V-04):** once nothing more can ever be claimed (`claimed >= total`, or `claimed >= vested_at_cancel` after cancel), any unused float in `(S, native)` returns automatically to the creator in the same transaction (`program/src/lib.rs:796-810`). However, if a schedule is cancelled with vested tokens left unclaimed, or if the beneficiary never makes the final claim, no instruction on the deployed program lets the creator withdraw the unused float — it remains locked until that last claim happens (a creator-callable float withdrawal after cancel requires a future program version). The float also cannot be topped up after creation.
+- **`to_private` event flag (V-04):** `Event::Claimed { to_private, .. }` records what the claimant declared, not cryptographic proof that the destination is shielded. Indexers must not treat `to_private: true` as proof of a private claim (and on native schedules the flag has no on-chain effect).
 
 ---
 
@@ -176,13 +192,14 @@ Token schedules may include an optional native LEZ fee float (`Sponsor { deposit
 
 Token schedules are restricted to one canonical token program pinned on chain in the singleton config PDA `(C, V)`, where `C = PDA(V, SHA256("/RFP017/vesting/config/v1"))` (`program/src/lib.rs:12-15, 215, 235-237`; design in [`docs/CANONICAL-TOKEN-DESIGN.md`](CANONICAL-TOKEN-DESIGN.md)).
 
-- **Write-once bootstrap:** only the program's own header key `(V, V)` can call `Instruction::InitConfig { token_program }`, and only while `(C, V)` is empty. A second call panics (`"vesting: config already initialized"`). Zero, self, native, and clock addresses are rejected.
+- **Clock lag between clock-read operations and `ClaimAsOf` (V-11):** the LEZ clock actor holds the **previous** block's timestamp, whereas `ClaimAsOf`'s validity window (`as_of`) is checked against the **including** block's timestamp. A `Cancel` (which reads the clock actor) is therefore timed up to one block interval behind a hand-built `ClaimAsOf` in the same block, in the creator's favour (Vest's SDK sets `as_of` from the clock actor and does not use the lead).
+- **Write-once bootstrap and `InitConfig` pin limits (V-13):** only the program's own header key `(V, V)` can call `Instruction::InitConfig { token_program }`, and only while `(C, V)` is empty. A second call panics (`"vesting: config already initialized"`). Zero, self, native, and clock addresses are rejected, but `InitConfig` cannot inspect the target program's loader header on chain to confirm it is a deployed, immutable token program; a wrong id permanently disables token schedules on that deployment (failing closed). Operators must verify the target token program's header (image id and immutability flag) on chain before and after `InitConfig` (`deploy/RUNBOOK.md`, "Before mainnet").
 - **No front-running:** nobody without `V`'s signing key can authorize `(V, V)`.
 - **Fail closed:** every token `Create`, `Claim`, `ClaimAsOf`, and `Cancel` sends a read-only `Internal::AssertTokenProgram` message to `(C, V)` before any external token CPI. If `(C, V)` is uninitialized or does not match, the transaction panics with `vesting error 24` and reverts atomically.
 - **Read-only during normal use:** `AssertTokenProgram` returns `Response::keep_state()`, so `(C, V)` adds zero mutable shared state. Native LEZ schedules never touch `(C, V)`.
 - **Type separation:** `ConfigState.tag = 0xC0` cannot collide with `ScheduleState.version = 1`, and `load` / `load_config` check the receiver address against `config_address(&V)`.
 - **Current testnet pin:** `Ag79c…` is pinned to `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` (`init-config` tx `c19bbbee…d611`, block `12614`). All clients (SDK, CLI, Basecamp module/UI, web viewer) also pin `programs.token` in `networks/lez-testnet.json` and fail closed on mismatch.
-- **Updatability note:** while `V` remains updatable in `program_loader`, the holder of `V`'s upgrade key could replace the guest binary itself. Locking `V` immutable in `program_loader` freezes both the program and `(C, V)` permanently.
+- **Updatability note (V-01, V-12):** while `V` remains updatable in `program_loader`, the holder of `V`'s upgrade key could replace the guest binary itself and move every escrowed balance and fee float. In addition, the SDK currently mentions `(caller, escrow)` as a signer on self-directed public claims and `(creator, escrow)` / `(creator, native)` as signers on cancels when the creator's key is in the wallet (`sdk/src/lez.rs`, V-12); the deployed program does not use those extra grants, but while `V` is updatable they widen what a hostile replacement could spend. Locking `V` immutable in `program_loader` freezes both the program and `(C, V)` permanently.
 
 **Backed by:** `program/tests/config.rs` (all 19 tests), `sdk/src/lez.rs` (`fetch_on_chain_config_with_client` tests), `scripts/e2e.sh` (`init-config-*`, `create-token-rogue`).
 
@@ -249,3 +266,16 @@ These rules come from Logos's official 0.4 token program (`FWX7CE…`) and ATA p
 - **Paying out (`Create`):** a fixed account (ATA) is a PDA with no signing key of its own, so it cannot sign a token `Transfer` directly inside `Instruction::Create`. Creators fund token schedules from an ordinary wallet account that holds the token.
 
 **Backed by:** `sdk/src/lez.rs` (`derive_token_account`, `encode_ata_create`, `resolve_token_account`), `sdk/src/lez.rs` tests (`resolve_token_account_uses_owner_else_ata_else_wallet_holding_else_fixed_ata`, `derive_token_account_is_deterministic_and_encodes_ata_create`), `sdk/tests/client.rs` (`client_token_account_for_routes_default_public_token_claims_and_creates_ata`).
+
+---
+
+## 8. Sink addresses and locked funds (V-05)
+
+None of these lets a third party steal funds, but mistakes can lock funds permanently on the deployed program:
+
+- **Claim to the schedule itself (`to == S`):** the deployed program does not check `to != S`. A claim whose destination is `S` debits and credits the same escrow while advancing `claimed`, locking those tokens in escrow permanently.
+- **Unsignable beneficiary:** the deployed program does not reject a zero beneficiary, `S` itself, or a derived account with no signing key (such as a fixed token account / ATA or program/config account). On an irrevocable schedule, the entire total is locked permanently. The same applies to `TransferBeneficiary`.
+- **Stray deposits:** anyone can transfer native LEZ to `(S, native)` or canonical tokens to `(S, T)` outside `Create`. Vest pays out strictly by its own counters (`total`, `claimed`, `float`), so stray deposits can never be withdrawn (they do not harm the schedule).
+- **Unsignalled irrevocable milestone:** locked by design if the milestone authority never signals.
+
+**SDK and CLI guards:** `sdk/src/lez.rs` (`check_sink_beneficiary`, `check_sink_claim_destination`), `sdk/src/client.rs`, and `cli/src/main.rs` refuse `beneficiary == 0`, `beneficiary == S`, `beneficiary` equal to Vest's own program/config/token/ATA/system accounts, and any claim with `destination == S` or `0`, and warn when creating an irrevocable schedule. Enforcing `to != S` and `beneficiary != 0` on chain requires a future program version.

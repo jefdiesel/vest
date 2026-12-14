@@ -16,6 +16,10 @@ export const USER_READ_TIMEOUT_MS = 60000
 export const USER_READ_TIMEOUT_LINE = "The network did not answer. Try again."
 export const SCAN_FOLLOW_INTERVAL_MS = 30000
 export const TX_FINALITY_DEPTH = 6
+export const STOP_WAITING_AFTER_MS = 180000
+export const STOP_WAITING_NOTE = "This transaction may still be included; Vest keeps its id and will show the result if it lands. Stopping here unlocks the app, while the same action stays blocked for this schedule until the transaction lands or its nonce is used."
+export const DETACHED_ACTION_BLOCKED_LINE = "This action already has a transaction waiting on the network. Vest won't send a second copy until that transaction lands or its nonce is used."
+export const PENDING_SEND_REFUSAL_LINE = "A transaction is still being sent. Wait for it to finish before starting another action."
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -636,7 +640,7 @@ export function pastStartWarning(kind, start, now) {
     if (kind === "milestone") return ""
     var st = num(start), nw = num(now)
     if (st <= 0 || nw <= 0 || st >= nw) return ""
-    return "That start date is in the past: unlocking starts now instead, so part of the schedule will already be claimable as soon as it is created."
+    return "That start date is in the past: the part already unlocked can be claimed at once."
 }
 
 /// Validate every parameter of a new schedule: { ok, errors: [...], warnings: [...] }.
@@ -957,17 +961,50 @@ export function isFinished(s) {
     return isClosed(s) && !above(s.claimable || "0", "0")
 }
 
+/// True when the schedule is fully claimed on chain, the module knows the block at which
+/// that claimed amount was first seen, and fewer than 6 blocks have passed since (fallback
+/// when no persisted pending-send record is present).
+export function claimChainUnconfirmed(s) {
+    if (!s || !isFullyClaimed(s)) return false
+    if (s.claim_not_final === true) return true
+    var seen = Number(s.claimed_block) || 0
+    var tip = Number(s.chain_tip) || 0
+    var depth = Number(s.claim_finality_depth) > 0 ? Number(s.claim_finality_depth) : TX_FINALITY_DEPTH
+    if (seen > 0 && tip > 0) {
+        return tip < seen || (tip - seen) < depth
+    }
+    return false
+}
+
+function scheduleMatchesPending(s, targetId, targetAddr) {
+    if (!s) return false
+    var sid = String(s.id == null ? "" : s.id)
+    var wantId = String(targetId == null ? "" : targetId)
+    if (sid !== "" && wantId !== "" && sid === wantId) return true
+    var wantAddr = normalizeAccountKey(targetAddr || "")
+    if (wantAddr !== "") {
+        var rowAddr = normalizeAccountKey(s.address_base58 || s.address || "")
+        if (rowAddr !== "" && rowAddr === wantAddr) return true
+    }
+    return false
+}
+
 /// The words for a schedule's status line: while a claim for it is still in flight (including
-/// after block inclusion before 6-block finality), never say "Fully claimed." yet.
+/// after block inclusion before 6-block finality, or under the 6-block chain-state fallback),
+/// never say "Fully claimed." yet.
 export function statusLine(s, pending) {
     s = s || {}
     var phase = pendingClaimRowPhase(s, pending)
     if (phase === "preparing") return "Preparing the claim…"
     if (phase === "included") {
         var blk = pendingClaimIncludedBlock(s, pending)
-        return blk > 0
-            ? "Claim included in block " + grouped(blk) + ", not final yet."
-            : "Claim sent, waiting for the network."
+        if (blk > 0) {
+            var info = pendingClaimConfirmations(s, pending)
+            return info
+                ? "Included in block " + grouped(blk) + " (not final yet · " + info.conf + " of " + info.depth + " blocks)."
+                : "Claim included in block " + grouped(blk) + ", not final yet."
+        }
+        return "Claim sent, waiting for the network."
     }
     if (phase === "sent") return "Claim sent, waiting for the network."
     if (s.cancelled)
@@ -979,66 +1016,131 @@ export function statusLine(s, pending) {
 
 /// Phase of an in-flight claim for schedule `s`:
 /// - `"preparing"` while preparing/signing/proving before a transaction id exists;
-/// - `"included"` when seen included in a block while still checking finality (< 6 blocks deep);
+/// - `"included"` when seen included in a block while still checking finality (< 6 blocks deep),
+///   or under the 6-block chain-state fallback when no persisted pending record is present;
 /// - `"sent"` once the transaction id exists (or after an un-done block returns it to waiting);
 /// - `""` when no claim is pending for `s`.
 export function pendingClaimRowPhase(s, pending) {
-    if (!s || !pending) return ""
-    var sid = String(s.id == null ? "" : s.id)
-    if (sid === "") return ""
-    var sendJob = pending.walletSendJob || null
-    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
-        && String(sendJob.scheduleId || "") === sid) {
-        if (clean(String(sendJob.txHash || "")).trim() === "") return "preparing"
-        return Number(sendJob.includedBlock) > 0 ? "included" : "sent"
-    }
-    var privJob = pending.walletPrivateJob || null
-    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid) {
-        if (clean(String(privJob.txHash || "")).trim() === "") return "preparing"
-        return Number(privJob.includedBlock) > 0 ? "included" : "sent"
-    }
-    var act = pending.pendingAction || null
-    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
-        return Number(act.includedBlock) > 0 ? "included" : "sent"
-    }
-    var req = pending.claimRequest || null
-    var conf = pending.confirm || null
-    var reqSid = conf && !conf.needsHolding
-        ? String(conf.id || "")
-        : (req && !req.isSetup ? String(req.scheduleId || "") : "")
-    if (req && reqSid !== "" && reqSid === sid) {
-        if (isSentWaiting(req) || requestTx(req) !== "" || (req.state === "running" && req.phase === "confirm")) {
-            return "sent"
+    if (!s) return ""
+    var p = pending || null
+    if (p) {
+        var sendJob = p.walletSendJob || null
+        if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+            && scheduleMatchesPending(s, sendJob.scheduleId, sendJob.scheduleAddress)) {
+            if (clean(String(sendJob.txHash || "")).trim() === "") return "preparing"
+            return Number(sendJob.includedBlock) > 0 ? "included" : "sent"
         }
-        if (req.state === "running" && (req.phase === "submit" || req.phase === "prove" || req.phase === "plan" || req.phase === "simulate")) {
-            return "preparing"
+        var privJob = p.walletPrivateJob || null
+        if (privJob && privJob.job && scheduleMatchesPending(s, privJob.scheduleId, privJob.scheduleAddress)) {
+            if (clean(String(privJob.txHash || "")).trim() === "") return "preparing"
+            return Number(privJob.includedBlock) > 0 ? "included" : "sent"
+        }
+        var act = p.pendingAction || null
+        if (act && act.kind === "claim" && scheduleMatchesPending(s, act.scheduleId, act.scheduleAddress)) {
+            return Number(act.includedBlock) > 0 ? "included" : "sent"
+        }
+        var detList = toList(p.detachedSends)
+        for (var d = 0; d < detList.length; d++) {
+            var dj = detList[d]
+            if (!dj || (dj.kind !== "claim" && dj.kind !== "claim_private")) continue
+            if (scheduleMatchesPending(s, dj.scheduleId !== undefined ? dj.scheduleId : dj.schedule_id, dj.scheduleAddress || dj.schedule_address)) {
+                return Number(dj.includedBlock || dj.included_block) > 0 ? "included" : "sent"
+            }
+        }
+        var req = p.claimRequest || null
+        var conf = p.confirm || null
+        var reqSid = conf && !conf.needsHolding
+            ? String(conf.id || "")
+            : (req && !req.isSetup ? String(req.scheduleId || "") : "")
+        if (req && reqSid !== "" && scheduleMatchesPending(s, reqSid, "")) {
+            if (isSentWaiting(req) || requestTx(req) !== "" || (req.state === "running" && req.phase === "confirm")) {
+                return "sent"
+            }
+            if (req.state === "running" && (req.phase === "submit" || req.phase === "prove" || req.phase === "plan" || req.phase === "simulate")) {
+                return "preparing"
+            }
         }
     }
+    if (claimChainUnconfirmed(s)) return "included"
     return ""
 }
 
 function pendingClaimIncludedBlock(s, pending) {
-    if (!s || !pending) return 0
-    var sid = String(s.id == null ? "" : s.id)
-    if (sid === "") return 0
-    var sendJob = pending.walletSendJob || null
-    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
-        && String(sendJob.scheduleId || "") === sid && Number(sendJob.includedBlock) > 0) {
-        return Number(sendJob.includedBlock)
+    if (!s) return 0
+    var p = pending || null
+    if (p) {
+        var sendJob = p.walletSendJob || null
+        if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+            && scheduleMatchesPending(s, sendJob.scheduleId, sendJob.scheduleAddress) && Number(sendJob.includedBlock) > 0) {
+            return Number(sendJob.includedBlock)
+        }
+        var privJob = p.walletPrivateJob || null
+        if (privJob && privJob.job && scheduleMatchesPending(s, privJob.scheduleId, privJob.scheduleAddress) && Number(privJob.includedBlock) > 0) {
+            return Number(privJob.includedBlock)
+        }
+        var act = p.pendingAction || null
+        if (act && act.kind === "claim" && scheduleMatchesPending(s, act.scheduleId, act.scheduleAddress) && Number(act.includedBlock) > 0) {
+            return Number(act.includedBlock)
+        }
+        var detList = toList(p.detachedSends)
+        for (var d = 0; d < detList.length; d++) {
+            var dj = detList[d]
+            if (!dj || (dj.kind !== "claim" && dj.kind !== "claim_private")) continue
+            var dBlk = Number(dj.includedBlock || dj.included_block) || 0
+            if (dBlk > 0 && scheduleMatchesPending(s, dj.scheduleId !== undefined ? dj.scheduleId : dj.schedule_id, dj.scheduleAddress || dj.schedule_address)) {
+                return dBlk
+            }
+        }
     }
-    var privJob = pending.walletPrivateJob || null
-    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid && Number(privJob.includedBlock) > 0) {
-        return Number(privJob.includedBlock)
-    }
-    var act = pending.pendingAction || null
-    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid && Number(act.includedBlock) > 0) {
-        return Number(act.includedBlock)
+    if (claimChainUnconfirmed(s) && Number(s.claimed_block) > 0) {
+        return Number(s.claimed_block)
     }
     return 0
 }
 
+function pendingClaimConfirmations(s, pending) {
+    if (!s) return null
+    var p = pending || null
+    if (p) {
+        var sendJob = p.walletSendJob || null
+        if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+            && scheduleMatchesPending(s, sendJob.scheduleId, sendJob.scheduleAddress) && Number(sendJob.includedBlock) > 0) {
+            var sd = Number(sendJob.finalityDepth) > 0 ? Number(sendJob.finalityDepth) : TX_FINALITY_DEPTH
+            return { conf: Math.max(0, Number(sendJob.confirmations) || 0), depth: sd }
+        }
+        var privJob = p.walletPrivateJob || null
+        if (privJob && privJob.job && scheduleMatchesPending(s, privJob.scheduleId, privJob.scheduleAddress) && Number(privJob.includedBlock) > 0) {
+            var pd = Number(privJob.finalityDepth) > 0 ? Number(privJob.finalityDepth) : TX_FINALITY_DEPTH
+            return { conf: Math.max(0, Number(privJob.confirmations) || 0), depth: pd }
+        }
+        var act = p.pendingAction || null
+        if (act && act.kind === "claim" && scheduleMatchesPending(s, act.scheduleId, act.scheduleAddress) && Number(act.includedBlock) > 0) {
+            var ad = Number(act.finalityDepth) > 0 ? Number(act.finalityDepth) : TX_FINALITY_DEPTH
+            return { conf: Math.max(0, Number(act.confirmations) || 0), depth: ad }
+        }
+        var detList = toList(p.detachedSends)
+        for (var d = 0; d < detList.length; d++) {
+            var dj = detList[d]
+            if (!dj || (dj.kind !== "claim" && dj.kind !== "claim_private")) continue
+            var dBlk = Number(dj.includedBlock || dj.included_block) || 0
+            if (dBlk > 0 && scheduleMatchesPending(s, dj.scheduleId !== undefined ? dj.scheduleId : dj.schedule_id, dj.scheduleAddress || dj.schedule_address)) {
+                var dd = Number(dj.finalityDepth || dj.finality_depth) > 0 ? Number(dj.finalityDepth || dj.finality_depth) : TX_FINALITY_DEPTH
+                return { conf: Math.max(0, Number(dj.confirmations) || 0), depth: dd }
+            }
+        }
+    }
+    if (claimChainUnconfirmed(s)) {
+        var depth = Number(s.claim_finality_depth) > 0 ? Number(s.claim_finality_depth) : TX_FINALITY_DEPTH
+        var conf = s.claim_confirmations !== undefined && s.claim_confirmations !== null
+            ? Math.max(0, Number(s.claim_confirmations) || 0)
+            : Math.max(0, (Number(s.chain_tip) || 0) - (Number(s.claimed_block) || 0))
+        return { conf: conf, depth: depth }
+    }
+    return null
+}
+
 /// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
-/// claim or Names Wallet sent-waiting claim).
+/// claim, Names Wallet sent-waiting claim, or 6-block chain-state fallback).
 export function hasPendingClaimForSchedule(s, pending) {
     return pendingClaimRowPhase(s, pending) !== ""
 }
@@ -1049,9 +1151,13 @@ export function rowState(s, pending) {
     if (phase === "preparing") return "preparing the claim"
     if (phase === "included") {
         var blk = pendingClaimIncludedBlock(s, pending)
-        return blk > 0
-            ? "included in block " + grouped(blk) + " (not final yet)"
-            : "claim sent, waiting for the network"
+        if (blk > 0) {
+            var info = pendingClaimConfirmations(s, pending)
+            return info
+                ? "Included in block " + grouped(blk) + " (not final yet · " + info.conf + " of " + info.depth + " blocks)"
+                : "Included in block " + grouped(blk) + " (not final yet)"
+        }
+        return "claim sent, waiting for the network"
     }
     if (phase === "sent") return "claim sent, waiting for the network"
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
@@ -1095,17 +1201,29 @@ export function isEarlier(s) {
     return !!(s && s.earlier === true)
 }
 
-/// The number a person sees for a schedule: an earlier deployment's own number, else its id.
-/// Read-only schedules have no local number, so their address is returned instead of a number
-/// (never `"0"`).
+/// The on-chain schedule id shown to the user (ScheduleState.nonce[24..32], little-endian u64),
+/// never the wallet-local id. Returns `""` when the chain id is not known so callers show only
+/// the short code ("Schedule 5xSHYZ…Fpfu"). Internal module calls keep using `scheduleArg(s)` (`s.id`).
 export function scheduleNumber(s) {
     if (!s) return ""
-    if (s.read_only === true) {
-        return s.address_base58 || s.address || ""
+    var cid = s.chain_id
+    if (cid !== undefined && cid !== null && String(cid).trim() !== "") {
+        var text = String(cid).trim()
+        if (/^\d+$/.test(text)) return Number(text)
+        return text
     }
-    if (isEarlier(s) && s.number !== undefined && s.number !== null && s.number !== "") return s.number
-    if (s.id === undefined || s.id === null || s.id === "") return ""
-    return s.id
+    return ""
+}
+
+/// Plain human reference for a schedule in sentences: `"536 · 5xSHYZ…Fpfu"` when the chain id
+/// is known, or `"5xSHYZ…Fpfu"` when the chain id is not known yet (never the local id).
+export function scheduleRef(s, fallbackCode) {
+    var num = scheduleNumber(s)
+    var code = scheduleCodeShort(s) || scheduleCodeShort(fallbackCode)
+    if (num !== "" && num !== undefined && num !== null) {
+        return code ? (String(num) + " · " + code) : String(num)
+    }
+    return code
 }
 
 /// The plain mark of an earlier deployment's schedule: "Earlier Vest (VESTTEST)" for a token
@@ -1175,7 +1293,8 @@ export function callProgramProblem(built, s) {
     var programs = built.call && built.call.programs ? built.call.programs : []
     var p = built.program || (programs.length ? programs[0] : "")
     if (!p || String(p) === String(s.program)) return ""
-    return "Vest built this for another program than the one schedule " + scheduleNumber(s)
+    var ref = scheduleRef(s)
+    return "Vest built this for another program than the one " + (ref ? "schedule " + ref : "this schedule")
         + " lives in, so nothing was sent. Refresh and try again."
 }
 
@@ -1189,17 +1308,13 @@ export function callOptions(account) {
     return a.indexOf("Public/") === 0 && base58Length(a.slice(7)) === 32 ? { prefer: a } : {}
 }
 
-/// "Earlier schedule 3" for a schedule of the earlier deployment, "Schedule 3" for the current
-/// one: both deployments number from 0, so the word tells them apart (journey round vt1, item 2).
-/// For read-only rows whose `id` is the 32-byte address itself (no local number yet), shortens
-/// the address so rows never show a 44-character unbreakable id.
+/// "Earlier schedule 536" for a schedule of the earlier deployment, "Schedule 536" for the current
+/// one, using the on-chain id (`chain_id`). When the chain id is not known yet, shows only the
+/// short code ("Schedule 5xSHYZ…Fpfu"), never the local id.
 export function scheduleName(s) {
     var num = scheduleNumber(s)
     var word = isEarlier(s) ? "Earlier schedule" : "Schedule"
     var code = scheduleCodeShort(s)
-    if (s && s.read_only === true) {
-        return code ? word + " " + code : word
-    }
     if (num === undefined || num === null || num === "") {
         return code ? word + " " + code : word
     }
@@ -1254,15 +1369,18 @@ export function confirmText(kind, s, names) {
     s = s || {}
     var code = scheduleCodeShort(s)
     var num = scheduleNumber(s)
-    var ref = (code ? num + " (" + code + ")" : String(num)) + (isEarlier(s) ? " in " + deploymentLabel(s) : "")
+    var hasNum = num !== "" && num !== undefined && num !== null
+    var baseRef = hasNum ? (code ? num + " (" + code + ")" : String(num)) : (code || "")
+    var ref = baseRef + (isEarlier(s) ? " in " + deploymentLabel(s) : "")
+    var headRef = ref ? "schedule " + ref : "this schedule"
     if (kind === "cancel") {
         var isCreator = !!(s.mine && s.mine.creator)
         var target = isCreator ? "you" : (s.creator ? "its creator, " + labelled(s.creator, names) : "its creator")
         var drift = vestsOverTime(s) ? " (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands)" : ""
-        return "Cancel schedule " + ref + "? The locked amount " + (s.locked_display || "") + drift + " goes back to " + target + ". This can't be undone."
+        return "Cancel " + headRef + "? The locked amount " + (s.locked_display || "") + drift + " goes back to " + target + ". This can't be undone."
     }
     if (kind === "irrevocable")
-        return "Make schedule " + ref + " irrevocable? Nobody can cancel it after this. This can't be undone."
+        return "Make " + headRef + " irrevocable? Nobody can cancel it after this. This can't be undone."
     return ""
 }
 
@@ -3301,8 +3419,22 @@ export function newLine(found, names) {
     var fresh = found.filter(function(f) { return f.earlier !== true })
     var older = found.filter(function(f) { return f.earlier === true })
     var parts = []
-    if (fresh.length) parts.push("New: " + fresh.length + " schedule" + (fresh.length === 1 ? "" : "s") + " from " + fromPeople(fresh, names))
-    if (older.length) parts.push("Found " + older.length + " earlier schedule" + (older.length === 1 ? "" : "s") + " from " + fromPeople(older, names))
+    if (fresh.length) {
+        var freshNum = fresh.length === 1 ? scheduleNumber(fresh[0]) : ""
+        if (freshNum !== "" && freshNum !== undefined && freshNum !== null) {
+            parts.push("New: schedule " + freshNum + " from " + fromPeople(fresh, names))
+        } else {
+            parts.push("New: " + fresh.length + " schedule" + (fresh.length === 1 ? "" : "s") + " from " + fromPeople(fresh, names))
+        }
+    }
+    if (older.length) {
+        var olderNum = older.length === 1 ? scheduleNumber(older[0]) : ""
+        if (olderNum !== "" && olderNum !== undefined && olderNum !== null) {
+            parts.push("Found earlier schedule " + olderNum + " from " + fromPeople(older, names))
+        } else {
+            parts.push("Found " + older.length + " earlier schedule" + (older.length === 1 ? "" : "s") + " from " + fromPeople(older, names))
+        }
+    }
     return parts.join(" · ")
 }
 
@@ -3388,7 +3520,9 @@ export function cancelRefund(s) {
 /// then `estimate`, the amount locked when Vest built the call: said as "about" for a schedule
 /// that vests over time (`drifts`), since what had vested by the block is not refunded.
 export function cancelResultLine(id, code, refund, estimate, drifts, tx) {
-    var head = "Cancelled schedule " + id + (code ? " · " + code : "") + ". "
+    var hasId = id !== undefined && id !== null && String(id).trim() !== ""
+    var label = hasId ? (String(id).trim() + (code ? " · " + code : "")) : (code || "")
+    var head = (label ? "Cancelled schedule " + label : "Cancelled the schedule") + ". "
     var txPart = tx ? " · transaction " + short(tx) : ""
     if (refund) return head + refund + " went back to the creator" + txPart + "."
     if (drifts)
@@ -4525,9 +4659,15 @@ export function walletActionSheet(kind, opts, names) {
             grave: false
         }
     }
+    var schedNum = scheduleNumber(s)
+    var schedCode = scheduleCodeShort(s)
+    var schedTitleRef = (schedNum !== "" && schedNum !== undefined && schedNum !== null)
+        ? String(schedNum)
+        : (schedCode || "")
+    var schedTitleWord = schedTitleRef !== "" ? ("schedule " + schedTitleRef) : "this schedule"
     if (kind === "cancel") {
         return {
-            title: "Cancel schedule " + scheduleNumber(s) + "?",
+            title: "Cancel " + schedTitleWord + "?",
             what: confirmText("cancel", s, names),
             from: labelled(s.cancel_authority || "", names),
             button: "Confirm cancel",
@@ -4537,7 +4677,7 @@ export function walletActionSheet(kind, opts, names) {
     }
     if (kind === "irrevocable") {
         return {
-            title: "Make schedule " + scheduleNumber(s) + " permanent?",
+            title: "Make " + schedTitleWord + " permanent?",
             what: confirmText("irrevocable", s, names),
             from: labelled(o.caller || s.cancel_authority || s.creator || "", names),
             button: "Confirm permanent",
@@ -4549,7 +4689,7 @@ export function walletActionSheet(kind, opts, names) {
         var idx = Number(o.index || 0)
         var amt = o.amountDisplay || ""
         return {
-            title: "Unlock milestone " + (idx + 1) + " of schedule " + scheduleNumber(s) + "?",
+            title: "Unlock milestone " + (idx + 1) + " of " + schedTitleWord + "?",
             what: "Milestone " + (idx + 1) + (amt !== "" ? " (" + amt + ")" : "") + " becomes claimable by " + labelled(s.beneficiary || "", names) + ".",
             from: labelled(s.milestone_authority || "", names),
             button: "Confirm unlock",
@@ -4559,8 +4699,8 @@ export function walletActionSheet(kind, opts, names) {
     }
     if (kind === "transfer") {
         return {
-            title: "Move schedule " + scheduleNumber(s) + " to another payee?",
-            what: "Move schedule " + scheduleNumber(s) + " to " + (o.targetLabel || o.target || "") + ". This cannot be undone.",
+            title: "Move " + schedTitleWord + " to another payee?",
+            what: "Move " + schedTitleWord + " to " + (o.targetLabel || o.target || "") + ". This cannot be undone.",
             from: labelled(s.beneficiary || "", names),
             button: "Confirm transfer",
             busyLabel: "Transferring…",
@@ -5184,8 +5324,8 @@ export function normalizeRowForSigner(rawRow, hasSigner) {
 }
 
 /// Plain-words result line after `import_schedule` adds a schedule by code.
-/// When the schedule's number is not known yet (read-only / no signer, or missing id), shows the
-/// short code only (`"Added schedule Epwu5K…2Mnj."`), never `"Added schedule 0 · Epwu5K…2Mnj."`.
+/// Shows the on-chain schedule id (`chain_id`) when known, or only the short code
+/// (`"Added schedule Epwu5K…2Mnj."`) when the chain id is not known yet — never the local id.
 export function importResultLine(reply, inserted, fallbackCode, hasSigner) {
     var r = reply || {}
     var row = inserted || r
@@ -5196,22 +5336,17 @@ export function importResultLine(reply, inserted, fallbackCode, hasSigner) {
         || fallbackCode
     )
     var earlier = isEarlier(row) || isEarlier(r) ? " · " + EARLIER_VEST : ""
-    var numberUnknown = hasSigner === false
-        || r.read_only === true
-        || (inserted && inserted.read_only === true)
-    if (!numberUnknown) {
-        var num = scheduleNumber(inserted || r)
-        var text = num !== undefined && num !== null ? String(num).trim() : ""
-        if (text === "" || HEX.test(text) || (BASE58.test(text) && text.length >= 32)) {
-            numberUnknown = true
-        }
-    }
-    if (numberUnknown) {
+    var num = scheduleNumber(inserted)
+    if (num === "" || num === undefined || num === null) num = scheduleNumber(r)
+    if (num === "" || num === undefined || num === null) num = scheduleNumber(r.schedule)
+    var text = num !== undefined && num !== null ? String(num).trim() : ""
+    var numberKnown = text !== "" && !HEX.test(text) && !(BASE58.test(text) && text.length >= 32)
+    if (!numberKnown) {
         return shortCode
             ? "Added schedule " + shortCode + earlier + "."
             : "Added schedule" + earlier + "."
     }
-    return "Added schedule " + scheduleNumber(inserted || r) + (shortCode ? " · " + shortCode : "") + earlier + "."
+    return "Added schedule " + text + (shortCode ? " · " + shortCode : "") + earlier + "."
 }
 
 /// Insert or update a single schedule row (from `import_schedule`) in `schedules` immediately so
@@ -5834,22 +5969,80 @@ export function serializePendingNamesRequest(kind, req, meta) {
     return JSON.stringify(out)
 }
 
+/// Serialize an in-flight Names Wallet finality watch (`pendingAction`) into
+/// `settings.pending_names_request` so restarting Vest while a Names-signed tx is waiting for
+/// inclusion or 6-block finality restores the exact status and keeps the schedule out of Finished.
+export function serializePendingNamesAction(pa) {
+    if (!pa || !pa.tx || String(pa.tx).trim() === "") return ""
+    var kind = String(pa.kind || "").trim()
+    if (!kind) return ""
+    var out = {
+        phase: "finality",
+        kind: kind,
+        tx: String(pa.tx).trim(),
+        at: String(pa.at || ""),
+        id: pa.scheduleId !== undefined && pa.scheduleId !== null ? String(pa.scheduleId) : "",
+        scheduleAddress: String(pa.scheduleAddress || ""),
+        includedBlock: Number(pa.includedBlock) || 0,
+        confirmations: Number(pa.confirmations) || 0,
+        finalityDepth: Number(pa.finalityDepth) > 0 ? Number(pa.finalityDepth) : TX_FINALITY_DEPTH,
+        startedAt: Number(pa.startedAt) || 0,
+        isPrivate: !!pa.isPrivate,
+        detached: !!pa.detached,
+        nextWaiting: String(pa.nextWaiting || "")
+    }
+    var copyFields = [
+        "amount", "amountDisplay", "destAccount", "feePayer", "tokenName", "to",
+        "ataAccount", "tokenBase58", "actionKind", "what", "targetAt", "targetFor",
+        "source", "definition", "label", "account"
+    ]
+    for (var i = 0; i < copyFields.length; i++) {
+        var k = copyFields[i]
+        if (pa[k]) out[k] = String(pa[k])
+    }
+    if (pa.isToken !== undefined) out.isToken = !!pa.isToken
+    if (pa.isAta !== undefined) out.isAta = !!pa.isAta
+    if (pa.allClaimed !== undefined) out.allClaimed = !!pa.allClaimed
+    if (pa.needsAtaSetup !== undefined) out.needsAtaSetup = !!pa.needsAtaSetup
+    if (pa.snapshot && typeof pa.snapshot === "object") out.snapshot = pa.snapshot
+    return JSON.stringify(out)
+}
+
 /// Parse `settings.pending_names_request` JSON string, returning a normalized object or `null`.
+/// Accepts both pending Names Wallet requests (`phase: "request"`, with `request` id) and
+/// sent-but-not-final transactions (`phase: "finality"`, with `tx` hash).
 export function parsePendingNamesRequest(raw) {
     var text = String(raw == null ? "" : raw).trim()
     if (text === "") return null
     var parsed = null
     try { parsed = JSON.parse(text) } catch (error) { return null }
     if (!parsed || typeof parsed !== "object") return null
+    var phase = String(parsed.phase || "request").trim()
     var reqId = String(parsed.request || "").trim()
     var kind = String(parsed.kind || "").trim()
-    if (reqId === "" || (kind !== "claim" && kind !== "setup" && kind !== "write" && kind !== "add_token")) return null
     var tx = String(parsed.tx || "").trim()
+    var validKinds = ["claim", "setup", "write", "add_token", "create", "cancel", "irrevocable", "signal", "transfer"]
+    if (validKinds.indexOf(kind) < 0) return null
+    if (phase === "finality") {
+        if (tx === "") return null
+    } else {
+        if (reqId === "" || (kind !== "claim" && kind !== "setup" && kind !== "write" && kind !== "add_token")) return null
+        phase = "request"
+    }
     return {
+        phase: phase,
         kind: kind,
         request: reqId,
         state: String(parsed.state || (tx !== "" ? "sent" : "pending")),
         tx: tx,
+        at: String(parsed.at || ""),
+        includedBlock: Number(parsed.includedBlock) || 0,
+        confirmations: Number(parsed.confirmations) || 0,
+        finalityDepth: Number(parsed.finalityDepth) > 0 ? Number(parsed.finalityDepth) : TX_FINALITY_DEPTH,
+        startedAt: Number(parsed.startedAt) || 0,
+        isPrivate: !!parsed.isPrivate,
+        detached: !!parsed.detached,
+        nextWaiting: String(parsed.nextWaiting || ""),
         id: parsed.id !== undefined && parsed.id !== null ? String(parsed.id) : "",
         amount: String(parsed.amount || ""),
         amountDisplay: String(parsed.amountDisplay || ""),
@@ -5873,6 +6066,46 @@ export function parsePendingNamesRequest(raw) {
         label: String(parsed.label || ""),
         account: String(parsed.account || ""),
         snapshot: parsed.snapshot && typeof parsed.snapshot === "object" ? parsed.snapshot : null
+    }
+}
+
+/// Rebuild a `pendingAction` finality watch object from a saved `phase: "finality"` record.
+export function pendingActionFromSaved(saved) {
+    if (!saved || saved.phase !== "finality" || !saved.tx) return null
+    return {
+        kind: saved.kind,
+        isPrivate: !!saved.isPrivate,
+        scheduleId: saved.id || saved.targetFor || "",
+        scheduleAddress: saved.scheduleAddress || "",
+        at: saved.at || saved.targetAt || (saved.kind === "claim" || saved.kind === "setup" ? "claim" : ""),
+        tx: saved.tx,
+        includedBlock: Number(saved.includedBlock) || 0,
+        confirmations: Number(saved.confirmations) || 0,
+        finalityDepth: Number(saved.finalityDepth) > 0 ? Number(saved.finalityDepth) : TX_FINALITY_DEPTH,
+        startedAt: Number(saved.startedAt) || 0,
+        detached: !!saved.detached,
+        nextWaiting: saved.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).",
+        amount: saved.amount || "",
+        amountDisplay: saved.amountDisplay || "",
+        destAccount: saved.destAccount || "",
+        feePayer: saved.feePayer || "",
+        isToken: !!saved.isToken,
+        isAta: !!saved.isAta,
+        tokenName: saved.tokenName || "",
+        to: saved.to || "",
+        allClaimed: !!saved.allClaimed,
+        needsAtaSetup: !!saved.needsAtaSetup,
+        ataAccount: saved.ataAccount || "",
+        tokenBase58: saved.tokenBase58 || "",
+        actionKind: saved.actionKind || "",
+        what: saved.what || "",
+        targetAt: saved.targetAt || "",
+        targetFor: saved.targetFor || "",
+        source: saved.source || "",
+        definition: saved.definition || "",
+        label: saved.label || "",
+        account: saved.account || "",
+        snapshot: saved.snapshot || null
     }
 }
 
@@ -6449,8 +6682,8 @@ function scheduleCategoryRank(s, pending) {
 }
 
 function scheduleNumericKey(s) {
-    if (!s || s.read_only === true) return null
-    var raw = s.number !== undefined && s.number !== null ? s.number : s.id
+    if (!s) return null
+    var raw = scheduleNumber(s)
     if (typeof raw === "number") return isFinite(raw) && raw >= 0 ? raw : null
     var text = String(raw == null ? "" : raw).trim()
     if (/^\d+$/.test(text)) return Number(text)
@@ -6494,4 +6727,65 @@ export function sortSchedulesStable(schedules, pending) {
     var arr = toList(schedules).filter(function(s) { return !!s }).slice()
     arr.sort(function(a, b) { return compareSchedulesStable(a, b, pending) })
     return arr
+}
+
+// ── Items A–C: Stop waiting after 3 min, refusal feedback where pressed, detached guard ──
+
+/// Whether `"Stop waiting here"` should be shown next to a waiting sent transaction:
+/// true once a transaction hash exists, it is NOT yet included in a block, is not already
+/// detached, and at least `STOP_WAITING_AFTER_MS` (3 minutes) have passed since submission.
+export function canStopWaiting(state, nowMs) {
+    if (!state || state.detached === true) return false
+    var tx = clean(String(state.txHash || state.tx || "")).trim()
+    if (tx === "") return false
+    if ((Number(state.includedBlock) || 0) > 0) return false
+    var since = Number(state.submittedAt) || Number(state.startedAt) || 0
+    var now = Number(nowMs) || 0
+    if (since <= 0 || now <= 0) return false
+    return (now - since) >= STOP_WAITING_AFTER_MS
+}
+
+/// Plain refusal sentence shown right where an action was pressed while a send or proof is
+/// blocking new actions (`""` when nothing is blocking).
+export function pendingSendRefusal(state) {
+    var s = state || {}
+    if (s.walletPrivateJob && s.walletPrivateJob.job) {
+        var ptx = clean(String(s.walletPrivateJob.txHash || "")).trim()
+        if (ptx === "") return "A private claim is still proving. Wait for it to finish before starting another action."
+        return PENDING_SEND_REFUSAL_LINE
+    }
+    if (s.walletSendJob && (s.walletSendJob.job || s.walletSendJob.pendingStart)) {
+        return PENDING_SEND_REFUSAL_LINE
+    }
+    if (s.pendingAction && s.pendingAction.tx) {
+        return PENDING_SEND_REFUSAL_LINE
+    }
+    if (s.claimRequest || s.writeRequest) {
+        return "A request is still open in Names Wallet. Finish or withdraw it before starting another action."
+    }
+    return ""
+}
+
+/// Whether starting `kind` on `(scheduleId, scheduleAddress)` is still blocked by a detached
+/// ("Stop waiting here") transaction that hasn't landed yet (never allow a double send of
+/// the same action on the same schedule).
+export function isActionBlockedByDetached(detachedList, kind, scheduleId, scheduleAddress) {
+    var list = toList(detachedList)
+    var k = String(kind || "").trim()
+    var sid = String(scheduleId == null ? "" : scheduleId).trim()
+    var addr = normalizeAccountKey(scheduleAddress || "")
+    for (var i = 0; i < list.length; i++) {
+        var item = list[i]
+        if (!item) continue
+        var ik = String(item.kind || "").trim()
+        var sameKind = ik === k || ((ik === "claim" || ik === "claim_private") && (k === "claim" || k === "claim_private"))
+        if (!sameKind) continue
+        var itemSid = String(item.scheduleId !== undefined && item.scheduleId !== null ? item.scheduleId : (item.schedule_id !== undefined && item.schedule_id !== null ? item.schedule_id : "")).trim()
+        var itemAddr = normalizeAccountKey(item.scheduleAddress || item.schedule_address || "")
+        if ((sid !== "" && itemSid !== "" && sid === itemSid) || (addr !== "" && itemAddr !== "" && addr === itemAddr)) {
+            return true
+        }
+        if (k === "create" && ik === "create" && sid === "" && addr === "") return true
+    }
+    return false
 }

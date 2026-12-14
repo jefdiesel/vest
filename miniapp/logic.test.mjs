@@ -146,14 +146,14 @@ const DONE = { id: 1, total: "500", claimed: "500", claimable: "0", claimable_di
 check("fully claimed: status line and row", [L.statusLine(DONE), L.rowState(DONE), L.isClosed(DONE), L.isFinished(DONE)], ["Fully claimed.", "Fully claimed", true, true]);
 check("a live schedule has no status line", [L.statusLine({ total: "10", claimed: "1", claimable: "2", claimable_display: "2 LEZ" }), L.rowState({ total: "10", claimed: "1", claimable: "2", claimable_display: "2 LEZ" })], ["", "2 LEZ to claim"]);
 check("confirm sheet: cancel (creator vs other cancel authority)", [
-  L.confirmText("cancel", { id: 0, locked_display: "0.000347 LEZ", mine: { creator: true } }),
-  L.confirmText("cancel", { id: 2, locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES)
+  L.confirmText("cancel", { id: 0, chain_id: 0, locked_display: "0.000347 LEZ", mine: { creator: true } }),
+  L.confirmText("cancel", { id: 2, chain_id: 2, locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES)
 ], [
   "Cancel schedule 0? The locked amount 0.000347 LEZ goes back to you. This can't be undone.",
   "Cancel schedule 2? The locked amount 381,484 LEZ goes back to its creator, alice · " + L.short(L.base58Of(HEXID)) + ". This can't be undone."
 ]);
-check("confirm sheet: irrevocable", /can't be undone/.test(L.confirmText("irrevocable", { id: 2 })), true);
-check("scheduleTitle", L.scheduleTitle({ id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }), "Schedule 3 · cliff, then evenly · 1.5 LEZ");
+check("confirm sheet: irrevocable", /can't be undone/.test(L.confirmText("irrevocable", { id: 2, chain_id: 2 })), true);
+check("scheduleTitle", L.scheduleTitle({ id: 3, chain_id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }), "Schedule 3 · cliff, then evenly · 1.5 LEZ");
 check("clean and hostOf", [L.clean("a\u202eb\u0007c"), L.hostOf("https://lez.nameswallet.app/"), L.hostOf("http://127.0.0.1:3071")], ["abc", "lez.nameswallet.app", "127.0.0.1:3071"]);
 {
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
@@ -550,7 +550,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const me = { beneficiary: true, creator: false };
   const row = (extra) => ({ id: 1, kind: "linear", total: "1000", total_display: "1,000 LEZ", claimed: "0", claimable: "0", start: NOW + DAY, end: NOW + 10 * DAY, creator: "0a".repeat(32), mine: me, ...extra });
   const claimNow = row({ id: 2, claimable: "5", start: NOW - DAY });
-  const later = row({ id: 3 });
+  const later = row({ id: 3, chain_id: 3 });
   const done = row({ id: 4, claimed: "1000" });
   const cancelled = row({ id: 5, cancelled: true, claimed: "300" });
   const cancelledLeft = row({ id: 6, cancelled: true, claimable: "20" });
@@ -1090,8 +1090,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.vestsOverTime({ kind: "linear", locked: "0", cancelled: false }),
     L.vestsOverTime({ kind: "linear", locked: "100", cancelled: true }),
     L.vestsOverTime({ kind: "milestone", locked: "100", cancelled: false }),
-    L.confirmText("cancel", { id: 2, kind: "linear", locked: "381484", locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES),
-    L.confirmText("cancel", { id: 2, kind: "milestone", locked: "100", locked_display: "100 LEZ", creator: HEXID, mine: { creator: true } }, NAMES)
+    L.confirmText("cancel", { id: 2, chain_id: 2, kind: "linear", locked: "381484", locked_display: "381,484 LEZ", creator: HEXID, mine: { creator: false, cancel_authority: true } }, NAMES),
+    L.confirmText("cancel", { id: 2, chain_id: 2, kind: "milestone", locked: "100", locked_display: "100 LEZ", creator: HEXID, mine: { creator: true } }, NAMES)
   ], [
     true, true, false, false, false,
     "Cancel schedule 2? The locked amount 381,484 LEZ (as of now; what has vested grows every minute, so the refund can be slightly smaller when it lands) goes back to its creator, alice · " + L.short(L.base58Of(HEXID)) + ". This can't be undone.",
@@ -1176,14 +1176,14 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // P15: pastStartWarning flags start < now and doCreate clears payee/amount/tranches on success.
   const doCreateBlock = qml.slice(qml.indexOf("function doCreate()"), qml.indexOf("function askGrave("));
   check("P15: pastStartWarning and validateCreate warnings", [
-    L.pastStartWarning("linear", NOW - 60000, NOW).includes("starts now instead"),
+    L.pastStartWarning("linear", NOW - 60000, NOW),
     L.pastStartWarning("linear", NOW + 60000, NOW),
     L.pastStartWarning("milestone", NOW - 60000, NOW),
     L.validateCreate(valid("linear", { start: NOW - 60000 }), NOW).warnings.length,
     L.validateCreate(valid("linear", { start: NOW + 60000 }), NOW).warnings.length,
     qml.includes('"vest.pastStartWarning"'),
     doCreateBlock.includes('beneficiaryField.text = ""') && doCreateBlock.includes('amountField.text = ""')
-  ], [true, "", "", 1, 0, true, true]);
+  ], ["That start date is in the past: the part already unlocked can be claimed at once.", "", "", 1, 0, true, true]);
 
   // P16: Milestone decimal and invalid errors include Milestone N label.
   check("P16: amountProblem prefixes milestone errors with Milestone N", [
@@ -1404,6 +1404,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   const tokNamed = L.fromModule({
     id: 7,
+    chain_id: 7,
     kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
     token: DEF1,
     token_base58: DEF1_B58,
@@ -1417,6 +1418,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   });
   const tokUnnamed = L.fromModule({
     id: 8,
+    chain_id: 8,
     kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
     token: DEF1,
     token_base58: DEF1_B58,
@@ -1597,7 +1599,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // N8: Short schedule code alongside local number in titles/rows/confirm, and code instead of number in nextLine & createSummary.
   const SADDR = "VuETD21111111111111111111111111111111111V8Ji";
   const SSHORT = L.short(SADDR);
-  const sWithCode = { id: 5, kind: "linear", total_display: "1,000 LEZ", locked_display: "500 LEZ", address_base58: SADDR, creator: HEXID, mine: { creator: true } };
+  const sWithCode = { id: 5, chain_id: 5, kind: "linear", total_display: "1,000 LEZ", locked_display: "500 LEZ", address_base58: SADDR, creator: HEXID, mine: { creator: true } };
   check("N8: scheduleHeading, scheduleTitle, unvestedRow, confirmText, nextLine, and createSummary use the short schedule code", [
     L.scheduleCodeShort(SADDR),
     L.scheduleHeading(sWithCode),
@@ -2162,13 +2164,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const NEW = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE", NEW_TOKEN = "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y";
   const DEF = "62".repeat(32);
   const ADDR = "4gqTipjNAXS9yS7HBzAHwDwNYK9zmShAFDnfuvdFxwND";
-  // As the module's list() writes them: the same number 0 in both deployments, distinct ids.
-  const current = L.fromModule({ id: 0, kind: { type: "linear", start: 0, end: 10 }, total: "10", total_display: "10 LEZ", token: "00".repeat(32),
+  // As the module's list() writes them: the same on-chain number 0 in both deployments, distinct local ids.
+  const current = L.fromModule({ id: 0, chain_id: 0, kind: { type: "linear", start: 0, end: 10 }, total: "10", total_display: "10 LEZ", token: "00".repeat(32),
     program: NEW, token_program: NEW_TOKEN, earlier: false, address_base58: ADDR });
-  const older = L.fromModule({ id: 1000000000, number: 0, kind: { type: "linear", start: 0, end: 10 }, total: "1000", total_display: "1,000 VESTTEST",
+  const older = L.fromModule({ id: 1000000000, number: 0, chain_id: 0, kind: { type: "linear", start: 0, end: 10 }, total: "1000", total_display: "1,000 VESTTEST",
     token: DEF, token_base58: "7nKjuSe9zRbBbLZhkDzUKBoG2MCs7VTmTygiPPu46SSW", token_name: "VESTTEST",
     program: OLD, token_program: OLD_TOKEN, earlier: true, address_base58: ADDR });
-  const olderNative = L.fromModule({ id: 1000000001, number: 1, kind: { type: "linear", start: 0, end: 10 }, total: "5", total_display: "5 LEZ", token: "00".repeat(32),
+  const olderNative = L.fromModule({ id: 1000000001, number: 1, chain_id: 1, kind: { type: "linear", start: 0, end: 10 }, total: "5", total_display: "5 LEZ", token: "00".repeat(32),
     program: OLD, token_program: OLD_TOKEN, earlier: true });
 
   check("two deployments: each row keeps the program it lives in and its token program", [
@@ -2183,7 +2185,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.scheduleHeading(current),
     L.scheduleHeading(older),
     L.scheduleTitle(older),
-    L.scheduleTitle({ id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }),
+    L.scheduleTitle({ id: 3, chain_id: 3, kind: "cliff-linear", total_display: "1.5 LEZ" }),
     L.scheduleName(olderNative),
     L.scheduleName({}),
   ], [
@@ -2211,11 +2213,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.callProgramProblem({ program: NEW }, { id: 4 }),
   ], [
     "", "", "",
-    "Vest built this for another program than the one schedule 0 lives in, so nothing was sent. Refresh and try again.",
-    "Vest built this for another program than the one schedule 0 lives in, so nothing was sent. Refresh and try again.",
+    "Vest built this for another program than the one schedule 0 · 4gqTip…xwND lives in, so nothing was sent. Refresh and try again.",
+    "Vest built this for another program than the one schedule 0 · 4gqTip…xwND lives in, so nothing was sent. Refresh and try again.",
     "", "",
   ]);
-  check("two deployments: an import of an earlier schedule is told by its own number", [L.scheduleNumber({ id: 1000000002, number: 2, earlier: true }), L.scheduleNumber({ id: 7 })], [2, 7]);
+  check("two deployments: an import of an earlier schedule is told by its own number", [L.scheduleNumber({ id: 1000000002, number: 2, chain_id: 2, earlier: true }), L.scheduleNumber({ id: 7, chain_id: 7 })], [2, 7]);
 
   const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
   const between = (a, b) => qml.slice(qml.indexOf(a), qml.indexOf(b));
@@ -2634,7 +2636,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // A TKNA schedule as the module 0.9.2 sends it: token_name is the symbol, amounts ready.
   const BEN = "22".repeat(32), TOK = "04".repeat(32);
-  const row = L.fromModule({ id: 9, beneficiary: BEN, token: TOK, token_base58: L.base58Of(TOK), token_name: "TKNA", symbol: "TKNA", decimals: 18,
+  const row = L.fromModule({ id: 9, chain_id: 9, beneficiary: BEN, token: TOK, token_base58: L.base58Of(TOK), token_name: "TKNA", symbol: "TKNA", decimals: 18,
     total: "100" + E18.slice(1), total_display: "100 TKNA", claimed: "0", claimable: "0", claimable_display: "0 TKNA", locked: "100" + E18.slice(1),
     kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY }, mine: { beneficiary: true } });
   check("0.10.3: the descriptions say whole TKNA: list row, title, Names' create summary, claim card", [
@@ -5684,7 +5686,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     true,
     "included",
-    "included in block 16,812 (not final yet)",
+    "Included in block 16,812 (not final yet · 2 of 6 blocks)",
     "sent",
     "claim sent, waiting for the network",
     true,
@@ -6066,7 +6068,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "final",
     "reverted",
     "claim sent, waiting for the network",
-    "included in block 16,812 (not final yet)",
+    "Included in block 16,812 (not final yet · 0 of 6 blocks)",
     "claim sent, waiting for the network",
     true,
     true,
@@ -6218,18 +6220,18 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "claimable",
     1,
     0,
-    "included in block 17,053 (not final yet)",
-    "Claim included in block 17,053, not final yet.",
+    "Included in block 17,053 (not final yet · 1 of 6 blocks)",
+    "Included in block 17,053 (not final yet · 1 of 6 blocks).",
     false,
     "claimable",
     "Claim sent, waiting for the network.",
     "claimable",
-    "Claim included in block 17,053, not final yet.",
+    "Included in block 17,053 (not final yet · 2 of 6 blocks).",
     "claimable",
     1,
     0,
-    "included in block 17,053 (not final yet)",
-    "Claim included in block 17,053, not final yet.",
+    "Included in block 17,053 (not final yet · 0 of 6 blocks)",
+    "Included in block 17,053 (not final yet · 0 of 6 blocks).",
     "claimable",
     "Claim sent, waiting for the network.",
     "closed",
@@ -7222,8 +7224,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const roNorm = L.normalizeRowForSigner(rawImportedNotListed, false);
   const afterUpsertNoSigner = L.upsertScheduleRow([], rawImportedNotListed, false);
   const importReplyNoSigner = { ok: true, id: 0, address_base58: NEW_ADDR_B58, schedule: rawImportedNotListed };
-  const signedRow = L.normalizeRowForSigner({ ...rawImportedNotListed, id: 7 }, true);
-  const earlierReply = { ok: true, id: 1000000002, number: 2, earlier: true, address_base58: NEW_ADDR_B58 };
+  const signedRow = L.normalizeRowForSigner({ ...rawImportedNotListed, id: 7, chain_id: 7 }, true);
+  const earlierReply = { ok: true, id: 1000000002, number: 2, chain_id: 2, earlier: true, address_base58: NEW_ADDR_B58 };
   const doImportBlockV = qml.slice(qml.indexOf("function doImport("), qml.indexOf("// ── Claiming"));
   check("Job V #15: Add by code for an unlisted schedule never shows Schedule 0 in row, heading, or result line", [
     roNorm.read_only,
@@ -7235,7 +7237,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     afterUpsertNoSigner[0].read_only,
     afterUpsertNoSigner[0].id,
     L.importResultLine(importReplyNoSigner, afterUpsertNoSigner[0], NEW_ADDR_B58, false),
-    L.importResultLine({ ok: true, id: 7, address_base58: NEW_ADDR_B58 }, signedRow, NEW_ADDR_B58, true),
+    L.importResultLine({ ok: true, id: 7, chain_id: 7, address_base58: NEW_ADDR_B58 }, signedRow, NEW_ADDR_B58, true),
     L.importResultLine(earlierReply, null, NEW_ADDR_B58, true),
     doImportBlockV.includes("Logic.importResultLine(r, inserted, a.account, root.hasSigner)"),
     qml.includes("Logic.normalizeRowForSigner(row, root.hasSigner)"),
@@ -7373,10 +7375,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const shouldAnchorSheet = L.shouldAnchorDetailScroll(4040, 4440, 0, 720, true);
 
   // 19b: Stable sort across permutations (restarts) for both read-only and signed-in lists.
-  const sClaim2 = { id: 2, address_base58: "B2222222222222222222222222222222222222222222", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
-  const sClaim10 = { id: 10, address_base58: "A1111111111111111111111111111111111111111111", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
-  const sUnvest1 = { id: 1, address_base58: "C3333333333333333333333333333333333333333333", claimable: "0", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
-  const sClosed0 = { id: 0, address_base58: "D4444444444444444444444444444444444444444444", claimable: "0", claimed: "100", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClaim2 = { id: 2, chain_id: 2, address_base58: "B2222222222222222222222222222222222222222222", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClaim10 = { id: 10, chain_id: 10, address_base58: "A1111111111111111111111111111111111111111111", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sUnvest1 = { id: 1, chain_id: 1, address_base58: "C3333333333333333333333333333333333333333333", claimable: "0", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClosed0 = { id: 0, chain_id: 0, address_base58: "D4444444444444444444444444444444444444444444", claimable: "0", claimed: "100", total: "100", mine: { beneficiary: true, creator: true } };
   const roZ = { id: "Z9999999999999999999999999999999999999999999", address_base58: "Z9999999999999999999999999999999999999999999", read_only: true, claimable: "10", claimed: "0", total: "10" };
   const roA = { id: "A1111111111111111111111111111111111111111111", address_base58: "A1111111111111111111111111111111111111111111", read_only: true, claimable: "10", claimed: "0", total: "10" };
   const roM = { id: "M5555555555555555555555555555555555555555555", address_base58: "M5555555555555555555555555555555555555555555", read_only: true, claimable: "10", claimed: "0", total: "10" };
@@ -7408,6 +7410,317 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     [2, 10, 1, 0],
     [roA.id, roM.id, roZ.id],
     [roA.id, roM.id, roZ.id],
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+}
+
+// ── Items A–D (Basecamp 0.4.2 live round fixes) ────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const actionQml = readFileSync(new URL("./qml/kit/Action.qml", import.meta.url), "utf8");
+  const changesMd = readFileSync(new URL("../CHANGES-0.11.0.md", import.meta.url), "utf8");
+
+  // Item A1: Names Wallet sent-but-not-final claim survives restart (4 of 6 blocks) and never
+  // shows "Fully claimed." or sits under Finished until 6 blocks deep.
+  const ADDR_A = "5xSHYZ1111111111111111111111111111111111Fpfu";
+  const TX_A = "9a8b7c0123456789abcdef0123456789abcdef0123456789abcdef0123451234";
+  const schedClaimedOnChain = L.fromModule({
+    id: 42,
+    chain_id: 785,
+    address: "aa".repeat(32),
+    address_base58: ADDR_A,
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    total: "100",
+    claimed: "100",
+    claimable: "0",
+    locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const savedFinalityRaw = L.serializePendingNamesAction({
+    kind: "claim",
+    scheduleId: "42",
+    scheduleAddress: ADDR_A,
+    at: "claim",
+    tx: TX_A,
+    includedBlock: 17053,
+    confirmations: 4,
+    finalityDepth: 6,
+    startedAt: 1700000000000,
+    amountDisplay: "100 LEZ",
+    allClaimed: true,
+    nextWaiting: "Vest keeps checking until the transaction is final (6 blocks).",
+  });
+  const parsedFinality = L.parsePendingNamesRequest(savedFinalityRaw);
+  const restoredPa = L.pendingActionFromSaved(parsedFinality);
+  const restoredState = { pendingAction: restoredPa };
+  const waitingOnlyPa = L.pendingActionFromSaved(L.parsePendingNamesRequest(L.serializePendingNamesAction({
+    kind: "claim",
+    scheduleId: "42",
+    scheduleAddress: ADDR_A,
+    at: "claim",
+    tx: TX_A,
+    includedBlock: 0,
+    confirmations: 0,
+    finalityDepth: 6,
+    startedAt: 1700000000000,
+  })));
+  check("Item A1: Names Wallet sent-but-not-final tx survives restart at 4 of 6 and stays under Claimable until final", [
+    parsedFinality !== null && parsedFinality.phase === "finality" && parsedFinality.tx === TX_A,
+    restoredPa.includedBlock,
+    restoredPa.confirmations,
+    restoredPa.finalityDepth,
+    L.receiveCategory(schedClaimedOnChain, restoredState),
+    L.visibleSchedules([schedClaimedOnChain], "claimable", true, true, restoredState).length,
+    L.visibleSchedules([schedClaimedOnChain], "closed", true, true, restoredState).length,
+    L.rowState(schedClaimedOnChain, restoredState),
+    L.statusLine(schedClaimedOnChain, restoredState),
+    // Matches by scheduleAddress even if local id changed across restart:
+    L.receiveCategory({ ...schedClaimedOnChain, id: 99 }, restoredState),
+    L.rowState({ ...schedClaimedOnChain, id: 99 }, restoredState),
+    // Waiting-without-inclusion also survives restart and stays out of Finished:
+    L.receiveCategory(schedClaimedOnChain, { pendingAction: waitingOnlyPa }),
+    L.rowState(schedClaimedOnChain, { pendingAction: waitingOnlyPa }),
+    L.namesPendingStatusLine(waitingOnlyPa).startsWith("Sent · transaction 9a8b7c…1234 · waiting"),
+    // Main.qml persists and resumes finality state:
+    qml.includes("function savePendingNamesAction("),
+    qml.includes('if (saved.phase === "finality" && saved.tx !== "")'),
+  ], [
+    true,
+    17053,
+    4,
+    6,
+    "claimable",
+    1,
+    0,
+    "Included in block 17,053 (not final yet · 4 of 6 blocks)",
+    "Included in block 17,053 (not final yet · 4 of 6 blocks).",
+    "claimable",
+    "Included in block 17,053 (not final yet · 4 of 6 blocks)",
+    "claimable",
+    "claim sent, waiting for the network",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item A2: Fallback when saved record is missing: chain state unchanged < 6 blocks stays out of Finished.
+  const chainUnconfirmed = {
+    ...schedClaimedOnChain,
+    claimed_block: 17053,
+    chain_tip: 17057,
+    claim_confirmations: 4,
+    claim_finality_depth: 6,
+    claim_not_final: true,
+  };
+  const chainFinalized = {
+    ...schedClaimedOnChain,
+    claimed_block: 17053,
+    chain_tip: 17059,
+    claim_confirmations: 6,
+    claim_finality_depth: 6,
+    claim_not_final: false,
+  };
+  check("Item A2: missing-record fallback keeps claimed schedule out of Finished until chain state is 6 blocks deep", [
+    L.claimChainUnconfirmed(chainUnconfirmed),
+    L.receiveCategory(chainUnconfirmed, null),
+    L.visibleSchedules([chainUnconfirmed], "claimable", true, true, null).length,
+    L.visibleSchedules([chainUnconfirmed], "closed", true, true, null).length,
+    L.rowState(chainUnconfirmed, null),
+    L.statusLine(chainUnconfirmed, null),
+    L.claimChainUnconfirmed(chainFinalized),
+    L.receiveCategory(chainFinalized, null),
+    L.visibleSchedules([chainFinalized], "closed", true, true, null).length,
+    L.rowState(chainFinalized, null),
+    L.statusLine(chainFinalized, null),
+  ], [
+    true,
+    "claimable",
+    1,
+    0,
+    "Included in block 17,053 (not final yet · 4 of 6 blocks)",
+    "Included in block 17,053 (not final yet · 4 of 6 blocks).",
+    false,
+    "closed",
+    1,
+    "Fully claimed",
+    "Fully claimed.",
+  ]);
+
+  // Item B: On-chain schedule id shown everywhere, identical across different signers with different
+  // local ids; never shows local id when chain_id is unknown; internal scheduleArg keeps local id.
+  const ADDR_B1 = "5xSHYZ1111111111111111111111111111111111Fpfu";
+  const ADDR_B2 = "8yTJZA2222222222222222222222222222222222Gqgv";
+  const signer1Row = L.fromModule({
+    id: 0,
+    chain_id: 536,
+    address_base58: ADDR_B1,
+    creator: HEXID,
+    beneficiary: "22".repeat(32),
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    total: "1000",
+    total_display: "1,000 LEZ",
+    locked: "500",
+    locked_display: "500 LEZ",
+    claimed: "0",
+    claimable: "0",
+    mine: { beneficiary: true, creator: true, cancel_authority: true },
+  });
+  const signer2Row = L.fromModule({
+    id: 129,
+    chain_id: 536,
+    address_base58: ADDR_B1,
+    creator: HEXID,
+    beneficiary: "22".repeat(32),
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    total: "1000",
+    total_display: "1,000 LEZ",
+    locked: "500",
+    locked_display: "500 LEZ",
+    claimed: "0",
+    claimable: "0",
+    mine: { beneficiary: true, creator: true, cancel_authority: true },
+  });
+  const unknownChainIdRow = L.fromModule({
+    id: 129,
+    address_base58: ADDR_B2,
+    creator: HEXID,
+    beneficiary: "22".repeat(32),
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    total: "1000",
+    total_display: "1,000 LEZ",
+    locked: "500",
+    locked_display: "500 LEZ",
+    claimed: "0",
+    claimable: "0",
+    mine: { beneficiary: true, creator: true, cancel_authority: true },
+  });
+  check("Item B: two signers with different local ids show the exact same on-chain id everywhere; unknown shows short code only", [
+    L.scheduleNumber(signer1Row),
+    L.scheduleNumber(signer2Row),
+    L.scheduleHeading(signer1Row) === L.scheduleHeading(signer2Row),
+    L.scheduleHeading(signer1Row),
+    L.scheduleTitle(signer1Row) === L.scheduleTitle(signer2Row),
+    L.scheduleTitle(signer1Row),
+    L.unvestedRow(signer1Row, NAMES, NOW).label === L.unvestedRow(signer2Row, NAMES, NOW).label,
+    L.confirmText("cancel", signer1Row, NAMES) === L.confirmText("cancel", signer2Row, NAMES),
+    L.confirmText("cancel", signer1Row, NAMES).startsWith("Cancel schedule 536 (5xSHYZ…Fpfu)?"),
+    L.walletActionSheet("cancel", { schedule: signer1Row }, NAMES).title === L.walletActionSheet("cancel", { schedule: signer2Row }, NAMES).title,
+    L.walletActionSheet("cancel", { schedule: signer1Row }, NAMES).title,
+    L.importResultLine({ ok: true, id: 129, chain_id: 785, address_base58: ADDR_B1 }, null, ADDR_B1, true),
+    L.newLine([{ id: 129, chain_id: 785, address_base58: ADDR_B1, creator: HEXID }], NAMES),
+    // Unknown chain_id: never leaks local id 129!
+    L.scheduleNumber(unknownChainIdRow),
+    L.scheduleHeading(unknownChainIdRow),
+    L.scheduleTitle(unknownChainIdRow),
+    L.confirmText("cancel", unknownChainIdRow, NAMES).includes("129"),
+    L.importResultLine({ ok: true, id: 129, address_base58: ADDR_B2 }, null, ADDR_B2, true),
+    // Internal calls still use local id:
+    L.scheduleArg(signer1Row),
+    L.scheduleArg(signer2Row),
+  ], [
+    536,
+    536,
+    true,
+    "Schedule 536 · 5xSHYZ…Fpfu",
+    true,
+    "Schedule 536 · 5xSHYZ…Fpfu · evenly · 1,000 LEZ",
+    true,
+    true,
+    true,
+    true,
+    "Cancel schedule 536?",
+    "Added schedule 785 · 5xSHYZ…Fpfu.",
+    "New: schedule 785 from alice",
+    "",
+    "Schedule 8yTJZA…Gqgv",
+    "Schedule 8yTJZA…Gqgv · evenly · 1,000 LEZ",
+    false,
+    "Added schedule 8yTJZA…Gqgv.",
+    "0",
+    "129",
+  ]);
+
+  // Item C: (1) Refused presses while a send is pending explain why where pressed;
+  // (2) After 3 minutes without inclusion, "Stop waiting here" unlocks Vest while keeping the record
+  // and blocking duplicate same-action sends until the tx lands or its nonce is used.
+  const T_SENT = 1700000000000;
+  const stuckWalletJob = { job: "ws-9", kind: "claim", scheduleId: "42", txHash: TX_A, startedAt: T_SENT, submittedAt: T_SENT, includedBlock: 0 };
+  const includedWalletJob = { ...stuckWalletJob, includedBlock: 17053 };
+  const stuckNamesPa = { kind: "claim", scheduleId: "42", scheduleAddress: ADDR_A, tx: TX_A, startedAt: T_SENT, submittedAt: T_SENT, includedBlock: 0 };
+  const detachedList = [{ job: "ws-9", kind: "claim", scheduleId: "42", scheduleAddress: ADDR_A, txHash: TX_A, detached: true }];
+  check("Item C: refused presses explain why, and Stop waiting here appears at 3 min without inclusion and blocks double-sends", [
+    L.STOP_WAITING_AFTER_MS,
+    L.canStopWaiting(stuckWalletJob, T_SENT + 179999),
+    L.canStopWaiting(stuckWalletJob, T_SENT + 180000),
+    L.canStopWaiting(includedWalletJob, T_SENT + 600000),
+    L.canStopWaiting(stuckNamesPa, T_SENT + 179999),
+    L.canStopWaiting(stuckNamesPa, T_SENT + 180000),
+    L.canStopWaiting({ job: "ws-1", kind: "claim", txHash: "", startedAt: T_SENT }, T_SENT + 600000),
+    L.pendingSendRefusal({ walletSendJob: stuckWalletJob }).includes("still being sent"),
+    L.pendingSendRefusal({ pendingAction: stuckNamesPa }).includes("still being sent"),
+    L.pendingSendRefusal({}),
+    // Same action on same schedule stays blocked while detached; different schedule or action allowed:
+    L.isActionBlockedByDetached(detachedList, "claim", "42", ADDR_A),
+    L.isActionBlockedByDetached(detachedList, "claim_private", "42", ADDR_A),
+    L.isActionBlockedByDetached(detachedList, "claim", "99", ADDR_B2),
+    L.isActionBlockedByDetached(detachedList, "cancel", "42", ADDR_A),
+    // Detached claim still keeps schedule out of Finished if it lands before finality:
+    L.receiveCategory(schedClaimedOnChain, { detachedSends: detachedList }),
+    // Action.qml + Main.qml wiring for refusal feedback & Stop waiting here:
+    actionQml.includes("property bool notifyBlocked: false") && actionQml.includes("signal blockedPressed()"),
+    qml.includes('onBlockedPressed: root.showBlockedReason("create", "")'),
+    qml.includes('onBlockedPressed: root.showBlockedReason("import", "")'),
+    qml.includes('onBlockedPressed: root.showBlockedReason("claim",'),
+    qml.includes('onBlockedPressed: root.showBlockedReason("transfer",'),
+    qml.includes('onBlockedPressed: root.showBlockedReason("manage",'),
+    qml.includes('text: "Stop waiting here"'),
+    qml.includes("root.detachCurrentSend(") && qml.includes("root.detachPendingAction()"),
+    qml.includes("Logic.STOP_WAITING_NOTE"),
+  ], [
+    180000,
+    false,
+    true,
+    false,
+    false,
+    true,
+    false,
+    true,
+    true,
+    "",
+    true,
+    true,
+    false,
+    false,
+    "claimable",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item D: pastStartWarning exact wording and CHANGES-0.11.0.md entries.
+  check("Item D: pastStartWarning wording and CHANGES-0.11.0.md fixes + known limits", [
+    L.pastStartWarning("linear", NOW - 1000, NOW),
+    L.pastStartWarning("cliff-linear", NOW - 1000, NOW),
+    changesMd.includes("LEZ create and cancel confirmation sheets show no fee line yet"),
+    changesMd.includes("A start date in the past keeps its date"),
+    changesMd.includes("Stop waiting here"),
+    changesMd.includes("Consistent on-chain schedule numbers across signers"),
+    changesMd.includes("across Names Wallet restarts"),
+  ], [
+    "That start date is in the past: the part already unlocked can be claimed at once.",
+    "That start date is in the past: the part already unlocked can be claimed at once.",
     true,
     true,
     true,

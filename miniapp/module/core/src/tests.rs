@@ -3470,6 +3470,8 @@ fn close_wallet_and_configure_refuse_while_private_claim_proving() {
             started_ms: now_epoch_ms(),
             state: Arc::clone(&state),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
 
@@ -3848,6 +3850,8 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
             started_ms: now_epoch_ms(),
             state: Arc::clone(&state),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
 
@@ -3931,6 +3935,8 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
             started_ms: now_epoch_ms(),
             state: Arc::clone(&priv_state),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     let blocked_by_priv = parse(module.wallet_send_start("claim", r#"{"id":"0"}"#));
@@ -4775,6 +4781,8 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
             started_ms: now_epoch_ms(),
             state: Arc::clone(&send_state),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     let tok_b58 = names::base58(&[0x77; 32]);
@@ -4830,6 +4838,8 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
             started_ms: now_epoch_ms(),
             state: Arc::clone(&prov_state),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     for (name, raw) in [
@@ -6448,4 +6458,420 @@ fn job_t_item13_test_temp_dirs_are_removed_on_drop() {
         "vesting-module-* temp dir must be removed when Module drops: {}",
         dir.display()
     );
+}
+
+#[test]
+fn item_a2_claim_finality_fallback_tracks_claimed_seen_block_until_6_deep() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let creator = [0x11u8; 32];
+    let beneficiary = [0x22u8; 32];
+    let sched_addr = [0x51u8; 32];
+
+    let (mut module, dir, _ata_prog) = names_ata_token_module(rpc.clone(), program, tok_prog);
+    assert_eq!(
+        parse(
+            module.set_accounts(
+                &json!([{
+                    "account": format!("Public/{}", names::base58(&beneficiary)),
+                    "account_kind": "public",
+                    "balance": "5000000"
+                }])
+                .to_string(),
+            )
+        )["ok"],
+        true
+    );
+
+    let mut schedule = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, beneficiary, [0u8; 32], 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+    schedule.claimed = 1_000;
+    let mut nonce_536 = [0u8; 32];
+    nonce_536[0..3].copy_from_slice(b"sdk");
+    nonce_536[24..32].copy_from_slice(&536u64.to_le_bytes());
+    let sched_state = vesting_program::ScheduleState {
+        version: 1,
+        nonce: nonce_536,
+        asset: vesting_program::Asset::Native,
+        schedule: Some(schedule.clone()),
+        float: 0,
+        per_claim: 0,
+        pending: None,
+    };
+
+    let sched_state_bytes = borsh::to_vec(&sched_state).unwrap();
+    let sched_view = json!({
+        "data": { "actor_states": { names::base58(&program): sched_state_bytes } }
+    });
+    rpc.push_ok("getAccountView", sched_view.clone());
+    assert_eq!(
+        parse(module.import_schedule(&hex::encode(sched_addr)))["ok"],
+        true
+    );
+
+    // Persist a scan state where claimed=1000 was first observed at block 17053 and tip is 17057
+    // (only 4 blocks deep, NO persisted pending_names_request record).
+    let net = module.effective_network().unwrap();
+    let mut scan_state =
+        discover::ScanState::fresh_in_zone(&net.chain_id, &net.zone_id, &program, 1);
+    scan_state.last_block = Some(17_057);
+    scan_state.tip = 17_057;
+    let known = discover::known_of(&sched_state, 17_053).expect("known_of");
+    assert_eq!(known.chain_id, Some(536));
+    assert_eq!(known.claimed_seen_block, Some(17_053));
+    scan_state
+        .schedules
+        .insert(names::base58(&sched_addr), known);
+    scan_state.save(&module.dir).unwrap();
+
+    // 1. At tip 17057 (4 of 6 blocks): list() reports claim_not_final = true with claimed_block = 17053.
+    rpc.push_ok("getAccountView", clock_answer(2_000));
+    rpc.push_ok("getAccountView", sched_view.clone());
+    let listed_4 = parse(module.list());
+    assert_eq!(listed_4["ok"], true, "{listed_4}");
+    let row_4 = listed_4["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == hex::encode(sched_addr))
+        .expect("schedule row present");
+    assert_eq!(row_4["claimed_block"], 17_053, "{row_4}");
+    assert_eq!(row_4["chain_tip"], 17_057, "{row_4}");
+    assert_eq!(row_4["claim_confirmations"], 4, "{row_4}");
+    assert_eq!(row_4["claim_finality_depth"], 6, "{row_4}");
+    assert_eq!(row_4["claim_not_final"], true, "{row_4}");
+    assert_eq!(row_4["chain_id"], 536, "{row_4}");
+
+    // 2. Once chain advances to tip 17059 (6 blocks unchanged): claim_not_final flips to false.
+    scan_state.tip = 17_059;
+    scan_state.last_block = Some(17_059);
+    scan_state.save(&module.dir).unwrap();
+
+    rpc.push_ok("getAccountView", clock_answer(2_000));
+    rpc.push_ok("getAccountView", sched_view);
+    let listed_6 = parse(module.list());
+    assert_eq!(listed_6["ok"], true, "{listed_6}");
+    let row_6 = listed_6["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == hex::encode(sched_addr))
+        .expect("schedule row present");
+    assert_eq!(row_6["claimed_block"], 17_053, "{row_6}");
+    assert_eq!(row_6["chain_tip"], 17_059, "{row_6}");
+    assert_eq!(row_6["claim_confirmations"], 6, "{row_6}");
+    assert_eq!(row_6["claim_not_final"], false, "{row_6}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn item_b_chain_id_from_nonce_and_two_signers_see_same_chain_id() {
+    let _serial = lock();
+
+    // 1. Unit check of chain_id_from_nonce: bytes 25..32 of ScheduleState == nonce[24..32] LE u64.
+    let mut nonce_536 = [0u8; 32];
+    nonce_536[0..3].copy_from_slice(b"sdk");
+    nonce_536[24..32].copy_from_slice(&536u64.to_le_bytes());
+    assert_eq!(discover::chain_id_from_nonce(&nonce_536), Some(536));
+
+    let mut nonce_785 = [0u8; 32];
+    nonce_785[0..16].copy_from_slice(b"0123456789abcdef");
+    nonce_785[24..32].copy_from_slice(&785u64.to_le_bytes());
+    assert_eq!(discover::chain_id_from_nonce(&nonce_785), Some(785));
+
+    let random_nonce = [0xabu8; 32];
+    assert_eq!(discover::chain_id_from_nonce(&random_nonce), None);
+
+    // Helper encoding a ScheduleState with a chosen nonce (bytes 1..33).
+    let schedule_with_nonce = |prog: &[u8; 32], s: &vesting_core::Schedule, nonce: [u8; 32]| {
+        let state = vesting_program::ScheduleState {
+            version: 1,
+            nonce,
+            asset: vesting_program::Asset::Native,
+            schedule: Some(s.clone()),
+            float: 0,
+            per_claim: 0,
+            pending: None,
+        };
+        let bytes = borsh::to_vec(&state).unwrap();
+        // Verify on-chain byte layout: bytes 25..33 carry the LE u64 when nonce[16..24] == 0.
+        if nonce[16..24] == [0u8; 8] {
+            let from_bytes = u64::from_le_bytes(bytes[25..33].try_into().unwrap());
+            assert_eq!(Some(from_bytes), discover::chain_id_from_nonce(&nonce));
+        }
+        json!({
+            "data": { "actor_states": { names::base58(prog): bytes } }
+        })
+    };
+
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let creator = [0x11u8; 32];
+    let signer_a = [0x22u8; 32];
+    let signer_b = [0x33u8; 32];
+    let other_addr = [0x61u8; 32];
+    let shared_addr = [0x62u8; 32];
+    let random_addr = [0x63u8; 32];
+
+    let sched_other = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, signer_a, [0u8; 32], 500, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+    let sched_shared = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, signer_a, [0u8; 32], 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    // Signer 1 learns `other_addr` (local 0) first, then `shared_addr` (local 1, chain_id 785)
+    // and `random_addr` (local 2, random nonce -> chain_id null).
+    let rpc1 = Arc::new(MockRpc::new());
+    let (mut mod1, dir1, _) = names_ata_token_module(rpc1.clone(), program, tok_prog);
+    assert_eq!(
+        parse(mod1.set_accounts(
+            &json!([{ "account": format!("Public/{}", names::base58(&signer_a)), "account_kind": "public" }]).to_string()
+        ))["ok"],
+        true
+    );
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_other, nonce_536),
+    );
+    let imp1_other = parse(mod1.import_schedule(&hex::encode(other_addr)));
+    assert_eq!(imp1_other["ok"], true, "{imp1_other}");
+    assert_eq!(imp1_other["id"], 0);
+    assert_eq!(imp1_other["chain_id"], 536);
+
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, nonce_785),
+    );
+    let imp1_shared = parse(mod1.import_schedule(&hex::encode(shared_addr)));
+    assert_eq!(imp1_shared["ok"], true, "{imp1_shared}");
+    assert_eq!(imp1_shared["id"], 1);
+    assert_eq!(imp1_shared["chain_id"], 785);
+
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, random_nonce),
+    );
+    let imp1_rand = parse(mod1.import_schedule(&hex::encode(random_addr)));
+    assert_eq!(imp1_rand["ok"], true, "{imp1_rand}");
+    assert_eq!(imp1_rand["id"], 2);
+    assert!(
+        imp1_rand["chain_id"].is_null(),
+        "random nonce must not leak local id: {imp1_rand}"
+    );
+
+    // Signer 2 learns ONLY `shared_addr` (so its local id is 0, while chain_id is STILL 785!).
+    let rpc2 = Arc::new(MockRpc::new());
+    let (mut mod2, dir2, _) = names_ata_token_module(rpc2.clone(), program, tok_prog);
+    assert_eq!(
+        parse(mod2.set_accounts(
+            &json!([{ "account": format!("Public/{}", names::base58(&signer_b)), "account_kind": "public" }]).to_string()
+        ))["ok"],
+        true
+    );
+    rpc2.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, nonce_785),
+    );
+    let imp2_shared = parse(mod2.import_schedule(&hex::encode(shared_addr)));
+    assert_eq!(imp2_shared["ok"], true, "{imp2_shared}");
+    assert_eq!(imp2_shared["id"], 0);
+    assert_eq!(imp2_shared["chain_id"], 785);
+
+    // Both signers' list() rows emit identical chain_id 785 for `shared_addr` despite different local ids (1 vs 0).
+    rpc1.push_ok("getAccountView", clock_answer(500));
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_other, nonce_536),
+    );
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, nonce_785),
+    );
+    rpc1.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, random_nonce),
+    );
+    let list1 = parse(mod1.list());
+    assert_eq!(list1["ok"], true, "{list1}");
+    let row1_shared = list1["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == hex::encode(shared_addr))
+        .expect("signer1 shared row");
+    let row1_rand = list1["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == hex::encode(random_addr))
+        .expect("signer1 random row");
+
+    rpc2.push_ok("getAccountView", clock_answer(500));
+    rpc2.push_ok(
+        "getAccountView",
+        schedule_with_nonce(&program, &sched_shared, nonce_785),
+    );
+    let list2 = parse(mod2.list());
+    assert_eq!(list2["ok"], true, "{list2}");
+    let row2_shared = list2["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == hex::encode(shared_addr))
+        .expect("signer2 shared row");
+
+    assert_ne!(row1_shared["id"], row2_shared["id"]);
+    assert_eq!(row1_shared["chain_id"], 785, "{row1_shared}");
+    assert_eq!(row2_shared["chain_id"], 785, "{row2_shared}");
+    assert!(
+        row1_rand["chain_id"].is_null(),
+        "unknown chain_id must remain null: {row1_rand}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn item_c_detach_stuck_send_unlocks_app_persists_blocks_duplicate_and_delivers_on_land() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = fresh(500, 0);
+    let signer = [0x31u8; 32];
+    let signer_b58 = names::base58(&signer);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    assert_eq!(
+        parse(module.create(&create_row("1000", linear(0, 1000))))["ok"],
+        true
+    );
+
+    let tx_hash = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string();
+    let job_id = "ws-stuck-1".to_string();
+
+    // Persist matching PendingSend record and seed an in-flight WalletSendJob.
+    pending_send::upsert(
+        &module.dir,
+        pending_send::PendingSend {
+            job_id: job_id.clone(),
+            kind: "claim".into(),
+            schedule_id: Some(0),
+            signer: signer_b58.clone(),
+            nonce: Some(5),
+            tx_hash: tx_hash.clone(),
+            submitted_at: 1_700_000_000_000,
+            detached: false,
+            ..pending_send::PendingSend::default()
+        },
+    )
+    .unwrap();
+    let job_state = Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+        step: None,
+        steps: None,
+        step_label: None,
+        tx_hash: Some(tx_hash.clone()),
+        signer: Some(signer_b58.clone()),
+        nonce: Some(5),
+        submitted_at: Some(1_700_000_000_000),
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
+    }));
+    module.wallet_send_jobs.insert(
+        job_id.clone(),
+        WalletSendJob {
+            kind: "claim".into(),
+            schedule_id: Some(0),
+            action_key: "claim:0:".into(),
+            signer: Some(signer_b58.clone()),
+            definition: None,
+            owner: None,
+            account: None,
+            token_label: None,
+            started_ms: 1_700_000_000_000,
+            state: job_state.clone(),
+            refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
+        },
+    );
+
+    // 1. While attached: blocks network/signer configure and reports running.
+    assert!(module.wallet_send_running());
+    let blocked_cfg = parse(module.configure(r#"{"rpc":"http://127.0.0.1:19"}"#));
+    assert_eq!(blocked_cfg["ok"], false, "{blocked_cfg}");
+    assert!(
+        blocked_cfg["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still being sent"),
+        "{blocked_cfg}"
+    );
+
+    // 2. Detach ("Stop waiting here"): unlocks app, persists detached=true, hides from active poll.
+    let detached = parse(module.wallet_send_status(&format!("detach:{job_id}")));
+    assert_eq!(detached["ok"], true, "{detached}");
+    assert_eq!(detached["detached"], true, "{detached}");
+    assert!(!module.wallet_send_running());
+    assert_eq!(parse(module.wallet_send_status(""))["state"], "idle");
+    let on_disk = pending_send::load(&module.dir);
+    assert_eq!(on_disk.len(), 1);
+    assert!(on_disk[0].detached, "detached flag must persist on disk");
+
+    // App is now unlocked for signer/network configure!
+    let unlocked_cfg = parse(module.configure(r#"{"rpc":"http://127.0.0.1:19"}"#));
+    assert_eq!(unlocked_cfg["ok"], true, "{unlocked_cfg}");
+
+    // 3. Same action on the same schedule is STILL blocked while signer nonce has not advanced.
+    rpc.push_ok("getAccountView", json!({ "data": { "nonce": 5 } }));
+    let dup = parse(module.wallet_send_start("claim", r#"{"id":"0"}"#));
+    assert_eq!(dup["ok"], false, "{dup}");
+    assert_eq!(dup["detached_blocked"], true, "{dup}");
+    assert!(
+        dup["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already has a transaction waiting"),
+        "{dup}"
+    );
+
+    // 4. Once signer's on-chain nonce advances past 5 (e.g. nonce=6), is_detached_nonce_used -> true.
+    rpc.push_ok("getAccountView", json!({ "data": { "nonce": 6 } }));
+    assert!(module.is_detached_nonce_used(Some(&signer_b58), Some(5)));
+
+    // 5. Detached poll sees running job while still in flight, then delivers result once it lands!
+    let det_running = parse(module.wallet_send_status("detached"));
+    assert_eq!(det_running["ok"], true, "{det_running}");
+    assert_eq!(det_running["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(det_running["jobs"][0]["state"], "running");
+
+    *job_state.lock().unwrap() = WalletSendState::Done(json!({
+        "ok": true,
+        "amount": "100",
+        "amount_display": "100 LEZ",
+        "tx": { "hash": tx_hash }
+    }));
+    let det_done = parse(module.wallet_send_status("detached"));
+    assert_eq!(det_done["ok"], true, "{det_done}");
+    assert_eq!(det_done["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(det_done["jobs"][0]["state"], "done");
+    assert_eq!(det_done["jobs"][0]["result"]["amount_display"], "100 LEZ");
+
+    // Delivered once; subsequent detached poll has empty list.
+    let det_after = parse(module.wallet_send_status("detached"));
+    assert_eq!(det_after["jobs"].as_array().unwrap().len(), 0);
 }

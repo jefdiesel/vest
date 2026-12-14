@@ -161,6 +161,10 @@ pub trait Backend {
     /// LEZ asks the wallet. Defaults to a no-op so existing backends need no change.
     fn set_claim_target(&mut self, _target: [u8; 32]) {}
 
+    /// Clear any previously queued private claim destination so a subsequent claim cannot inherit
+    /// it.
+    fn clear_claim_target(&mut self) {}
+
     /// Explicit public destination account for the next public claim (e.g., a token's dedicated
     /// account in the receiver's wallet when it differs from the schedule's beneficiary). Ignored
     /// for private claims and by backends that do not distinguish destination from beneficiary.

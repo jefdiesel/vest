@@ -103,12 +103,15 @@ Measured 2026-12-14 on `https://testnet.lez.logos.co`, program `Ag79c…`, with 
 | 63 | token | 9,965,887 | 23,574 | 79,915,688 | dry run applies with the client check lifted (the chain's limit) |
 | 64 | token | over 10M cap | 23,937 | *(80,191,496 charged on revert)* | REVERTS (`Execution exceeded its cycle budget`) |
 
-- **Chain limits vs CLI limits:** On the chain, **129 native** and **63 token** schedules apply in
-  one transaction; **130 native** and **64 token** revert (`Execution exceeded its cycle budget`,
-  and a reverted public transaction still pays its fee). The deployed program at `Ag79c…` accepts
-  more than 120 in one transaction, so **120 native** (`MAX_BATCH`) and **60 token**
-  (`MAX_TOKEN_BATCH`) are the CLI's limits — refused before simulating (exit code 7) to leave
-  margin for heavier schedule kinds (cliff, milestone).
+- **Chain limits vs CLI limits vs deployed image bound (V-14):** On the chain, **129 native** and
+  **63 token** schedules apply in one transaction; **130 native** and **64 token** revert
+  (`Execution exceeded its cycle budget`, and a reverted public transaction still pays its fee).
+  The deployed `Ag79c…` guest image (built at commit `657e2f3`) enforces **`MAX_BATCH = 140`** in
+  `vesting-core` (so hand-built batches of 121–140 pass the program's length check and are bounded
+  instead by the chain's 10,000,000-cycle cap at 129 native / 63 token; rebuilding from the current
+  tree where `MAX_BATCH = 120` produces a different image id). **120 native** (`MAX_BATCH`) and
+  **60 token** (`MAX_TOKEN_BATCH`) are the current tree / SDK / CLI limits — refused before
+  simulating (exit code 7) to leave margin for heavier schedule kinds (cliff, milestone).
 - **Native batch cost & real send:** A batch of **120 native** schedules costs **74,151,920 LEZ**
   at head and requires **80,291,640 LEZ** held on the paying account for the fee reserve. In the
   2026-12-14 run, a real batch of **59 native** schedules was sent (`9a970e30…`, block 17247,

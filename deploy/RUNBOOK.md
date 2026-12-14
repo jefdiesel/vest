@@ -43,11 +43,12 @@ v0.4.1 chain, then a create + claim smoke) and `deploy/params.toml` (the templat
 4. **The deployer wallet** (a new folder, mode 700, with its password in a mode-600 file next to
    it; never printed):
    ```
+   LEE_WALLET_PASSWORD="$(cat <dir>/wallet-password)" LEE_WALLET_HOME_DIR=<dir>/wallet vesting --network https://testnet.lez.logos.co --wallet <dir>/wallet wallet init
    LEE_WALLET_PASSWORD="$(cat <dir>/wallet-password)" LEE_WALLET_HOME_DIR=<dir>/wallet vesting --network https://testnet.lez.logos.co --wallet <dir>/wallet wallet account new public
    ```
-   The vesting CLI never prints the new wallet's recovery phrase: the wallet folder and its
-   password are the backup. Fund the payer it prints (an unseen account is paid with
-   `--to-initial-key <its initial key>`).
+   `wallet init` prints the new wallet's recovery phrase **once** with a warning to write it down
+   and store it safely offline; Vest never creates a wallet implicitly. Fund the payer it prints (an
+   unseen account is paid with `--to-initial-key <its initial key>`).
 5. **Params:** copy `deploy/params.toml` next to the wallet, fill `[accounts].payer`,
    `[artifacts]` (the Docker ELFs; `token_elf` too to deploy the token program),
    `[config].token_program` (to pin an existing token program; leave empty to pin the one deployed
@@ -100,6 +101,33 @@ When upgrading an existing updatable Vest deployment in place (keeping the same 
    vesting --profile lez-testnet show-config
    ```
    Confirm `status: initialized` and `token_program: DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD`.
+
+## Before mainnet
+
+The current `lez-testnet` deployment (`Ag79c…`) is deliberately updatable so fixes can ship.
+**Before any deployment that holds real value** (V-01, V-13):
+
+1. **Verify the pinned token program header on chain before and after `init-config`:** read the
+   `program_loader` header of the canonical token program (`programs.token`) on chain and confirm it
+   is a deployed token program, its image id matches the expected reproducible build, and its header
+   is **immutable** (or document its upgrade key holder explicitly). Because `InitConfig` is
+   write-once and cannot inspect the target program's header on chain (V-13), a wrong id permanently
+   disables token schedules on that deployment.
+2. **Verify the ATA program header on chain:** read the `program_loader` header of `programs.ata`
+   and confirm its image id and that it is **immutable** (every public token claim to a fixed
+   receive account lands in an ATA owned by this program).
+3. **Run `init-config` and verify `show-config`:** confirm `(C, V)` is initialized and pins the
+   exact verified canonical token program id.
+4. **Lock the Vest program immutable:** send the `program-loader` lock transaction (or deploy with
+   `--immutable` if `InitConfig` is no longer needed; on LEZ `V`'s key signs `InitConfig`, so
+   deploy → `init-config` → verify → lock `V` immutable). Once locked, no key can replace Vest or
+   touch escrowed funds outside the audited guest code.
+5. **Record the immutable state:** record the Vest program id, its verified reproducible image id
+   (and `deploy/expected-image-ids.txt` entry), the immutability confirmation transactions/block
+   heights for Vest, the canonical token program, and the ATA program in `networks/<network>.json`
+   and the deployment table in `README.md` / `docs/IDL.md`.
+6. **Settle chain timestamp bounds (V-02):** confirm with the LEZ team what bounds consensus
+   enforces on block header timestamps relative to parent blocks and wall time.
 
 ## If something stops
 
