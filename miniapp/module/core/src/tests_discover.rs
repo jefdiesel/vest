@@ -2845,6 +2845,10 @@ fn discover_keeps_following_tip_and_earlier_while_wallet_send_job_is_running() {
                 signer: Some(d.payee.clone()),
                 nonce: Some(1),
                 submitted_at: Some(now_epoch_ms()),
+                included_block: None,
+                confirmations: None,
+                reorged_from: None,
+                needs_chain_refresh: false,
             })),
             refreshed_parent: false,
         },
@@ -3012,4 +3016,198 @@ fn earlier_deployment_uses_range_reads_batching_span_recovery_and_chunk_share() 
         saw_recovered,
         "expected span_cap recovery back to large ranges (>= 50) after passing heavy block: {ranges:?}"
     );
+}
+
+#[test]
+fn pending_send_reorg_included_then_gone_then_re_included_final_at_6_blocks() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Read a complete HTTP/1.1 request (headers + Content-Length body) before replying.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[end..]).to_string()
+    }
+
+    // Scripted chain phase controlled by the test so we can assert every intermediate state:
+    // 0: included in block 16812, tip 16812 (0 deep -> not final)
+    // 1: block 16812 un-done (getTransaction -> null)
+    // 2: re-included in block 16827, tip 16832 (5 deep -> still not final)
+    // 3: re-included in block 16827, tip 16833 (6 deep -> final!)
+    // 4: shutdown
+    let phase = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rpc_url = format!("http://{addr}");
+    let phase_srv = Arc::clone(&phase);
+    let server = std::thread::spawn(move || loop {
+        if phase_srv.load(Ordering::SeqCst) >= 4 {
+            break;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                let req_body = read_http_request(&mut stream);
+                let parsed: Value = serde_json::from_str(&req_body).unwrap_or_default();
+                let method = parsed["method"].as_str().unwrap_or("");
+                let cur = phase_srv.load(Ordering::SeqCst);
+                let result = match (method, cur) {
+                    ("getTransaction", 0) => json!([{"Public": {}}, 16_812]),
+                    ("getLastBlockId", 0) => json!(16_812),
+                    ("getTransaction", 1) => Value::Null,
+                    ("getLastBlockId", 1) => json!(16_812),
+                    ("getTransaction", 2) => json!([{"Public": {}}, 16_827]),
+                    ("getLastBlockId", 2) => json!(16_832),
+                    ("getTransaction", 3) => json!([{"Public": {}}, 16_827]),
+                    ("getLastBlockId", 3) => json!(16_833),
+                    _ => Value::Null,
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "vest-reorg-finality-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tx_hash = "deadbeef0123456789deadbeef0123456789deadbeef0123456789deadbeef01";
+    let signer = names::base58(&[0x44; 32]);
+    let rec = pending_send::PendingSend {
+        job_id: "ws-9".into(),
+        kind: "claim".into(),
+        tx_hash: tx_hash.into(),
+        signer: signer.clone(),
+        nonce: Some(1),
+        submitted_at: 1_765_700_000_000,
+        included_block: None,
+        wallet_dir: "/tmp/reorg-wallet".into(),
+        network_rpc: rpc_url.clone(),
+        schedule_id: Some(0),
+        action_key: pending_send::action_key_claim(0, None),
+        ..Default::default()
+    };
+    pending_send::upsert(&dir, rec).unwrap();
+
+    let mut module = Module::new(&dir);
+    module.set_finality_poll_ms(15);
+    let cfg = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "wallet_dir": "/tmp/reorg-wallet",
+                "rpc": rpc_url,
+                "now": 1_765_700_000_000u64,
+                "accounts": [{ "id": signer, "private": false, "balance": "10000000" }],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cfg["ok"], true, "{cfg}");
+
+    // Helper: poll wallet_send_status until predicate matches or timeout.
+    let wait_for = |module: &mut Module, pred: &dyn Fn(&Value) -> bool| -> Value {
+        let start = std::time::Instant::now();
+        loop {
+            let st = parse(module.wallet_send_status("ws-9"));
+            if pred(&st) {
+                return st;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for status; last={st}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
+
+    // 1. Included in block 16812 (0 blocks deep -> NOT final yet; pending record stays on disk).
+    let st_inc = wait_for(&mut module, &|st| {
+        st["state"] == "running" && st["included_block"].as_u64() == Some(16_812)
+    });
+    assert_eq!(st_inc["confirmations"], 0);
+    assert_eq!(st_inc["finality_depth"], 6);
+    let on_disk = pending_send::find_for_wallet(&dir, "/tmp/reorg-wallet");
+    assert_eq!(on_disk.len(), 1, "pending record must stay until final");
+    assert_eq!(on_disk[0].included_block, Some(16_812));
+
+    // 2. Network un-does block 16812 -> back to waiting (never failed, never deleted from disk).
+    phase.store(1, Ordering::SeqCst);
+    let st_reorg = wait_for(&mut module, &|st| {
+        st["state"] == "running" && st["included_block"].is_null() && st["reorged_from"] == 16_812
+    });
+    assert_eq!(st_reorg["tx_hash"], tx_hash);
+    assert_eq!(st_reorg["refresh_needed"], true);
+    let on_disk_reorg = pending_send::find_for_wallet(&dir, "/tmp/reorg-wallet");
+    assert_eq!(on_disk_reorg.len(), 1);
+    assert_eq!(on_disk_reorg[0].included_block, None);
+
+    // 3. Re-included in block 16827, tip 16832 (5 blocks deep -> STILL not final).
+    phase.store(2, Ordering::SeqCst);
+    let st_reinc = wait_for(&mut module, &|st| {
+        st["state"] == "running"
+            && st["included_block"].as_u64() == Some(16_827)
+            && st["confirmations"].as_u64() == Some(5)
+    });
+    assert!(st_reinc["reorged_from"].is_null());
+    let on_disk_reinc = pending_send::find_for_wallet(&dir, "/tmp/reorg-wallet");
+    assert_eq!(on_disk_reinc.len(), 1);
+    assert_eq!(on_disk_reinc[0].included_block, Some(16_827));
+
+    // 4. Tip reaches 16833 (6 blocks deep) -> NOW final, state == "done", record removed from disk.
+    phase.store(3, Ordering::SeqCst);
+    let st_done = wait_for(&mut module, &|st| st["state"] == "done");
+    assert_eq!(st_done["result"]["tx"]["block"], 16_827);
+    assert_eq!(st_done["tx_hash"], tx_hash);
+    assert!(
+        pending_send::find_for_wallet(&dir, "/tmp/reorg-wallet").is_empty(),
+        "pending record must be removed once final"
+    );
+
+    phase.store(4, Ordering::SeqCst);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

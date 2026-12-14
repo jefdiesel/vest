@@ -32,7 +32,7 @@ being re-measured** (full 2026-12-06 live log in
 | Signal milestone | 75,610 | 672 | 610,256 | from 2026-12-06 on the earlier program, being re-measured |
 | Transfer beneficiary | 77,839 | 700 | 628,312 | from 2026-12-06 on the earlier program, being re-measured |
 | Make irrevocable | 75,236 | 668 | 607,232 | from 2026-12-06 on the earlier program, being re-measured |
-| Create fixed token account (`ata_core::Message::Create`, `CvZx4r…`) | ~61,500 *(est.)* | ~680 *(est.)* | ~497,440 *(est.; ~620,440 reserve)* | estimated at base fee 8 (`names_backend::estimate_ata_create_fee`); CLI `--create` and wallet-folder `token_setup_plan` quote the exact fee via live dry run (`LezBackend::estimate_create_token_account_fee`); live testnet dry-run measurement pending a host with risc0 kernels |
+| Create fixed token account (`ata_core::Message::Create`, `CvZx4r…`) | ~58,223 *(live round 8)* | ~680 | 471,224 *(~587,672 reserve)* | charged on chain in live round 8 at base fee 8 (`names_backend::estimate_ata_create_fee` fallback calibrated to this); CLI `--create` and wallet-folder `token_setup_plan` (`simulate: true`) quote the exact fee via live dry run (`LezBackend::estimate_create_token_account_fee`) |
 
 Notes:
 - **ATA Create (`ata_core::Message::Create`):** One-time public transaction per `(owner, token)`

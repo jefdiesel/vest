@@ -24,6 +24,10 @@ pub struct PendingSend {
     pub signer: String,
     pub nonce: Option<u64>,
     pub submitted_at: u64,
+    /// Block where this transaction was last seen included while waiting for finality
+    /// (`TX_FINALITY_DEPTH` blocks deep). Cleared back to `None` if the block is un-done.
+    #[serde(default)]
+    pub included_block: Option<u64>,
     pub wallet_dir: String,
     pub network_rpc: String,
     pub schedule_id: Option<u64>,
@@ -127,6 +131,31 @@ pub fn upsert(dir: &Path, record: PendingSend) -> Result<(), String> {
     });
     records.push(record);
     save_unlocked(dir, &records)
+}
+
+/// Update `included_block` on a persisted pending send (set to `Some(block)` when seen included,
+/// or back to `None` if an earlier block was un-done by the network).
+pub fn set_included_block(
+    dir: &Path,
+    job_id: &str,
+    tx_hash: Option<&str>,
+    block: Option<u64>,
+) -> Result<(), String> {
+    let _guard = FILE_LOCK.lock().ok();
+    let mut records = load_unlocked(dir);
+    let mut changed = false;
+    for r in &mut records {
+        let same_job = !job_id.is_empty() && r.job_id == job_id;
+        let same_hash = tx_hash.is_some_and(|h| !h.is_empty() && r.tx_hash == h);
+        if (same_job || same_hash) && r.included_block != block {
+            r.included_block = block;
+            changed = true;
+        }
+    }
+    if changed {
+        save_unlocked(dir, &records)?;
+    }
+    Ok(())
 }
 
 /// Remove a pending send from disk once it has landed on chain (applied or reverted).

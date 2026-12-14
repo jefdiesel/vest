@@ -399,18 +399,32 @@ fn execute_with(
                 hash.trim()
             ));
         };
+        let tip = vesting_sdk::lez::fetch_last_block_id(rpc).ok();
+        let is_final = tip.is_some_and(|t| vesting_sdk::lez::is_tx_final(status.block, t));
+        let status_text = if is_final {
+            match status.reverted {
+                Some(true) => "reverted".to_string(),
+                Some(false) => "applied".to_string(),
+                None => "included".to_string(),
+            }
+        } else {
+            match status.reverted {
+                Some(true) => format!("reverted in block {} (not final yet)", status.block),
+                _ => format!("included in block {} (not final yet)", status.block),
+            }
+        };
         let mut lines = vec![
             format!("transaction {}", status.hash),
             format!("block {}", status.block),
-            format!(
-                "status: {}",
-                match status.reverted {
-                    Some(true) => "reverted",
-                    Some(false) => "applied",
-                    None => "included",
-                }
-            ),
+            format!("status: {}", status_text),
         ];
+        if let Some(t) = tip {
+            let depth = vesting_sdk::lez::tx_confirmations(status.block, t);
+            lines.push(format!(
+                "confirmations: {depth} (tip block {t}; final at {})",
+                vesting_sdk::lez::TX_FINALITY_DEPTH
+            ));
+        }
         if let Some(ts) = status.timestamp {
             lines.push(format!("timestamp: {}", render::utc(ts)));
         }
@@ -2142,10 +2156,46 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("(public)")), "{out:?}");
     }
 
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[end..]).to_string()
+    }
+
     #[test]
     fn show_tx_and_not_confirmed_exit_code_2() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
 
         let msg = vesting_sdk::BackendError::NotConfirmed {
             hash: "deadbeef".into(),
@@ -2159,24 +2209,26 @@ mod tests {
         assert_eq!(exit_code_for_error("error: something else"), 1);
 
         // Spin up a tiny one-shot mock JSON-RPC server for two `show-tx` calls:
-        // first null (unconfirmed -> exit 2), second [tx, 16311] (included -> exit 0).
+        // first null (unconfirmed -> exit 2), second [tx, 16311] + tip 16320 (included -> exit 0).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let responses = [
                 r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
                 r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16311]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16320}"#,
             ];
             for body in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let _ = read_full_http_request(&mut stream);
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
                 stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
             }
         });
 
@@ -2195,6 +2247,63 @@ mod tests {
         assert!(
             text.contains("transaction abc123") && text.contains("block 16311"),
             "{text}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn show_tx_says_not_final_yet_until_6_blocks_deep() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // 3 `show-tx` calls (each makes getTransaction + getLastBlockId):
+            // 1) block 16812, tip 16812 (0 deep -> not final yet)
+            // 2) block 16812, tip 16817 (5 deep -> not final yet)
+            // 3) block 16812, tip 16818 (6 deep -> final)
+            let responses = [
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16812}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16817}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16812]}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":16818}"#,
+            ];
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_full_http_request(&mut stream);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let cli = Cli::parse_from(["vesting", "--network", &url, "show-tx", "abc123"]);
+
+        let out_0 = execute(&cli).unwrap().join("\n");
+        assert!(
+            out_0.contains("included in block 16812 (not final yet)"),
+            "expected not final yet at depth 0: {out_0}"
+        );
+
+        let out_5 = execute(&cli).unwrap().join("\n");
+        assert!(
+            out_5.contains("included in block 16812 (not final yet)"),
+            "expected not final yet at depth 5: {out_5}"
+        );
+
+        let out_6 = execute(&cli).unwrap().join("\n");
+        assert!(
+            !out_6.contains("(not final yet)") && out_6.contains("block 16812"),
+            "expected final at depth 6: {out_6}"
         );
         server.join().unwrap();
     }

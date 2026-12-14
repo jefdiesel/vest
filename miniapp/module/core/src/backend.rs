@@ -130,6 +130,7 @@ mod json {
         accounts: Vec<WalletAccount>,
         sponsor: Option<(u128, u128)>,
         submitted_sponsors: Vec<Option<(u128, u128)>>,
+        ata_fee_estimate: Option<vesting_sdk::FeeEstimate>,
     }
 
     impl JsonFileBackend {
@@ -157,7 +158,13 @@ mod json {
                 accounts,
                 sponsor: None,
                 submitted_sponsors: Vec::new(),
+                ata_fee_estimate: None,
             })
+        }
+
+        #[allow(dead_code)]
+        pub fn set_ata_fee_estimate(&mut self, est: Option<vesting_sdk::FeeEstimate>) {
+            self.ata_fee_estimate = est;
         }
 
         pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
@@ -242,6 +249,15 @@ mod json {
             self.state.events.push(hex::encode(bytes));
             self.submitted_sponsors.push(self.sponsor);
             self.flush()
+        }
+
+        fn estimate_create_token_account_fee(
+            &mut self,
+            _owner: AccountId,
+            _definition: AccountId,
+            _fee_payer: AccountId,
+        ) -> Result<Option<vesting_sdk::FeeEstimate>, BackendError> {
+            Ok(self.ata_fee_estimate.clone())
         }
     }
 

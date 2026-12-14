@@ -2663,7 +2663,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.short(L.base58Of(OTHER)) + " · holds 0.000000000000000005 TKNA",
     "Fixed TKNA account · set up on first claim",
     own + " · holds 5 base units of Other",
-    own, "Needs Names Wallet 0.21.0", own,
+    "Checking…", "Needs Names Wallet 0.21.0", own,
     [],
   ]);
   check("0.10.3: after a holding set-up lands, and when a claim takes the rest", [
@@ -2691,7 +2691,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("Logic.tokenPayerStatus("),
     qml.includes("return Logic.toBase(t, root.activeTokenDecimals)"),
     (qml.match(/toBase\([^)]*, 0\)/g) || []).length,
-    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)"),
+    qml.includes("detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob, root.selectedDestAccountHint)"),
     qml.includes("line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token)"),
     qml.indexOf('objectName: "vest.setupDoneLine"') >= 0 && qml.indexOf('objectName: "vest.setupDoneLine"') < qml.indexOf("id: claimSheet"),
     qml.includes("allClaimed: Logic.claimTakesTheRest(s),"),
@@ -5098,7 +5098,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     "You don't have a Names account yet. Press Check claim to set up your fixed Names account (one approval), then claim.",
     true,
-    L.short(L.base58Of(OWNER_A)),
+    "Checking…",
     L.short(L.base58Of(ORD_A)) + " · holds 391 Names",
     true,
     true,
@@ -5617,5 +5617,228 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     true,
     false,
+  ]);
+}
+
+// ── Job O: Live round 8 fixes (Vest 0.11.0) ───────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const txHash = "deadbeef0123456789deadbeef0123456789deadbeef0123456789deadbeef01";
+  const shortTx = L.short(txHash);
+  const sched = {
+    id: 10,
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    claimable_display: "100 Names",
+    token: "22".repeat(32),
+  };
+
+  // Item 1: Un-done block finality text & transitions (included -> gone -> included again).
+  const lineWaiting = L.walletSendingLine(1_000, 16_000, "", "", txHash, 0, 0, 6);
+  const lineIncluded = L.walletSendingLine(1_000, 31_000, "", "", txHash, 16812, 2, 6);
+  const lineBackToWaiting = L.walletSendingLine(1_000, 91_000, "", "", txHash, 0, 0, 6);
+  const lineReIncluded = L.walletSendingLine(1_000, 121_000, "", "", txHash, 16827, 5, 6);
+  const jobIncluded = { kind: "claim", scheduleId: "10", job: "ws-1", txHash, includedBlock: 16812, confirmations: 2, finalityDepth: 6 };
+  const jobReorged = { kind: "claim", scheduleId: "10", job: "ws-1", txHash, includedBlock: 0, confirmations: 0, finalityDepth: 6, reorgedFrom: 16812 };
+  const pollInc = L.walletSendPollAction({ ok: true, state: "running", tx_hash: txHash, included_block: 16812, confirmations: 2, finality_depth: 6 }, 0, true);
+  const pollReorg = L.walletSendPollAction({ ok: true, state: "running", tx_hash: txHash, included_block: null, confirmations: null, finality_depth: 6, reorged_from: 16812, refresh_needed: true }, 0, true);
+
+  check("Job O #1: un-done block shows included (not final yet), then returns to Sent · waiting for the network without failing", [
+    lineWaiting.includes("Sent · transaction " + shortTx + " · waiting for the network"),
+    lineIncluded.includes("Included in block 16,812 (not final yet · 2 of 6 blocks)"),
+    lineIncluded.includes("transaction " + shortTx),
+    lineBackToWaiting.includes("Sent · transaction " + shortTx + " · waiting for the network"),
+    !lineBackToWaiting.toLowerCase().includes("failed"),
+    lineReIncluded.includes("Included in block 16,827 (not final yet · 5 of 6 blocks)"),
+    L.pendingClaimRowPhase(sched, { walletSendJob: jobIncluded }),
+    L.rowState(sched, { walletSendJob: jobIncluded }),
+    L.pendingClaimRowPhase(sched, { walletSendJob: jobReorged }),
+    L.rowState(sched, { walletSendJob: jobReorged }),
+    L.schedulePendingSendNote(sched, jobIncluded, null).includes("included in block 16,812 (not final yet)"),
+    L.schedulePendingSendNote(sched, jobReorged, null).includes("sent · transaction " + shortTx + " · waiting for the network"),
+    pollInc.action,
+    pollInc.includedBlock,
+    pollInc.confirmations,
+    pollReorg.action,
+    pollReorg.includedBlock,
+    pollReorg.reorgedFrom,
+    pollReorg.refreshNeeded,
+    qml.includes("if (next.refreshNeeded || (prevBlk > 0 && nextBlk === 0))"),
+  ], [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    "included",
+    "included in block 16,812 (not final yet)",
+    "sent",
+    "claim sent, waiting for the network",
+    true,
+    true,
+    "running",
+    16812,
+    2,
+    "running",
+    0,
+    16812,
+    true,
+    true,
+  ]);
+
+  // Item 2: Set-up sheet omits "About" when fee is exact (fee_simulated: true), keeps "About" when approximate.
+  const DEF_N = "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk";
+  const ATA_N = "6uZKYX11111111111111111111111111111111111111";
+  const PAYER_N = "EeQRYT111111111111111111111111111111111173AM";
+  const exactSetupOffer = L.ataSetupSheetOffer({
+    name: "Names",
+    definition: DEF_N,
+    account: ATA_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_payer: PAYER_N,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    fee_simulated: true,
+    covered: true,
+  });
+  const approxSetupOffer = L.ataSetupSheetOffer({
+    name: "Names",
+    definition: DEF_N,
+    account: ATA_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_payer: PAYER_N,
+    fee_simulated: false,
+    covered: true,
+  });
+  const exactAddView = L.addTokenPlanView({
+    signer: "wallet",
+    definition: DEF_N,
+    name: "Names",
+    ready: false,
+    account: ATA_N,
+    fee_payer: PAYER_N,
+    fee_payer_balance_display: "10,000,000 LEZ",
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: true,
+    covered: true,
+  }, 0);
+  const approxAddView = L.addTokenPlanView({
+    signer: "names",
+    definition: DEF_N,
+    name: "Names",
+    ready: false,
+    account: ATA_N,
+    fee_payer: PAYER_N,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: false,
+    covered: true,
+  }, 0);
+  check("Job O #2: set-up fee quote is exact when simulated and keeps 'About' when estimated", [
+    exactSetupOffer.feeLine.startsWith("471,224 LEZ (reserves 587,672 LEZ)"),
+    exactSetupOffer.feeLine.toLowerCase().includes("about"),
+    approxSetupOffer.feeLine.startsWith("About 471,224 LEZ (reserves 587,672 LEZ)"),
+    exactAddView.feeLine.startsWith("Network fee: 471,224 LEZ (reserves 587,672 LEZ)"),
+    exactAddView.feeLine.toLowerCase().includes("about"),
+    approxAddView.feeLine.includes("about 471,224 LEZ"),
+    qml.includes('JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })'),
+    qml.includes('JSON.stringify({ definition: t, simulate: true })'),
+  ], [true, false, true, true, false, true, true, true]);
+
+  // Item 3: "New: N schedules from …" clears on every signer change, never shows in read-only, and counts only schedules involving the open wallet.
+  const WALLET_A = "11".repeat(32);
+  const WALLET_B = "22".repeat(32);
+  const CREATOR_X = "33".repeat(32);
+  const SCHED_A = L.fromModule({
+    id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)),
+    creator: CREATOR_X, beneficiary: WALLET_A,
+    total: "100", claimed: "0", claimable: "100", locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const SCHED_B = L.fromModule({
+    id: 2, address: "bb".repeat(32), address_base58: L.base58Of("bb".repeat(32)),
+    creator: CREATOR_X, beneficiary: WALLET_B,
+    total: "100", claimed: "0", claimable: "100", locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const foundMixed = [
+    { id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_A },
+    { id: 1, address: "aa".repeat(32), address_base58: L.base58Of("aa".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_A },
+    { id: 2, address: "bb".repeat(32), address_base58: L.base58Of("bb".repeat(32)), creator: CREATOR_X, beneficiary: WALLET_B },
+  ];
+  const acctsA = [{ id: WALLET_A, base58: L.base58Of(WALLET_A), private: false }];
+  const acctsB = [{ id: WALLET_B, base58: L.base58Of(WALLET_B), private: false }];
+  const openBlock = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const closeBlock3 = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  const chooseNamesBlock = qml.slice(qml.indexOf("function chooseConnectNames("), qml.indexOf("function refresh("));
+  const namesReadBlock = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  check("Job O #3: New banner clears on every signer change, hides in read-only, and counts only open wallet's schedules", [
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], false, []).length,
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsA).map((x) => x.id),
+    L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsB).map((x) => x.id),
+    L.pruneNewFound(foundMixed, [], true, acctsA).map((x) => x.id),
+    L.newLine(L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsA), { [CREATOR_X]: "alice" }),
+    qml.includes("onActiveSignerChanged: newFound = []"),
+    openBlock.includes("newFound = []"),
+    closeBlock3.includes("newFound = []"),
+    chooseNamesBlock.includes("newFound = []"),
+    namesReadBlock.includes("newFound = []"),
+    qml.includes('if (cGen === connGen && hasSigner && r["new"] && r["new"].length)'),
+  ], [
+    0,
+    [1],
+    [2],
+    [1],
+    "New: 1 schedule from alice",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Destination line during claim check after set-up shows fixed account or "Checking…", NEVER the owner address.
+  const OWNER_O4 = "44".repeat(32);
+  const ATA_O4 = "55".repeat(32);
+  const TOK_O4 = "66".repeat(32);
+  const schedO4 = L.fromModule({
+    id: 50,
+    beneficiary: OWNER_O4,
+    token: TOK_O4,
+    token_base58: L.base58Of(TOK_O4),
+    token_name: "Names",
+    total: "100",
+    claimed: "0",
+    claimable: "100",
+    locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true },
+  });
+  const ownerShortO4 = L.short(L.base58Of(OWNER_O4));
+  const ataB58O4 = L.base58Of(ATA_O4);
+  const ataShortO4 = L.short(ataB58O4);
+  check("Job O #4: ownDestinationDetail shows fixed account or 'Checking…' while loading after set-up, never the owner address", [
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ""),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ataB58O4),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, L.base58Of(OWNER_O4)),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, "").includes(ownerShortO4),
+    L.ownDestinationDetail(schedO4, [], false, false, {}, [], "wallet", true, null, ataB58O4).includes(ownerShortO4),
+    L.ownDestinationDetail(L.fromModule({ id: 51, beneficiary: OWNER_O4, token: "LEZ" }), [], false, false, {}, [], "wallet", true, null, ""),
+    qml.includes("readonly property string selectedDestAccountHint:"),
+  ], [
+    "Checking…",
+    ataShortO4,
+    "Checking…",
+    false,
+    false,
+    ownerShortO4,
+    true,
   ]);
 }

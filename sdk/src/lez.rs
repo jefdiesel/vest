@@ -334,6 +334,119 @@ pub struct SubmittedTx {
     pub nonce: Option<u64>,
 }
 
+/// Number of blocks deep a transaction must sit (`tip - block >= TX_FINALITY_DEPTH`) before
+/// Vest treats it as final and removes its pending-send record. Until then, an un-done block
+/// returns the send cleanly to waiting (never resending, never failing).
+pub const TX_FINALITY_DEPTH: u64 = 6;
+
+/// How many blocks have been built on top of `block` at chain `tip`.
+pub fn tx_confirmations(block: u64, tip: u64) -> u64 {
+    tip.saturating_sub(block)
+}
+
+/// Whether a transaction in `block` is final at chain `tip` (`TX_FINALITY_DEPTH` blocks deep).
+pub fn is_tx_final(block: u64, tip: u64) -> bool {
+    tx_confirmations(block, tip) >= TX_FINALITY_DEPTH
+}
+
+/// One observation of a submitted transaction against the chain tip while waiting for finality.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxChainObservation {
+    /// Not currently in any block (either still waiting for first inclusion, or its earlier block
+    /// was un-done by the network).
+    Pending,
+    /// Currently included in `block`, with `confirmations = tip.saturating_sub(block)`.
+    Included {
+        block: u64,
+        tip: u64,
+        confirmations: u64,
+        reverted: Option<bool>,
+    },
+}
+
+/// Outcome once a transaction remains included in a block at least `finality_depth` blocks deep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedTx {
+    pub block: u64,
+    pub tip: u64,
+    pub reverted: Option<bool>,
+}
+
+/// One check step for [`poll_for_tx_finality`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxCheckOutcome {
+    /// Clean chain answer: transaction is not in any block right now.
+    NotInBlock,
+    /// Clean chain answer: transaction is in `block` at chain `tip`.
+    InBlock {
+        block: u64,
+        tip: u64,
+        reverted: Option<bool>,
+    },
+    /// Transient RPC error: keep the previous observation unchanged and retry on the next tick.
+    TransientError,
+}
+
+/// Poll a submitted transaction until it is included in a block at least `finality_depth` blocks
+/// deep (`tip.saturating_sub(block) >= finality_depth`).
+///
+/// - Invokes `on_update` whenever the observed state changes (including when a transaction that
+///   was included disappears because its block was un-done, returning to `Pending`).
+/// - Never resends and never fails when a block is un-done; keeps polling until re-included and
+///   final.
+pub fn poll_for_tx_finality<E, F, U, S>(
+    finality_depth: u64,
+    mut check: F,
+    mut on_update: U,
+    mut sleep: S,
+) -> Result<FinalizedTx, E>
+where
+    F: FnMut() -> Result<TxCheckOutcome, E>,
+    U: FnMut(&TxChainObservation),
+    S: FnMut(u64),
+{
+    let mut last: Option<TxChainObservation> = None;
+    let mut attempt: usize = 0;
+    loop {
+        match check()? {
+            TxCheckOutcome::NotInBlock => {
+                let obs = TxChainObservation::Pending;
+                if last.as_ref() != Some(&obs) {
+                    on_update(&obs);
+                    last = Some(obs);
+                }
+            }
+            TxCheckOutcome::InBlock {
+                block,
+                tip,
+                reverted,
+            } => {
+                let confirmations = tx_confirmations(block, tip);
+                let obs = TxChainObservation::Included {
+                    block,
+                    tip,
+                    confirmations,
+                    reverted,
+                };
+                if last.as_ref() != Some(&obs) {
+                    on_update(&obs);
+                    last = Some(obs);
+                }
+                if confirmations >= finality_depth {
+                    return Ok(FinalizedTx {
+                        block,
+                        tip,
+                        reverted,
+                    });
+                }
+            }
+            TxCheckOutcome::TransientError => {}
+        }
+        sleep(poll_delay_secs(attempt));
+        attempt = attempt.saturating_add(1);
+    }
+}
+
 /// Polling backoff for waiting on a submitted transaction: 5 s, 10 s, then 15 s steady state.
 pub fn poll_delay_secs(attempt: usize) -> u64 {
     match attempt {
@@ -418,6 +531,32 @@ pub fn parse_get_transaction_result(
         .as_u64()
         .ok_or_else(|| format!("getTransaction: expected integer block id, got {}", arr[1]))?;
     Ok(Some((arr[0].clone(), block)))
+}
+
+/// Query `getLastBlockId` on `rpc` (read-only, no wallet needed).
+#[cfg(feature = "guard")]
+pub fn fetch_last_block_id(rpc: &str) -> Result<u64, String> {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLastBlockId",
+        "params": []
+    });
+    let text = ureq::post(rpc)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .map_err(|e| format!("getLastBlockId: {e}"))?
+        .into_string()
+        .map_err(|e| format!("getLastBlockId: {e}"))?;
+    let answer: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("getLastBlockId: {e}"))?;
+    if let Some(err) = answer.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("getLastBlockId: {err}"));
+    }
+    answer
+        .get("result")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("getLastBlockId: expected block number, got {text:.200}"))
 }
 
 /// Query `getTransaction` on `rpc` (read-only, no wallet needed). Returns `Ok(None)` when the
@@ -3300,6 +3439,116 @@ mod tests {
         assert_eq!(delays.len(), 24);
         assert_eq!(&delays[..4], &[5, 10, 15, 15]);
         assert!(delays[2..].iter().all(|&d| d == 15));
+    }
+
+    #[test]
+    fn poll_for_tx_finality_handles_included_gone_re_included_and_final_at_6_blocks() {
+        use super::{
+            is_tx_final, poll_for_tx_finality, tx_confirmations, FinalizedTx, TxChainObservation,
+            TxCheckOutcome, TX_FINALITY_DEPTH,
+        };
+
+        assert_eq!(TX_FINALITY_DEPTH, 6);
+        assert_eq!(tx_confirmations(16_812, 16_812), 0);
+        assert_eq!(tx_confirmations(16_812, 16_817), 5);
+        assert!(!is_tx_final(16_812, 16_817));
+        assert!(is_tx_final(16_812, 16_818));
+
+        let script = vec![
+            // First included in block 16812 (not final yet).
+            TxCheckOutcome::InBlock {
+                block: 16_812,
+                tip: 16_812,
+                reverted: Some(false),
+            },
+            TxCheckOutcome::InBlock {
+                block: 16_812,
+                tip: 16_815,
+                reverted: Some(false),
+            },
+            // Transient RPC error must NOT falsely flip back to Pending.
+            TxCheckOutcome::TransientError,
+            // Network un-does block 16812: transaction is in no block yet.
+            TxCheckOutcome::NotInBlock,
+            TxCheckOutcome::NotInBlock,
+            // Re-included in block 16827, still not final at depth 5.
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_827,
+                reverted: Some(false),
+            },
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_832,
+                reverted: Some(false),
+            },
+            // 6 blocks deep -> final!
+            TxCheckOutcome::InBlock {
+                block: 16_827,
+                tip: 16_833,
+                reverted: Some(false),
+            },
+        ];
+        let mut idx = 0usize;
+        let mut seen = Vec::new();
+        let mut sleeps = Vec::new();
+        let finalized: FinalizedTx = poll_for_tx_finality::<String, _, _, _>(
+            TX_FINALITY_DEPTH,
+            || {
+                let item = script[idx].clone();
+                idx += 1;
+                Ok(item)
+            },
+            |obs| seen.push(obs.clone()),
+            |secs| sleeps.push(secs),
+        )
+        .unwrap();
+
+        assert_eq!(
+            finalized,
+            FinalizedTx {
+                block: 16_827,
+                tip: 16_833,
+                reverted: Some(false),
+            }
+        );
+        assert_eq!(
+            seen,
+            vec![
+                TxChainObservation::Included {
+                    block: 16_812,
+                    tip: 16_812,
+                    confirmations: 0,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_812,
+                    tip: 16_815,
+                    confirmations: 3,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Pending,
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_827,
+                    confirmations: 0,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_832,
+                    confirmations: 5,
+                    reverted: Some(false),
+                },
+                TxChainObservation::Included {
+                    block: 16_827,
+                    tip: 16_833,
+                    confirmations: 6,
+                    reverted: Some(false),
+                },
+            ]
+        );
+        assert_eq!(sleeps.len(), 7);
     }
 
     #[test]

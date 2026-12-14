@@ -15,6 +15,7 @@ export const NETWORK_WAIT_TIME = "10+ minutes on this network"
 export const USER_READ_TIMEOUT_MS = 60000
 export const USER_READ_TIMEOUT_LINE = "The network did not answer. Try again."
 export const SCAN_FOLLOW_INTERVAL_MS = 30000
+export const TX_FINALITY_DEPTH = 6
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -959,7 +960,8 @@ export function statusLine(s) {
 
 /// Phase of an in-flight claim for schedule `s`:
 /// - `"preparing"` while preparing/signing/proving before a transaction id exists;
-/// - `"sent"` once the transaction id exists (or Names Wallet reported the transaction sent);
+/// - `"included"` when seen included in a block while still checking finality (< 6 blocks deep);
+/// - `"sent"` once the transaction id exists (or after an un-done block returns it to waiting);
 /// - `""` when no claim is pending for `s`.
 export function pendingClaimRowPhase(s, pending) {
     if (!s || !pending) return ""
@@ -968,11 +970,13 @@ export function pendingClaimRowPhase(s, pending) {
     var sendJob = pending.walletSendJob || null
     if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
         && String(sendJob.scheduleId || "") === sid) {
-        return clean(String(sendJob.txHash || "")).trim() !== "" ? "sent" : "preparing"
+        if (clean(String(sendJob.txHash || "")).trim() === "") return "preparing"
+        return Number(sendJob.includedBlock) > 0 ? "included" : "sent"
     }
     var privJob = pending.walletPrivateJob || null
     if (privJob && privJob.job && String(privJob.scheduleId || "") === sid) {
-        return clean(String(privJob.txHash || "")).trim() !== "" ? "sent" : "preparing"
+        if (clean(String(privJob.txHash || "")).trim() === "") return "preparing"
+        return Number(privJob.includedBlock) > 0 ? "included" : "sent"
     }
     var act = pending.pendingAction || null
     if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
@@ -991,6 +995,22 @@ export function pendingClaimRowPhase(s, pending) {
     return ""
 }
 
+function pendingClaimIncludedBlock(s, pending) {
+    if (!s || !pending) return 0
+    var sid = String(s.id == null ? "" : s.id)
+    if (sid === "") return 0
+    var sendJob = pending.walletSendJob || null
+    if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
+        && String(sendJob.scheduleId || "") === sid && Number(sendJob.includedBlock) > 0) {
+        return Number(sendJob.includedBlock)
+    }
+    var privJob = pending.walletPrivateJob || null
+    if (privJob && privJob.job && String(privJob.scheduleId || "") === sid && Number(privJob.includedBlock) > 0) {
+        return Number(privJob.includedBlock)
+    }
+    return 0
+}
+
 /// Whether schedule `s` currently has a pending claim in flight (wallet-folder public/private
 /// claim or Names Wallet sent-waiting claim).
 export function hasPendingClaimForSchedule(s, pending) {
@@ -1001,6 +1021,12 @@ export function rowState(s, pending) {
     s = s || {}
     var phase = pendingClaimRowPhase(s, pending)
     if (phase === "preparing") return "preparing the claim"
+    if (phase === "included") {
+        var blk = pendingClaimIncludedBlock(s, pending)
+        return blk > 0
+            ? "included in block " + grouped(blk) + " (not final yet)"
+            : "claim sent, waiting for the network"
+    }
     if (phase === "sent") return "claim sent, waiting for the network"
     if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
@@ -2038,15 +2064,17 @@ export function ataSetupSheetOffer(info) {
     var payer = String(x.feePayer || x.fee_payer || "").trim()
     var payerBal = String(x.feePayerBalanceDisplay || x.fee_payer_balance_display || "").trim()
     var feeLine = ""
+    var simulated = x.fee_simulated === true || x.feeSimulated === true
     if (feeDisp !== "") {
-        feeLine = "About " + feeDisp
+        feeLine = simulated ? feeDisp : ("About " + feeDisp)
         if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
         if (payer !== "") feeLine += " · paid from " + short(payer) + (payerBal !== "" ? " (holds " + payerBal + ")" : "")
     }
+    var revertLine = x.revert_reason ? ("The network would refuse this set-up: " + clean(x.revert_reason) + ".") : ""
     var shortfallLine = x.covered === false
-        ? ("Needs at least " + (x.shortByDisplay || x.short_by_display || "") + " more LEZ"
-            + (payer !== "" ? " in " + short(payer) : "") + ".")
-        : ""
+        ? (revertLine !== "" ? revertLine : ("Needs at least " + (x.shortByDisplay || x.short_by_display || "") + " more LEZ"
+            + (payer !== "" ? " in " + short(payer) : "") + "."))
+        : revertLine
     var fallback = x.fallbackReason ? namesAtaFallbackLine(label, tokId) : ""
     return {
         title: "Set up your account for " + label,
@@ -2573,9 +2601,10 @@ export function addTokenPlanView(plan, decimals) {
         }
     }
     var stepsLine = "Creates your fixed " + label + " account" + (acct ? " (" + short(acct) + ")" : "") + " in 1 transaction so you can receive " + label + " claims."
+    var simulated = p.fee_simulated === true
     var feeLine = isNames
         ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
-        : "Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ")."
+        : ("Network fee: " + (simulated ? "" : "about ") + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
     var shortfallLine = (!isNames && p.covered === false)
         ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ", needs " + resDisp + ")."
         : (p.revert_reason ? "Simulation reverted: " + clean(p.revert_reason) : "")
@@ -3529,19 +3558,34 @@ export function holdingBalanceClause(holding) {
 
 /// Vest 0.10.3+: the detail of the public claim choice: for a token schedule, names the holding
 /// account with its real balance (or "set up, empty" at 0), or the pending set-up, or notes the
-/// fixed account will be set up on first claim.
-export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured, pendingSend) {
+/// fixed account will be set up on first claim. While `!loaded` on a token schedule, NEVER falls
+/// back to the beneficiary/owner address: shows the known fixed account (`knownDest`), pending
+/// set-up account, or `"Checking…"`.
+export function ownDestinationDetail(s, holdings, loaded, blocked, names, addedTokens, signer, ataConfigured, pendingSend, knownDest) {
     if (!s) return ""
     if (blocked) return "Needs Names Wallet 0.21.0"
     var label = labelled(s.beneficiary, names)
-    if (isNative(s.token) || !loaded) return label
-    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
+    if (isNative(s.token)) return label
     var token = scheduleTokenName(s)
+    var pending = pendingSetupForSchedule(s, pendingSend)
+    if (!loaded) {
+        if (pending) {
+            var pAcct0 = String(pending.account || "").trim()
+            var pTx0 = clean(String(pending.txHash || "")).trim()
+            return (pAcct0 ? short(pAcct0) : "Fixed " + token + " account")
+                + " · being set up" + (pTx0 ? " · transaction " + short(pTx0) : "")
+        }
+        var hint = String(knownDest || "").trim()
+        if (hint !== "" && normalizeAccountKey(hint) !== normalizeAccountKey(s.beneficiary || "")) {
+            return short(base58Of(hint))
+        }
+        return "Checking…"
+    }
+    var existing = findTokenHoldingForSchedule(s, holdings, addedTokens, signer)
     if (existing) {
         var acctLabel = labelled(existing.account || existing.account_base58, names)
         return acctLabel + " · " + holdingBalanceClause(existing)
     }
-    var pending = pendingSetupForSchedule(s, pendingSend)
     if (pending) {
         var pAcct = String(pending.account || "").trim()
         var pTx = clean(String(pending.txHash || "")).trim()
@@ -3946,14 +3990,27 @@ export function walletProvingLine(startedAt, nowMs, note) {
 }
 
 /// Live sending progress line for background wallet-folder sends:
-/// - Once submitted (`txHash` non-empty): shows the short transaction id and plain slow-network
-///   waiting copy ("Sent · transaction <short> · waiting for the network to include it (10+ minutes
-///   on this network). You can close this; Vest keeps checking.").
+/// - Once included in a block (`includedBlock > 0`) before finality (< 6 blocks deep): shows
+///   `"Included in block <N> (not final yet · <c> of 6 blocks) · transaction <short>. Vest keeps checking."`
+/// - Once submitted (`txHash` non-empty, or returned to waiting after an un-done block): shows
+///   `"Sent · transaction <short> · waiting for the network to include it (10+ minutes on this
+///   network). You can close this; Vest keeps checking."`
 /// - Before submission: per-step label (when given) or "Preparing and signing… (about 30 s)",
 ///   plus elapsed time and optional poll retry note.
-export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash) {
+export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash, includedBlock, confirmations, finalityDepth) {
     var hash = clean(String(txHash || "")).trim()
     var extra = note ? clean(String(note)).trim() : ""
+    var blk = Number(includedBlock) || 0
+    if (hash !== "" && blk > 0) {
+        var depth = Number(finalityDepth) > 0 ? Number(finalityDepth) : TX_FINALITY_DEPTH
+        var conf = Math.max(0, Number(confirmations) || 0)
+        var incBase = "Included in block " + grouped(blk)
+            + " (not final yet · " + conf + " of " + depth + " blocks)"
+            + " · transaction " + short(hash)
+            + ". Vest keeps checking."
+            + " Elapsed: " + formatElapsed(startedAt, nowMs) + "."
+        return extra !== "" ? incBase + " " + extra : incBase
+    }
     if (hash !== "") {
         var sentBase = "Sent · transaction " + short(hash)
             + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
@@ -4033,7 +4090,15 @@ export function walletClaimPollAction(r, failures) {
     if (x.ok === true) {
         if (x.status === "done") return { action: "done" }
         if (x.status === "failed") return { action: "failed", error: clean(x.error || "The private claim failed.") }
-        if (x.status === "running") return { action: "running" }
+        if (x.status === "running") return {
+            action: "running",
+            txHash: clean(x.tx_hash || "").trim(),
+            includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+            confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+            finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+            reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+            refreshNeeded: x.refresh_needed === true
+        }
         if (fails + 1 >= WALLET_POLL_MAX_FAILURES) return { action: "giveup", error: WALLET_WRITE_UNCLEAR_LINE }
         return { action: "retry", note: WALLET_POLL_RETRY_LINE }
     }
@@ -4086,6 +4151,11 @@ export function walletSendPollAction(r, failures, hasSubmittedTx) {
             signer: clean(x.signer || "").trim(),
             nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
             submittedAt: num(x.submitted_at),
+            includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+            confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+            finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+            reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+            refreshNeeded: x.refresh_needed === true,
             definition: clean(x.definition || "").trim(),
             owner: clean(x.owner || "").trim(),
             account: clean(x.account || "").trim(),
@@ -4134,6 +4204,11 @@ export function walletSendStartPollAction(r, state, nowMs) {
                 signer: clean(x.signer || "").trim(),
                 nonce: x.nonce !== undefined && x.nonce !== null ? Number(x.nonce) : null,
                 submittedAt: num(x.submitted_at),
+                includedBlock: x.included_block !== undefined && x.included_block !== null ? Number(x.included_block) : 0,
+                confirmations: x.confirmations !== undefined && x.confirmations !== null ? Number(x.confirmations) : 0,
+                finalityDepth: Number(x.finality_depth) > 0 ? Number(x.finality_depth) : TX_FINALITY_DEPTH,
+                reorgedFrom: x.reorged_from !== undefined && x.reorged_from !== null ? Number(x.reorged_from) : 0,
+                refreshNeeded: x.refresh_needed === true,
                 definition: clean(x.definition || "").trim(),
                 owner: clean(x.owner || "").trim(),
                 account: clean(x.account || "").trim(),
@@ -4422,6 +4497,10 @@ export function initialWalletSendJob(token, kind, meta, nowMs) {
         signer: m.signer || "",
         nonce: m.nonce !== undefined ? m.nonce : null,
         submittedAt: m.submittedAt || 0,
+        includedBlock: Number(m.includedBlock) || 0,
+        confirmations: Number(m.confirmations) || 0,
+        finalityDepth: Number(m.finalityDepth) > 0 ? Number(m.finalityDepth) : TX_FINALITY_DEPTH,
+        reorgedFrom: Number(m.reorgedFrom) || 0,
         definition: m.definition || "",
         owner: m.owner || "",
         account: m.account || "",
@@ -4710,25 +4789,74 @@ export function applyClaimResultToSchedules(schedules, scheduleId, claimResult, 
 }
 
 /// Remove entries from the `"New: N schedule"` scan banner once the matching schedule is fully
-/// claimed or closed (Item H).
-export function pruneNewFound(newFound, schedules) {
+/// claimed or closed (Item H), clear completely in read-only view (`hasSigner === false`), keep
+/// only schedules involving the open wallet (`accounts` / `sc.mine`), and deduplicate entries
+/// (Job O #3).
+export function pruneNewFound(newFound, schedules, hasSigner, accounts) {
+    if (hasSigner === false) return []
     var list = Array.isArray(newFound) ? newFound : []
     var all = Array.isArray(schedules) ? schedules : []
-    if (!list.length || !all.length) return list.slice()
+    if (!list.length) return []
+    var acctKeys = {}
+    var hasAcctKeys = false
+    if (Array.isArray(accounts)) {
+        for (var a = 0; a < accounts.length; a++) {
+            var acct = accounts[a]
+            if (!acct) continue
+            var k = normalizeAccountKey(acct.base58 || acct.id || acct.account || "")
+            if (k) { acctKeys[k] = true; hasAcctKeys = true }
+        }
+    }
+    var objInvolvesWallet = function(obj) {
+        if (!obj) return false
+        if (hasAcctKeys) {
+            var roles = [obj.beneficiary, obj.creator, obj.cancel_authority, obj.milestone_authority]
+            for (var r = 0; r < roles.length; r++) {
+                var rk = normalizeAccountKey(roles[r] || "")
+                if (rk && acctKeys[rk]) return true
+            }
+            return false
+        }
+        if (obj.mine && typeof obj.mine === "object") {
+            return !!(obj.mine.beneficiary || obj.mine.creator || obj.mine.cancel_authority || obj.mine.milestone_authority)
+        }
+        return hasSigner !== true
+    }
+    var seen = {}
     return list.filter(function(item) {
         if (!item) return false
         var itemId = item.id !== undefined && item.id !== null ? String(item.id) : ""
         var itemAddr = normalizeAccountKey(item.address_base58 || item.address || "")
+        var dedupKey = itemAddr || itemId
+        if (dedupKey) {
+            if (seen[dedupKey]) return false
+            seen[dedupKey] = true
+        }
+        var matched = null
         for (var i = 0; i < all.length; i++) {
             var sc = all[i]
             if (!sc) continue
             var sameById = itemId !== "" && String(sc.id) === itemId
-            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address || "") === itemAddr
+            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address_base58 || sc.address || "") === itemAddr
             if (sameById || sameByAddr) {
-                if (isFullyClaimed(sc) || isClosed(sc)) return false
-                return true
+                matched = sc
+                break
             }
         }
+        if (matched) {
+            if (isFullyClaimed(matched) || isClosed(matched)) return false
+            if (hasSigner === true || hasAcctKeys) return objInvolvesWallet(matched)
+            return true
+        }
+        if (hasAcctKeys) {
+            var hasRoleField = !!(item.beneficiary || item.creator || item.cancel_authority || item.milestone_authority)
+            if (item.beneficiary || item.cancel_authority || item.milestone_authority) {
+                return objInvolvesWallet(item)
+            }
+            if (all.length > 0) return false
+            return hasRoleField ? objInvolvesWallet(item) : false
+        }
+        if (hasSigner === true && all.length > 0) return false
         return true
     })
 }
@@ -4911,6 +5039,7 @@ export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
     if (walletSendJob && (walletSendJob.job || walletSendJob.pendingStart)) {
         var kind = String(walletSendJob.kind || "")
         var tx = clean(String(walletSendJob.txHash || "")).trim()
+        var blk = Number(walletSendJob.includedBlock) || 0
         var what = kind === "add_token" ? "Set-up"
             : kind === "claim" ? "Claim"
             : kind === "transfer" ? "Transfer"
@@ -4918,6 +5047,9 @@ export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
             : kind === "make_irrevocable" ? "Update"
             : kind === "signal_milestone" ? "Milestone unlock"
             : "Transaction"
+        if (tx !== "" && blk > 0) {
+            return what + " included in block " + grouped(blk) + " (not final yet) · transaction " + short(tx) + ". Vest keeps checking."
+        }
         if (tx !== "") {
             return what + " sent · transaction " + short(tx) + " · waiting for the network. Vest continues by itself."
         }
@@ -4925,6 +5057,10 @@ export function schedulePendingSendNote(s, walletSendJob, walletPrivateJob) {
     }
     if (walletPrivateJob && walletPrivateJob.job) {
         var ptx = clean(String(walletPrivateJob.txHash || "")).trim()
+        var pblk = Number(walletPrivateJob.includedBlock) || 0
+        if (ptx !== "" && pblk > 0) {
+            return "Private claim included in block " + grouped(pblk) + " (not final yet) · transaction " + short(ptx) + ". Vest keeps checking."
+        }
         if (ptx !== "") {
             return "Private claim sent · transaction " + short(ptx) + " · waiting for the network. Vest continues by itself."
         }

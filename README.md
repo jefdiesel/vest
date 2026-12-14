@@ -43,6 +43,16 @@ Vest opens straight into a working read-only view of schedules from the chain, w
 
 Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); upcoming 0.11.0 (unreleased) notes: [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
 
+### Where tokens come from and go to
+
+This is how the chain works. It is the token program's rule on Logos:
+
+- **One token per account.** Each public token account holds only one kind of token.
+- **One fixed account per owner and token.** Each owner has one fixed account for each token. Its address is fixed by the owner and the token.
+- **Public claims.** When you claim a token publicly, Vest sends it to an account in your open wallet that already holds that token. If none holds it yet, Vest uses the beneficiary's fixed account for that token.
+- **One-time set-up.** If the beneficiary's fixed account does not exist yet, Vest sets it up once with one approval (about 471,000 LEZ) before your first claim (about 770,000 LEZ). Later claims for that token go straight to it.
+- **Paying out.** The payer funds token schedules from an ordinary token account — a normal wallet account that holds the token. A fixed account has no key of its own, so it cannot sign a create.
+
 ### CLI quick start (official testnet)
 
 Build the CLI with `--features vesting-cli/lez` (see [Build and test](#build-and-test)), create and fund a public account (`vesting --profile lez-testnet --wallet ./my-wallet wallet account new public`), then:

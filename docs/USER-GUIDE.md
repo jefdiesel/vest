@@ -70,6 +70,16 @@ time.
 
 ---
 
+## Where tokens come from and go to
+
+This is how the chain works. It is the token program's rule on Logos:
+
+- **One token per account.** Each public token account holds only one kind of token.
+- **One fixed account per owner and token.** Each owner has one fixed account for each token. Its address is fixed by the owner and the token.
+- **Public claims.** When you claim a token publicly, Vest sends it to an account in your open wallet that already holds that token. If none holds it yet, Vest uses the beneficiary's fixed account for that token.
+- **One-time set-up.** If the beneficiary's fixed account does not exist yet, Vest sets it up once with one approval (about 471,000 LEZ) before your first claim (about 770,000 LEZ). Later claims for that token go straight to it.
+- **Paying out.** The payer funds token schedules from an ordinary token account — a normal wallet account that holds the token. A fixed account has no key of its own, so it cannot sign a create.
+
 ## Receiving tokens
 
 1. **Open Vest (read-only by default) and choose a signer when ready to claim.** You can browse

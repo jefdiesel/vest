@@ -3456,6 +3456,10 @@ fn close_wallet_and_configure_refuse_while_private_claim_proving() {
         signer: None,
         nonce: None,
         submitted_at: None,
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
     }));
     module.private_claim_jobs.insert(
         "pc-live".to_string(),
@@ -3823,6 +3827,10 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
         signer: None,
         nonce: None,
         submitted_at: None,
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
     }));
     module.wallet_send_jobs.insert(
         "ws-live".to_string(),
@@ -3909,6 +3917,10 @@ fn wallet_send_running_refuses_second_start_and_signer_changes_and_serves_cached
         signer: None,
         nonce: None,
         submitted_at: None,
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
     }));
     module.private_claim_jobs.insert(
         "pc-live".to_string(),
@@ -4268,8 +4280,8 @@ fn wallet_add_token_plan_and_resumable_background_setup() {
     assert_eq!(plan["account"], names::base58(&expected_ata));
     assert_eq!(plan["owner"], names::base58(&owner));
     assert_eq!(plan["fee_payer"], names::base58(&owner));
-    assert_eq!(plan["setup_fee"], "497440");
-    assert_eq!(plan["setup_reserve"], "620440");
+    assert_eq!(plan["setup_fee"], "471224");
+    assert_eq!(plan["setup_reserve"], "587672");
     assert_eq!(plan["covered"], true);
 
     // Run background add_token job (creates fixed ATA in 1 transaction; creates 0 new ordinary accounts).
@@ -4742,6 +4754,10 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
         signer: None,
         nonce: None,
         submitted_at: None,
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
     }));
     module.wallet_send_jobs.insert(
         "ws-busy".to_string(),
@@ -4800,6 +4816,10 @@ fn direct_write_methods_and_import_schedule_refuse_while_wallet_job_runs() {
         signer: None,
         nonce: None,
         submitted_at: None,
+        included_block: None,
+        confirmations: None,
+        reorged_from: None,
+        needs_chain_refresh: false,
     }));
     module.private_claim_jobs.insert(
         "pc-busy".to_string(),
@@ -5061,18 +5081,58 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
     std::fs::create_dir_all(&dir).unwrap();
 
     // Mock JSON-RPC server: returns `null` for getTransaction until `release` flips true,
-    // then returns `[{"Public":{}}, 16500]`.
+    // then returns `[{"Public":{}}, 16500]` for getTransaction and `16506` for getLastBlockId (6 deep).
     let release = Arc::new(AtomicBool::new(false));
     let release_srv = Arc::clone(&release);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
+        use std::net::Shutdown;
         for stream in listener.incoming().flatten() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
             let mut stream = stream;
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_body = String::from_utf8_lossy(&buf[header_end.unwrap_or(buf.len())..]);
             let done = release_srv.load(Ordering::SeqCst);
-            let body = if done {
+            let body = if req_body.contains("getLastBlockId") {
+                if done {
+                    r#"{"jsonrpc":"2.0","id":1,"result":16506}"#
+                } else {
+                    r#"{"jsonrpc":"2.0","id":1,"result":16499}"#
+                }
+            } else if done {
                 r#"{"jsonrpc":"2.0","id":1,"result":[{"Public":{}},16500]}"#
             } else {
                 r#"{"jsonrpc":"2.0","id":1,"result":null}"#
@@ -5083,7 +5143,9 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
                 body
             );
             let _ = stream.write_all(reply.as_bytes());
-            if done {
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            if done && req_body.contains("getLastBlockId") {
                 break;
             }
         }
@@ -5121,6 +5183,7 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
     // Open a fresh Module and configure wallet-folder mode (triggers resume + populates wallet_accounts).
     let rpc = Arc::new(MockRpc::new());
     let mut module = Module::new(&dir);
+    module.set_finality_poll_ms(25);
     module.set_wallet_rpc(RpcClient::new(rpc.clone()));
     let configured = parse(
         module.configure(
@@ -5219,6 +5282,8 @@ fn wallet_send_reopen_resumes_pending_send_attaches_blocks_same_signer_and_lands
         "pending-sends.json must be cleared once the transaction lands"
     );
 
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
     let _ = server.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5705,6 +5770,116 @@ fn job_m_holdings_lists_all_owners_on_first_open_in_bounded_batches_and_setup_pl
     assert_eq!(plan_3["is_ata"], false, "{plan_3}");
     assert_eq!(plan_3["balance"], "997872", "{plan_3}");
     assert_eq!(plan_3["balance_display"], "997,872 Names", "{plan_3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_o_token_setup_plan_simulates_exact_fee_when_requested_and_keeps_fast_path_otherwise() {
+    let _serial = lock();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-o-setup-fee-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_def = [0x93u8; 32];
+    let owner = [0x94u8; 32];
+    let def_b58 = names::base58(&tok_def);
+
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": names::base58(&own), "floor_block": 1 },
+                "token": names::base58(&tok_prog),
+                "ata": "6mQ47y5C6cH5a4T2kQ2cN5Q8r3p6L9m2N5p8Q1r4S7t"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = Module::new(&dir);
+    module.set_wallet_rpc(RpcClient::new(rpc.clone()));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "network_file": net_file.display().to_string(),
+                "accounts": [{ "id": names::base58(&owner), "private": false, "balance": "10000000" }]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    // Seed the test wallet backend with an exact simulated ATA Create fee (471,224 LEZ).
+    if let AppBackend::Wallet(ref mut b) = module.client.as_mut().unwrap().backend_mut() {
+        b.set_ata_fee_estimate(Some(vesting_sdk::FeeEstimate {
+            fee: 471_224,
+            reserve: 587_672,
+            payer: FeePayer::Caller,
+            available: Some(9_500_000),
+            revert_reason: None,
+        }));
+    }
+
+    // 1. Background destination check (`simulate` omitted / false): skips simulation, uses calibrated head-base-fee estimate.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    rpc.push_ok("getAccountView", Value::Null); // owner ordinary holding
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA holding
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    let fast = parse(module.token_setup_plan(
+        &json!({ "definition": def_b58, "owner": names::base58(&owner) }).to_string(),
+    ));
+    assert_eq!(fast["ok"], true, "{fast}");
+    assert_eq!(fast["ready"], false, "{fast}");
+    assert_eq!(fast["fee_simulated"], false, "{fast}");
+    assert_eq!(fast["setup_fee"], "471224", "{fast}");
+    assert_eq!(fast["setup_reserve"], "587672", "{fast}");
+
+    // 2. Interactive sheet (`simulate: true`): runs exact dry run and reports `fee_simulated: true`.
+    rpc.push_ok("getAccountView", config_answer(&own, &tok_prog));
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok("getAccountView", Value::Null);
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 10, "base_fee_stor": 10 } }),
+    );
+    let exact = parse(
+        module.token_setup_plan(
+            &json!({ "definition": def_b58, "owner": names::base58(&owner), "simulate": true })
+                .to_string(),
+        ),
+    );
+    assert_eq!(exact["ok"], true, "{exact}");
+    assert_eq!(exact["ready"], false, "{exact}");
+    assert_eq!(exact["fee_simulated"], true, "{exact}");
+    assert_eq!(exact["setup_fee"], "471224", "{exact}");
+    assert_eq!(exact["setup_fee_display"], "471,224 LEZ", "{exact}");
+    assert_eq!(exact["setup_reserve"], "587672", "{exact}");
+    assert_eq!(exact["fee_payer_balance"], "9500000", "{exact}");
+    assert_eq!(exact["covered"], true, "{exact}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -810,11 +810,13 @@ pub(crate) fn estimate_holding_setup_fee(base_fee_exec: u128, base_fee_stor: u12
 
 /// Estimated `(fee, reserve)` for `ata_core::Message::Create` (creates the fixed token account
 /// PDA and chains to `token_core::Message::InitializeHolding`).
-/// In wallet-folder mode, `LezBackend::estimate_create_token_account_fee` runs a live dry run;
-/// this head-base-fee estimate (~61,500 cycles / 680 bytes; ~497,440 LEZ fee / ~620,440 reserve
-/// at base fee 8) is used when no local wallet dry run is available (Names Wallet mode / tests).
+/// In wallet-folder mode, `token_setup_plan` with `simulate: true` runs a live dry run via
+/// `LezBackend::estimate_create_token_account_fee` for the exact fee. This head-base-fee estimate
+/// (calibrated to the live round-8 on-chain charge of 471,224 LEZ at base fee 8: 58,223 cycles +
+/// 680 wire bytes; reserve 587,672 LEZ) is used when no local wallet dry run is available
+/// (Names Wallet mode or fallback).
 pub(crate) fn estimate_ata_create_fee(base_fee_exec: u128, base_fee_stor: u128) -> (u128, u128) {
-    fee_and_reserve(61_500, 680, base_fee_exec, base_fee_stor)
+    fee_and_reserve(58_223, 680, base_fee_exec, base_fee_stor)
 }
 
 /// Estimated `(fee, reserve)` for a public native LEZ transfer (`native_token::Message::Transfer`).

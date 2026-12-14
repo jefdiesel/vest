@@ -60,8 +60,9 @@ Item {
     readonly property bool walletFolderLocked: walletFolderMode && !walletFolderOpen && info.wallet_locked === true
     // "" (read-only) | "names" | "wallet"
     readonly property string activeSigner: walletFolderOpen ? "wallet" : (namesState === "connected" && !walletFolderMode ? "names" : "")
+    onActiveSignerChanged: newFound = []
     readonly property bool hasSigner: activeSigner !== ""
-    onHasSignerChanged: invalidateReceiverDest(hasSigner)
+    onHasSignerChanged: { newFound = []; invalidateReceiverDest(hasSigner) }
     function isWalletSigner() { return activeSigner === "wallet" }
     property bool walletSetupOpen: false       // inline folder setup inside the top banner
     property bool settingsWalletExpanded: false // LEZ wallet folder panel open in Settings
@@ -288,12 +289,13 @@ Item {
     // R6-8: Claimable or Unvested is empty but the first scan still runs: say so, not "nothing".
     readonly property bool receiveScanWaiting: receiving && chainOpen && !scanDone
         && (tab === "claimable" ? claimableSchedules.length === 0 : unvestedSchedules.length === 0 && closedSchedules.length === 0)
+    readonly property var activeSignerAccounts: activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts
     readonly property string actingForText: hasSigner ? Logic.actingForLine(
         activeSigner === "names" && grantedAccounts.length ? grantedAccounts : accounts,
         names,
         cCreator ? [cCreator] : []
     ) : ""
-    readonly property string newText: Logic.newLine(Logic.pruneNewFound(newFound, schedules), names)
+    readonly property string newText: hasSigner ? Logic.newLine(Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts), names) : ""
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded)
@@ -353,6 +355,11 @@ Item {
     readonly property bool isTokenSelected: !!(selected && !Logic.isNative(selected.token))
     readonly property var selectedDestPlan: (hasSigner && isTokenSelected && !Logic.isEarlier(selected))
         ? (receiverDestCache[Logic.receiverDestKey(selected)] || null) : null
+    readonly property string selectedDestAccountHint: (selected && isTokenSelected)
+        ? ((setupDone && String(setupDone.id) === String(selected.id) && setupDone.account)
+            ? setupDone.account
+            : (selectedDestPlan && selectedDestPlan.account ? selectedDestPlan.account : ""))
+        : ""
     readonly property var effectiveSelectedHoldings: Logic.holdingsWithDestPlan(selected, selectedHoldings, selectedDestPlan)
     readonly property bool effectiveSelectedLoaded: Logic.isDestPlanLoaded(selected, selectedDestPlan, selectedHoldings !== null)
     readonly property string effectiveSelectedError: Logic.destPlanError(selected, selectedDestPlan, tokenHoldingsError)
@@ -579,14 +586,14 @@ Item {
             return
         }
         addTokenSheet = Object.assign({}, addTokenSheet, { input: t, checking: true, checkStartedAt: Date.now(), plan: null, error: "" })
-        call("token_setup_plan", [t], function(r) {
+        call("token_setup_plan", [JSON.stringify({ definition: t, simulate: true })], function(r) {
             if (!addTokenSheet || addTokenSheet.input !== t) return
             if (!r.ok) {
                 addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, checkStartedAt: 0, plan: null, error: r.error || "Couldn't check this token." })
                 return
             }
             addTokenSheet = Object.assign({}, addTokenSheet, { checking: false, checkStartedAt: 0, plan: r, error: "" })
-        }, 60000)
+        }, 120000)
     }
 
     function confirmAddToken() {
@@ -835,7 +842,8 @@ Item {
         var gen = receiverDestGen
         var cGen = connGen
         var next = Object.assign({}, receiverDestCache)
-        next[key] = { loading: true, loaded: false, error: "" }
+        var prevAcct = (cur && cur.account) ? cur.account : ""
+        next[key] = { loading: true, loaded: false, error: "", account: prevAcct }
         receiverDestCache = next
         call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
             if (gen !== root.receiverDestGen || !Logic.answerCurrent(cGen, root.connGen, root.hasSigner)) return
@@ -888,6 +896,7 @@ Item {
 
     function namesAccountsRead(granted) {
         stopBalanceRetry()
+        newFound = []
         walletSwitchPending = true
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
         root.grantedAccounts = Logic.grantedRows(granted)
@@ -1080,6 +1089,7 @@ Item {
             accountsRetryCount = 0
             accountsRetryTimer.stop()
             connGen += 1
+            newFound = []
             walletSwitchPending = true
             invalidateReceiverDest(false)
             var gotWalletAccounts = Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0
@@ -1159,6 +1169,7 @@ Item {
             confirm = null
             sheet = null
             connGen += 1
+            newFound = []
             walletSwitchPending = true
             accounts = []
             accountsLoaded = false
@@ -1235,6 +1246,7 @@ Item {
                 sheet = null
                 if (r.network) info = r
                 connGen += 1
+                newFound = []
                 walletSwitchPending = true
                 accounts = []
                 accountsLoaded = false
@@ -1373,7 +1385,7 @@ Item {
                     hidden: l.hidden || []
                 })
             }
-            newFound = Logic.pruneNewFound(newFound, schedules)
+            newFound = Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts)
             hiddenSchedules = l.hidden || []
             names = l.names || ({})
             learnNames()
@@ -1593,6 +1605,7 @@ Item {
         scanDeferred = false
         scanBusy = true
         var gen = scanGen
+        var cGen = connGen
         call("discover", ["2000"], function(r) {
             root.lastDetail = ""
             scanBusy = false
@@ -1640,7 +1653,8 @@ Item {
             scan = r
             if (r.tip) scanSeen = r
             skippedNonCanonical = r.skipped_non_canonical || []
-            if (r["new"] && r["new"].length) newFound = newFound.concat(r["new"])
+            if (cGen === connGen && hasSigner && r["new"] && r["new"].length)
+                newFound = Logic.pruneNewFound(newFound.concat(r["new"]), schedules, hasSigner, activeSignerAccounts)
             if (r.done) {
                 scanDone = true
                 if (pendingPollDueKind !== "") runNextBackgroundTurn()
@@ -2124,7 +2138,7 @@ Item {
             workingOn = "summary"
             claimCheckStartedAt = Date.now()
             claimCheckLabel = "Checking your token account on the network…"
-            call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58 })], function(r) {
+            call("token_setup_plan", [JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })], function(r) {
                 busy = false
                 workingOn = ""
                 claimCheckStartedAt = 0
@@ -2244,11 +2258,25 @@ Item {
                 startWalletPublicClaimSummary(s, "Public/" + r.account, r.account, { label: label, tx: prevTx, account: r.account })
                 return
             }
-            var offer = Logic.ataSetupSheetOffer(r)
+            var mergedPlan = r
+            if (root.confirm.plan && root.confirm.plan.fee_simulated === true && r.fee_simulated !== true) {
+                mergedPlan = Object.assign({}, r, {
+                    setup_fee: root.confirm.plan.setup_fee,
+                    setup_fee_display: root.confirm.plan.setup_fee_display,
+                    setup_reserve: root.confirm.plan.setup_reserve,
+                    setup_reserve_display: root.confirm.plan.setup_reserve_display,
+                    fee_simulated: true,
+                    revert_reason: root.confirm.plan.revert_reason,
+                    covered: root.confirm.plan.covered,
+                    short_by: root.confirm.plan.short_by,
+                    short_by_display: root.confirm.plan.short_by_display
+                })
+            }
+            var offer = Logic.ataSetupSheetOffer(mergedPlan)
             root.confirm = Object.assign({}, root.confirm, {
-                plan: r,
+                plan: mergedPlan,
                 offer: offer,
-                feePayer: r.fee_payer || root.confirm.feePayer,
+                feePayer: mergedPlan.fee_payer || root.confirm.feePayer,
                 feeText: offer.feeLine,
                 fee: { ok: offer.canProceed, message: offer.shortfallLine }
             })
@@ -2580,6 +2608,10 @@ Item {
                     signer: r.signer ? String(r.signer) : "",
                     nonce: r.nonce !== undefined && r.nonce !== null ? Number(r.nonce) : null,
                     submittedAt: Number(r.submitted_at) || 0,
+                    includedBlock: r.included_block !== undefined && r.included_block !== null ? Number(r.included_block) : 0,
+                    confirmations: r.confirmations !== undefined && r.confirmations !== null ? Number(r.confirmations) : 0,
+                    finalityDepth: Number(r.finality_depth) > 0 ? Number(r.finality_depth) : Logic.TX_FINALITY_DEPTH,
+                    reorgedFrom: r.reorged_from !== undefined && r.reorged_from !== null ? Number(r.reorged_from) : 0,
                     definition: r.definition ? String(r.definition) : "",
                     owner: r.owner ? String(r.owner) : "",
                     account: r.account ? String(r.account) : "",
@@ -2634,6 +2666,10 @@ Item {
                         signer: recovery.signer || j.signer || "",
                         nonce: recovery.nonce !== null && recovery.nonce !== undefined ? recovery.nonce : j.nonce,
                         submittedAt: recovery.submittedAt || j.submittedAt || 0,
+                        includedBlock: recovery.includedBlock || 0,
+                        confirmations: recovery.confirmations || 0,
+                        finalityDepth: recovery.finalityDepth || Logic.TX_FINALITY_DEPTH,
+                        reorgedFrom: recovery.reorgedFrom || 0,
                         definition: recovery.definition || j.definition || "",
                         owner: recovery.owner || j.owner || "",
                         account: recovery.account || j.account || "",
@@ -2669,13 +2705,22 @@ Item {
                 var nextSigner = next.signer || j.signer || ""
                 var nextNonce = next.nonce !== null && next.nonce !== undefined ? next.nonce : j.nonce
                 var nextSub = next.submittedAt || j.submittedAt || 0
-                if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "") || nextTx !== (j.txHash || "") || nextSigner !== (j.signer || "") || nextNonce !== j.nonce || nextSub !== (j.submittedAt || 0)) {
+                var prevBlk = Number(j.includedBlock) || 0
+                var nextBlk = Number(next.includedBlock) || 0
+                var nextConf = Number(next.confirmations) || 0
+                var nextDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
+                var nextReorg = Number(next.reorgedFrom) || 0
+                if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "") || nextTx !== (j.txHash || "") || nextSigner !== (j.signer || "") || nextNonce !== j.nonce || nextSub !== (j.submittedAt || 0) || nextBlk !== prevBlk || nextConf !== (Number(j.confirmations) || 0) || nextReorg !== (Number(j.reorgedFrom) || 0)) {
                     walletSendJob = Object.assign({}, j, {
                         stepLabel: nextStep,
                         txHash: nextTx,
                         signer: nextSigner,
                         nonce: nextNonce,
                         submittedAt: nextSub,
+                        includedBlock: nextBlk,
+                        confirmations: nextConf,
+                        finalityDepth: nextDepth,
+                        reorgedFrom: nextReorg,
                         definition: next.definition || j.definition || "",
                         owner: next.owner || j.owner || "",
                         account: next.account || j.account || "",
@@ -2683,6 +2728,9 @@ Item {
                         pollNote: "",
                         pollFailures: 0
                     })
+                }
+                if (next.refreshNeeded || (prevBlk > 0 && nextBlk === 0)) {
+                    readChain(true)
                 }
                 walletSendPollTimer.interval = Logic.walletSendPollInterval(Date.now() - j.startedAt)
                 walletSendPollTimer.restart()
@@ -2823,6 +2871,10 @@ Item {
                     allClaimed: false,
                     startedAt: startedAt,
                     txHash: r.tx_hash ? String(r.tx_hash) : "",
+                    includedBlock: r.included_block !== undefined && r.included_block !== null ? Number(r.included_block) : 0,
+                    confirmations: r.confirmations !== undefined && r.confirmations !== null ? Number(r.confirmations) : 0,
+                    finalityDepth: Number(r.finality_depth) > 0 ? Number(r.finality_depth) : Logic.TX_FINALITY_DEPTH,
+                    reorgedFrom: r.reorged_from !== undefined && r.reorged_from !== null ? Number(r.reorged_from) : 0,
                     pollNote: "",
                     pollFailures: 0
                 }
@@ -2850,9 +2902,25 @@ Item {
             if (!walletPrivateJob || walletPrivateJob.job !== j.job) { Qt.callLater(root.runNextBackgroundTurn); return }
             var next = Logic.walletClaimPollAction(r, j.pollFailures || 0)
             if (next.action === "running") {
-                var nextTx = r.tx_hash ? String(r.tx_hash) : (j.txHash || "")
-                if (j.pollNote || j.pollFailures || nextTx !== (j.txHash || "")) {
-                    walletPrivateJob = Object.assign({}, j, { txHash: nextTx, pollNote: "", pollFailures: 0 })
+                var nextTx = next.txHash || (r.tx_hash ? String(r.tx_hash) : (j.txHash || ""))
+                var prevPBlk = Number(j.includedBlock) || 0
+                var nextPBlk = Number(next.includedBlock) || 0
+                var nextPConf = Number(next.confirmations) || 0
+                var nextPDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
+                var nextPReorg = Number(next.reorgedFrom) || 0
+                if (j.pollNote || j.pollFailures || nextTx !== (j.txHash || "") || nextPBlk !== prevPBlk || nextPConf !== (Number(j.confirmations) || 0) || nextPReorg !== (Number(j.reorgedFrom) || 0)) {
+                    walletPrivateJob = Object.assign({}, j, {
+                        txHash: nextTx,
+                        includedBlock: nextPBlk,
+                        confirmations: nextPConf,
+                        finalityDepth: nextPDepth,
+                        reorgedFrom: nextPReorg,
+                        pollNote: "",
+                        pollFailures: 0
+                    })
+                }
+                if (next.refreshNeeded || (prevPBlk > 0 && nextPBlk === 0)) {
+                    readChain(true)
                 }
                 walletPrivatePollTimer.restart()
                 Qt.callLater(root.runNextBackgroundTurn)
@@ -3812,7 +3880,7 @@ Item {
                     objectName: "vest.walletProvingResumeLine"
                     text: root.walletPrivateJob !== null
                         ? (root.walletPrivateJob.txHash
-                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash)
+                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
                             : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                         : ""
                     color: look.ink
@@ -4429,7 +4497,7 @@ Item {
                         enabled: root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === ""
                         Layout.fillWidth: true
                         label: root.isTokenSelected ? ("Public · " + Logic.scheduleTokenName(root.selected) + " account") : "My public account"
-                        detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob)
+                        detail: Logic.ownDestinationDetail(root.selected, root.effectiveSelectedHoldings, root.effectiveSelectedLoaded, root.publicTokenClaimBlocked, root.names, root.addedTokens, root.activeSigner, root.ataConfigured, root.walletSendJob, root.selectedDestAccountHint)
                         chosen: root.claimDest === "public" && !root.publicTokenClaimBlocked && (root.isTokenSelected ? !!(root.receiverToken && root.receiverToken.ready) : root.slotTakenText === "")
                         opacity: root.publicTokenClaimBlocked || (root.isTokenSelected ? !(root.receiverToken && root.receiverToken.ready) : root.slotTakenText !== "") ? 0.5 : 1
                         onPressed: if (!root.publicTokenClaimBlocked) root.claimDest = "public"
@@ -4699,7 +4767,7 @@ Item {
                         visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId
                         text: root.walletPrivateJob !== null
                             ? (root.walletPrivateJob.txHash
-                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash)
+                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
                                 : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                             : ""
                         color: look.ink
@@ -6231,7 +6299,7 @@ Item {
         spacing: 4
         Body {
             objectName: wss.lineObjectName
-            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash) : ""
+            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash, wss.job.includedBlock, wss.job.confirmations, wss.job.finalityDepth) : ""
             color: root.look.ink
             font.weight: Font.Medium
         }

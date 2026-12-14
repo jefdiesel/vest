@@ -278,6 +278,10 @@ enum PrivateClaimState {
         signer: Option<String>,
         nonce: Option<u64>,
         submitted_at: Option<u64>,
+        included_block: Option<u64>,
+        confirmations: Option<u64>,
+        reorged_from: Option<u64>,
+        needs_chain_refresh: bool,
     },
     Done(Value),
     Failed {
@@ -303,6 +307,10 @@ enum WalletSendState {
         signer: Option<String>,
         nonce: Option<u64>,
         submitted_at: Option<u64>,
+        included_block: Option<u64>,
+        confirmations: Option<u64>,
+        reorged_from: Option<u64>,
+        needs_chain_refresh: bool,
     },
     Done(Value),
     Failed(Value),
@@ -436,6 +444,9 @@ pub struct Module {
     /// Tests: count simulated Step 1 transfers across parent and worker threads.
     #[cfg(test)]
     test_setup_transfers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Tests: override finality polling delay (milliseconds) so reorg tests run quickly.
+    #[cfg(test)]
+    finality_poll_ms: Option<u64>,
 }
 
 fn ok(mut value: Value) -> String {
@@ -661,7 +672,15 @@ impl Module {
             )),
             #[cfg(test)]
             test_setup_transfers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            finality_poll_ms: None,
         }
+    }
+
+    /// Tests: override the finality polling sleep interval in milliseconds.
+    #[cfg(test)]
+    pub fn set_finality_poll_ms(&mut self, ms: u64) {
+        self.finality_poll_ms = Some(ms);
     }
 
     /// Tests: RPC client for wallet-folder token reads (`check_token`, `token_holdings`).
@@ -2498,8 +2517,8 @@ impl Module {
     }
 
     /// Parse `token_setup_plan` input: accepts either a bare token definition address or a JSON
-    /// object `{"definition": "...", "owner": "..."}`.
-    fn parse_token_setup_arg(input: &str) -> Result<(AccountId, Option<AccountId>), String> {
+    /// object `{"definition": "...", "owner": "...", "simulate": true|false}`.
+    fn parse_token_setup_arg(input: &str) -> Result<(AccountId, Option<AccountId>, bool), String> {
         let trimmed = input.trim();
         if trimmed.starts_with('{') {
             let val: Value =
@@ -2522,9 +2541,13 @@ impl Module {
                 ),
                 None => None,
             };
-            return Ok((def, owner));
+            let simulate = val
+                .get("simulate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return Ok((def, owner, simulate));
         }
-        Ok((Self::parse_token_definition_arg(trimmed)?, None))
+        Ok((Self::parse_token_definition_arg(trimmed)?, None, false))
     }
 
     /// Fixed ATA address and on-chain existence for the active wallet's primary public account,
@@ -2729,17 +2752,18 @@ impl Module {
     }
 
     /// Estimate the plan and fee for setting up the fixed token account (ATA) for `definition`
-    /// (and optional `owner` via JSON `{"definition", "owner"}`).
+    /// (and optional `owner` / `simulate` via JSON `{"definition", "owner", "simulate"}`).
     /// Same rule on ALL wallets: if the wallet already holds the token (on `owner`, on the fixed
     /// ATA, or on an existing ordinary account), reports `ready: true`; otherwise shows the token
-    /// id, the deterministic fixed address, and the fee from live head base fees (`getFeeState`).
-    /// Uses direct RPC reads only (0 wallet syncs, 0 dry-run simulations) so interactive "Check
-    /// token" presses answer in ~1–2 s instead of timing out at 26–30 s; `setup_token_worker`
-    /// still runs a live simulation before submitting the transaction.
+    /// id, the deterministic fixed address, and the fee.
+    /// Background destination checks omit `simulate` (0 wallet syncs, 0 dry-run simulations);
+    /// user-facing set-up sheets pass `"simulate": true` so wallet-folder mode runs the exact
+    /// dry run (`LezBackend::estimate_create_token_account_fee`, identical to `pre_claim_summary`)
+    /// and reports `fee_simulated: true` (falling back to head base fees if unavailable).
     pub fn token_setup_plan(&mut self, definition: &str) -> String {
         self.reload_added_tokens_from_disk();
         answer(|| {
-            let (id, explicit_owner) = Self::parse_token_setup_arg(definition)?;
+            let (id, explicit_owner, simulate) = Self::parse_token_setup_arg(definition)?;
             let (canonical, def) = match self.fetch_canonical_token(&id)? {
                 Ok(found) => found,
                 Err(refusal_json) => return Ok(refusal_json),
@@ -2931,7 +2955,7 @@ impl Module {
                 .find(|a| !a.private && a.id == owner)
                 .cloned();
             let owner_bal = owner_acct.as_ref().map(&fresh_balance).unwrap_or(0);
-            let (fee_payer_acct, fee_payer_balance) = match &owner_acct {
+            let (fee_payer_acct, mut fee_payer_balance) = match &owner_acct {
                 Some(o) if owner_bal >= est_reserve => (Some(o.clone()), owner_bal),
                 _ => {
                     let mut best: Option<(WalletAccount, u128)> =
@@ -2950,7 +2974,31 @@ impl Module {
             };
 
             let (setup_fee, setup_reserve, fee_simulated, revert_reason) =
-                (est_fee, est_reserve, false, None::<String>);
+                if simulate && !self.wallet_job_running() {
+                    if let Some(ref payer) = fee_payer_acct {
+                        match self.client().and_then(|c| {
+                            vesting_sdk::Backend::estimate_create_token_account_fee(
+                                c.backend_mut(),
+                                owner,
+                                id,
+                                payer.id,
+                            )
+                            .map_err(|e| e.to_string())
+                        }) {
+                            Ok(Some(sim)) => {
+                                if let Some(avail) = sim.available {
+                                    fee_payer_balance = avail;
+                                }
+                                (sim.fee, sim.reserve, true, sim.revert_reason)
+                            }
+                            Ok(None) | Err(_) => (est_fee, est_reserve, false, None::<String>),
+                        }
+                    } else {
+                        (est_fee, est_reserve, false, None::<String>)
+                    }
+                } else {
+                    (est_fee, est_reserve, false, None::<String>)
+                };
 
             let covered = fee_payer_acct.is_some()
                 && revert_reason.is_none()
@@ -3837,7 +3885,7 @@ impl Module {
             return None;
         }
         let program = dep.program?;
-        let state = discover::ScanState::load_from(&self.dir, scan_file).filter(|s| {
+        let mut state = discover::ScanState::load_from(&self.dir, scan_file).filter(|s| {
             s.program == b58(&program)
                 && (dep.chain_id.is_empty() || dep.chain_id == s.chain_id)
                 && (dep.zone_id.is_empty() || dep.zone_id == s.zone_id)
@@ -3852,12 +3900,13 @@ impl Module {
         let mut hidden = Vec::new();
         let mut partial = false;
         let mut removed = Vec::new();
+        let mut state_dirty = false;
         for &(id, addr) in entries {
             let b58_addr = b58(&addr);
             let is_dirty = self.dirty_schedules.contains(&addr);
-            let known = state.schedules.get(&b58_addr);
+            let known = state.schedules.get(&b58_addr).cloned();
             if !is_dirty {
-                if let Some(k) = known {
+                if let Some(ref k) = known {
                     if let Some(sched) = k.decoded() {
                         if k.is_canonical(canonical_b58.as_deref()) {
                             valid.push((id, sched, Some(addr)));
@@ -3879,11 +3928,23 @@ impl Module {
                 match self.schedule(id) {
                     Ok(sched) => {
                         self.dirty_schedules.remove(&addr);
+                        if let Some(entry) = state.schedules.get_mut(&b58_addr) {
+                            if let Ok(encoded) = borsh::to_vec(&sched) {
+                                let encoded_hex = hex::encode(encoded);
+                                if entry.schedule != encoded_hex {
+                                    entry.schedule = encoded_hex;
+                                    state_dirty = true;
+                                }
+                            }
+                        }
                         valid.push((id, sched, Some(addr)));
                         continue;
                     }
                     Err(e) if Self::is_schedule_gone_error(&e) => {
                         self.dirty_schedules.remove(&addr);
+                        if state.schedules.remove(&b58_addr).is_some() {
+                            state_dirty = true;
+                        }
                         removed.push(b58_addr);
                         continue;
                     }
@@ -3900,6 +3961,9 @@ impl Module {
             } else {
                 partial = true;
             }
+        }
+        if state_dirty {
+            let _ = state.save_to(&self.dir, scan_file);
         }
         Some((valid, hidden, partial, removed))
     }
@@ -4493,6 +4557,10 @@ impl Module {
                 signer: None,
                 nonce: None,
                 submitted_at: None,
+                included_block: None,
+                confirmations: None,
+                reorged_from: None,
+                needs_chain_refresh: false,
             }));
             self.private_claim_jobs.insert(
                 job_id.clone(),
@@ -4522,8 +4590,27 @@ impl Module {
                 .as_ref()
                 .map(|n| n.rpc.clone())
                 .unwrap_or_default();
+            let rpc_for_finality = self
+                .guard
+                .as_ref()
+                .map(|g| g.url().to_string())
+                .unwrap_or_else(|| rpc_for_worker.clone());
+            #[cfg(test)]
+            let finality_poll_ms = self.finality_poll_ms;
+            #[cfg(not(test))]
+            let finality_poll_ms: Option<u64> = None;
             let dir_for_cleanup = dir.clone();
             std::thread::spawn(move || {
+                let template_for_finality = pending_send::PendingSend {
+                    job_id: job_id_for_worker.clone(),
+                    kind: "claim_private".into(),
+                    wallet_dir: wallet_dir_for_worker.clone(),
+                    network_rpc: rpc_for_worker.clone(),
+                    schedule_id: Some(id),
+                    action_key: format!("claim_private:{id}:{target_hex}"),
+                    to: Some(target_hex.clone()),
+                    ..Default::default()
+                };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut worker = Module::new(&dir);
                     worker.is_worker = true;
@@ -4566,19 +4653,169 @@ impl Module {
                     PrivateClaimState::Running { tx_hash, .. } => tx_hash.clone(),
                     _ => None,
                 });
-                let _ = pending_send::remove_by_job_or_hash(
-                    &dir_for_cleanup,
-                    &job_id_for_cleanup,
-                    submitted_hash.as_deref(),
-                );
                 let next = match outcome {
                     Ok(raw) => {
-                        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
+                        let mut parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
                             json!({ "ok": false, "error": "The private claim returned an unreadable reply." })
                         });
                         if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
-                            PrivateClaimState::Done(parsed)
+                            let tx_hash_opt = parsed
+                                .get("tx")
+                                .and_then(|t| t.get("hash"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or(submitted_hash.clone());
+                            let initial_block = parsed
+                                .get("tx")
+                                .and_then(|t| t.get("block"))
+                                .and_then(Value::as_u64);
+                            let should_wait_finality =
+                                tx_hash_opt.as_deref().is_some_and(|h| !h.trim().is_empty())
+                                    && initial_block.is_some()
+                                    && !rpc_for_finality.trim().is_empty()
+                                    && (cfg!(feature = "lez") || finality_poll_ms.is_some());
+                            if should_wait_finality {
+                                let hash = tx_hash_opt.clone().unwrap();
+                                let init_blk = initial_block.unwrap();
+                                let mut rec = template_for_finality;
+                                rec.tx_hash = hash.clone();
+                                rec.included_block = Some(init_blk);
+                                let _ = pending_send::upsert(&dir_for_cleanup, rec);
+                                if let Ok(mut slot) = state.lock() {
+                                    if let PrivateClaimState::Running {
+                                        tx_hash,
+                                        included_block,
+                                        confirmations,
+                                        reorged_from,
+                                        needs_chain_refresh,
+                                        ..
+                                    } = &mut *slot
+                                    {
+                                        *tx_hash = Some(hash.clone());
+                                        *included_block = Some(init_blk);
+                                        *confirmations = Some(0);
+                                        *reorged_from = None;
+                                        *needs_chain_refresh = true;
+                                    }
+                                }
+                                let finalized: Result<vesting_sdk::lez::FinalizedTx, ()> =
+                                    vesting_sdk::lez::poll_for_tx_finality(
+                                        vesting_sdk::lez::TX_FINALITY_DEPTH,
+                                        || Ok(Self::check_tx_on_chain(&rpc_for_finality, &hash)),
+                                        |obs| match obs {
+                                            vesting_sdk::lez::TxChainObservation::Pending => {
+                                                let _ = pending_send::set_included_block(
+                                                    &dir_for_cleanup,
+                                                    &job_id_for_cleanup,
+                                                    Some(hash.as_str()),
+                                                    None,
+                                                );
+                                                if let Ok(mut slot) = state.lock() {
+                                                    if let PrivateClaimState::Running {
+                                                        included_block,
+                                                        confirmations,
+                                                        reorged_from,
+                                                        needs_chain_refresh,
+                                                        ..
+                                                    } = &mut *slot
+                                                    {
+                                                        if let Some(prev) = *included_block {
+                                                            eprintln!(
+                                                                "vesting: private claim tx {} no longer in a block (block {} was un-done); waiting for re-inclusion",
+                                                                hash, prev
+                                                            );
+                                                            *reorged_from = Some(prev);
+                                                        }
+                                                        *included_block = None;
+                                                        *confirmations = None;
+                                                        *needs_chain_refresh = true;
+                                                    }
+                                                }
+                                            }
+                                            vesting_sdk::lez::TxChainObservation::Included {
+                                                block,
+                                                confirmations: conf,
+                                                ..
+                                            } => {
+                                                let _ = pending_send::set_included_block(
+                                                    &dir_for_cleanup,
+                                                    &job_id_for_cleanup,
+                                                    Some(hash.as_str()),
+                                                    Some(*block),
+                                                );
+                                                if let Ok(mut slot) = state.lock() {
+                                                    if let PrivateClaimState::Running {
+                                                        included_block,
+                                                        confirmations,
+                                                        reorged_from,
+                                                        needs_chain_refresh,
+                                                        ..
+                                                    } = &mut *slot
+                                                    {
+                                                        if *included_block != Some(*block) {
+                                                            *needs_chain_refresh = true;
+                                                        }
+                                                        *included_block = Some(*block);
+                                                        *confirmations = Some(*conf);
+                                                        *reorged_from = None;
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        |secs| {
+                                            let dur = match finality_poll_ms {
+                                                Some(ms) => std::time::Duration::from_millis(ms),
+                                                None => std::time::Duration::from_secs(secs),
+                                            };
+                                            std::thread::sleep(dur);
+                                        },
+                                    );
+                                let _ = pending_send::remove_by_job_or_hash(
+                                    &dir_for_cleanup,
+                                    &job_id_for_cleanup,
+                                    Some(hash.as_str()),
+                                );
+                                match finalized {
+                                    Ok(fin) if fin.reverted == Some(true) => {
+                                        PrivateClaimState::Failed {
+                                            error: format!(
+                                                "Transaction {} was included in block {} but reverted.",
+                                                short_code(&hash),
+                                                fin.block
+                                            ),
+                                            code: None,
+                                            detail: None,
+                                        }
+                                    }
+                                    Ok(fin) => {
+                                        if let Some(tx_obj) =
+                                            parsed.get_mut("tx").and_then(Value::as_object_mut)
+                                        {
+                                            tx_obj.insert("block".into(), json!(fin.block));
+                                        }
+                                        PrivateClaimState::Done(parsed)
+                                    }
+                                    Err(()) => PrivateClaimState::Failed {
+                                        error: "Checking the pending transaction stopped unexpectedly."
+                                            .to_string(),
+                                        code: None,
+                                        detail: None,
+                                    },
+                                }
+                            } else {
+                                let _ = pending_send::remove_by_job_or_hash(
+                                    &dir_for_cleanup,
+                                    &job_id_for_cleanup,
+                                    submitted_hash.as_deref(),
+                                );
+                                PrivateClaimState::Done(parsed)
+                            }
                         } else {
+                            let _ = pending_send::remove_by_job_or_hash(
+                                &dir_for_cleanup,
+                                &job_id_for_cleanup,
+                                submitted_hash.as_deref(),
+                            );
                             PrivateClaimState::Failed {
                                 error: parsed
                                     .get("error")
@@ -4593,11 +4830,18 @@ impl Module {
                             }
                         }
                     }
-                    Err(_) => PrivateClaimState::Failed {
-                        error: "Private claim proving stopped unexpectedly.".to_string(),
-                        code: None,
-                        detail: None,
-                    },
+                    Err(_) => {
+                        let _ = pending_send::remove_by_job_or_hash(
+                            &dir_for_cleanup,
+                            &job_id_for_cleanup,
+                            submitted_hash.as_deref(),
+                        );
+                        PrivateClaimState::Failed {
+                            error: "Private claim proving stopped unexpectedly.".to_string(),
+                            code: None,
+                            detail: None,
+                        }
+                    }
                 };
                 if let Ok(mut slot) = state.lock() {
                     *slot = next;
@@ -4664,7 +4908,7 @@ impl Module {
         } else {
             trimmed.to_string()
         };
-        let (schedule_id, started_ms, needs_refresh, running_tx, snapshot) = {
+        let (schedule_id, started_ms, needs_refresh, running_refresh, running_tx, snapshot) = {
             let Some(job) = self.private_claim_jobs.get_mut(&key) else {
                 return json!({
                     "ok": false,
@@ -4673,31 +4917,52 @@ impl Module {
                 })
                 .to_string();
             };
-            let (running_tx, snapshot) = match job.state.lock() {
-                Ok(guard) => match &*guard {
+            let (running_refresh, running_tx, snapshot) = match job.state.lock() {
+                Ok(mut guard) => match &mut *guard {
                     PrivateClaimState::Running {
                         tx_hash,
                         signer,
                         nonce,
                         submitted_at,
-                    } => (
-                        (tx_hash.clone(), signer.clone(), *nonce, *submitted_at),
-                        None,
-                    ),
-                    PrivateClaimState::Done(val) => {
-                        ((None, None, None, None), Some(Ok(val.clone())))
+                        included_block,
+                        confirmations,
+                        reorged_from,
+                        needs_chain_refresh,
+                    } => {
+                        let refresh_flag = *needs_chain_refresh;
+                        *needs_chain_refresh = false;
+                        (
+                            refresh_flag,
+                            (
+                                tx_hash.clone(),
+                                signer.clone(),
+                                *nonce,
+                                *submitted_at,
+                                *included_block,
+                                *confirmations,
+                                *reorged_from,
+                            ),
+                            None,
+                        )
                     }
+                    PrivateClaimState::Done(val) => (
+                        false,
+                        (None, None, None, None, None, None, None),
+                        Some(Ok(val.clone())),
+                    ),
                     PrivateClaimState::Failed {
                         error,
                         code,
                         detail,
                     } => (
-                        (None, None, None, None),
+                        false,
+                        (None, None, None, None, None, None, None),
                         Some(Err((error.clone(), *code, detail.clone()))),
                     ),
                 },
                 Err(_) => (
-                    (None, None, None, None),
+                    false,
+                    (None, None, None, None, None, None, None),
                     Some(Err((
                         "Private claim proving stopped unexpectedly.".to_string(),
                         None,
@@ -4713,6 +4978,7 @@ impl Module {
                 job.schedule_id,
                 job.started_ms,
                 needs_refresh,
+                running_refresh,
                 running_tx,
                 snapshot,
             )
@@ -4720,17 +4986,31 @@ impl Module {
         if needs_refresh {
             self.sync_after_worker();
             self.mark_schedule_dirty(schedule_id);
+        } else if running_refresh {
+            self.forget_reads();
+            self.mark_schedule_dirty(schedule_id);
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
             None => {
-                let (tx_hash, signer, nonce, submitted_at) = running_tx;
+                let (
+                    tx_hash,
+                    signer,
+                    nonce,
+                    submitted_at,
+                    included_block,
+                    confirmations,
+                    reorged_from,
+                ) = running_tx;
                 let mut reply = json!({
                     "job": key,
                     "schedule_id": schedule_id,
                     "status": "running",
                     "started_ms": started_ms,
                     "elapsed_ms": elapsed_ms,
+                    "included_block": included_block,
+                    "confirmations": confirmations,
+                    "finality_depth": vesting_sdk::lez::TX_FINALITY_DEPTH,
                 });
                 if let Some(hash) = tx_hash {
                     reply["tx_hash"] = json!(hash);
@@ -4743,6 +5023,12 @@ impl Module {
                 }
                 if let Some(at) = submitted_at {
                     reply["submitted_at"] = json!(at);
+                }
+                if let Some(prev) = reorged_from {
+                    reply["reorged_from"] = json!(prev);
+                }
+                if running_refresh {
+                    reply["refresh_needed"] = json!(true);
                 }
                 ok(reply)
             }
@@ -4780,6 +5066,21 @@ impl Module {
                 }
                 ok(reply)
             }
+        }
+    }
+
+    fn check_tx_on_chain(rpc_url: &str, hash: &str) -> vesting_sdk::lez::TxCheckOutcome {
+        match vesting_sdk::lez::fetch_tx_status(rpc_url, hash) {
+            Ok(None) => vesting_sdk::lez::TxCheckOutcome::NotInBlock,
+            Ok(Some(status)) => {
+                let tip = vesting_sdk::lez::fetch_last_block_id(rpc_url).unwrap_or(status.block);
+                vesting_sdk::lez::TxCheckOutcome::InBlock {
+                    block: status.block,
+                    tip,
+                    reverted: status.reverted,
+                }
+            }
+            Err(_) => vesting_sdk::lez::TxCheckOutcome::TransientError,
         }
     }
 
@@ -4871,6 +5172,7 @@ impl Module {
                                     signer,
                                     nonce,
                                     submitted_at,
+                                    ..
                                 } = &mut *slot
                                 {
                                     *tx_hash = Some(sub.hash);
@@ -5073,6 +5375,10 @@ impl Module {
                         signer: (!rec.signer.is_empty()).then(|| rec.signer.clone()),
                         nonce: rec.nonce,
                         submitted_at: Some(started_ms),
+                        included_block: rec.included_block,
+                        confirmations: rec.included_block.map(|_| 0),
+                        reorged_from: None,
+                        needs_chain_refresh: false,
                     }));
                 self.private_claim_jobs.insert(
                     rec.job_id.clone(),
@@ -5084,18 +5390,87 @@ impl Module {
                     },
                 );
                 eprintln!(
-                    "vesting: resuming pending private claim tx {} (job={}, signer={}, nonce={:?})",
-                    rec.tx_hash, rec.job_id, rec.signer, rec.nonce
+                    "vesting: resuming pending private claim tx {} (job={}, signer={}, nonce={:?}, included_block={:?})",
+                    rec.tx_hash, rec.job_id, rec.signer, rec.nonce, rec.included_block
                 );
+                let via_rpc = self.rpc_url(&rpc_url).unwrap_or(rpc_url);
+                #[cfg(test)]
+                let finality_poll_ms = self.finality_poll_ms;
+                #[cfg(not(test))]
+                let finality_poll_ms: Option<u64> = None;
                 let dir = self.dir.clone();
                 std::thread::spawn(move || {
-                    let found: Result<vesting_sdk::lez::TxStatus, ()> =
-                        vesting_sdk::lez::poll_for_tx_forever(
-                            || match vesting_sdk::lez::fetch_tx_status(&rpc_url, &rec.tx_hash) {
-                                Ok(status) => Ok(status),
-                                Err(_) => Ok(None),
+                    let found: Result<vesting_sdk::lez::FinalizedTx, ()> =
+                        vesting_sdk::lez::poll_for_tx_finality(
+                            vesting_sdk::lez::TX_FINALITY_DEPTH,
+                            || Ok(Self::check_tx_on_chain(&via_rpc, &rec.tx_hash)),
+                            |obs| match obs {
+                                vesting_sdk::lez::TxChainObservation::Pending => {
+                                    let _ = pending_send::set_included_block(
+                                        &dir,
+                                        &rec.job_id,
+                                        Some(rec.tx_hash.as_str()),
+                                        None,
+                                    );
+                                    if let Ok(mut slot) = state.lock() {
+                                        if let PrivateClaimState::Running {
+                                            included_block,
+                                            confirmations,
+                                            reorged_from,
+                                            needs_chain_refresh,
+                                            ..
+                                        } = &mut *slot
+                                        {
+                                            if let Some(prev) = *included_block {
+                                                eprintln!(
+                                                    "vesting: resumed private claim tx {} no longer in a block (block {} was un-done); waiting for re-inclusion",
+                                                    rec.tx_hash, prev
+                                                );
+                                                *reorged_from = Some(prev);
+                                                *needs_chain_refresh = true;
+                                            }
+                                            *included_block = None;
+                                            *confirmations = None;
+                                        }
+                                    }
+                                }
+                                vesting_sdk::lez::TxChainObservation::Included {
+                                    block,
+                                    confirmations: conf,
+                                    ..
+                                } => {
+                                    let _ = pending_send::set_included_block(
+                                        &dir,
+                                        &rec.job_id,
+                                        Some(rec.tx_hash.as_str()),
+                                        Some(*block),
+                                    );
+                                    if let Ok(mut slot) = state.lock() {
+                                        if let PrivateClaimState::Running {
+                                            included_block,
+                                            confirmations,
+                                            reorged_from,
+                                            needs_chain_refresh,
+                                            ..
+                                        } = &mut *slot
+                                        {
+                                            if *included_block != Some(*block) {
+                                                *needs_chain_refresh = true;
+                                            }
+                                            *included_block = Some(*block);
+                                            *confirmations = Some(*conf);
+                                            *reorged_from = None;
+                                        }
+                                    }
+                                }
                             },
-                            |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                            |secs| {
+                                let dur = match finality_poll_ms {
+                                    Some(ms) => std::time::Duration::from_millis(ms),
+                                    None => std::time::Duration::from_secs(secs),
+                                };
+                                std::thread::sleep(dur);
+                            },
                         );
                     let _ = pending_send::remove_by_job_or_hash(
                         &dir,
@@ -5178,6 +5553,10 @@ impl Module {
                 signer: (!rec.signer.is_empty()).then(|| rec.signer.clone()),
                 nonce: rec.nonce,
                 submitted_at: Some(started_ms),
+                included_block: rec.included_block,
+                confirmations: rec.included_block.map(|_| 0),
+                reorged_from: None,
+                needs_chain_refresh: false,
             }));
             self.wallet_send_jobs.insert(
                 rec.job_id.clone(),
@@ -5196,9 +5575,14 @@ impl Module {
                 },
             );
             eprintln!(
-                "vesting: resuming pending {} tx {} (job={}, signer={}, nonce={:?})",
-                rec.kind, rec.tx_hash, rec.job_id, rec.signer, rec.nonce
+                "vesting: resuming pending {} tx {} (job={}, signer={}, nonce={:?}, included_block={:?})",
+                rec.kind, rec.tx_hash, rec.job_id, rec.signer, rec.nonce, rec.included_block
             );
+            let via_rpc = self.rpc_url(&rpc_url).unwrap_or(rpc_url);
+            #[cfg(test)]
+            let finality_poll_ms = self.finality_poll_ms;
+            #[cfg(not(test))]
+            let finality_poll_ms: Option<u64> = None;
             let dir = self.dir.clone();
             let settings = self.settings.clone();
             let password = self.password.clone();
@@ -5210,13 +5594,77 @@ impl Module {
             let caching = self.caching;
             let token_names = self.token_names.clone();
             std::thread::spawn(move || {
-                let found: Result<vesting_sdk::lez::TxStatus, ()> =
-                    vesting_sdk::lez::poll_for_tx_forever(
-                        || match vesting_sdk::lez::fetch_tx_status(&rpc_url, &rec.tx_hash) {
-                            Ok(status) => Ok(status),
-                            Err(_) => Ok(None),
+                let found: Result<vesting_sdk::lez::FinalizedTx, ()> =
+                    vesting_sdk::lez::poll_for_tx_finality(
+                        vesting_sdk::lez::TX_FINALITY_DEPTH,
+                        || Ok(Self::check_tx_on_chain(&via_rpc, &rec.tx_hash)),
+                        |obs| match obs {
+                            vesting_sdk::lez::TxChainObservation::Pending => {
+                                let _ = pending_send::set_included_block(
+                                    &dir,
+                                    &rec.job_id,
+                                    Some(rec.tx_hash.as_str()),
+                                    None,
+                                );
+                                if let Ok(mut slot) = state.lock() {
+                                    if let WalletSendState::Running {
+                                        included_block,
+                                        confirmations,
+                                        reorged_from,
+                                        needs_chain_refresh,
+                                        ..
+                                    } = &mut *slot
+                                    {
+                                        if let Some(prev) = *included_block {
+                                            eprintln!(
+                                                "vesting: resumed {} tx {} no longer in a block (block {} was un-done); waiting for re-inclusion",
+                                                rec.kind, rec.tx_hash, prev
+                                            );
+                                            *reorged_from = Some(prev);
+                                            *needs_chain_refresh = true;
+                                        }
+                                        *included_block = None;
+                                        *confirmations = None;
+                                    }
+                                }
+                            }
+                            vesting_sdk::lez::TxChainObservation::Included {
+                                block,
+                                confirmations: conf,
+                                ..
+                            } => {
+                                let _ = pending_send::set_included_block(
+                                    &dir,
+                                    &rec.job_id,
+                                    Some(rec.tx_hash.as_str()),
+                                    Some(*block),
+                                );
+                                if let Ok(mut slot) = state.lock() {
+                                    if let WalletSendState::Running {
+                                        included_block,
+                                        confirmations,
+                                        reorged_from,
+                                        needs_chain_refresh,
+                                        ..
+                                    } = &mut *slot
+                                    {
+                                        if *included_block != Some(*block) {
+                                            *needs_chain_refresh = true;
+                                        }
+                                        *included_block = Some(*block);
+                                        *confirmations = Some(*conf);
+                                        *reorged_from = None;
+                                    }
+                                }
+                            }
                         },
-                        |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+                        |secs| {
+                            let dur = match finality_poll_ms {
+                                Some(ms) => std::time::Duration::from_millis(ms),
+                                None => std::time::Duration::from_secs(secs),
+                            };
+                            std::thread::sleep(dur);
+                        },
                     );
                 let _ = pending_send::remove_by_job_or_hash(
                     &dir,
@@ -5226,7 +5674,7 @@ impl Module {
                 let next = match found {
                     Ok(tx_status) if tx_status.reverted == Some(true) => {
                         eprintln!(
-                            "vesting: resumed {} tx {} reverted in block {}",
+                            "vesting: resumed {} tx {} reverted in block {} (final)",
                             rec.kind, rec.tx_hash, tx_status.block
                         );
                         WalletSendState::Failed(json!({
@@ -5242,7 +5690,7 @@ impl Module {
                     }
                     Ok(tx_status) => {
                         eprintln!(
-                            "vesting: resumed {} tx {} landed in block {}",
+                            "vesting: resumed {} tx {} finalized in block {}",
                             rec.kind, rec.tx_hash, tx_status.block
                         );
                         let mut worker = Module::new(&dir);
@@ -5586,6 +6034,10 @@ impl Module {
                 signer: signer_b58.clone(),
                 nonce: None,
                 submitted_at: None,
+                included_block: None,
+                confirmations: None,
+                reorged_from: None,
+                needs_chain_refresh: false,
             }));
             self.wallet_send_jobs.insert(
                 job_id.clone(),
@@ -5620,6 +6072,15 @@ impl Module {
                 .as_ref()
                 .map(|n| n.rpc.clone())
                 .unwrap_or_default();
+            let rpc_for_finality = self
+                .guard
+                .as_ref()
+                .map(|g| g.url().to_string())
+                .unwrap_or_else(|| rpc_for_worker.clone());
+            #[cfg(test)]
+            let finality_poll_ms = self.finality_poll_ms;
+            #[cfg(not(test))]
+            let finality_poll_ms: Option<u64> = None;
             let template = pending_send::PendingSend {
                 job_id: job_id.clone(),
                 kind: canonical_kind.to_string(),
@@ -5627,6 +6088,7 @@ impl Module {
                 signer: signer_b58.clone().unwrap_or_default(),
                 nonce: None,
                 submitted_at: started_ms,
+                included_block: None,
                 wallet_dir: self.settings.wallet_dir.clone(),
                 network_rpc: rpc_for_worker,
                 schedule_id,
@@ -5640,6 +6102,14 @@ impl Module {
                 index: extra_index,
                 new_beneficiary: extra_new_beneficiary,
             };
+            let template_for_finality = template.clone();
+            let settings_for_finality = settings.clone();
+            let password_for_finality = password.clone();
+            #[cfg(not(feature = "lez"))]
+            let expected_pw_for_finality = expected_wallet_password.clone();
+            let wallet_rpc_for_finality = wallet_rpc.clone();
+            let guard_for_finality = guard.clone();
+            let token_names_for_finality = token_names.clone();
             let job_id_for_cleanup = job_id.clone();
             #[cfg(test)]
             let test_fail_next_token_init = std::sync::Arc::clone(&self.test_fail_next_token_init);
@@ -5702,36 +6172,219 @@ impl Module {
                     WalletSendState::Running { tx_hash, .. } => tx_hash.clone(),
                     _ => None,
                 });
-                let _ = pending_send::remove_by_job_or_hash(
-                    &dir_for_cleanup,
-                    &job_id_for_cleanup,
-                    submitted_hash.as_deref(),
-                );
                 let next = match outcome {
                     Ok(raw) => {
-                        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
+                        let mut parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| {
                             json!({ "ok": false, "error": "The transaction returned an unreadable reply." })
                         });
                         if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
-                            if let Some(h) = parsed
+                            let tx_hash_opt = parsed
                                 .get("tx")
                                 .and_then(|t| t.get("hash"))
                                 .and_then(Value::as_str)
-                            {
-                                eprintln!(
-                                    "vesting: confirmed {} tx {} (job={})",
-                                    canonical_kind, h, job_id_for_cleanup
+                                .map(str::to_string)
+                                .or(submitted_hash.clone());
+                            let initial_block = parsed
+                                .get("tx")
+                                .and_then(|t| t.get("block"))
+                                .and_then(Value::as_u64);
+                            let should_wait_finality =
+                                tx_hash_opt.as_deref().is_some_and(|h| !h.trim().is_empty())
+                                    && initial_block.is_some()
+                                    && !rpc_for_finality.trim().is_empty()
+                                    && (cfg!(feature = "lez") || finality_poll_ms.is_some());
+                            if should_wait_finality {
+                                let hash = tx_hash_opt.clone().unwrap();
+                                let init_blk = initial_block.unwrap();
+                                let mut rec = template_for_finality;
+                                rec.tx_hash = hash.clone();
+                                rec.included_block = Some(init_blk);
+                                let _ = pending_send::upsert(&dir_for_cleanup, rec.clone());
+                                if let Ok(mut slot) = state.lock() {
+                                    if let WalletSendState::Running {
+                                        tx_hash,
+                                        included_block,
+                                        confirmations,
+                                        reorged_from,
+                                        needs_chain_refresh,
+                                        ..
+                                    } = &mut *slot
+                                    {
+                                        *tx_hash = Some(hash.clone());
+                                        *included_block = Some(init_blk);
+                                        *confirmations = Some(0);
+                                        *reorged_from = None;
+                                        *needs_chain_refresh = true;
+                                    }
+                                }
+                                let finalized: Result<vesting_sdk::lez::FinalizedTx, ()> =
+                                    vesting_sdk::lez::poll_for_tx_finality(
+                                        vesting_sdk::lez::TX_FINALITY_DEPTH,
+                                        || Ok(Self::check_tx_on_chain(&rpc_for_finality, &hash)),
+                                        |obs| match obs {
+                                            vesting_sdk::lez::TxChainObservation::Pending => {
+                                                let _ = pending_send::set_included_block(
+                                                    &dir_for_cleanup,
+                                                    &job_id_for_cleanup,
+                                                    Some(hash.as_str()),
+                                                    None,
+                                                );
+                                                if let Ok(mut slot) = state.lock() {
+                                                    if let WalletSendState::Running {
+                                                        included_block,
+                                                        confirmations,
+                                                        reorged_from,
+                                                        needs_chain_refresh,
+                                                        ..
+                                                    } = &mut *slot
+                                                    {
+                                                        if let Some(prev) = *included_block {
+                                                            eprintln!(
+                                                                "vesting: {} tx {} no longer in a block (block {} was un-done); waiting for re-inclusion",
+                                                                canonical_kind, hash, prev
+                                                            );
+                                                            *reorged_from = Some(prev);
+                                                        }
+                                                        *included_block = None;
+                                                        *confirmations = None;
+                                                        *needs_chain_refresh = true;
+                                                    }
+                                                }
+                                            }
+                                            vesting_sdk::lez::TxChainObservation::Included {
+                                                block,
+                                                confirmations: conf,
+                                                ..
+                                            } => {
+                                                let _ = pending_send::set_included_block(
+                                                    &dir_for_cleanup,
+                                                    &job_id_for_cleanup,
+                                                    Some(hash.as_str()),
+                                                    Some(*block),
+                                                );
+                                                if let Ok(mut slot) = state.lock() {
+                                                    if let WalletSendState::Running {
+                                                        included_block,
+                                                        confirmations,
+                                                        reorged_from,
+                                                        needs_chain_refresh,
+                                                        ..
+                                                    } = &mut *slot
+                                                    {
+                                                        if *included_block != Some(*block) {
+                                                            *needs_chain_refresh = true;
+                                                        }
+                                                        *included_block = Some(*block);
+                                                        *confirmations = Some(*conf);
+                                                        *reorged_from = None;
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        |secs| {
+                                            let dur = match finality_poll_ms {
+                                                Some(ms) => std::time::Duration::from_millis(ms),
+                                                None => std::time::Duration::from_secs(secs),
+                                            };
+                                            std::thread::sleep(dur);
+                                        },
+                                    );
+                                let _ = pending_send::remove_by_job_or_hash(
+                                    &dir_for_cleanup,
+                                    &job_id_for_cleanup,
+                                    Some(hash.as_str()),
                                 );
+                                match finalized {
+                                    Ok(fin) if fin.reverted == Some(true) => {
+                                        WalletSendState::Failed(json!({
+                                            "ok": false,
+                                            "error": format!(
+                                                "Transaction {} was included in block {} but reverted.",
+                                                short_code(&hash),
+                                                fin.block
+                                            ),
+                                            "tx": { "hash": hash, "block": fin.block },
+                                            "tx_hash": hash,
+                                        }))
+                                    }
+                                    Ok(fin) => {
+                                        eprintln!(
+                                            "vesting: finalized {} tx {} in block {} (job={})",
+                                            canonical_kind, hash, fin.block, job_id_for_cleanup
+                                        );
+                                        if let Some(tx_obj) =
+                                            parsed.get_mut("tx").and_then(Value::as_object_mut)
+                                        {
+                                            tx_obj.insert("block".into(), json!(fin.block));
+                                        }
+                                        if fin.block != init_blk {
+                                            let mut ref_worker = Module::new(&dir_for_cleanup);
+                                            ref_worker.is_worker = true;
+                                            ref_worker.settings = settings_for_finality;
+                                            ref_worker.password = password_for_finality;
+                                            #[cfg(not(feature = "lez"))]
+                                            {
+                                                ref_worker.expected_wallet_password =
+                                                    expected_pw_for_finality;
+                                            }
+                                            ref_worker.wallet_rpc = wallet_rpc_for_finality;
+                                            ref_worker.guard = guard_for_finality;
+                                            ref_worker.guard_local = guard_local;
+                                            ref_worker.caching = caching;
+                                            ref_worker.token_names = token_names_for_finality;
+                                            let refreshed =
+                                                ref_worker.finalize_resumed_send(&rec, fin.block);
+                                            if let (Some(dst), Some(src)) =
+                                                (parsed.as_object_mut(), refreshed.as_object())
+                                            {
+                                                for (k, v) in src {
+                                                    if k != "resumed" {
+                                                        dst.insert(k.clone(), v.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        WalletSendState::Done(parsed)
+                                    }
+                                    Err(()) => WalletSendState::Failed(json!({
+                                        "ok": false,
+                                        "error": "Checking the pending transaction stopped unexpectedly.",
+                                    })),
+                                }
+                            } else {
+                                let _ = pending_send::remove_by_job_or_hash(
+                                    &dir_for_cleanup,
+                                    &job_id_for_cleanup,
+                                    submitted_hash.as_deref(),
+                                );
+                                if let Some(h) = tx_hash_opt.as_deref() {
+                                    eprintln!(
+                                        "vesting: confirmed {} tx {} (job={})",
+                                        canonical_kind, h, job_id_for_cleanup
+                                    );
+                                }
+                                WalletSendState::Done(parsed)
                             }
-                            WalletSendState::Done(parsed)
                         } else {
+                            let _ = pending_send::remove_by_job_or_hash(
+                                &dir_for_cleanup,
+                                &job_id_for_cleanup,
+                                submitted_hash.as_deref(),
+                            );
                             WalletSendState::Failed(parsed)
                         }
                     }
-                    Err(_) => WalletSendState::Failed(json!({
-                        "ok": false,
-                        "error": "Sending the transaction stopped unexpectedly.",
-                    })),
+                    Err(_) => {
+                        let _ = pending_send::remove_by_job_or_hash(
+                            &dir_for_cleanup,
+                            &job_id_for_cleanup,
+                            submitted_hash.as_deref(),
+                        );
+                        WalletSendState::Failed(json!({
+                            "ok": false,
+                            "error": "Sending the transaction stopped unexpectedly.",
+                        }))
+                    }
                 };
                 if let Ok(mut slot) = state.lock() {
                     *slot = next;
@@ -5814,6 +6467,7 @@ impl Module {
             job_token_label,
             started_ms,
             needs_refresh,
+            running_refresh,
             running_progress,
             snapshot,
         ) = {
@@ -5825,8 +6479,8 @@ impl Module {
                 })
                 .to_string();
             };
-            let (running_progress, snapshot) = match job.state.lock() {
-                Ok(guard) => match &*guard {
+            let (running_refresh, running_progress, snapshot) = match job.state.lock() {
+                Ok(mut guard) => match &mut *guard {
                     WalletSendState::Running {
                         step,
                         steps,
@@ -5835,29 +6489,44 @@ impl Module {
                         signer,
                         nonce,
                         submitted_at,
-                    } => (
+                        included_block,
+                        confirmations,
+                        reorged_from,
+                        needs_chain_refresh,
+                    } => {
+                        let refresh_flag = *needs_chain_refresh;
+                        *needs_chain_refresh = false;
                         (
-                            *step,
-                            *steps,
-                            step_label.clone(),
-                            tx_hash.clone(),
-                            signer.clone(),
-                            *nonce,
-                            *submitted_at,
-                        ),
-                        None,
-                    ),
+                            refresh_flag,
+                            (
+                                *step,
+                                *steps,
+                                step_label.clone(),
+                                tx_hash.clone(),
+                                signer.clone(),
+                                *nonce,
+                                *submitted_at,
+                                *included_block,
+                                *confirmations,
+                                *reorged_from,
+                            ),
+                            None,
+                        )
+                    }
                     WalletSendState::Done(val) => (
-                        (None, None, None, None, None, None, None),
+                        false,
+                        (None, None, None, None, None, None, None, None, None, None),
                         Some(Ok(val.clone())),
                     ),
                     WalletSendState::Failed(val) => (
-                        (None, None, None, None, None, None, None),
+                        false,
+                        (None, None, None, None, None, None, None, None, None, None),
                         Some(Err(val.clone())),
                     ),
                 },
                 Err(_) => (
-                    (None, None, None, None, None, None, None),
+                    false,
+                    (None, None, None, None, None, None, None, None, None, None),
                     Some(Err(json!({
                         "ok": false,
                         "error": "Sending the transaction stopped unexpectedly.",
@@ -5878,6 +6547,7 @@ impl Module {
                 job.token_label.clone(),
                 job.started_ms,
                 needs_refresh,
+                running_refresh,
                 running_progress,
                 snapshot,
             )
@@ -5887,12 +6557,27 @@ impl Module {
             if let Some(sid) = schedule_id {
                 self.mark_schedule_dirty(sid);
             }
+        } else if running_refresh {
+            self.forget_reads();
+            if let Some(sid) = schedule_id {
+                self.mark_schedule_dirty(sid);
+            }
         }
         let elapsed_ms = now_epoch_ms().saturating_sub(started_ms);
         match snapshot {
             None => {
-                let (step, steps, step_label, tx_hash, running_signer, nonce, submitted_at) =
-                    running_progress;
+                let (
+                    step,
+                    steps,
+                    step_label,
+                    tx_hash,
+                    running_signer,
+                    nonce,
+                    submitted_at,
+                    included_block,
+                    confirmations,
+                    reorged_from,
+                ) = running_progress;
                 let mut reply = json!({
                     "job": key,
                     "kind": kind,
@@ -5900,6 +6585,9 @@ impl Module {
                     "state": "running",
                     "started_ms": started_ms,
                     "elapsed_ms": elapsed_ms,
+                    "included_block": included_block,
+                    "confirmations": confirmations,
+                    "finality_depth": vesting_sdk::lez::TX_FINALITY_DEPTH,
                 });
                 if let Some(step) = step {
                     reply["step"] = json!(step);
@@ -5921,6 +6609,12 @@ impl Module {
                 }
                 if let Some(at) = submitted_at {
                     reply["submitted_at"] = json!(at);
+                }
+                if let Some(prev) = reorged_from {
+                    reply["reorged_from"] = json!(prev);
+                }
+                if running_refresh {
+                    reply["refresh_needed"] = json!(true);
                 }
                 if let Some(def) = job_def {
                     reply["definition"] = json!(def);
@@ -7627,6 +8321,7 @@ impl Module {
                                 "address": hex::encode(account),
                                 "address_base58": address,
                                 "creator": hex::encode(schedule.creator),
+                                "beneficiary": hex::encode(schedule.beneficiary),
                             }));
                         }
                     }
@@ -7653,6 +8348,7 @@ impl Module {
                             "address": hex::encode(account),
                             "address_base58": address,
                             "creator": hex::encode(schedule.creator),
+                            "beneficiary": hex::encode(schedule.beneficiary),
                         }));
                     }
                 }
@@ -7682,6 +8378,7 @@ impl Module {
                             "address": hex::encode(account),
                             "address_base58": address,
                             "creator": hex::encode(schedule.creator),
+                            "beneficiary": hex::encode(schedule.beneficiary),
                         }));
                     }
                 }
