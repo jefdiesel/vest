@@ -128,7 +128,8 @@
     }
   ],
   "state_types": [
-    "ScheduleState"
+    "ScheduleState",
+    "ConfigState"
   ],
   "events": [
     {
@@ -273,6 +274,24 @@
         {
           "name": "config",
           "type": "account_id"
+        },
+        {
+          "name": "token_program",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "ConfigState",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "tag",
+          "type": "u8"
+        },
+        {
+          "name": "version",
+          "type": "u8"
         },
         {
           "name": "token_program",
