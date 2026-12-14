@@ -11,6 +11,12 @@ use lee_core::account::AccountId;
 
 use crate::Event;
 
+/// SPEL reads one event per `impl VestEvent for <Struct>`; `NAME` is the event name in the
+/// selector `sha256("vesting::<NAME>")[..8]`.
+pub trait VestEvent: BorshSerialize {
+    const NAME: &'static str;
+}
+
 /// Emitted when a vesting schedule is created (`selector = sha256("vesting::Created")[..8]`).
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Created {
@@ -62,4 +68,32 @@ pub struct MadeIrrevocable {
 pub struct ConfigInitialized {
     pub config: AccountId,
     pub token_program: AccountId,
+}
+
+impl VestEvent for Created {
+    const NAME: &'static str = "Created";
+}
+
+impl VestEvent for Claimed {
+    const NAME: &'static str = "Claimed";
+}
+
+impl VestEvent for Cancelled {
+    const NAME: &'static str = "Cancelled";
+}
+
+impl VestEvent for MilestoneSignalled {
+    const NAME: &'static str = "MilestoneSignalled";
+}
+
+impl VestEvent for BeneficiaryTransferred {
+    const NAME: &'static str = "BeneficiaryTransferred";
+}
+
+impl VestEvent for MadeIrrevocable {
+    const NAME: &'static str = "MadeIrrevocable";
+}
+
+impl VestEvent for ConfigInitialized {
+    const NAME: &'static str = "ConfigInitialized";
 }

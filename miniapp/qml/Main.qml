@@ -295,7 +295,7 @@ Item {
         claimRequest: root.claimRequest,
         confirm: root.confirm
     })
-    readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded)
+    readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded, pendingClaimState)
     readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pendingClaimState)
     readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded, pendingClaimState)
     readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner, accountsLoaded, pendingClaimState)
@@ -322,8 +322,8 @@ Item {
     readonly property string newText: hasSigner ? Logic.newLine(Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts), names) : ""
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
-    readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded)
-    readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor)
+    readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded, pendingClaimState)
+    readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor, hasSigner)
     onSelectedChanged: if (selected && hasSigner && receiving) ensureReceiverDest(selected, false)
     readonly property var publicAccounts: accounts.filter(function(a) { return !a["private"] })
     readonly property var privateAccountList: Logic.privateAccounts(accounts)
@@ -523,6 +523,7 @@ Item {
         var bottom = top + receiveDetailCard.height
         var target = Logic.scrollDetailTargetY(top, bottom, page.contentY, page.height, page.contentHeight)
         if (target !== null) page.contentY = target
+        receiveDetailCard.syncAnchor()
     }
 
     /// Select a schedule row on Claimable / Unvested / Finished and scroll its detail into view.
@@ -1173,6 +1174,7 @@ Item {
 
     function connectNames(sharedBefore) {
         namesConnectTimer.stop()
+        namesRecheckTimer.stop()
         namesConnectGen += 1
         var cGen = namesConnectGen
         connectError = ""
@@ -1181,10 +1183,22 @@ Item {
         resultFor = ""
         lastDetail = ""
         say("")
+        var startedAt = Date.now()
+        var failNotInstalled = function() {
+            if (cGen !== root.namesConnectGen) return
+            var elapsed = Date.now() - startedAt
+            if (elapsed < 220) {
+                namesRecheckTimer.pendingGen = cGen
+                namesRecheckTimer.interval = 220 - elapsed
+                namesRecheckTimer.restart()
+                return
+            }
+            reportConnectFailure({ none: true })
+        }
         var startConnect = function() {
             if (cGen !== root.namesConnectGen) return
             if (root.namesInstallState === "not_installed" || root.namesState === "none") {
-                reportConnectFailure({ none: true })
+                failNotInstalled()
                 return
             }
             wallet.resetProbe()
@@ -1222,15 +1236,24 @@ Item {
                 }
             })
         }
+        connecting = true
         if (namesInstallState === "not_installed" && pkgManagerUnavailable) {
-            reportConnectFailure({ none: true })
+            failNotInstalled()
             return
         }
-        connecting = true
         if (namesInstallState === "installed") {
             startConnect()
         } else {
             probeInstalledPackages(function() { startConnect() })
+        }
+    }
+    Timer {
+        id: namesRecheckTimer
+        property int pendingGen: 0
+        repeat: false
+        onTriggered: {
+            if (pendingGen !== root.namesConnectGen || !root.connecting) return
+            root.reportConnectFailure({ none: true })
         }
     }
     Timer {
@@ -1250,6 +1273,29 @@ Item {
         walletSetupOpen = true
         if (walletDirInput === "" && info && info.settings && info.settings.wallet_dir)
             walletDirInput = info.settings.wallet_dir
+    }
+
+    /// Open Settings on the LEZ wallet-folder panel with the path field focused.
+    function openWalletFolderSettings() {
+        walletError = ""
+        if (walletDirInput === "" && info && info.settings && info.settings.wallet_dir)
+            walletDirInput = info.settings.wallet_dir
+        settingsWalletExpanded = true
+        tab = "settings"
+        page.contentY = 0
+        Qt.callLater(root.focusSettingsWalletDir)
+    }
+
+    function focusSettingsWalletDir() {
+        if (!settingsWalletDir || !settingsWalletDir.visible) return
+        var kids = settingsWalletDir.children || []
+        for (var i = 0; i < kids.length; i++) {
+            if (kids[i] && typeof kids[i].cursorPosition === "number" && typeof kids[i].forceActiveFocus === "function") {
+                kids[i].forceActiveFocus()
+                return
+            }
+        }
+        settingsWalletDir.forceActiveFocus()
     }
 
     function openWalletFolder(dirText, pwText) {
@@ -1425,7 +1471,7 @@ Item {
             if (r.cached_names && typeof r.cached_names === "object")
                 names = Object.assign({}, names, r.cached_names)
             if (r.cached_time) setChainTime(r.cached_time)
-            pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+            pickQuietly(function() { recipientId = (hasSigner && recipientSchedules.length) ? recipientSchedules[0].id : null })
             if (chainOpen && !scanStarted) startScan()
             say("Stopped using the wallet folder.")
             if (nextAfterClose.readChainNow) readChain(true)
@@ -1605,7 +1651,9 @@ Item {
             listLoadedOnce = true
             listRetryTimer.stop()
             var prevSelectedAddr = selected ? (selected.address_base58 || Logic.base58Of(selected.address || "")) : ""
-            var incomingRows = (l.schedules || []).map(Logic.fromModule)
+            var incomingRows = (l.schedules || []).map(function(row) {
+                return Logic.normalizeRowForSigner(row, root.hasSigner)
+            })
             var switched = walletSwitchPending
             if (!l.partial) walletSwitchPending = false
             // Job N #1: preserve rows already on screen across rescans; only remove when chain
@@ -1680,7 +1728,7 @@ Item {
                 if (String(keptSelected.id) !== String(recipientId))
                     pickQuietly(function() { recipientId = keptSelected.id })
             } else {
-                pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+                pickQuietly(function() { recipientId = (hasSigner && recipientSchedules.length) ? recipientSchedules[0].id : null })
             }
             Qt.callLater(root.pickWorkingDest)
             if (!autoTabDone && recipientSchedules.length) {
@@ -1873,7 +1921,7 @@ Item {
             var roRows = Logic.readOnlySchedulesFromCache(allScannedSchedules, [])
             listGen += 1
             schedules = roRows
-            pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+            pickQuietly(function() { recipientId = null })
         } else {
             schedules = []
         }
@@ -2152,12 +2200,12 @@ Item {
             return Logic.findScheduleByCode(schedules, r.address_base58 || r.id) || findById(schedules, r.id)
         }
         listGen += 1
-        schedules = Logic.upsertScheduleRow(schedules, r.schedule)
+        schedules = Logic.upsertScheduleRow(schedules, r.schedule, root.hasSigner)
         if (r.time) setChainTime(r.time)
         if (r.names && typeof r.names === "object") {
             names = Object.assign({}, names, r.names)
         }
-        return findById(schedules, r.id) || Logic.findScheduleByCode(schedules, r.address_base58 || r.id)
+        return Logic.findScheduleByCode(schedules, r.address_base58 || (r.schedule && (r.schedule.address_base58 || r.schedule.address)) || r.id) || findById(schedules, r.id)
     }
 
     function selectScheduleTab(row) {
@@ -2216,16 +2264,13 @@ Item {
                 say("It's already in your list.")
                 return
             }
-            // Job J #5: insert the row immediately from the imported state, then say it's in the list.
+            // Job J #5 + Item 15: insert the row immediately from the imported state, never showing
+            // a bogus "Schedule 0" when the schedule's number is not known yet.
             var inserted = applyImportedSchedule(r)
             if (inserted) selectScheduleTab(inserted)
             recipientId = inserted ? inserted.id : r.id
-            var importCode = Logic.scheduleCodeShort(r.address_base58 || a.account)
-            if (r.read_only === true || (inserted && inserted.read_only === true)) {
-                say("Added " + Logic.scheduleHeading(inserted || r) + (Logic.isEarlier(inserted || r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
-            } else {
-                say("Added schedule " + Logic.scheduleNumber(r) + (importCode ? " · " + importCode : "") + (Logic.isEarlier(r) ? " · " + Logic.EARLIER_VEST : "") + ".", false, Logic.nextLine("import"))
-            }
+            Qt.callLater(root.scrollDetailIntoView)
+            say(Logic.importResultLine(r, inserted, a.account, root.hasSigner), false, Logic.nextLine("import"))
             readChain(true)
         }, 60000)
     }
@@ -2244,6 +2289,15 @@ Item {
         if (tab !== "pay") { sheet = null; walletCreateSheet = null }
         if (tab !== "claimable" && tab !== "unvested") walletTransferSheet = null
         copiedKey = ""
+        if (!autoTabSwitching) {
+            if (typeof receiveDetailCard !== "undefined" && receiveDetailCard) receiveDetailCard.resetAnchor()
+            page.contentY = 0
+            if (!hasSigner) {
+                pickQuietly(function() { recipientId = null })
+            } else if (typeof receiveDetailCard !== "undefined" && receiveDetailCard && receiveDetailCard.visible) {
+                Qt.callLater(receiveDetailCard.syncAnchor)
+            }
+        }
         Qt.callLater(root.pickWorkingDest)
         // Vt2 item 1: a send's result stays (Logic.resultKept) until another action or Close.
         if (!autoTabSwitching && !Logic.resultKept(resultAt, resultBad, failedAction !== null, resultSent)) {
@@ -4662,7 +4716,7 @@ Item {
                         look: root.look; strong: !root.walletSetupOpen
                         enabledNow: root.provingLock.canChangeSigner
                         label: "Connect Names Wallet"
-                        busyLabel: "Checking…"
+                        busyLabel: Logic.CHECKING_NAMES_LABEL
                         working: root.connecting
                         onPressed: root.chooseConnectNames()
                     }
@@ -4840,7 +4894,7 @@ Item {
                                     onPressed: root.connectNames()
                                 }
                                 Link { objectName: "vest.askingCheckAgainLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: root.namesState === "asking"; text: "Check again"; onPressed: root.readNames() }
-                                Link { objectName: "vest.guideUseWalletFolderLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !root.hasSigner; text: "Use a LEZ wallet folder"; onPressed: { root.tab = "settings"; root.settingsWalletExpanded = true } }
+                                Link { objectName: "vest.guideUseWalletFolderLink"; look: root.look; height: 38; verticalAlignment: Text.AlignVCenter; visible: !root.hasSigner; text: "Use a LEZ wallet folder"; onPressed: root.openWalletFolderSettings() }
                             }
                             Body {
                                 objectName: "vest.connectError"
@@ -5103,35 +5157,57 @@ Item {
             Card {
                 id: receiveDetailCard
                 visible: root.receiving && root.selected !== null
-                // Job J #3: while a sheet is open for this schedule, anchor scroll position so new
-                // rows added to the list above never push the sheet or its Sending… button down.
+                // Job J #3 + Job V #19: keep scroll anchored to the open detail card (and any open
+                // action sheet) while the scan inserts new rows into the list above it.
                 property real lastAnchoredY: -1
                 property real pendingAnchorDelta: 0
+                property bool pendingAnchorActive: false
                 readonly property bool anchorSheetActive: visible && (
                     (root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id))
                     || (root.walletTransferSheet !== null && !!root.selected && String(root.walletTransferSheet.id) === String(root.selected.id))
                     || (root.addTokenSheet !== null && root.addTokenSheet.source === "receive")
                 )
-                function flushSheetAnchor() {
-                    var delta = pendingAnchorDelta
+                readonly property bool detailShown: visible
+                function resetAnchor() {
                     pendingAnchorDelta = 0
-                    if (!anchorSheetActive || Math.abs(delta) < 0.5) return
+                    pendingAnchorActive = false
+                    lastAnchoredY = -1
+                }
+                function syncAnchor() {
+                    pendingAnchorDelta = 0
+                    pendingAnchorActive = false
+                    lastAnchoredY = visible ? y : -1
+                }
+                function flushDetailAnchor() {
+                    var delta = pendingAnchorDelta
+                    var active = pendingAnchorActive
+                    pendingAnchorDelta = 0
+                    pendingAnchorActive = false
+                    if (!visible || !active || Math.abs(delta) < 0.5) return
                     var targetY = Logic.anchoredScrollY(page.contentY, delta, page.height, page.contentHeight)
                     if (targetY !== null) page.contentY = targetY
                 }
+                onDetailShownChanged: {
+                    resetAnchor()
+                    if (detailShown) Qt.callLater(receiveDetailCard.syncAnchor)
+                }
                 onAnchorSheetActiveChanged: {
-                    pendingAnchorDelta = 0
-                    lastAnchoredY = anchorSheetActive ? y : -1
+                    if (anchorSheetActive && visible && lastAnchoredY < 0) lastAnchoredY = y
                 }
                 onYChanged: {
-                    if (anchorSheetActive && lastAnchoredY >= 0) {
+                    if (visible && lastAnchoredY >= 0) {
                         var delta = y - lastAnchoredY
                         if (Math.abs(delta) >= 0.5) {
-                            pendingAnchorDelta += delta
-                            Qt.callLater(receiveDetailCard.flushSheetAnchor)
+                            var prevTop = column.y + lastAnchoredY
+                            var prevBottom = prevTop + height
+                            if (pendingAnchorActive || Logic.shouldAnchorDetailScroll(prevTop, prevBottom, page.contentY, page.height, anchorSheetActive)) {
+                                pendingAnchorActive = true
+                                pendingAnchorDelta += delta
+                                Qt.callLater(receiveDetailCard.flushDetailAnchor)
+                            }
                         }
                     }
-                    if (anchorSheetActive) lastAnchoredY = y
+                    if (visible && lastAnchoredY >= 0) lastAnchoredY = y
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -6443,7 +6519,7 @@ Item {
                             look: root.look; strong: true
                             enabledNow: root.provingLock.canChangeSigner
                             label: "Connect Names Wallet"
-                            busyLabel: "Checking…"
+                            busyLabel: Logic.CHECKING_NAMES_LABEL
                             working: root.connecting
                             onPressed: root.chooseConnectNames()
                         }
@@ -6465,7 +6541,7 @@ Item {
                             visible: root.connectErrorKind === "not_installed"
                             look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
                             text: "Use a LEZ wallet folder"
-                            onPressed: { root.settingsWalletExpanded = true; root.walletError = "" }
+                            onPressed: root.openWalletFolderSettings()
                         }
                         Action {
                             objectName: "vest.settingsOpenNamesButton"
@@ -6741,6 +6817,13 @@ Item {
     component SignerNeeded: ColumnLayout {
         id: sn
         property string action: ""
+        readonly property var connectStatus: Logic.signerConnectStatus({
+            connecting: root.connecting,
+            namesState: root.namesState,
+            connectError: root.connectError,
+            connectErrorKind: root.connectErrorKind,
+            namesInstallState: root.namesInstallState
+        })
         Layout.fillWidth: true
         Layout.topMargin: 6
         spacing: 8
@@ -6749,16 +6832,43 @@ Item {
             Layout.fillWidth: true
             spacing: 12
             Action {
+                objectName: sn.objectName !== "" ? (sn.objectName + "ConnectButton") : ""
                 look: root.look
                 label: "Connect Names Wallet"
-                busyLabel: "Checking…"
-                working: root.connecting
+                busyLabel: sn.connectStatus.busyLabel
+                working: sn.connectStatus.working
                 onPressed: root.chooseConnectNames()
             }
             Action {
+                objectName: sn.objectName !== "" ? (sn.objectName + "WalletFolderButton") : ""
                 look: root.look
                 label: "Use a LEZ wallet folder"
-                onPressed: { root.openWalletSetup(); page.contentY = 0 }
+                onPressed: root.openWalletFolderSettings()
+            }
+        }
+        Body {
+            objectName: sn.objectName !== "" ? (sn.objectName + "Status") : ""
+            visible: sn.connectStatus.line !== ""
+            color: sn.connectStatus.alarm ? root.look.alarm : root.look.dim
+            text: sn.connectStatus.line
+        }
+        Flow {
+            visible: sn.connectStatus.showOpenNames || sn.connectStatus.showCheckAgain
+            Layout.fillWidth: true
+            spacing: 16
+            Action {
+                visible: sn.connectStatus.showOpenNames
+                look: root.look
+                label: "Open Names Wallet"
+                busyLabel: "Opening Names Wallet…"
+                working: root.openingNames
+                onPressed: root.openNamesWallet()
+            }
+            Link {
+                visible: sn.connectStatus.showCheckAgain
+                look: root.look; height: 38; verticalAlignment: Text.AlignVCenter
+                text: "Check again"
+                onPressed: root.namesState === "asking" ? root.readNames() : root.connectNames()
             }
         }
     }

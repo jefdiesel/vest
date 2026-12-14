@@ -76,7 +76,7 @@ This is how the chain works. It is the token program's rule on Logos:
 
 - **One token per account.** Each public token account holds only one kind of token.
 - **One fixed account per owner and token.** Each owner has one fixed account for each token. Its address is fixed by the owner and the token.
-- **Public claims.** When you claim a token publicly, Vest sends it to an account in your open wallet that already holds that token. If none holds it yet, Vest uses the beneficiary's fixed account for that token.
+- **Public claims.** When you claim a token publicly, Vest sends it to an account in your open wallet that already holds that token. If none holds it yet, Vest uses the beneficiary's fixed account for that token. With the CLI or a wallet folder, if the payer and the beneficiary are accounts in the same wallet folder, that existing holding can be the payer's account — the destination is always printed before sending; give the beneficiary its own token account first (`vesting token-account <definition> --owner <beneficiary> --create` or `vesting token-init`) to keep them apart.
 - **One-time set-up.** If the beneficiary's fixed account does not exist yet, Vest sets it up once with one approval (about 471,000 LEZ) before your first claim (about 770,000 LEZ). Later claims for that token go straight to it.
 - **Paying out.** The payer funds token schedules from an ordinary token account — a normal wallet account that holds the token. A fixed account has no key of its own, so it cannot sign a create.
 
@@ -271,6 +271,12 @@ One thing remains CLI-only:
 
 - **Several schedules in one transaction (batch create)**: the app makes one schedule per
   transaction. Use the `vesting` CLI for batch creation.
+
+## Known limits
+
+- **Shared wallet folders (CLI or LEZ wallet folder).** A public token claim goes to an account in the same wallet that already holds the token. If the payer and the beneficiary are accounts of the same wallet folder, that can be the payer's account — the destination is always printed before sending. Give the beneficiary its own token account first (`vesting token-account <definition> --owner <beneficiary> --create` or `vesting token-init`) to keep them apart.
+- **Claims right after a cliff.** The chain's clock runs behind the wall clock (by up to about a block), so a claim made within about a minute after a cliff can still be refused; try again a minute later.
+- **Moving claim fees and fixed fee floats.** Fees are paid by the claimer at the price on the day of the claim, and the network's price per step moves over time. A fee float set at creation is a fixed LEZ amount and cannot be topped up after creation on the deployed program.
 
 ## When something goes wrong
 

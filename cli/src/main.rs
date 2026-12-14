@@ -22,11 +22,17 @@ use vesting_sdk::LezBackend;
 use vesting_sdk::{AccountRef, PreClaimSummary};
 
 fn exit_code_for_error(message: &str) -> i32 {
-    if message.starts_with("not confirmed yet: transaction ") {
+    if message.starts_with("not confirmed yet: transaction ")
+        || message.contains("It may still be included.")
+    {
         2
     } else {
         1
     }
+}
+
+fn format_backend_error(error: &vesting_sdk::BackendError) -> String {
+    vesting_sdk::lez::format_timeout_submit_error(error).unwrap_or_else(|| error.to_string())
 }
 
 fn main() {
@@ -804,6 +810,7 @@ fn execute_with(
                         Some(arg) => Some(ctx.resolve(arg)?),
                         None => None,
                     };
+                    backend.promote_pending();
                     let (valid, hidden) = backend.list_checked();
                     let mut lines = Vec::new();
                     for (id, state, asset) in valid {
@@ -883,7 +890,7 @@ fn save_result<B: Backend>(
     match backend.submit(event) {
         Ok(()) => Ok(None),
         Err(vesting_sdk::BackendError::DryRun(report)) => Ok(Some(report)),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(format_backend_error(&error)),
     }
 }
 
@@ -986,7 +993,7 @@ fn run<B: Backend>(
                 Err(vesting_sdk::BackendError::DryRun(report)) => {
                     return Ok(dry_run_lines(report));
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(format_backend_error(&error)),
             }
             Ok(items
                 .iter()
@@ -2402,6 +2409,276 @@ mod tests {
         assert!(
             !joined.to_ascii_lowercase().contains("backend i/o error"),
             "{joined}"
+        );
+    }
+
+    #[test]
+    fn dry_run_batch_flags_fee_reserve_shortfall_instead_of_saying_applies() {
+        use vesting_sdk::{BackendError, FeeEstimate, FeePayer};
+
+        struct ReserveShortDryRunBackend;
+        impl Backend for ReserveShortDryRunBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                unreachable!()
+            }
+            fn submit_batch(
+                &mut self,
+                _items: &[(ScheduleId, Schedule, Event)],
+            ) -> Result<(), BackendError> {
+                let raw = "metered cycles: 5699894\nfee at head: 45780760\nreserve at head: 57180552\naction: applies";
+                let est = FeeEstimate {
+                    fee: 45_780_760,
+                    reserve: 57_180_552,
+                    payer: FeePayer::Caller,
+                    available: Some(46_642_631),
+                    revert_reason: None,
+                };
+                Err(BackendError::DryRun(
+                    vesting_sdk::lez::annotate_dry_run_report(raw, &est),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let batch_path = dir.path().join("batch.json");
+        let creator = hex::encode([0x11u8; 32]);
+        let beneficiary = hex::encode([0x22u8; 32]);
+        let native = hex::encode([0u8; 32]);
+        fs::write(
+            &batch_path,
+            serde_json::json!([{
+                "creator": creator,
+                "beneficiary": beneficiary,
+                "token": native,
+                "total": "100",
+                "kind": { "type": "linear", "start": 0, "end": 2000 },
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let cli = Cli::parse_from([
+            "vesting",
+            "--dry-run",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create-batch",
+            batch_path.to_str().unwrap(),
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = ReserveShortDryRunBackend;
+        let lines = run(&mut backend, &cli, 1_000, &mut ctx).unwrap();
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains("action: applies"),
+            "CLI dry run must not say applies when reserve is short:\n{joined}"
+        );
+        assert!(joined.contains("10537921 LEZ short"), "{joined}");
+        assert!(joined.contains("fee reserve"), "{joined}");
+    }
+
+    #[test]
+    fn create_for_existing_on_chain_schedule_refuses_with_import_hint_and_refusal_exit_code() {
+        use vesting_sdk::BackendError;
+
+        const EXISTING: &str = "9HVNt1zShUwxMutJArTowr2d9Z1NLrfJmsjLD9v9g62q";
+
+        struct AlreadyExistsBackend;
+        impl Backend for AlreadyExistsBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                Err(BackendError::NotFound(id))
+            }
+            fn store(&mut self, _id: ScheduleId, _schedule: &Schedule) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                0
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                Vec::new()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                Err(BackendError::AlreadyExists {
+                    address: EXISTING.into(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
+        let mut backend = AlreadyExistsBackend;
+        let err = run(&mut backend, &cli, 1_000, &mut ctx).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {EXISTING}` to add it to your list."
+            )
+        );
+        assert_eq!(exit_code_for_error(&err), 1);
+    }
+
+    #[test]
+    fn create_timeout_prints_tx_id_and_show_tx_hint_and_pending_schedule_is_listed_once_on_chain() {
+        use vesting_sdk::BackendError;
+
+        const TX_ID: &str = "de0fdd4937709cdaf7d077fedee4a40dd87538f5e3c9768ef94666d18a6a20ce";
+
+        struct TimeoutThenLandBackend {
+            tracker: vesting_sdk::lez::PendingScheduleTracker,
+            stored: Option<(ScheduleId, Schedule)>,
+            schedules_on_chain: std::collections::BTreeMap<String, Schedule>,
+            landed: bool,
+        }
+        impl Backend for TimeoutThenLandBackend {
+            fn now(&self) -> u64 {
+                1_000
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                let addr = self
+                    .tracker
+                    .ids
+                    .get(&id)
+                    .or_else(|| self.tracker.pending.get(&id))
+                    .ok_or(BackendError::NotFound(id))?;
+                if !self.landed {
+                    return Err(BackendError::NotFound(id));
+                }
+                self.schedules_on_chain
+                    .get(addr)
+                    .cloned()
+                    .ok_or(BackendError::NotFound(id))
+            }
+            fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+                self.stored = Some((id, schedule.clone()));
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                let id = self.tracker.next;
+                self.tracker.next += 1;
+                id
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                let mut ids: Vec<ScheduleId> = self.tracker.ids.keys().copied().collect();
+                for &id in self.tracker.pending.keys() {
+                    if !self.tracker.ids.contains_key(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids.sort_unstable();
+                ids.into_iter()
+                    .filter_map(|id| self.load(id).ok().map(|s| (id, s)))
+                    .collect()
+            }
+            fn submit(&mut self, _event: &Event) -> Result<(), BackendError> {
+                let (id, state) = self.stored.take().unwrap();
+                let addr_hex = hex::encode([0x42u8; 32]);
+                self.schedules_on_chain.insert(addr_hex.clone(), state);
+                self.tracker.record_pending(&[(id, addr_hex)]);
+                Err(BackendError::Io(format!(
+                    "{TX_ID} not included: Transaction not found in preconfigured amount of blocks"
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let create_cli = Cli::parse_from([
+            "vesting",
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &hex::encode([0u8; 32]),
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "0",
+            "--end",
+            "2000",
+        ]);
+        let mut ctx = NamesCtx::from_cli(&create_cli, None).unwrap();
+        let mut backend = TimeoutThenLandBackend {
+            tracker: Default::default(),
+            stored: None,
+            schedules_on_chain: Default::default(),
+            landed: false,
+        };
+        let err = run(&mut backend, &create_cli, 1_000, &mut ctx).unwrap_err();
+        assert!(
+            err.contains("not included: Transaction not found in preconfigured amount of blocks"),
+            "{err}"
+        );
+        assert!(err.contains(TX_ID), "{err}");
+        assert!(
+            err.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {TX_ID}` before sending again."
+            )),
+            "{err}"
+        );
+        assert_eq!(exit_code_for_error(&err), 2);
+
+        // Before the transaction lands, `list` shows no schedules.
+        let list_cli =
+            Cli::parse_from(["vesting", "--names", names_path.to_str().unwrap(), "list"]);
+        let before = run(&mut backend, &list_cli, 1_000, &mut ctx).unwrap();
+        assert_eq!(before, vec!["no schedules".to_string()]);
+
+        // Once the transaction lands on chain, `list` picks up the pending schedule id 0.
+        backend.landed = true;
+        let after = run(&mut backend, &list_cli, 1_000, &mut ctx).unwrap();
+        assert!(
+            after.iter().any(|l| l.contains("schedule 0")),
+            "expected pending schedule 0 to appear in list once on chain: {after:?}"
         );
     }
 }

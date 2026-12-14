@@ -3968,32 +3968,37 @@ function keepUnlabeledReadOnly(list, hasSigner, accountsLoaded) {
     })
 }
 
-/// Schedules shown on the receiving tabs (all categories).
-export function visibleRecipientSchedules(schedules, hasSigner, accountsLoaded) {
+/// Schedules shown on the receiving tabs (all categories), sorted by a fixed stable key.
+export function visibleRecipientSchedules(schedules, hasSigner, accountsLoaded, pending) {
     var list = schedules || []
-    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded)) return list
-    return list.filter(function(s) { return s && s.mine && s.mine.beneficiary })
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list
+        : list.filter(function(s) { return s && s.mine && s.mine.beneficiary })
+    return sortSchedulesStable(filtered, pending)
 }
 
-/// Schedules shown on Paying out.
-export function visibleMySchedules(schedules, hasSigner, accountsLoaded) {
+/// Schedules shown on Paying out, sorted by a fixed stable key (claimable first, then number, then code).
+export function visibleMySchedules(schedules, hasSigner, accountsLoaded, pending) {
     var list = schedules || []
-    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded)) return list
-    return list.filter(function(s) {
-        return s && s.mine && (s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
-    })
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list
+        : list.filter(function(s) {
+            return s && s.mine && (s.mine.creator || s.mine.cancel_authority || s.mine.milestone_authority)
+        })
+    return sortSchedulesStable(filtered, pending)
 }
 
-/// Schedules shown in `category` ("claimable" | "unvested" | "closed").
+/// Schedules shown in `category` ("claimable" | "unvested" | "closed"), sorted by a fixed stable key.
 /// With a signer: only schedules paying your accounts, except while read-only rows are still
 /// waiting for the newly opened wallet's accounts (`accountsLoaded === false`) so the list never
 /// blanks on wallet open.
 /// Without a signer (read-only mode): all schedules read from the chain in that category.
 export function visibleSchedules(schedules, category, hasSigner, accountsLoaded, pending) {
     var list = schedules || []
-    if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
-        return list.filter(function(s) { return receiveCategory(s, pending) === category })
-    return paying(list, category, pending)
+    var filtered = (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
+        ? list.filter(function(s) { return receiveCategory(s, pending) === category })
+        : paying(list, category, pending)
+    return sortSchedulesStable(filtered, pending)
 }
 
 /// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
@@ -5164,14 +5169,59 @@ export function findScheduleByCode(schedules, codeInput) {
     return null
 }
 
+/// Normalize an imported or read-only schedule row for the active signer state.
+/// When no signer is connected (`hasSigner === false`), a schedule has no wallet-assigned number
+/// yet, so it must carry `read_only: true` and use its base58 address as `id` (never numeric `0`).
+export function normalizeRowForSigner(rawRow, hasSigner) {
+    if (!rawRow || typeof rawRow !== "object") return rawRow
+    var adapted = fromModule(rawRow)
+    if (hasSigner === false || adapted.read_only === true) {
+        var addrB58 = String(adapted.address_base58 || base58Of(adapted.address || "")).trim()
+        var nextId = addrB58 !== "" ? addrB58 : (adapted.id !== undefined && adapted.id !== null ? adapted.id : "")
+        return Object.assign({}, adapted, { read_only: true, id: nextId })
+    }
+    return adapted
+}
+
+/// Plain-words result line after `import_schedule` adds a schedule by code.
+/// When the schedule's number is not known yet (read-only / no signer, or missing id), shows the
+/// short code only (`"Added schedule Epwu5K…2Mnj."`), never `"Added schedule 0 · Epwu5K…2Mnj."`.
+export function importResultLine(reply, inserted, fallbackCode, hasSigner) {
+    var r = reply || {}
+    var row = inserted || r
+    var shortCode = scheduleCodeShort(
+        (inserted && (inserted.address_base58 || inserted.address))
+        || r.address_base58
+        || (r.schedule && (r.schedule.address_base58 || r.schedule.address))
+        || fallbackCode
+    )
+    var earlier = isEarlier(row) || isEarlier(r) ? " · " + EARLIER_VEST : ""
+    var numberUnknown = hasSigner === false
+        || r.read_only === true
+        || (inserted && inserted.read_only === true)
+    if (!numberUnknown) {
+        var num = scheduleNumber(inserted || r)
+        var text = num !== undefined && num !== null ? String(num).trim() : ""
+        if (text === "" || HEX.test(text) || (BASE58.test(text) && text.length >= 32)) {
+            numberUnknown = true
+        }
+    }
+    if (numberUnknown) {
+        return shortCode
+            ? "Added schedule " + shortCode + earlier + "."
+            : "Added schedule" + earlier + "."
+    }
+    return "Added schedule " + scheduleNumber(inserted || r) + (shortCode ? " · " + shortCode : "") + earlier + "."
+}
+
 /// Insert or update a single schedule row (from `import_schedule`) in `schedules` immediately so
 /// the row appears before a full `list()` refresh completes. Never mutates or reorders a schedule
 /// that is already in the list (`already_in_list`) and never overwrites a read-only schedule's id
 /// with a bogus numeric `0`.
-export function upsertScheduleRow(schedules, rawRow) {
+export function upsertScheduleRow(schedules, rawRow, hasSigner) {
     var list = Array.isArray(schedules) ? schedules.slice() : []
     if (!rawRow || typeof rawRow !== "object") return list
-    var adapted = fromModule(rawRow)
+    var adapted = hasSigner === false ? normalizeRowForSigner(rawRow, false) : fromModule(rawRow)
     var rowId = adapted.id !== undefined && adapted.id !== null ? String(adapted.id) : ""
     var rowAddr = normalizeAccountKey(adapted.address_base58 || adapted.address || "")
     var replaced = false
@@ -5715,12 +5765,14 @@ export function readOnlySchedulesFromCache(allScannedSchedules, cachedSchedules)
 }
 
 /// Resolve the currently selected schedule on receiving tabs (`claimable` / `unvested`).
-/// Normally picks `recipientId` from `shownSchedules`, falling back to `shownSchedules[0]`.
+/// Normally picks `recipientId` from `shownSchedules`, falling back to `shownSchedules[0]` when
+/// a signer is connected (`hasSigner !== false`). When no signer is connected (`hasSigner === false`),
+/// never auto-selects a schedule (returns `null` unless the user explicitly picked one).
 /// After a claim lands (`resultAt === "claim"` with `resultFor` matching `recipientId`), keeps
 /// the selection on the claimed schedule (even after it moves to Finished / Unvested) so its
 /// finished state and result line stay in view with NO other schedule's Check claim button
 /// beside it, until the user picks another schedule or closes the result.
-export function resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor) {
+export function resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor, hasSigner) {
     var shown = toList(shownSchedules)
     var all = toList(recipientSchedules)
     var want = recipientId !== undefined && recipientId !== null && String(recipientId) !== "" ? String(recipientId) : ""
@@ -5735,6 +5787,7 @@ export function resolveSelectedSchedule(shownSchedules, recipientSchedules, reci
             }
         }
     }
+    if (hasSigner === false) return null
     return shown.length ? shown[0] : null
 }
 
@@ -6327,4 +6380,118 @@ export function unvestedSubtitle(hasSigner) {
     return hasSigner
         ? "These pay you later: nothing to claim yet."
         : "Schedules on the chain that have not fully unlocked yet."
+}
+
+// ── Job V #16: Inline Names Wallet connection status under SignerNeeded buttons ──────────
+
+export const CHECKING_NAMES_LABEL = "Checking Names Wallet…"
+
+/// Button busy state and inline status line shown directly under a SignerNeeded block's buttons
+/// so every press of "Connect Names Wallet" gives visible feedback right where it was pressed.
+export function signerConnectStatus(opts) {
+    var o = opts || {}
+    var connecting = !!o.connecting
+    var namesState = String(o.namesState || "")
+    var connectError = String(o.connectError || "").trim()
+    var connectErrorKind = String(o.connectErrorKind || "")
+    var namesInstallState = String(o.namesInstallState || "unknown")
+    var working = connecting || namesState === "asking"
+    var busyLabel = connecting
+        ? CHECKING_NAMES_LABEL
+        : (namesState === "asking" ? "Waiting for you in Names…" : CHECKING_NAMES_LABEL)
+    var line = ""
+    var alarm = false
+    if (connecting) {
+        line = CHECKING_NAMES_LABEL
+    } else if (namesState === "asking") {
+        line = "Names Wallet is open with the request: tick the accounts you use for Vest and approve. You come back here after."
+    } else if (connectError !== "") {
+        line = connectError
+        alarm = true
+    }
+    var showOpenNames = connectError !== "" && !working
+        && showOpenNamesOnConnectError(connectErrorKind, namesInstallState, namesState)
+    var showCheckAgain = (namesState === "asking")
+        || (connectError !== "" && !working && connectErrorKind !== "not_installed")
+    return {
+        working: working,
+        busyLabel: busyLabel,
+        line: line,
+        alarm: alarm,
+        showOpenNames: showOpenNames,
+        showCheckAgain: showCheckAgain
+    }
+}
+
+// ── Job V #19: Open-detail scroll anchoring & stable deterministic list order ────────────
+
+/// Whether a vertical layout shift of the open schedule detail card should adjust `page.contentY`
+/// so rows arriving above it during a scan keep the open detail stationary on screen.
+/// - Always true while an action sheet (confirm, transfer, add-token) is open on the card.
+/// - True whenever the card overlapped the visible viewport before the shift.
+/// - False when the card was completely off-screen (e.g. user clicked "Back to list" to browse top).
+export function shouldAnchorDetailScroll(prevTop, prevBottom, contentY, viewHeight, sheetActive) {
+    if (sheetActive === true) return true
+    var vh = Number(viewHeight) || 0
+    if (vh <= 0) return false
+    var top = Number(prevTop) || 0
+    var bottom = Number(prevBottom)
+    if (!isFinite(bottom) || bottom < top) bottom = top
+    var y = Number(contentY) || 0
+    return bottom > y && top < (y + vh)
+}
+
+function scheduleCategoryRank(s, pending) {
+    var cat = receiveCategory(s, pending)
+    if (cat === "claimable") return 0
+    if (cat === "unvested") return 1
+    return 2
+}
+
+function scheduleNumericKey(s) {
+    if (!s || s.read_only === true) return null
+    var raw = s.number !== undefined && s.number !== null ? s.number : s.id
+    if (typeof raw === "number") return isFinite(raw) && raw >= 0 ? raw : null
+    var text = String(raw == null ? "" : raw).trim()
+    if (/^\d+$/.test(text)) return Number(text)
+    return null
+}
+
+function scheduleCodeKey(s) {
+    if (!s) return ""
+    var b58 = String(s.address_base58 || "").trim()
+    if (b58 !== "") return b58
+    var addr = String(s.address || "").trim()
+    if (addr !== "") return base58Of(addr) || addr
+    return s.id !== undefined && s.id !== null ? String(s.id).trim() : ""
+}
+
+/// Fixed deterministic schedule comparator across restarts:
+/// 1. Category: claimable first, then unvested, then closed.
+/// 2. Schedule number ascending when known (numbered rows before unnumbered).
+/// 3. Schedule code (`address_base58`, else canonical base58 of `address`, else `id`) ascending.
+export function compareSchedulesStable(a, b, pending) {
+    var rankDiff = scheduleCategoryRank(a, pending) - scheduleCategoryRank(b, pending)
+    if (rankDiff !== 0) return rankDiff
+    var numA = scheduleNumericKey(a)
+    var numB = scheduleNumericKey(b)
+    if (numA !== null && numB !== null && numA !== numB) return numA - numB
+    if (numA !== null && numB === null) return -1
+    if (numA === null && numB !== null) return 1
+    var codeA = scheduleCodeKey(a)
+    var codeB = scheduleCodeKey(b)
+    if (codeA < codeB) return -1
+    if (codeA > codeB) return 1
+    var idA = a && a.id !== undefined && a.id !== null ? String(a.id) : ""
+    var idB = b && b.id !== undefined && b.id !== null ? String(b.id) : ""
+    if (idA < idB) return -1
+    if (idA > idB) return 1
+    return 0
+}
+
+/// Return a stably sorted copy of `schedules` using `compareSchedulesStable`.
+export function sortSchedulesStable(schedules, pending) {
+    var arr = toList(schedules).filter(function(s) { return !!s }).slice()
+    arr.sort(function(a, b) { return compareSchedulesStable(a, b, pending) })
+    return arr
 }

@@ -13,17 +13,33 @@ use vesting_core::{
 pub const LEZ_PUBLIC_TX_CYCLE_CAP: u64 = 10_000_000;
 
 /// Measured per-schedule cycle cost for a native batch create on LEZ v0.4.1 (`Ag79c…`,
-/// 2026-12-13, `docs/COSTS.md`): 129 native schedules took 9,939,042 cycles
-/// (`ceil(9_939_042 / 129) = 77_047`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 77_047 == 129`).
-pub const MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE: u64 = 77_047;
+/// 2026-12-14, `docs/COSTS.md`): 129 native schedules took 9,938,125 cycles
+/// (`ceil(9_938_125 / 129) = 77_040`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 77_040 == 129`).
+pub const MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE: u64 = 77_040;
+
+/// Measured chain maximum for native batch create on LEZ v0.4.1 (`Ag79c…`, 2026-12-14):
+/// 129 apply (9,938,125 cycles); 130 revert with `Execution exceeded its cycle budget`.
+pub const MEASURED_NATIVE_BATCH_CHAIN_MAX: usize = 129;
 
 /// Measured per-schedule cycle cost for a canonical token batch create on LEZ v0.4.1 (`Ag79c…`,
-/// 2026-12-13, `docs/COSTS.md`): 63 token schedules took 9,965,887 cycles
+/// 2026-12-14, `docs/COSTS.md`): 63 token schedules took 9,965,887 cycles
 /// (`ceil(9_965_887 / 63) = 158_189`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 158_189 == 63`).
 pub const MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE: u64 = 158_189;
 
+/// Measured chain maximum for canonical token batch create on LEZ v0.4.1 (`Ag79c…`, 2026-12-14):
+/// 63 apply (9,965,887 cycles); 64 revert with `Execution exceeded its cycle budget`.
+pub const MEASURED_TOKEN_BATCH_CHAIN_MAX: usize = 63;
+
+/// Measured fee at head (native LEZ) for a batch at the CLI native limit (`MAX_BATCH = 120`)
+/// on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
+pub const MEASURED_NATIVE_MAX_BATCH_FEE: u64 = 74_151_920;
+
+/// Measured fee reserve (native LEZ) that the paying account must hold for a batch at the CLI
+/// native limit (`MAX_BATCH = 120`) on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
+pub const MEASURED_NATIVE_MAX_BATCH_RESERVE: u64 = 80_291_640;
+
 /// The most token schedules one create batch may carry. Measured maximum on LEZ v0.4.1
-/// (2026-12-13, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
+/// (2026-12-14, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
 /// margin for heavier schedule kinds (cliff, milestone).
 pub const MAX_TOKEN_BATCH: usize = 60;
 

@@ -35,6 +35,11 @@ pub enum BackendError {
     },
     /// A dry-run simulation completed without sending a transaction; holds the wallet's report.
     DryRun(String),
+    /// A `create` / `create-batch` targeted a schedule address that already exists on chain
+    /// (for example, an earlier send timed out locally and landed later).
+    AlreadyExists {
+        address: String,
+    },
 }
 
 impl std::fmt::Display for BackendError {
@@ -48,6 +53,10 @@ impl std::fmt::Display for BackendError {
                 "not confirmed yet: transaction {hash}; check again with `vesting show-tx {hash}`"
             ),
             BackendError::DryRun(report) => write!(f, "dry run:\n{}", report),
+            BackendError::AlreadyExists { address } => write!(
+                f,
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {address}` to add it to your list."
+            ),
         }
     }
 }
@@ -118,6 +127,14 @@ impl FeeEstimate {
     /// Whether the payer can pay, when the backend can tell.
     pub fn covered(&self) -> Option<bool> {
         self.available.map(|have| have >= self.needed())
+    }
+
+    /// How much native LEZ the fee payer is short of [`Self::needed`] (the fee reserve for a
+    /// public payer), or `None` when covered or when the payer's balance is unknown.
+    pub fn shortfall(&self) -> Option<Amount> {
+        let have = self.available?;
+        let need = self.needed();
+        (have < need).then_some(need - have)
     }
 }
 

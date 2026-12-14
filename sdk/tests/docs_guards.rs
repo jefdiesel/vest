@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use vesting_core::MAX_BATCH;
 use vesting_sdk::{
-    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_TOKEN_BATCH, MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE,
+    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_TOKEN_BATCH, MEASURED_NATIVE_BATCH_CHAIN_MAX,
+    MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE, MEASURED_NATIVE_MAX_BATCH_FEE,
+    MEASURED_NATIVE_MAX_BATCH_RESERVE, MEASURED_TOKEN_BATCH_CHAIN_MAX,
     MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE,
 };
 
@@ -27,18 +29,27 @@ fn format_commas(n: u64) -> String {
 }
 
 /// RFP Functionality 5: `MAX_BATCH` (and `MAX_TOKEN_BATCH`) must stay within the LEZ v0.4.1
-/// `LEZ_PUBLIC_TX_CYCLE_CAP` (10,000,000 cycles) using the measured per-schedule costs, and
-/// `docs/COSTS.md` must name the exact same single-source-of-truth constants and values.
+/// `LEZ_PUBLIC_TX_CYCLE_CAP` (10,000,000 cycles) using the 2026-12-14 measured per-schedule costs,
+/// and `docs/COSTS.md` must name the exact same single-source-of-truth constants and numbers
+/// (129 native / 63 token on chain, 130 / 64 revert, 120 / 60 CLI limits, 74,151,920 fee and
+/// 80,291,640 reserve for 120 native, real batch of 59 native sent).
 #[test]
 fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
     assert_eq!(LEZ_PUBLIC_TX_CYCLE_CAP, 10_000_000);
+    assert_eq!(MEASURED_NATIVE_BATCH_CHAIN_MAX, 129);
+    assert_eq!(MEASURED_TOKEN_BATCH_CHAIN_MAX, 63);
+    assert_eq!(MAX_BATCH, 120);
+    assert_eq!(MAX_TOKEN_BATCH, 60);
+    assert_eq!(MEASURED_NATIVE_MAX_BATCH_FEE, 74_151_920);
+    assert_eq!(MEASURED_NATIVE_MAX_BATCH_RESERVE, 80_291_640);
+    assert!(MEASURED_NATIVE_MAX_BATCH_RESERVE > MEASURED_NATIVE_MAX_BATCH_FEE);
 
-    // Native batch bound: 129 measured on LEZ v0.4.1; code cap is MAX_BATCH = 120.
+    // Native batch bound: 129 apply on LEZ v0.4.1, 130 revert; CLI cap is MAX_BATCH = 120.
     let measured_native_max =
         (LEZ_PUBLIC_TX_CYCLE_CAP / MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE) as usize;
     assert_eq!(
-        measured_native_max, 129,
-        "MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE must correspond to the 129-schedule cap measured on LEZ v0.4.1"
+        measured_native_max, MEASURED_NATIVE_BATCH_CHAIN_MAX,
+        "MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE must correspond to the {MEASURED_NATIVE_BATCH_CHAIN_MAX}-schedule cap measured on LEZ v0.4.1"
     );
     assert!(
         MAX_BATCH <= measured_native_max,
@@ -48,13 +59,18 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
         (MAX_BATCH as u64) * MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE <= LEZ_PUBLIC_TX_CYCLE_CAP,
         "MAX_BATCH exceeds LEZ_PUBLIC_TX_CYCLE_CAP"
     );
+    assert!(
+        ((MEASURED_NATIVE_BATCH_CHAIN_MAX as u64) + 1) * MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE
+            > LEZ_PUBLIC_TX_CYCLE_CAP,
+        "130 native schedules must exceed LEZ_PUBLIC_TX_CYCLE_CAP"
+    );
 
-    // Token batch bound: 63 measured on LEZ v0.4.1; code cap is MAX_TOKEN_BATCH = 60.
+    // Token batch bound: 63 apply on LEZ v0.4.1, 64 revert; CLI cap is MAX_TOKEN_BATCH = 60.
     let measured_token_max =
         (LEZ_PUBLIC_TX_CYCLE_CAP / MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE) as usize;
     assert_eq!(
-        measured_token_max, 63,
-        "MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE must correspond to the 63-schedule token cap measured on LEZ v0.4.1"
+        measured_token_max, MEASURED_TOKEN_BATCH_CHAIN_MAX,
+        "MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE must correspond to the {MEASURED_TOKEN_BATCH_CHAIN_MAX}-schedule token cap measured on LEZ v0.4.1"
     );
     assert!(
         MAX_TOKEN_BATCH <= measured_token_max,
@@ -64,6 +80,11 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
         (MAX_TOKEN_BATCH as u64) * MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE
             <= LEZ_PUBLIC_TX_CYCLE_CAP,
         "MAX_TOKEN_BATCH exceeds LEZ_PUBLIC_TX_CYCLE_CAP"
+    );
+    assert!(
+        ((MEASURED_TOKEN_BATCH_CHAIN_MAX as u64) + 1) * MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE
+            > LEZ_PUBLIC_TX_CYCLE_CAP,
+        "64 token schedules must exceed LEZ_PUBLIC_TX_CYCLE_CAP"
     );
 
     // Single source of truth: docs/COSTS.md must name every constant and its matching number.
@@ -78,11 +99,27 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
             format_commas(MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE),
         ),
         (
+            "MEASURED_NATIVE_BATCH_CHAIN_MAX",
+            MEASURED_NATIVE_BATCH_CHAIN_MAX.to_string(),
+        ),
+        (
             "MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE",
             format_commas(MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE),
         ),
+        (
+            "MEASURED_TOKEN_BATCH_CHAIN_MAX",
+            MEASURED_TOKEN_BATCH_CHAIN_MAX.to_string(),
+        ),
         ("MAX_BATCH", MAX_BATCH.to_string()),
         ("MAX_TOKEN_BATCH", MAX_TOKEN_BATCH.to_string()),
+        (
+            "MEASURED_NATIVE_MAX_BATCH_FEE",
+            format_commas(MEASURED_NATIVE_MAX_BATCH_FEE),
+        ),
+        (
+            "MEASURED_NATIVE_MAX_BATCH_RESERVE",
+            format_commas(MEASURED_NATIVE_MAX_BATCH_RESERVE),
+        ),
     ];
     for (name, value) in expected_pairs {
         assert!(
@@ -97,18 +134,47 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
             "docs/COSTS.md must record `{name}` with value `{value}`"
         );
     }
+
+    // Batch table & prose checks: 130/64 revert with cycle budget error, CLI refuses over limit
+    // (code 7), and the real 59-native batch send is recorded.
+    assert!(
+        doc.contains("Execution exceeded its cycle budget"),
+        "docs/COSTS.md must record the cycle-budget revert message for 130 native / 64 token"
+    );
+    assert!(
+        doc.lines()
+            .any(|l| l.starts_with("| 130 |") && l.contains("REVERTS")),
+        "docs/COSTS.md batch table must show 130 native reverting"
+    );
+    assert!(
+        doc.lines()
+            .any(|l| l.starts_with("| 64 |") && l.contains("REVERTS")),
+        "docs/COSTS.md batch table must show 64 token reverting"
+    );
+    assert!(
+        doc.lines()
+            .any(|l| l.starts_with("| 59 |") && l.contains("sent")),
+        "docs/COSTS.md batch table must record the real batch of 59 native sent"
+    );
+    assert!(
+        doc.contains("code 7"),
+        "docs/COSTS.md must note CLI batch limit refusal (code 7)"
+    );
 }
 
 /// RFP Performance 2: `docs/COSTS.md` must keep a row for each required operation (create, claim
 /// public, claim private, cancel, signal milestone, transfer beneficiary, make irrevocable) for
-/// the current program `Ag79c…`, with every cell either measured on `Ag79c…` or explicitly marked
-/// `to be measured on Ag79c`.
+/// the current program `Ag79c…`, with every cell measured on `Ag79c…` and zero placeholders left.
 #[test]
 fn p2_costs_doc_has_rows_for_all_rfp_operations_on_ag79c() {
     let doc = read_costs_doc();
     assert!(
         doc.contains("Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"),
         "docs/COSTS.md must name the current program Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"
+    );
+    assert!(
+        !doc.to_ascii_lowercase().contains("to be measured"),
+        "docs/COSTS.md must have no `to be measured` placeholder left"
     );
 
     let section_start = doc
@@ -150,7 +216,15 @@ fn p2_costs_doc_has_rows_for_all_rfp_operations_on_ag79c() {
             "create native milestone",
             "Create, native, 1 schedule (milestone",
         ),
-        ("create token", "Create, token (0.4 token program"),
+        ("create token linear", "Create, token, 1 schedule (linear)"),
+        (
+            "create token cliff+linear",
+            "Create, token, 1 schedule (cliff + linear)",
+        ),
+        (
+            "create token milestone",
+            "Create, token, 1 schedule (milestone",
+        ),
         ("create token sponsor", "Create, token, with fee sponsor"),
         ("claim public native", "Claim to a public account, native"),
         (
@@ -182,7 +256,7 @@ fn p2_costs_doc_has_rows_for_all_rfp_operations_on_ag79c() {
         for (idx, cell) in row.iter().enumerate() {
             assert!(
                 !cell.is_empty() && *cell != "–" && *cell != "-",
-                "docs/COSTS.md row for {label} column {idx} must be measured or marked `to be measured on Ag79c`, got `{cell}`"
+                "docs/COSTS.md row for {label} column {idx} must be measured, got `{cell}`"
             );
         }
         let measured = row[4];

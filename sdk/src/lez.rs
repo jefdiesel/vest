@@ -186,6 +186,75 @@ pub(crate) fn check_batch_simulation_revert(
     Ok(())
 }
 
+/// Refuse a simulated transaction whose fee payer cannot cover the fee **reserve** (not only the
+/// fee), explaining in plain words how much native LEZ is short. Nothing is sent on `Err`.
+pub fn check_fee_reserve(estimate: &crate::FeeEstimate) -> Result<(), crate::BackendError> {
+    if let Some(short) = estimate.shortfall() {
+        let have = estimate.available.unwrap_or(0);
+        let need = estimate.needed();
+        return Err(crate::BackendError::Io(format!(
+            "not enough LEZ for the fee reserve: payer holds {have} LEZ, but the fee reserve is {need} LEZ ({short} LEZ short); refusing to send (nothing was submitted)"
+        )));
+    }
+    Ok(())
+}
+
+/// Check every target schedule address before simulating or sending a `Create` transaction.
+/// If a schedule already exists on chain (e.g. an earlier timed-out send landed), refuse with
+/// [`crate::BackendError::AlreadyExists`] before simulating so the program's raw panic is never hit.
+pub fn check_create_schedules_not_on_chain<F>(
+    addresses: &[String],
+    mut exists_on_chain: F,
+) -> Result<(), crate::BackendError>
+where
+    F: FnMut(&str) -> Result<bool, crate::BackendError>,
+{
+    for addr in addresses {
+        if exists_on_chain(addr)? {
+            return Err(crate::BackendError::AlreadyExists {
+                address: addr.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Annotate a wallet dry-run report with the SDK's fee-reserve check so `--dry-run` never reports
+/// `action: applies` for a transaction the sequencer would refuse for the fee reserve.
+pub fn annotate_dry_run_report(raw_report: &str, estimate: &crate::FeeEstimate) -> String {
+    if estimate.revert_reason.is_some() {
+        return raw_report.to_string();
+    }
+    let Some(have) = estimate.available else {
+        return raw_report.to_string();
+    };
+    let need = estimate.needed();
+    if let Some(short) = estimate.shortfall() {
+        let mut out = Vec::new();
+        for line in raw_report.lines() {
+            let trimmed = line.trim();
+            if trimmed == "action: applies" {
+                let indent_len = line.len() - line.trim_start().len();
+                let indent = &line[..indent_len];
+                out.push(format!(
+                    "{indent}action: refused (payer holds {have} LEZ, fee reserve is {need} LEZ; {short} LEZ short)"
+                ));
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        out.push(format!(
+            "fee check: NOT ENOUGH: payer holds {have} LEZ, but the fee reserve is {need} LEZ ({short} LEZ short)"
+        ));
+        out.join("\n")
+    } else {
+        format!(
+            "{}\nfee check: ok (payer holds {have} LEZ; fee reserve is {need} LEZ)",
+            raw_report.trim_end_matches('\n')
+        )
+    }
+}
+
 /// Resolve the destination of a LEZ claim against the wallet's private accounts (RFP Privacy 3).
 ///
 /// - Public claim (`to_private == false`): ignores any queued target and routes to `beneficiary`.
@@ -323,6 +392,91 @@ pub fn is_inclusion_timeout_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("not found in preconfigured amount of blocks")
         || lower.contains("transaction not found")
+}
+
+/// Extract the transaction id from a `"<tx_id> not included: ..."` error message, if present.
+pub fn extract_tx_id_from_not_included(err: &str) -> Option<&str> {
+    let trimmed = err
+        .trim()
+        .strip_prefix("backend I/O error:")
+        .map(str::trim)
+        .unwrap_or_else(|| err.trim());
+    let (prefix, _) = trimmed.split_once(" not included:")?;
+    let id = prefix.split_whitespace().last()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Format a plain-words follow-up message for a create/submit that timed out waiting for block
+/// inclusion ("not included: Transaction not found in preconfigured amount of blocks" or
+/// `BackendError::NotConfirmed`), printing the transaction id and advising `vesting show-tx <id>`.
+pub fn format_timeout_submit_error(error: &crate::BackendError) -> Option<String> {
+    match error {
+        crate::BackendError::NotConfirmed { hash } => Some(format!(
+            "not confirmed yet: transaction {hash}\n\
+             It may still be included. Check with `vesting show-tx {hash}` before sending again."
+        )),
+        crate::BackendError::Io(msg) if is_inclusion_timeout_error(msg) => {
+            if let Some(tx_id) = extract_tx_id_from_not_included(msg) {
+                Some(format!(
+                    "{msg}\n\
+                     transaction {tx_id}\n\
+                     It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+                ))
+            } else {
+                Some(format!(
+                    "{msg}\n\
+                     It may still be included. Check with `vesting show-tx <id>` before sending again."
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Pure tracker for confirmed (`ids`) and timed-out (`pending`) local schedule ids.
+/// When a create times out before inclusion, its `(id, hex_address)` is stored in `pending`
+/// without rolling back `next`. A later `list` checks `pending` against the chain and promotes
+/// any schedule that now exists into `ids`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingScheduleTracker {
+    pub next: crate::ScheduleId,
+    pub ids: std::collections::BTreeMap<crate::ScheduleId, String>,
+    pub pending: std::collections::BTreeMap<crate::ScheduleId, String>,
+}
+
+impl PendingScheduleTracker {
+    pub fn record_pending(&mut self, items: &[(crate::ScheduleId, String)]) {
+        for (id, hex_addr) in items {
+            if !self.ids.contains_key(id) {
+                self.pending.insert(*id, hex_addr.clone());
+            }
+            if *id >= self.next {
+                self.next = id.saturating_add(1);
+            }
+        }
+    }
+
+    /// Promote every pending entry for which `exists_on_chain(hex_addr)` is true into `ids`.
+    pub fn promote_existing<F>(
+        &mut self,
+        mut exists_on_chain: F,
+    ) -> Vec<(crate::ScheduleId, String)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut promoted = Vec::new();
+        let keys: Vec<crate::ScheduleId> = self.pending.keys().copied().collect();
+        for id in keys {
+            if let Some(addr) = self.pending.get(&id).cloned() {
+                if exists_on_chain(&addr) {
+                    self.pending.remove(&id);
+                    self.ids.insert(id, addr.clone());
+                    promoted.push((id, addr));
+                }
+            }
+        }
+        promoted
+    }
 }
 
 /// Metadata emitted immediately when a transaction is accepted by the sequencer mempool
@@ -768,6 +922,10 @@ mod backend_impl {
         next: ScheduleId,
         /// Local SDK id -> on-chain schedule account, hex.
         ids: BTreeMap<ScheduleId, String>,
+        /// Schedules whose create timed out locally before confirmation; picked up by `list`
+        /// once they exist on chain and promoted into `ids`.
+        #[serde(default)]
+        pending: BTreeMap<ScheduleId, String>,
         /// The nonce tag of this map's schedules (random per map, so two maps of the same creator
         /// never collide).
         #[serde(default)]
@@ -814,6 +972,8 @@ mod backend_impl {
         dry_run: bool,
         /// The report of the last dry-run send.
         dry_report: Option<Box<DryRunReport>>,
+        /// Cached fee estimate from the last dry-run send so `estimate_fee` reuses it with 0 extra RPCs.
+        dry_estimate: Option<FeeEstimate>,
         /// Deployed programs read for a transaction's catalog, kept 10 minutes: a claim summary
         /// and the claim after it would otherwise read every ELF segment twice.
         programs: std::sync::Mutex<BTreeMap<AccountId, (std::time::Instant, Program)>>,
@@ -928,6 +1088,7 @@ mod backend_impl {
                 caller: None,
                 dry_run: false,
                 dry_report: None,
+                dry_estimate: None,
                 programs: Default::default(),
                 reads: Default::default(),
                 config_cache: Default::default(),
@@ -1248,6 +1409,39 @@ mod backend_impl {
             Ok((schedule, chain.asset))
         }
 
+        /// Check any locally pending schedule ids (from earlier timed-out creates) against the
+        /// chain and promote any that now exist into `self.map.ids`, persisting the updated map.
+        pub fn promote_pending(&mut self) -> usize {
+            self.merge_disk_map();
+            if self.map.pending.is_empty() {
+                return 0;
+            }
+            let mut tracker = super::PendingScheduleTracker {
+                next: self.map.next,
+                ids: self.map.ids.clone(),
+                pending: self.map.pending.clone(),
+            };
+            let promoted = tracker.promote_existing(|hex_addr| {
+                let Ok(bytes) = hex::decode(hex_addr) else {
+                    return false;
+                };
+                let Ok(arr): Result<[u8; 32], _> = bytes.try_into() else {
+                    return false;
+                };
+                matches!(
+                    self.chain_state_rpc(AccountId::new(arr)),
+                    Ok(Some(chain)) if chain.schedule.is_some()
+                )
+            });
+            if !promoted.is_empty() {
+                self.map.next = tracker.next;
+                self.map.ids = tracker.ids;
+                self.map.pending = tracker.pending;
+                let _ = self.persist();
+            }
+            promoted.len()
+        }
+
         /// List known schedules, separating valid schedules from token schedules hidden because
         /// their token program is not canonical or `(C, V)` is uninitialized.
         /// Reads directly via JSON-RPC (no wallet sync) and uses JSON-RPC batches when supported.
@@ -1259,11 +1453,16 @@ mod backend_impl {
         ) {
             let mut valid = Vec::new();
             let mut hidden = Vec::new();
-            let entries: Vec<(ScheduleId, AccountId)> = self
-                .map
-                .ids
-                .keys()
-                .filter_map(|&id| self.address_of(id).ok().map(|addr| (id, addr)))
+            let mut all_ids: Vec<ScheduleId> = self.map.ids.keys().copied().collect();
+            for &id in self.map.pending.keys() {
+                if !self.map.ids.contains_key(&id) {
+                    all_ids.push(id);
+                }
+            }
+            all_ids.sort_unstable();
+            let entries: Vec<(ScheduleId, AccountId)> = all_ids
+                .into_iter()
+                .filter_map(|id| self.address_of(id).ok().map(|addr| (id, addr)))
                 .collect();
             if entries.is_empty() {
                 return (valid, hidden);
@@ -1404,10 +1603,29 @@ mod backend_impl {
             for (id, hex_addr) in disk.ids {
                 let already_known = self.map.ids.values().any(|v| v == &hex_addr);
                 if !already_known && !self.map.ids.contains_key(&id) {
-                    self.map.ids.insert(id, hex_addr);
+                    self.map.ids.insert(id, hex_addr.clone());
+                }
+                self.map.pending.remove(&id);
+            }
+            for (id, hex_addr) in disk.pending {
+                let already_confirmed = self.map.ids.values().any(|v| v == &hex_addr);
+                let already_pending = self.map.pending.values().any(|v| v == &hex_addr);
+                if !already_confirmed
+                    && !already_pending
+                    && !self.map.ids.contains_key(&id)
+                    && !self.map.pending.contains_key(&id)
+                {
+                    self.map.pending.insert(id, hex_addr);
                 }
             }
-            if let Some(&max_id) = self.map.ids.keys().max() {
+            let max_id = self
+                .map
+                .ids
+                .keys()
+                .chain(self.map.pending.keys())
+                .max()
+                .copied();
+            if let Some(max_id) = max_id {
                 if self.map.next <= max_id {
                     self.map.next = max_id.saturating_add(1);
                 }
@@ -1448,31 +1666,46 @@ mod backend_impl {
             account: [u8; 32],
         ) -> Result<(ScheduleId, Option<Schedule>), BackendError> {
             self.merge_disk_map();
-            if let Some(id) = self.id_of(&account) {
+            let hex_addr = hex::encode(account);
+            if let Some((&id, _)) = self.map.ids.iter().find(|(_, known)| **known == hex_addr) {
                 return Ok((id, None));
             }
             let found = self.chain_state_rpc(AccountId::new(account))?;
             let Some(chain) = found.filter(|chain| chain.schedule.is_some()) else {
                 return Err(BackendError::Io(format!(
                     "{} is not a schedule of this vesting program",
-                    hex::encode(account)
+                    hex_addr
                 )));
             };
             if let Asset::Token { program, .. } = chain.asset {
                 self.verify_token_program_rpc(program)?;
             }
-            let id = self.next_id();
-            self.map.ids.insert(id, hex::encode(account));
+            let id = if let Some((&pending_id, _)) = self
+                .map
+                .pending
+                .iter()
+                .find(|(_, known)| **known == hex_addr)
+            {
+                self.map.pending.remove(&pending_id);
+                pending_id
+            } else {
+                self.next_id()
+            };
+            self.map.ids.insert(id, hex_addr);
+            if id >= self.map.next {
+                self.map.next = id.saturating_add(1);
+            }
             self.persist()?;
             Ok((id, chain.schedule))
         }
 
-        /// The local id of an imported (or created) schedule account, when it has one.
+        /// The local id of an imported (or created, or pending) schedule account, when it has one.
         pub fn id_of(&self, account: &[u8; 32]) -> Option<ScheduleId> {
             let hex = hex::encode(account);
             self.map
                 .ids
                 .iter()
+                .chain(self.map.pending.iter())
                 .find(|(_, known)| **known == hex)
                 .map(|(id, _)| *id)
         }
@@ -1602,7 +1835,12 @@ mod backend_impl {
         }
 
         fn address_of(&self, id: ScheduleId) -> Result<AccountId, BackendError> {
-            let hex = self.map.ids.get(&id).ok_or(BackendError::NotFound(id))?;
+            let hex = self
+                .map
+                .ids
+                .get(&id)
+                .or_else(|| self.map.pending.get(&id))
+                .ok_or(BackendError::NotFound(id))?;
             let bytes: [u8; 32] = hex::decode(hex)
                 .map_err(|e| BackendError::Decode(e.to_string()))?
                 .try_into()
@@ -2201,8 +2439,16 @@ mod backend_impl {
         /// committed to `self.map.ids` (e.g., failed send, dry run, or unconfirmed timeout).
         fn rollback_uncommitted_ids(&mut self, items: &[(ScheduleId, Schedule)]) {
             if let Some(min_id) = items.iter().map(|(id, _)| *id).min() {
-                if items.iter().all(|(id, _)| !self.map.ids.contains_key(id)) {
-                    let floor = self.map.ids.keys().next_back().map_or(0, |max| max + 1);
+                if items.iter().all(|(id, _)| {
+                    !self.map.ids.contains_key(id) && !self.map.pending.contains_key(id)
+                }) {
+                    let floor = self
+                        .map
+                        .ids
+                        .keys()
+                        .chain(self.map.pending.keys())
+                        .max()
+                        .map_or(0, |max| max + 1);
                     self.map.next = self.map.next.min(min_id.max(floor));
                 }
             }
@@ -2234,6 +2480,28 @@ mod backend_impl {
                 {
                     return Err(BackendError::Io(crate::MAX_TOKEN_BATCH_MSG.into()));
                 }
+                // Catch an already-existing schedule on chain before simulating so a re-sent
+                // create (after a timed-out send that landed) never triggers a raw program panic.
+                let target_addrs: Vec<(AccountId, String)> = items
+                    .iter()
+                    .map(|(id, state)| {
+                        let addr = schedule_address(
+                            &self.program,
+                            &AccountId::new(state.creator),
+                            &self.nonce(*id),
+                        );
+                        (addr, addr.to_string())
+                    })
+                    .collect();
+                let addr_strings: Vec<String> =
+                    target_addrs.iter().map(|(_, s)| s.clone()).collect();
+                let mut idx = 0usize;
+                super::check_create_schedules_not_on_chain(&addr_strings, |_| {
+                    let (addr, _) = target_addrs[idx];
+                    idx += 1;
+                    let bytes = self.public_state_rpc(addr, self.program)?;
+                    Ok(!bytes.is_empty())
+                })?;
                 if wallet_slot.is_none() {
                     *wallet_slot = Some(self.wallet()?);
                 }
@@ -2253,6 +2521,8 @@ mod backend_impl {
                         DryRunReport::Private { .. } => None,
                     };
                     super::check_batch_simulation_revert(items.len(), revert_reason)?;
+                    let estimate = self.fee_estimate_with_wallet(wallet, &report)?;
+                    super::check_fee_reserve(&estimate)?;
                 }
                 let (accounts, message, programs) =
                     self.build_create_tx_with_wallet(wallet, items)?;
@@ -2285,7 +2555,35 @@ mod backend_impl {
                 Ok(())
             })();
             if let Err(err) = result {
-                self.rollback_uncommitted_ids(items);
+                let timed_out = matches!(err, BackendError::NotConfirmed { .. })
+                    || super::is_inclusion_timeout_error(&err.to_string());
+                if timed_out && !self.dry_run {
+                    // The transaction was submitted and may still land on chain: record the
+                    // schedule id(s) locally as pending so a later `list` picks them up once they
+                    // exist and a subsequent `create` never reuses their nonce.
+                    let pending_entries: Vec<(ScheduleId, String)> = items
+                        .iter()
+                        .map(|(id, state)| {
+                            let address = schedule_address(
+                                &self.program,
+                                &AccountId::new(state.creator),
+                                &self.nonce(*id),
+                            );
+                            (*id, hex::encode(address.value()))
+                        })
+                        .collect();
+                    let mut tracker = super::PendingScheduleTracker {
+                        next: self.map.next,
+                        ids: self.map.ids.clone(),
+                        pending: self.map.pending.clone(),
+                    };
+                    tracker.record_pending(&pending_entries);
+                    self.map.next = tracker.next;
+                    self.map.pending = tracker.pending;
+                    let _ = self.persist();
+                } else {
+                    self.rollback_uncommitted_ids(items);
+                }
                 return Err(err);
             }
             if !self.dry_run {
@@ -2354,8 +2652,15 @@ mod backend_impl {
                 }
                 // A dry run is not a write: return `BackendError::DryRun` so the CLI prints it
                 // as a normal report (exit 0) instead of under "backend I/O error: dry run:".
+                // Compare the payer's balance with the fee reserve so `--dry-run` never says
+                // `action: applies` when the sequencer would refuse the transaction for its reserve.
                 Sent::DryRun(report) => {
-                    let text = report.to_string();
+                    let estimate = self.fee_estimate_with_wallet(wallet, &report).ok();
+                    let text = match &estimate {
+                        Some(est) => super::annotate_dry_run_report(&report.to_string(), est),
+                        None => report.to_string(),
+                    };
+                    self.dry_estimate = estimate;
                     self.dry_report = Some(report);
                     Err(BackendError::DryRun(text))
                 }
@@ -3183,10 +3488,15 @@ mod backend_impl {
         }
 
         fn list(&self) -> Vec<(ScheduleId, Schedule)> {
-            self.map
-                .ids
-                .keys()
-                .filter_map(|id| self.load(*id).ok().map(|state| (*id, state)))
+            let mut ids: Vec<ScheduleId> = self.map.ids.keys().copied().collect();
+            for &id in self.map.pending.keys() {
+                if !self.map.ids.contains_key(&id) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.into_iter()
+                .filter_map(|id| self.load(id).ok().map(|state| (id, state)))
                 .collect()
         }
 
@@ -3243,6 +3553,7 @@ mod backend_impl {
             let was = self.dry_run;
             self.dry_run = true;
             self.dry_report = None;
+            self.dry_estimate = None;
             let (wallet, stamp) = self.wallet_for_dry_run()?;
             let mut wallet_opt: Option<WalletCore<SequencerClient>> = Some(wallet);
             let sent = match event {
@@ -3263,7 +3574,10 @@ mod backend_impl {
                 Some(wallet) => wallet,
                 None => self.wallet()?,
             };
-            let est = self.fee_estimate_with_wallet(&wallet, &report)?;
+            let est = match self.dry_estimate.take() {
+                Some(est) => est,
+                None => self.fee_estimate_with_wallet(&wallet, &report)?,
+            };
             self.return_dry_run_wallet(wallet, stamp);
             Ok(Some(est))
         }
@@ -4081,6 +4395,157 @@ mod tests {
             Some(4096),
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_005)),
         ));
+    }
+
+    #[test]
+    fn dry_run_and_sdk_fee_check_compare_payer_balance_with_fee_reserve() {
+        use super::{annotate_dry_run_report, check_fee_reserve};
+        use crate::{FeeEstimate, FeePayer};
+
+        // Exact figures from the 2026-12-14 batch of 74: payer held MORE than the fee
+        // (46,642,631 > 45,780,760) but LESS than the fee reserve (57,180,552).
+        let short_est = FeeEstimate {
+            fee: 45_780_760,
+            reserve: 57_180_552,
+            payer: FeePayer::Caller,
+            available: Some(46_642_631),
+            revert_reason: None,
+        };
+        assert_eq!(short_est.needed(), 57_180_552);
+        assert_eq!(short_est.covered(), Some(false));
+        assert_eq!(short_est.shortfall(), Some(10_537_921));
+
+        // SDK preflight check refuses before sending and prints exact shortfall in plain words.
+        let err = check_fee_reserve(&short_est).unwrap_err().to_string();
+        assert!(err.contains("46642631"), "{err}");
+        assert!(err.contains("57180552"), "{err}");
+        assert!(err.contains("10537921"), "{err}");
+        assert!(err.contains("short"), "{err}");
+        assert!(err.contains("nothing was submitted"), "{err}");
+
+        // Dry-run report must NOT say `action: applies` when payer cannot cover the reserve.
+        let raw = "metered cycles: 5699894\nwire bytes: 22701\nfee at head: 45780760\nreserve at head: 57180552\naction: applies";
+        let annotated = annotate_dry_run_report(raw, &short_est);
+        assert!(
+            !annotated.contains("action: applies"),
+            "dry run must not say applies when reserve is short:\n{annotated}"
+        );
+        assert!(annotated.contains("action: refused"), "{annotated}");
+        assert!(annotated.contains("fee check: NOT ENOUGH"), "{annotated}");
+        assert!(annotated.contains("46642631"), "{annotated}");
+        assert!(annotated.contains("57180552"), "{annotated}");
+        assert!(annotated.contains("10537921 LEZ short"), "{annotated}");
+
+        // Once payer holds the full reserve, both check and dry-run report pass cleanly.
+        let ok_est = FeeEstimate {
+            available: Some(57_180_552),
+            ..short_est.clone()
+        };
+        assert_eq!(ok_est.covered(), Some(true));
+        assert_eq!(ok_est.shortfall(), None);
+        assert!(check_fee_reserve(&ok_est).is_ok());
+        let ok_annotated = annotate_dry_run_report(raw, &ok_est);
+        assert!(ok_annotated.contains("action: applies"), "{ok_annotated}");
+        assert!(ok_annotated.contains("fee check: ok"), "{ok_annotated}");
+
+        // A reverting dry run keeps its revert text untouched.
+        let rev_est = FeeEstimate {
+            revert_reason: Some("Execution exceeded its cycle budget".into()),
+            ..short_est
+        };
+        let rev_raw = "action: REVERTS (Execution exceeded its cycle budget)";
+        assert_eq!(annotate_dry_run_report(rev_raw, &rev_est), rev_raw);
+    }
+
+    #[test]
+    fn timeout_create_formats_show_tx_hint_and_tracks_pending_schedule_for_list() {
+        use super::{
+            extract_tx_id_from_not_included, format_timeout_submit_error, PendingScheduleTracker,
+        };
+
+        let tx_id = "de0fdd4937709cdaf7d077fedee4a40dd87538f5e3c9768ef94666d18a6a20ce";
+        let raw_timeout = BackendError::Io(format!(
+            "{tx_id} not included: Transaction not found in preconfigured amount of blocks"
+        ));
+        assert_eq!(
+            extract_tx_id_from_not_included(&raw_timeout.to_string()),
+            Some(tx_id)
+        );
+        let msg = format_timeout_submit_error(&raw_timeout).expect("timeout hint");
+        assert!(
+            msg.contains("not included: Transaction not found in preconfigured amount of blocks"),
+            "{msg}"
+        );
+        assert!(msg.contains(tx_id), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+            )),
+            "{msg}"
+        );
+
+        let not_confirmed = BackendError::NotConfirmed { hash: tx_id.into() };
+        let msg2 = format_timeout_submit_error(&not_confirmed).expect("not confirmed hint");
+        assert!(msg2.contains(tx_id), "{msg2}");
+        assert!(
+            msg2.contains(&format!(
+                "It may still be included. Check with `vesting show-tx {tx_id}` before sending again."
+            )),
+            "{msg2}"
+        );
+
+        // Unrelated errors return None.
+        assert_eq!(
+            format_timeout_submit_error(&BackendError::Io("insufficient funds".into())),
+            None
+        );
+
+        // Pending schedule tracker: timed-out create is stored as pending (next advances),
+        // stays pending while absent from chain, and is promoted into `ids` once it exists.
+        let mut tracker = PendingScheduleTracker::default();
+        let addr_hex = "ab".repeat(32);
+        tracker.record_pending(&[(0, addr_hex.clone())]);
+        assert_eq!(tracker.next, 1);
+        assert!(tracker.ids.is_empty());
+        assert_eq!(tracker.pending.get(&0), Some(&addr_hex));
+
+        // Not yet on chain -> remains pending.
+        assert!(tracker.promote_existing(|_| false).is_empty());
+        assert!(tracker.ids.is_empty());
+        assert!(tracker.pending.contains_key(&0));
+
+        // Once on chain -> promoted into `ids` so `list` picks it up.
+        let promoted = tracker.promote_existing(|a| a == addr_hex);
+        assert_eq!(promoted, vec![(0, addr_hex.clone())]);
+        assert_eq!(tracker.ids.get(&0), Some(&addr_hex));
+        assert!(tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn existing_schedule_on_chain_is_caught_before_simulating_with_import_hint() {
+        use super::check_create_schedules_not_on_chain;
+
+        let existing = "9HVNt1zShUwxMutJArTowr2d9Z1NLrfJmsjLD9v9g62q".to_string();
+        let fresh = "2v6o6r2R8NwZ6rANAypvAPMdb5XyZMCt2FyznJciBEA2".to_string();
+
+        // Fresh schedule passes cleanly.
+        assert!(check_create_schedules_not_on_chain(&[fresh.clone()], |_| Ok(false)).is_ok());
+
+        // Existing schedule is refused before simulating with the exact import hint.
+        let err = check_create_schedules_not_on_chain(&[fresh, existing.clone()], |addr| {
+            Ok(addr == existing)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, BackendError::AlreadyExists { ref address } if address == &existing),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "That schedule already exists on the chain (an earlier send landed). Run `vesting import {existing}` to add it to your list."
+            )
+        );
     }
 
     #[test]

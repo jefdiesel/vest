@@ -2231,7 +2231,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     writeBlock.includes("var otherProgram = Logic.callProgramProblem(r, targetSchedule)"),
     writeBlock.indexOf("Logic.callProgramProblem(r, targetSchedule)") < writeBlock.indexOf("wallet.proposeCall("),
     graveBlock.includes('namesWrite("cancel:" + s.id, "cancel_call", [Logic.scheduleArg(s)]'),
-    qml.includes('"Added schedule " + Logic.scheduleNumber(r)'),
+    qml.includes("Logic.importResultLine(r, inserted, a.account, root.hasSigner)"),
   ], [true, true, true, true, true, true, true, true]);
   // New schedules: the create call is the module's, which builds it for the current program only.
   check("two deployments: the view never names a program when it creates", /create_call", \[[^\]]*program/.test(qml), false);
@@ -4475,7 +4475,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     afterUpsert[1].kind,
     afterReplace.length,
     afterReplace[1].claimed,
-    doImportFn.indexOf("applyImportedSchedule(r)") >= 0 && doImportFn.indexOf("applyImportedSchedule(r)") < doImportFn.indexOf('say("Added schedule '),
+    doImportFn.indexOf("applyImportedSchedule(r)") >= 0 && doImportFn.indexOf("applyImportedSchedule(r)") < doImportFn.indexOf("say(Logic.importResultLine("),
   ], [2, 12, "linear", 2, "500", true]);
 
   // 6: Pay-page token holdings show last known holdings + small "Updating…" note on refresh.
@@ -5602,7 +5602,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     stillSelected ? L.above(stillSelected.claimable, "0") : true,
     afterPickingOther ? String(afterPickingOther.id) : "",
     afterClosingResult ? String(afterClosingResult.id) : "",
-    qml.includes("readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor)"),
+    qml.includes("readonly property var selected: Logic.resolveSelectedSchedule(shownSchedules, recipientSchedules, recipientId, resultAt, resultFor, hasSigner)"),
   ], [
     "10",
     true,
@@ -7186,6 +7186,230 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "These pay you later: nothing to claim yet.",
     "Read-only view: connect a signer to claim or create.",
     "",
+    true,
+    true,
+    true,
+  ]);
+}
+
+// ── Job V (Extra Items 15–19): clean-copy no-wallet / no-Names-Wallet fixes ────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+
+  // Item 15: Add by code for a schedule NOT yet in the scan never shows "Schedule 0" in the row,
+  // detail heading, or result line when its number is not known yet (read-only / no signer).
+  const NEW_ADDR_B58 = "Epwu5K11111111111111111111111111111111112Mnj";
+  const NEW_ADDR_HEX = "ab".repeat(32);
+  const rawImportedNotListed = {
+    id: 0,
+    address: NEW_ADDR_HEX,
+    address_base58: NEW_ADDR_B58,
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    token: "00".repeat(32),
+    total: "100",
+    total_display: "100 LEZ",
+    claimed: "0",
+    claimed_display: "0 LEZ",
+    claimable: "100",
+    claimable_display: "100 LEZ",
+    locked: "0",
+    locked_display: "0 LEZ",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: false, creator: false, cancel_authority: false, milestone_authority: false },
+  };
+  const roNorm = L.normalizeRowForSigner(rawImportedNotListed, false);
+  const afterUpsertNoSigner = L.upsertScheduleRow([], rawImportedNotListed, false);
+  const importReplyNoSigner = { ok: true, id: 0, address_base58: NEW_ADDR_B58, schedule: rawImportedNotListed };
+  const signedRow = L.normalizeRowForSigner({ ...rawImportedNotListed, id: 7 }, true);
+  const earlierReply = { ok: true, id: 1000000002, number: 2, earlier: true, address_base58: NEW_ADDR_B58 };
+  const doImportBlockV = qml.slice(qml.indexOf("function doImport("), qml.indexOf("// ── Claiming"));
+  check("Job V #15: Add by code for an unlisted schedule never shows Schedule 0 in row, heading, or result line", [
+    roNorm.read_only,
+    roNorm.id,
+    L.scheduleName(roNorm),
+    L.scheduleHeading(roNorm),
+    L.scheduleTitle(roNorm),
+    afterUpsertNoSigner.length,
+    afterUpsertNoSigner[0].read_only,
+    afterUpsertNoSigner[0].id,
+    L.importResultLine(importReplyNoSigner, afterUpsertNoSigner[0], NEW_ADDR_B58, false),
+    L.importResultLine({ ok: true, id: 7, address_base58: NEW_ADDR_B58 }, signedRow, NEW_ADDR_B58, true),
+    L.importResultLine(earlierReply, null, NEW_ADDR_B58, true),
+    doImportBlockV.includes("Logic.importResultLine(r, inserted, a.account, root.hasSigner)"),
+    qml.includes("Logic.normalizeRowForSigner(row, root.hasSigner)"),
+    qml.includes("Logic.upsertScheduleRow(schedules, r.schedule, root.hasSigner)"),
+  ], [
+    true,
+    NEW_ADDR_B58,
+    "Schedule Epwu5K…2Mnj",
+    "Schedule Epwu5K…2Mnj",
+    "Schedule Epwu5K…2Mnj · evenly · 100 LEZ",
+    1,
+    true,
+    NEW_ADDR_B58,
+    "Added schedule Epwu5K…2Mnj.",
+    "Added schedule 7 · Epwu5K…2Mnj.",
+    "Added schedule 2 · Epwu5K…2Mnj · Earlier Vest.",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 16: Detail's SignerNeeded "Connect Names Wallet" button shows "Checking Names Wallet…"
+  // while checking (including on a second press) and shows the status/error line directly under its buttons.
+  const stChecking = L.signerConnectStatus({ connecting: true, namesState: "none", connectError: "", connectErrorKind: "", namesInstallState: "not_installed" });
+  const stNotInst = L.signerConnectStatus({ connecting: false, namesState: "none", connectError: L.NAMES_NOT_INSTALLED_LINE, connectErrorKind: "not_installed", namesInstallState: "not_installed" });
+  const stSlow = L.signerConnectStatus({ connecting: false, namesState: "disconnected", connectError: L.NAMES_SLOW_LINE, connectErrorKind: "slow", namesInstallState: "installed" });
+  const stAsking = L.signerConnectStatus({ connecting: false, namesState: "asking", connectError: "", connectErrorKind: "", namesInstallState: "installed" });
+  const stIdle = L.signerConnectStatus({ connecting: false, namesState: "disconnected", connectError: "", connectErrorKind: "", namesInstallState: "unknown" });
+  const signerNeededBlock = qml.slice(qml.indexOf("component SignerNeeded:"), qml.indexOf("component ResultLines:"));
+  const connectBlockV = qml.slice(qml.indexOf("function connectNames("), qml.indexOf("function openWalletSetup("));
+  check("Job V #16: SignerNeeded shows inline status line under buttons and 'Checking Names Wallet…' on every press", [
+    stChecking.working,
+    stChecking.busyLabel,
+    stChecking.line,
+    stChecking.alarm,
+    stNotInst.working,
+    stNotInst.line,
+    stNotInst.alarm,
+    stNotInst.showOpenNames,
+    stNotInst.showCheckAgain,
+    stSlow.line,
+    stSlow.alarm,
+    stSlow.showOpenNames,
+    stSlow.showCheckAgain,
+    stAsking.working,
+    stAsking.line.includes("Names Wallet is open with the request"),
+    stAsking.showCheckAgain,
+    stIdle.working,
+    stIdle.line,
+    logicSrc.indexOf("export const CHECKING_NAMES_LABEL") < logicSrc.indexOf("export function signerConnectStatus("),
+    signerNeededBlock.includes("Logic.signerConnectStatus("),
+    signerNeededBlock.includes('sn.objectName + "Status"'),
+    signerNeededBlock.includes("busyLabel: sn.connectStatus.busyLabel"),
+    signerNeededBlock.includes("working: sn.connectStatus.working"),
+    connectBlockV.includes("namesRecheckTimer"),
+    connectBlockV.includes("connecting = true"),
+  ], [
+    true,
+    "Checking Names Wallet…",
+    "Checking Names Wallet…",
+    false,
+    false,
+    L.NAMES_NOT_INSTALLED_LINE,
+    true,
+    false,
+    false,
+    L.NAMES_SLOW_LINE,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    "",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 17: "Use a LEZ wallet folder" in SignerNeeded opens Settings on the wallet-folder panel
+  // with the path field focused (same helper used by guide & settings links).
+  const openWalletSettingsBlock = qml.slice(qml.indexOf("function openWalletFolderSettings("), qml.indexOf("function openWalletFolder("));
+  check("Job V #17: 'Use a LEZ wallet folder' in detail opens Settings wallet-folder panel with path field focused", [
+    signerNeededBlock.includes("onPressed: root.openWalletFolderSettings()"),
+    openWalletSettingsBlock.includes("settingsWalletExpanded = true"),
+    openWalletSettingsBlock.includes('tab = "settings"'),
+    openWalletSettingsBlock.includes("Qt.callLater(root.focusSettingsWalletDir)"),
+    openWalletSettingsBlock.includes("function focusSettingsWalletDir()"),
+    openWalletSettingsBlock.includes("settingsWalletDir"),
+    openWalletSettingsBlock.includes("forceActiveFocus()"),
+    qml.includes('objectName: "vest.guideUseWalletFolderLink"'),
+    qml.includes('objectName: "vest.settingsConnectUseWalletLink"'),
+  ], [true, true, true, true, true, true, true, true, true]);
+
+  // Item 18: Tab switch scrolls to the top and never auto-selects a schedule when no signer is connected.
+  const schedA = { id: "AddrA111111111111111111111111111111111111111", address_base58: "AddrA111111111111111111111111111111111111111", read_only: true };
+  const schedB = { id: "AddrB111111111111111111111111111111111111111", address_base58: "AddrB111111111111111111111111111111111111111", read_only: true };
+  const onTabChangedBlock = qml.slice(qml.indexOf("onTabChanged: {"), qml.indexOf("function closeResult()"));
+  const readChainTail = qml.slice(qml.indexOf("var keptSelected = Logic.findScheduleMatch"), qml.indexOf("Timer { id: listRetryTimer"));
+  check("Job V #18: tab switch lands at top of page and never auto-selects a schedule without a signer", [
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], null, "", "", false),
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], "", "", "", false),
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], schedB.id, "", "", false)?.id,
+    L.resolveSelectedSchedule([schedA, schedB], [schedA, schedB], null, "", "", true)?.id,
+    onTabChangedBlock.includes("if (!autoTabSwitching)"),
+    onTabChangedBlock.includes("page.contentY = 0"),
+    onTabChangedBlock.includes("if (!hasSigner)"),
+    onTabChangedBlock.includes("recipientId = null"),
+    readChainTail.includes("(hasSigner && recipientSchedules.length) ? recipientSchedules[0].id : null"),
+  ], [
+    null,
+    null,
+    schedB.id,
+    schedA.id,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 19: Keep scroll anchored to open detail while scan inserts rows above it, and keep list
+  // order stable across restarts using a single fixed sort key (claimable first, then number, then code).
+  // 19a: Detail at y=110 (in viewport 0..720) shifts to y=3990 (+3880) -> anchors contentY to 3880.
+  const shouldAnchorInView = L.shouldAnchorDetailScroll(150, 550, 0, 720, false);
+  const anchoredAfterScan = L.anchoredScrollY(0, 3990 - 110, 720, 4600);
+  // Detail off-screen below viewport (user clicked "Back to list" -> contentY=0 while detail is at 4040) -> no hijack.
+  const shouldAnchorOffScreen = L.shouldAnchorDetailScroll(4040, 4440, 0, 720, false);
+  // Sheet open even if partially scrolled -> still anchors.
+  const shouldAnchorSheet = L.shouldAnchorDetailScroll(4040, 4440, 0, 720, true);
+
+  // 19b: Stable sort across permutations (restarts) for both read-only and signed-in lists.
+  const sClaim2 = { id: 2, address_base58: "B2222222222222222222222222222222222222222222", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClaim10 = { id: 10, address_base58: "A1111111111111111111111111111111111111111111", claimable: "50", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sUnvest1 = { id: 1, address_base58: "C3333333333333333333333333333333333333333333", claimable: "0", claimed: "0", total: "100", mine: { beneficiary: true, creator: true } };
+  const sClosed0 = { id: 0, address_base58: "D4444444444444444444444444444444444444444444", claimable: "0", claimed: "100", total: "100", mine: { beneficiary: true, creator: true } };
+  const roZ = { id: "Z9999999999999999999999999999999999999999999", address_base58: "Z9999999999999999999999999999999999999999999", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const roA = { id: "A1111111111111111111111111111111111111111111", address_base58: "A1111111111111111111111111111111111111111111", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const roM = { id: "M5555555555555555555555555555555555555555555", address_base58: "M5555555555555555555555555555555555555555555", read_only: true, claimable: "10", claimed: "0", total: "10" };
+  const perm1 = L.visibleMySchedules([sClosed0, sClaim10, sUnvest1, sClaim2], true, true).map((s) => s.id);
+  const perm2 = L.visibleMySchedules([sUnvest1, sClaim2, sClosed0, sClaim10], true, true).map((s) => s.id);
+  const roPerm1 = L.visibleSchedules([roZ, roM, roA], "claimable", false, false).map((s) => s.id);
+  const roPerm2 = L.visibleSchedules([roM, roA, roZ], "claimable", false, false).map((s) => s.id);
+  const detailAnchorBlock = qml.slice(qml.indexOf("id: receiveDetailCard"), qml.indexOf('objectName: "vest.backToListLink"'));
+  check("Job V #19: open detail scroll anchors when rows arrive above it and schedule lists sort deterministically across restarts", [
+    shouldAnchorInView,
+    anchoredAfterScan,
+    shouldAnchorOffScreen,
+    shouldAnchorSheet,
+    perm1,
+    perm2,
+    roPerm1,
+    roPerm2,
+    detailAnchorBlock.includes("Logic.shouldAnchorDetailScroll("),
+    detailAnchorBlock.includes("function resetAnchor()"),
+    detailAnchorBlock.includes("function syncAnchor()"),
+    detailAnchorBlock.includes("function flushDetailAnchor()"),
+    onTabChangedBlock.includes("receiveDetailCard.resetAnchor()"),
+  ], [
+    true,
+    3880,
+    false,
+    true,
+    [2, 10, 1, 0],
+    [2, 10, 1, 0],
+    [roA.id, roM.id, roZ.id],
+    [roA.id, roM.id, roZ.id],
+    true,
+    true,
     true,
     true,
     true,
