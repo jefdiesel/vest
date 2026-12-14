@@ -187,7 +187,15 @@ check("names replies through the SDK: value, busy, refusal, missing, unclear", [
   SDK.reply({ success: false, value: null, error: "ask for access first" }).error,
   SDK.reply("Module not connected: names").missing,
   SDK.reply("").unclear], [true, true, "ask for access first", true, true]);
-check("Vest's Names words are the SDK's shared ones", L.requestLine === SDK.requestLine, true);
+check("Vest's Names words delegate non-sent states to the SDK and override sent with short-hash waiting text", [
+  L.requestLine({ state: "pending" }, "the claim") === SDK.requestLine({ state: "pending" }, "the claim"),
+  L.requestLine({ state: "rejected" }, "the claim") === SDK.requestLine({ state: "rejected" }, "the claim"),
+  L.requestLine({ state: "sent", tx: "c056f400000000000000000000000000000000000000000000000000000013f4" }, "the claim"),
+], [
+  true,
+  true,
+  "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+]);
 check("zone check", [L.zoneProblem({ zone: { channel: "0404" } }, "0404"), /Switch Names Wallet to Vest's network/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404")), /Switch Names Wallet to lez-testnet/.test(L.zoneProblem({ zone: { channel: "01" } }, "0404", "lez-testnet")), L.zoneProblem({}, "0404")], ["", true, true, ""]);
 check("request lines", [L.requestLine({ state: "pending" }, "the claim"), L.requestLine({ state: "rejected" }, "the claim"), L.requestLine({ state: "done" }), L.requestOpen({ state: "running" }), L.requestOpen({ state: "done" })],
   ["Waiting for you to approve the claim in Names Wallet.", "You declined the claim in Names Wallet. Nothing was sent.", "", true, false]);
@@ -891,8 +899,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Names Wallet is proving the claim on this computer: less than 1 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
     "Names Wallet is proving the claim on this computer: 3 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
     "Names Wallet is proving the claim on this computer: 4 min so far, usually about 5 to 10 minutes on a recent Mac. You can keep using Basecamp.",
-    "Sent; waiting for a block…",
-    "Sent; waiting for a block…",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
     "You declined the private claim in Names Wallet. Nothing was sent."
   ]);
 
@@ -1064,9 +1072,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, false,
     false, false, true, false,
     tx,
-    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
-    "Sent · waiting for the network to include it (10+ minutes on this network).",
-    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network)."
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking."
   ]);
   check("P1: Main.qml handles isSentWaiting as progress and polls with pendingPollTimer", [
     qml.includes("Logic.isSentWaiting(v)"),
@@ -1561,8 +1569,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Proving in Names…",
     "Proving in Names…",
     "Sending…",
-    "Waiting for its block…",
-    "Waiting for its block…",
+    "Sent",
+    "Sent",
     true
   ]);
 
@@ -2500,7 +2508,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 17, 17, true, true, true]);
+  ], [false, false, true, 19, 19, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -2830,8 +2838,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     null,
     { line: "Names Wallet is sending the new schedule…", next: "" },
     { line: "Names Wallet is sending the request…", next: "" },
-    { line: "Sent · waiting for the network to include it (10+ minutes on this network).", next: "Vest keeps checking and shows the result here." },
-    { line: "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).", next: "Vest keeps checking and shows the result here." },
+    { line: "Sent · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.", next: "Vest keeps checking and shows the result here." },
+    { line: "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.", next: "Vest keeps checking and shows the result here." },
     null,
   ]);
   const writeBlock = between("function namesWrite(", "function checkPayee(");
@@ -3386,18 +3394,21 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     claimable: "415",
     estimated_fee: "473368",
     estimated_fee_display: "473,368 LEZ",
+    fee_reserve: "590344",
+    fee_needed: "590344",
     fee_simulated: true,
     fee_covered: true,
+    fee_available: "29263768",
     fee_available_display: "29,263,768 LEZ",
   }, "alice", 0);
-  check("U4: namesPublicFee shows numeric fee + Names Wallet sentence + ok fee check", [
+  check("U4: namesPublicFee shows About fee + Names Wallet sentence + reserve-checked fee note", [
     cov.fee,
     cov.status,
     cov.ok,
     cov.alarm,
   ], [
-    "473,368 LEZ. Names Wallet shows it before you approve. It is paid from alice.",
-    "Fee check: ok (holds 29,263,768 LEZ)",
+    "About 473,368 LEZ. Names Wallet shows the exact fee before you approve.",
+    "Fee check: ok (holds 29,263,768 LEZ; Names Wallet may hold more than the fee while the call runs)",
     true,
     false,
   ]);
@@ -3414,8 +3425,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     short_by_display: "583,400 LEZ",
   }, "alice", 0);
   check("U4: namesPublicFee shows exact shortfall in alarm style without blocking Names approval", [
-    short.fee.startsWith("473,368 LEZ. "),
-    short.fee.includes("Names Wallet shows it before you approve."),
+    short.fee.startsWith("About 473,368 LEZ. "),
+    short.fee.includes("Names Wallet shows the exact fee before you approve."),
     short.status.includes("583,400 LEZ"),
     short.status.includes("holds 0 LEZ"),
     short.ok,
@@ -5739,10 +5750,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     covered: true,
   }, 0);
   check("Job O #2: set-up fee quote is exact when simulated and keeps 'About' when estimated", [
-    exactSetupOffer.feeLine.startsWith("471,224 LEZ (reserves 587,672 LEZ)"),
+    exactSetupOffer.feeLine.startsWith("471,224 LEZ now (at most 587,672 LEZ if the network fee rises before it is included)"),
     exactSetupOffer.feeLine.toLowerCase().includes("about"),
     approxSetupOffer.feeLine.startsWith("About 471,224 LEZ (reserves 587,672 LEZ)"),
-    exactAddView.feeLine.startsWith("Network fee: 471,224 LEZ (reserves 587,672 LEZ)"),
+    exactAddView.feeLine.startsWith("Network fee: 471,224 LEZ now (at most 587,672 LEZ if the network fee rises before it is included)"),
     exactAddView.feeLine.toLowerCase().includes("about"),
     approxAddView.feeLine.includes("about 471,224 LEZ"),
     qml.includes('JSON.stringify({ definition: tokB58, owner: ownerB58, simulate: true })'),
@@ -5984,13 +5995,13 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     stateSent.showConfirmClaimButton,
     stateSent.showCloseButton,
     stateSent.privateSent,
-    qml.includes("Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob, root.walletPrivateJob)"),
+    qml.includes("Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)"),
     qml.includes("Logic.walletPrivateClaimBusyLabel(root.walletPrivateJob)"),
   ], [
     "Starting…",
     "Proving…",
     "Sent",
-    "Waiting for its block…",
+    "Sent",
     true,
     false,
     false,
@@ -6039,10 +6050,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     pollBlock.includes("Logic.namesPendingStatusLine("),
     qml.includes("if (pendingAction !== null && pendingAction.snapshot && !pendingAction.tx)"),
   ], [
-    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
-    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
     "Included in block 16,812 (not final yet · 0 of 6 blocks) · transaction c6d0f1…3e3a.",
-    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
     "Included in block 16,827 (not final yet · 5 of 6 blocks) · transaction c6d0f1…3e3a.",
     "pending",
     false,
@@ -6288,5 +6299,272 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     true,
     false,
+  ]);
+}
+
+// ── Job R: live round 11 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const TX_FULL = "c056f40123456789abcdef0123456789abcdef0123456789abcdef01234513f4";
+  const wantWait = "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.";
+  const namesConfirm = { id: "769", isPrivate: false, needsHolding: false, fee: { ok: true } };
+  const namesSetupConfirm = { id: "769", isPrivate: false, needsHolding: true, needsAtaSetup: true, fee: { ok: true } };
+  const sentReq = { request: "req-1", state: "sent", tx: TX_FULL, scheduleId: "769" };
+  const pendingReq = { request: "req-1", state: "pending", scheduleId: "769" };
+  const actSent = L.ataSetupSheetActionState(namesConfirm, null, null, sentReq);
+  const actSetupSent = L.ataSetupSheetActionState(namesSetupConfirm, null, null, sentReq);
+  const actPending = L.ataSetupSheetActionState(namesConfirm, null, null, pendingReq);
+  const sched769 = { id: 769, token: "00".repeat(32), claimable: "3", claimable_display: "3 Names", claimed: "0", total: "3" };
+  check("Job R #1: Names-mode sent waiting text matches wallet-folder mode from the moment of sending everywhere", [
+    L.requestLine(sentReq, "the claim"),
+    L.requestLine(sentReq, "the holding set-up"),
+    L.requestLine(sentReq, "the account set-up"),
+    L.privatePhaseLine(sentReq, Date.now(), true),
+    L.privatePhaseLine({ state: "running", phase: "confirm", tx: TX_FULL }, Date.now(), true),
+    L.privateBusyLabel(sentReq),
+    L.privateBusyLabel({ state: "running", phase: "confirm", tx: TX_FULL }),
+    L.writeProgress(sentReq, "the cancel").line,
+    actSent.showConfirmClaimButton,
+    actSent.showCloseButton,
+    actSent.showDontClaimButton,
+    actSetupSent.showSetupButton,
+    actSetupSent.showCloseButton,
+    actPending.showConfirmClaimButton,
+    actPending.showCloseButton,
+    // Even after closing the sheet (confirm === null), schedule row still tracks the sent Names claim.
+    L.rowState(sched769, { claimRequest: sentReq, confirm: null }),
+    // Neither Main.qml nor logic.mjs shows the old "Waiting for its block…" / "Sent; waiting for a block…" text.
+    qml.includes("Waiting for its block"),
+    logicSrc.includes("Waiting for its block"),
+    logicSrc.includes("Sent; waiting for a block"),
+    qml.includes('objectName: "vest.claimStatusCopyTx"'),
+    qml.includes('objectName: ats.visible ? "vest.addTokenNamesStatusLine" : ""'),
+  ], [
+    wantWait,
+    wantWait,
+    wantWait,
+    wantWait,
+    wantWait,
+    "Sent",
+    "Sent",
+    wantWait,
+    false,
+    true,
+    false,
+    false,
+    true,
+    true,
+    false,
+    "claim sent, waiting for the network",
+    false,
+    false,
+    false,
+    true,
+    true,
+  ]);
+
+  // Item 2: Wallet-folder simulated fee wording explains base-fee movement with reserve cap,
+  // and txFeeSuffix appends the fee actually charged on chain when the module read it.
+  const wfFeeWithReserve = L.walletPublicFee({
+    claimable: "3",
+    estimated_fee: "770480",
+    estimated_fee_display: "770,480 LEZ",
+    fee_reserve: "961552",
+    fee_reserve_display: "961,552 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available_display: "5,000,000 LEZ",
+  }, 0);
+  const wfFeeNoReserve = L.walletPublicFee({
+    claimable: "3",
+    estimated_fee: "770480",
+    estimated_fee_display: "770,480 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available_display: "5,000,000 LEZ",
+  }, 0);
+  check("Job R #2: wallet-folder fee sheet states base-fee movement + reserve cap and landed result shows fee charged", [
+    wfFeeWithReserve.fee,
+    wfFeeNoReserve.fee,
+    L.txFeeSuffix({ tx: { hash: TX_FULL, fee_charged: "866016", fee_charged_display: "866,016 LEZ" } }, 0),
+    L.txFeeSuffix({ tx: { hash: TX_FULL, fee_charged: "866016" } }, 0),
+    L.txFeeSuffix({ tx: { hash: TX_FULL } }, 0),
+    L.txFeeSuffix(null, 0),
+    qml.includes("Logic.txFeeSuffix(r, root.nativeDecimals)"),
+    qml.includes("Logic.txFeeSuffix(res, root.nativeDecimals)"),
+  ], [
+    "770,480 LEZ now (at most 961,552 LEZ if the network fee rises before it is included)",
+    "770,480 LEZ now (may change if the network fee moves before it is included)",
+    " · fee 866,016 LEZ",
+    " · fee 866,016 LEZ",
+    "",
+    "",
+    true,
+    true,
+  ]);
+
+  // Item 3: Names-mode fee line says "About … Names Wallet shows the exact fee before you approve."
+  // and fee check notes Names Wallet may hold more, without printing bare "ok" unless Vest's reserve is covered.
+  const namesEstWithReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "4757832",
+    fee_available_display: "4,757,832 LEZ",
+  }, "4Afz", 0);
+  const namesEstNoReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "4757832",
+    fee_available_display: "4,757,832 LEZ",
+  }, "4Afz", 0);
+  const namesEstBelowReserve = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_needed_display: "977,280 LEZ",
+    fee_simulated: true,
+    fee_covered: true,
+    fee_available: "800000",
+    fee_available_display: "800,000 LEZ",
+    short_by: "177280",
+    short_by_display: "177,280 LEZ",
+  }, "4Afz", 0);
+  const namesEstNoBalance = L.namesPublicFee({
+    claimable: "3",
+    estimated_fee: "783040",
+    estimated_fee_display: "783,040 LEZ",
+    fee_reserve: "977280",
+    fee_needed: "977280",
+    fee_simulated: true,
+    fee_covered: null,
+  }, "4Afz", 0);
+  check("Job R #3: Names-mode fee line says About and fee check warns Names Wallet may hold more (no bare ok without reserve)", [
+    namesEstWithReserve.fee,
+    namesEstWithReserve.status,
+    namesEstWithReserve.ok,
+    namesEstWithReserve.alarm,
+    namesEstNoReserve.status,
+    namesEstNoReserve.status.includes("ok"),
+    namesEstBelowReserve.alarm,
+    namesEstBelowReserve.ok,
+    namesEstBelowReserve.status.includes("ok"),
+    namesEstNoBalance.status,
+    namesEstNoBalance.status.includes("ok"),
+  ], [
+    "About 783,040 LEZ. Names Wallet shows the exact fee before you approve.",
+    "Fee check: ok (holds 4,757,832 LEZ; Names Wallet may hold more than the fee while the call runs)",
+    true,
+    false,
+    "Fee check: holds 4,757,832 LEZ; Names Wallet may hold more than the fee while the call runs",
+    false,
+    true,
+    true,
+    false,
+    "Names Wallet may hold more than the fee while the call runs.",
+    false,
+  ]);
+
+  // Item 4: Names Wallet requests persist across a Vest restart and resume with watch + withdraw.
+  const savedClaimJson = L.serializePendingNamesRequest("claim", { request: "req-99", state: "pending" }, {
+    id: "769",
+    amount: "3",
+    amountDisplay: "3 Names",
+    destAccount: "DSW6CC1111111111111111111111111111111111111",
+    feePayer: "4Afz1111111111111111111111111111111111111111",
+    isToken: true,
+    isAta: false,
+    tokenName: "Names",
+    allClaimed: true,
+  });
+  const parsedClaim = L.parsePendingNamesRequest(savedClaimJson);
+  const resumedConfirm = L.resumedNamesConfirm(parsedClaim, null);
+  const resumedReqPending = { request: parsedClaim.request, state: parsedClaim.state, scheduleId: parsedClaim.id };
+  const resumedReqSent = { request: parsedClaim.request, state: "sent", tx: TX_FULL, scheduleId: parsedClaim.id };
+  const resumedSentActions = L.ataSetupSheetActionState(resumedConfirm, null, null, resumedReqSent);
+  const savedSetupJson = L.serializePendingNamesRequest("setup", { request: "req-100", state: "pending" }, {
+    id: "42",
+    tokenName: "Names",
+    needsAtaSetup: true,
+    ataAccount: "ATA11111111111111111111111111111111111111111",
+  });
+  const parsedSetup = L.parsePendingNamesRequest(savedSetupJson);
+  const resumedSetupConfirm = L.resumedNamesConfirm(parsedSetup, null);
+  check("Job R #4: Names Wallet requests serialize/parse/resume with Waiting + Withdraw across restart", [
+    parsedClaim.kind,
+    parsedClaim.request,
+    parsedClaim.id,
+    parsedClaim.amountDisplay,
+    resumedConfirm.resumed,
+    resumedConfirm.id,
+    resumedConfirm.amountDisplay,
+    L.requestLine(resumedReqPending, L.resumedNamesWhat(parsedClaim)),
+    L.claimWithdrawShown("claim", resumedReqPending, false),
+    L.claimCancelShown("claim", resumedReqPending),
+    L.requestLine(resumedReqSent, L.resumedNamesWhat(parsedClaim)),
+    resumedSentActions.showConfirmClaimButton,
+    resumedSentActions.showCloseButton,
+    L.claimWithdrawShown("claim", resumedReqSent, false),
+    resumedSetupConfirm.needsHolding,
+    resumedSetupConfirm.needsAtaSetup,
+    L.resumedNamesWhat(parsedSetup),
+    L.resumedNamesWhat({ kind: "write", actionKind: "cancel" }),
+    L.resumedNamesWhat({ kind: "add_token", label: "Names" }),
+    L.isUnknownNamesRequestError("unknown request: req-99"),
+    L.isUnknownNamesRequestError("request not found"),
+    L.isUnknownNamesRequestError("Names Wallet is locked"),
+    L.parsePendingNamesRequest(""),
+    L.parsePendingNamesRequest("{not json"),
+    L.serializePendingNamesRequest("claim", {}, {}),
+    qml.includes("function savePendingNamesRequest("),
+    qml.includes("function clearPendingNamesRequest("),
+    qml.includes("function maybeResumeNamesRequest("),
+    qml.includes("function withdrawResumedNamesRequest("),
+    qml.includes('objectName: "vest.resumedNamesRequestCard"'),
+    qml.includes('objectName: "vest.resumedNamesWithdrawLink"'),
+    qml.includes("pending_names_request"),
+  ], [
+    "claim",
+    "req-99",
+    "769",
+    "3 Names",
+    true,
+    "769",
+    "3 Names",
+    "Waiting for you to approve the claim in Names Wallet.",
+    true,
+    false,
+    "Sent · transaction c056f4…13f4 · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
+    false,
+    true,
+    false,
+    true,
+    true,
+    "the holding set-up",
+    "the cancel",
+    "setting up your Names account",
+    true,
+    true,
+    false,
+    null,
+    null,
+    "",
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
   ]);
 }

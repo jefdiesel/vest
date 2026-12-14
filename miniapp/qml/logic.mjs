@@ -770,11 +770,11 @@ export function privateFeeNotes(check, opts) {
 /// Busy label for the private-claim action button while Names Wallet checks, proves, sends or confirms.
 export function privateBusyLabel(request) {
     var r = request || {}
-    if (isSentWaiting(r)) return "Waiting for its block…"
+    if (isSentWaiting(r)) return "Sent"
     if (r.state === "running") {
         var phase = String(r.phase || "")
         if (phase === "submit") return "Sending…"
-        if (phase === "confirm" || requestTx(r) !== "") return "Waiting for its block…"
+        if (phase === "confirm" || requestTx(r) !== "") return "Sent"
         return "Proving in Names…"
     }
     return "Working…"
@@ -859,10 +859,10 @@ export function privatePhaseLine(request, nowMs, isToken) {
             var soFar = elapsed < 1 ? "less than 1 min so far" : elapsed + " min so far"
             return "Names Wallet is proving the claim on this computer: " + soFar + ", usually about " + approx + " minutes on a recent Mac. You can keep using Basecamp."
         }
-        if (phase === "submit" || phase === "confirm") return "Sent; waiting for a block…"
+        if (phase === "submit" || phase === "confirm") return sentWaitingLine(r)
         return "Names Wallet is working on the claim…"
     }
-    return SDK.requestLine(r, "the private claim")
+    return requestLine(r, "the private claim")
 }
 
 // ── Plain words for the screen ────────────────────────────────────────────────────────
@@ -1003,7 +1003,10 @@ export function pendingClaimRowPhase(s, pending) {
     }
     var req = pending.claimRequest || null
     var conf = pending.confirm || null
-    if (req && conf && !conf.needsHolding && String(conf.id || "") === sid) {
+    var reqSid = conf && !conf.needsHolding
+        ? String(conf.id || "")
+        : (req && !req.isSetup ? String(req.scheduleId || "") : "")
+    if (req && reqSid !== "" && reqSid === sid) {
         if (isSentWaiting(req) || requestTx(req) !== "" || (req.state === "running" && req.phase === "confirm")) {
             return "sent"
         }
@@ -1330,7 +1333,13 @@ export function payeeBlocksCreate(payee, signer) {
 // The calls, retries, states and request words are the Names Wallet SDK's (NamesWalletSDK.mjs,
 // copied unchanged from the Names repository); Vest keeps only its own words here.
 
-export const requestLine = SDK.requestLine
+/// Request status line for Names Wallet: always uses Vest's short-hash sent-waiting wording
+/// (`sentWaitingLine`) once a transaction is sent, delegating other states to `SDK.requestLine`.
+export function requestLine(request, what) {
+    var r = request || {}
+    if (isSentWaiting(r)) return sentWaitingLine(r)
+    return SDK.requestLine(r, what)
+}
 export const requestOpen = SDK.requestOpen
 
 /// Transaction hash carried on a Names Wallet request reply, or "".
@@ -1353,8 +1362,8 @@ export function isSentWaiting(v) {
 /// Uses the exact same waiting wording as wallet-folder mode.
 export function sentWaitingLine(v) {
     var tx = requestTx(v)
-    return tx ? "Sent · transaction " + short(tx) + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + ")."
-              : "Sent · waiting for the network to include it (" + NETWORK_WAIT_TIME + ")."
+    return tx ? "Sent · transaction " + short(tx) + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
+              : "Sent · waiting for the network to include it (" + NETWORK_WAIT_TIME + "). You can close this; Vest keeps checking."
 }
 
 /// Live status line for a Names Wallet send waiting for 6-block finality:
@@ -1610,20 +1619,50 @@ export function publicFeeLine(account) {
 /// Fallback when a public claim's fee quote fails or times out in Names Wallet mode.
 export const NAMES_PUBLIC_FEE_FALLBACK = "Couldn't estimate the fee just now. Names Wallet shows it before you approve."
 
-/// Format `pre_claim_summary` for a Names Wallet public claim confirmation sheet (RFP U4):
-/// shows the estimated fee as a number followed by the Names Wallet approval sentence, plus
-/// the fee check line (enough LEZ or the exact shortfall) when known. Always returns `ok: true`
-/// so the sheet never blocks on the estimate (Names Wallet runs its own check before approving).
+/// Format `pre_claim_summary` for a Names Wallet public claim confirmation sheet (RFP U4 / Job R #3):
+/// - Says `"About <fee>. Names Wallet shows the exact fee before you approve."` so the estimate
+///   never reads like a fixed number.
+/// - Words the fee check with `"holds <have>; Names Wallet may hold more than the fee while the
+///   call runs"`, and never prints `"ok"` unless the balance covers at least the reserve Vest
+///   itself computes.
+/// - Always returns `ok: true` so the sheet never blocks on the estimate (Names Wallet decides).
 export function namesPublicFee(summary, account, decimals) {
     if (!summary || !summary.fee_simulated) {
         return { fee: NAMES_PUBLIC_FEE_FALLBACK, status: "", ok: true, alarm: false }
     }
-    var parsed = walletPublicFee(summary, decimals)
+    var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
+    var feeLine = "About " + est + ". Names Wallet shows the exact fee before you approve."
+    if (summary.revert_reason) {
+        var rev = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
+        return { fee: feeLine, status: rev, ok: true, alarm: true }
+    }
+    if (!above(summary.claimable || "0", "0")) {
+        return { fee: feeLine, status: "Nothing is claimable right now.", ok: true, alarm: true }
+    }
+    var haveRaw = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available).trim() : ""
+    var haveDisp = summary.fee_available_display || (haveRaw !== "" && /^\d+$/.test(haveRaw) ? lezText(haveRaw, decimals) : "")
+    var needRaw = String(summary.fee_needed || summary.fee_reserve || "").trim()
+    var reserveKnown = /^\d+$/.test(needRaw) && above(needRaw, "0")
+    var shortOfReserve = summary.fee_covered === false || (reserveKnown && haveRaw !== "" && /^\d+$/.test(haveRaw) && !atLeast(haveRaw, needRaw))
+    if (shortOfReserve) {
+        var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
+        var needDisp = summary.fee_needed_display || summary.fee_reserve_display || est
+        var msg = shortDisp !== ""
+            ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
+            : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
+        return { fee: feeLine, status: msg, ok: true, alarm: true }
+    }
+    var coversReserve = summary.fee_covered === true && reserveKnown && (haveRaw === "" || (/^\d+$/.test(haveRaw) && atLeast(haveRaw, needRaw)))
+    if (haveDisp !== "") {
+        var detail = "holds " + haveDisp + "; Names Wallet may hold more than the fee while the call runs"
+        var statusLine = coversReserve ? ("Fee check: ok (" + detail + ")") : ("Fee check: " + detail)
+        return { fee: feeLine, status: statusLine, ok: true, alarm: false }
+    }
     return {
-        fee: parsed.fee + ". " + publicFeeLine(account),
-        status: parsed.status,
+        fee: feeLine,
+        status: "Names Wallet may hold more than the fee while the call runs.",
         ok: true,
-        alarm: !parsed.ok
+        alarm: false
     }
 }
 
@@ -2139,8 +2178,14 @@ export function ataSetupSheetOffer(info) {
     var feeLine = ""
     var simulated = x.signer !== "names" && (x.fee_simulated === true || x.feeSimulated === true)
     if (feeDisp !== "") {
-        feeLine = simulated ? feeDisp : ("About " + feeDisp)
-        if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
+        if (simulated) {
+            feeLine = resDisp !== "" && resDisp !== feeDisp
+                ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
+                : (feeDisp + " now (may change if the network fee moves before it is included)")
+        } else {
+            feeLine = "About " + feeDisp
+            if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
+        }
         if (payer !== "") feeLine += " · paid from " + short(payer) + (payerBal !== "" ? " (holds " + payerBal + ")" : "")
     }
     var revertLine = x.revert_reason ? ("The network would refuse this set-up: " + clean(x.revert_reason) + ".") : ""
@@ -2677,7 +2722,12 @@ export function addTokenPlanView(plan, decimals) {
     var simulated = p.fee_simulated === true
     var feeLine = isNames
         ? "Estimated network fee: about " + feeDisp + " (reserves " + resDisp + "; confirmed in Names Wallet)."
-        : ("Network fee: " + (simulated ? "" : "about ") + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
+        : (simulated
+            ? ("Network fee: " + (resDisp !== "" && resDisp !== feeDisp
+                ? (feeDisp + " now (at most " + resDisp + " if the network fee rises before it is included)")
+                : (feeDisp + " now (may change if the network fee moves before it is included)"))
+                + ", paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ").")
+            : ("Network fee: about " + feeDisp + " (reserves " + resDisp + "), paid from " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ")."))
     var shortfallLine = (!isNames && p.covered === false)
         ? "Needs at least " + (p.short_by_display || "") + " more LEZ in " + short(p.fee_payer || "") + " (holds " + (p.fee_payer_balance_display || "") + ", needs " + resDisp + ")."
         : (p.revert_reason ? "Simulation reverted: " + clean(p.revert_reason) : "")
@@ -3997,10 +4047,17 @@ export function needsSignerLine(action) {
 }
 
 /// Format `pre_claim_summary` for a wallet-folder public claim confirmation sheet.
+/// LEZ execution and storage base fees can move between quote time and block inclusion, so a
+/// simulated fee states the fee at current head plus the upper reserve bound in plain words.
 export function walletPublicFee(summary, decimals) {
     if (!summary) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
     var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
-    var feeText = summary.fee_simulated ? est : (above(summary.claimable || "0", "0") ? est : "None (nothing claimable)")
+    var resDisp = summary.fee_reserve_display || (summary.fee_reserve ? lezText(summary.fee_reserve, decimals) : "")
+    var feeText = summary.fee_simulated
+        ? (resDisp !== "" && resDisp !== est
+            ? (est + " now (at most " + resDisp + " if the network fee rises before it is included)")
+            : (est + " now (may change if the network fee moves before it is included)"))
+        : (above(summary.claimable || "0", "0") ? est : "None (nothing claimable)")
     if (summary.revert_reason) {
         var rev = "The network would refuse this claim: " + clean(summary.revert_reason) + ". Nothing was sent."
         return { fee: feeText, status: rev, ok: false, action: rev }
@@ -4019,6 +4076,18 @@ export function walletPublicFee(summary, decimals) {
     }
     var okLine = summary.fee_simulated ? "Fee check: ok" + (summary.fee_available_display ? " (holds " + summary.fee_available_display + ")" : "") : ""
     return { fee: feeText, status: okLine, ok: true, action: "" }
+}
+
+/// Format `" · fee <amount>"` for a landed result line when the module read the fee actually
+/// charged on chain (`tx.fee_charged_display` / `tx.fee_charged`), or `""` when not readable.
+export function txFeeSuffix(res, decimals) {
+    var r = res || {}
+    var tx = r.tx && typeof r.tx === "object" ? r.tx : {}
+    var disp = clean(String(tx.fee_charged_display || r.fee_charged_display || "")).trim()
+    if (disp !== "") return " · fee " + disp
+    var raw = clean(String(tx.fee_charged || r.fee_charged || "")).trim()
+    if (/^\d+$/.test(raw) && above(raw, "0")) return " · fee " + lezText(raw, decimals)
+    return ""
 }
 
 /// Convert `pre_claim_summary` for a wallet-folder private claim into `{ check, parsed, disclosure }`,
@@ -4799,21 +4868,23 @@ export function claimSheetHeading(confirm) {
 /// transaction is in flight:
 /// - No button that sends again while one is pending for the same account.
 /// - Shows `"Close"` instead of `"Don't claim"` while pending so closing never says `"Nothing was sent."`.
-export function ataSetupSheetActionState(confirm, walletSendJob, walletPrivateJob) {
+export function ataSetupSheetActionState(confirm, walletSendJob, walletPrivateJob, claimRequest) {
     var c = confirm || null
     var needsHolding = !!(c && c.needsHolding)
     var pendingForAcct = !!(c && c.walletSigner && walletSendPendingForAccount(walletSendJob, c.feePayer || c.ownerBase58 || ""))
     var sendingSetup = !!(walletSendJob && walletSendJob.kind === "add_token")
     var sendingClaim = !!(walletSendJob && walletSendJob.kind === "claim" && c && String(c.id) === String(walletSendJob.scheduleId || ""))
     var privateSent = !!(walletPrivateJob && walletPrivateJob.job && c && String(c.id) === String(walletPrivateJob.scheduleId || "") && clean(String(walletPrivateJob.txHash || "")).trim() !== "")
+    var namesSentWaiting = !!(claimRequest && isSentWaiting(claimRequest))
     var alreadyPending = !!(c && c.pendingAlreadyLine)
-    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "") || privateSent
-    var pendingSetup = needsHolding && (sendingSetup || pendingForAcct || alreadyPending)
-    var pendingClaim = !needsHolding && (sendingClaim || privateSent || pendingForAcct || alreadyPending)
+    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "") || privateSent || namesSentWaiting
+    var pendingSetup = needsHolding && (sendingSetup || pendingForAcct || alreadyPending || namesSentWaiting)
+    var pendingClaim = !needsHolding && (sendingClaim || privateSent || pendingForAcct || alreadyPending || namesSentWaiting)
     return {
         sendingSetup: sendingSetup,
         sendingClaim: sendingClaim,
         privateSent: privateSent,
+        namesSentWaiting: namesSentWaiting,
         pendingSetup: pendingSetup,
         pendingClaim: pendingClaim,
         hasSubmittedTx: hasSubmittedTx,
@@ -5593,4 +5664,165 @@ export function resolveSelectedSchedule(shownSchedules, recipientSchedules, reci
         }
     }
     return shown.length ? shown[0] : null
+}
+
+// ── Job R #4: Persist and resume Names Wallet requests across a Vest restart ─────────────
+
+/// Serialize an open Names Wallet request (`kind`: `"claim"` | `"setup"` | `"write"` | `"add_token"`)
+/// for persistence in `settings.pending_names_request`. Returns `""` when `req` has no request id.
+export function serializePendingNamesRequest(kind, req, meta) {
+    if (!req || !req.request) return ""
+    var k = String(kind || "").trim()
+    if (!k) return ""
+    var m = meta || {}
+    var tx = requestTx(req)
+    var st = String(req.state || (tx !== "" ? "sent" : "pending"))
+    var out = {
+        kind: k,
+        request: String(req.request),
+        state: st,
+        tx: tx
+    }
+    if (m.id !== undefined && m.id !== null && String(m.id) !== "") out.id = String(m.id)
+    if (m.amount) out.amount = String(m.amount)
+    if (m.amountDisplay) out.amountDisplay = String(m.amountDisplay)
+    if (m.destAccount) out.destAccount = String(m.destAccount)
+    if (m.feePayer) out.feePayer = String(m.feePayer)
+    if (m.isToken !== undefined) out.isToken = !!m.isToken
+    if (m.isAta !== undefined) out.isAta = !!m.isAta
+    if (m.tokenName) out.tokenName = String(m.tokenName)
+    if (m.to) out.to = String(m.to)
+    if (m.allClaimed !== undefined) out.allClaimed = !!m.allClaimed
+    if (m.needsAtaSetup !== undefined) out.needsAtaSetup = !!m.needsAtaSetup
+    if (m.ataAccount) out.ataAccount = String(m.ataAccount)
+    if (m.tokenBase58) out.tokenBase58 = String(m.tokenBase58)
+    if (m.actionKind) out.actionKind = String(m.actionKind)
+    if (m.what) out.what = String(m.what)
+    if (m.targetAt) out.targetAt = String(m.targetAt)
+    if (m.targetFor !== undefined && m.targetFor !== null && String(m.targetFor) !== "") out.targetFor = String(m.targetFor)
+    if (m.scheduleAddress) out.scheduleAddress = String(m.scheduleAddress)
+    if (m.source) out.source = String(m.source)
+    if (m.definition) out.definition = String(m.definition)
+    if (m.label) out.label = String(m.label)
+    if (m.account) out.account = String(m.account)
+    if (m.snapshot && typeof m.snapshot === "object") out.snapshot = m.snapshot
+    return JSON.stringify(out)
+}
+
+/// Parse `settings.pending_names_request` JSON string, returning a normalized object or `null`.
+export function parsePendingNamesRequest(raw) {
+    var text = String(raw == null ? "" : raw).trim()
+    if (text === "") return null
+    var parsed = null
+    try { parsed = JSON.parse(text) } catch (error) { return null }
+    if (!parsed || typeof parsed !== "object") return null
+    var reqId = String(parsed.request || "").trim()
+    var kind = String(parsed.kind || "").trim()
+    if (reqId === "" || (kind !== "claim" && kind !== "setup" && kind !== "write" && kind !== "add_token")) return null
+    var tx = String(parsed.tx || "").trim()
+    return {
+        kind: kind,
+        request: reqId,
+        state: String(parsed.state || (tx !== "" ? "sent" : "pending")),
+        tx: tx,
+        id: parsed.id !== undefined && parsed.id !== null ? String(parsed.id) : "",
+        amount: String(parsed.amount || ""),
+        amountDisplay: String(parsed.amountDisplay || ""),
+        destAccount: String(parsed.destAccount || ""),
+        feePayer: String(parsed.feePayer || ""),
+        isToken: !!parsed.isToken,
+        isAta: !!parsed.isAta,
+        tokenName: String(parsed.tokenName || ""),
+        to: String(parsed.to || ""),
+        allClaimed: !!parsed.allClaimed,
+        needsAtaSetup: !!parsed.needsAtaSetup,
+        ataAccount: String(parsed.ataAccount || ""),
+        tokenBase58: String(parsed.tokenBase58 || ""),
+        actionKind: String(parsed.actionKind || ""),
+        what: String(parsed.what || ""),
+        targetAt: String(parsed.targetAt || ""),
+        targetFor: parsed.targetFor !== undefined && parsed.targetFor !== null ? String(parsed.targetFor) : "",
+        scheduleAddress: String(parsed.scheduleAddress || ""),
+        source: String(parsed.source || ""),
+        definition: String(parsed.definition || ""),
+        label: String(parsed.label || ""),
+        account: String(parsed.account || ""),
+        snapshot: parsed.snapshot && typeof parsed.snapshot === "object" ? parsed.snapshot : null
+    }
+}
+
+/// Human label passed to `requestLine(req, what)` for a resumed Names Wallet request.
+export function resumedNamesWhat(saved) {
+    var s = saved || {}
+    if (s.kind === "claim") return "the claim"
+    if (s.kind === "setup") return "the holding set-up"
+    if (s.kind === "add_token") {
+        var lbl = clean(s.label || "").trim() || "token"
+        return "setting up your " + lbl + " account"
+    }
+    if (s.kind === "write") return s.what || writeWhat(s.actionKind)
+    return "the request"
+}
+
+/// Whether a Names Wallet `request_status` / `cancel_request` error indicates Names Wallet no
+/// longer has that request id (e.g. Names Wallet itself restarted or pruned old requests).
+export function isUnknownNamesRequestError(error) {
+    return /unknown request|no such request|request not found|not found|does not exist/i.test(String(error == null ? "" : error))
+}
+
+/// Rebuild the `confirm` sheet object for a resumed public Names Wallet `"claim"` or `"setup"`
+/// request so the claim sheet shows `"Waiting for you to approve the claim in Names Wallet."`
+/// with `"Withdraw the request"` (or the sent-waiting line with `"Close"` once sent).
+export function resumedNamesConfirm(saved, schedule) {
+    var s = saved || {}
+    var sc = schedule || null
+    var sid = String(s.id || (sc && sc.id !== undefined ? sc.id : ""))
+    if (s.kind === "setup") {
+        var tok = clean(s.tokenName || (sc && (sc.tokenLabel || sc.token_name)) || "").trim() || "token"
+        return {
+            id: sid,
+            resumed: true,
+            isPrivate: false,
+            isToken: true,
+            needsHolding: true,
+            needsAtaSetup: !!s.needsAtaSetup,
+            tokenBase58: s.tokenBase58 || "",
+            ataAccount: s.ataAccount || "",
+            ataFallback: "",
+            tokenName: tok,
+            offer: {
+                title: s.needsAtaSetup ? ("Set up your " + tok + " account") : ("Set up a " + tok + " holding"),
+                line: "Waiting for your approval in Names Wallet.",
+                tokenLine: s.tokenBase58 ? tokenFullLine(tok, s.tokenBase58) : tok,
+                buttonLabel: ""
+            },
+            amountDisplay: s.amountDisplay || "",
+            destAccount: s.destAccount || s.ataAccount || "",
+            to: s.to || "",
+            approveAs: "",
+            feePayer: s.feePayer || (sc && sc.beneficiary) || "",
+            feeText: "Names Wallet shows the exact fee before you approve.",
+            fee: { ok: true, message: "", alarm: false }
+        }
+    }
+    var tokName = clean(s.tokenName || (sc && (sc.tokenLabel || sc.token_name)) || "").trim()
+    return {
+        id: sid,
+        resumed: true,
+        isPrivate: false,
+        isToken: !!s.isToken || (sc ? !isNative(sc.token) : false),
+        isAta: !!s.isAta,
+        tokenName: tokName,
+        vestsOverTime: sc ? vestsOverTime(sc) : false,
+        allClaimed: !!s.allClaimed || (sc ? claimTakesTheRest(sc) : false),
+        snapshot: s.snapshot || scheduleSnapshot(sc),
+        amount: s.amount || (sc && sc.claimable) || "",
+        amountDisplay: s.amountDisplay || (sc && sc.claimable_display) || "",
+        destAccount: s.destAccount || (sc && sc.beneficiary) || "",
+        to: s.to || "",
+        approveAs: "",
+        feePayer: s.feePayer || (sc && sc.beneficiary) || "",
+        feeText: "Names Wallet shows the exact fee before you approve.",
+        fee: { ok: true, message: "", alarm: false }
+    }
 }

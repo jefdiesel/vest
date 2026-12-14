@@ -3652,3 +3652,141 @@ fn job_q_new_schedules_land_immediately_during_pending_wallet_send() {
     assert!(backend.schedule_id(&id(&d.s1)).is_some());
     assert!(backend.schedule_id(&id(&d.s2)).is_some());
 }
+
+#[test]
+fn job_r_pending_names_request_persists_across_restart_without_reconnecting() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    let dir = module.dir.clone();
+    assert!(module.client.is_some());
+
+    let saved_req = json!({
+        "kind": "claim",
+        "request": "req-restart-42",
+        "state": "pending",
+        "id": "0",
+        "amountDisplay": "3 Names"
+    })
+    .to_string();
+
+    // Metadata-only configure must NOT tear down self.client or make any RPCs.
+    let before_calls = rpc.calls().len();
+    let res = parse(module.configure(&json!({ "pending_names_request": saved_req }).to_string()));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["settings"]["pending_names_request"], saved_req);
+    assert!(module.client.is_some());
+    assert_eq!(
+        rpc.calls().len(),
+        before_calls,
+        "saving pending_names_request must not reconnect or make RPC calls"
+    );
+
+    // Restart: new Module reading the same data dir sees pending_names_request immediately.
+    let mut restarted = Module::new(&dir);
+    let after_restart = parse(restarted.settings());
+    assert_eq!(after_restart["ok"], true, "{after_restart}");
+    assert_eq!(
+        after_restart["settings"]["pending_names_request"],
+        saved_req
+    );
+
+    // Clearing pending_names_request persists empty string across another restart.
+    let cleared = parse(restarted.configure(&json!({ "pending_names_request": "" }).to_string()));
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    assert_eq!(cleared["settings"]["pending_names_request"], "");
+    let mut third = Module::new(&dir);
+    let third_settings = parse(third.settings());
+    assert_eq!(third_settings["settings"]["pending_names_request"], "");
+}
+
+#[test]
+fn job_r_untracked_claim_on_known_schedule_updates_numbers_from_chain() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    give(&mut module, &[d.payee.as_str()]);
+
+    // Real schedule S1 state BEFORE the partial claim in block 2777 (claimed = 0) vs AFTER (claimed > 0).
+    let after_state = decode_view_state(view_s1(), &id(&d.s1));
+    let after_claimed = after_state.schedule.as_ref().unwrap().claimed;
+    assert!(
+        after_claimed > 0,
+        "fixture view_s1 must reflect block 2777 claim (claimed={after_claimed})"
+    );
+    let mut before_state = after_state.clone();
+    before_state.schedule.as_mut().unwrap().claimed = 0;
+    let view_s1_before_claim =
+        json!({ "data": { "actor_states": { PROGRAM: borsh::to_vec(&before_state).unwrap() } } });
+
+    // 1. Scan block 2776 (S1 created, claimed = 0).
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1_before_claim.clone());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s1_before_claim.clone()); // import into local id map
+    let scan1 = parse(module.discover(""));
+    assert_eq!(scan1["ok"], true, "{scan1}");
+    assert_eq!(scan1["done"], true, "{scan1}");
+    assert_eq!(scan1["incoming"], 1, "{scan1}");
+
+    // 2. An untracked claim by the shared account lands in block 2777 (Vest was NOT tracking it).
+    //    Next discover() scans block 2777, sees S1 touched, re-reads S1, updates ScanState,
+    //    and reports changed: true.
+    start(&rpc, BLOCK_CREATE1 + 1);
+    rpc.push_ok("getBlockRange", block_2777());
+    // Block 2777 touches S1 and payee (in actor order); push real after-claim view for S1 and payee.
+    let b2777 = discover::decode_blocks(&block_2777()).unwrap().remove(0);
+    for (acct, _) in discover::vest_accounts(&b2777, &id(PROGRAM)) {
+        if names::base58(&acct) == d.s1 {
+            rpc.push_ok("getAccountView", view_s1());
+        } else {
+            rpc.push_ok("getAccountView", view_payee());
+        }
+    }
+    let scan2 = parse(module.discover(""));
+    assert_eq!(scan2["ok"], true, "{scan2}");
+    assert_eq!(scan2["done"], true, "{scan2}");
+    assert_eq!(
+        scan2["changed"], true,
+        "untracked claim landing in block 2777 must set changed=true: {scan2}"
+    );
+
+    // Saved ScanState now holds the updated claimed amount.
+    let saved = discover::ScanState::load(&module.dir).expect("ScanState saved");
+    let updated_sched = saved
+        .schedules
+        .get(&d.s1)
+        .and_then(discover::Known::decoded)
+        .expect("S1 decoded from ScanState");
+    assert_eq!(updated_sched.claimed, after_claimed);
+
+    // 3. Verify large-wallet list_from_scan_state (> LIST_LIVE_THRESHOLD) serves the updated
+    //    claimed/claimable/locked numbers straight from ScanState with 0 extra RPCs.
+    let mut entries = vec![(0u64, id(&d.s1))];
+    for i in 1..=(discover::LIST_LIVE_THRESHOLD as u64 + 1) {
+        let mut fake = [0u8; 32];
+        fake[0] = i as u8;
+        fake[1] = 0xAA;
+        entries.push((i, fake));
+    }
+    let dep = module.network.clone().unwrap();
+    let (valid, _hidden, _partial, _removed) = module
+        .list_from_scan_state(&dep, discover::STATE_FILE, &entries)
+        .expect("list_from_scan_state active above threshold");
+    let row_s1 = valid
+        .iter()
+        .find(|(sid, _, _)| *sid == 0)
+        .expect("S1 present in large-wallet list");
+    assert_eq!(row_s1.1.claimed, after_claimed);
+
+    // 4. Verify small-wallet list() also returns the updated claimed amount live from chain.
+    rpc.push_ok("getAccountView", clock(1_765_700_000_000));
+    rpc.push_ok("getAccountView", view_s1());
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let rows = listed["schedules"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["claimed"], after_claimed.to_string(), "{listed}");
+}

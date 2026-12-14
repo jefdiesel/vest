@@ -223,6 +223,8 @@ pub struct Settings {
     pub guide_done: Vec<String>,
     /// An open private-claim request kept across a reopen (JSON string, empty when none).
     pub pending_private_claim: String,
+    /// An open Names Wallet request kept across a restart (JSON string, empty when none).
+    pub pending_names_request: String,
     /// Tokens remembered by "Add token" (persisted across restarts so they show in Paying out and
     /// Receiving even at zero balance, and in wallet-folder mode keep the token's dedicated
     /// account so setup is resumable and never makes a second account).
@@ -1712,7 +1714,12 @@ impl Module {
         #[cfg(feature = "lez")]
         if let Some(AppBackend::Wallet(backend)) = self.client.as_ref().map(|c| c.backend()) {
             if let Some(last) = backend.last_tx() {
-                return json!({ "hash": last.hash, "block": last.block });
+                let mut obj = json!({ "hash": last.hash, "block": last.block });
+                if let Some(fee) = last.fee_charged {
+                    obj["fee_charged"] = json!(fee.to_string());
+                    obj["fee_charged_display"] = json!(display::amount(fee));
+                }
+                return obj;
             }
         }
         Value::Null
@@ -1889,6 +1896,18 @@ impl Module {
         } else if self.settings.wallet_dir != prev_wallet_dir && !password_given {
             self.password = None;
         }
+        let metadata_only = patch
+            .as_object()
+            .map(|m| {
+                !m.is_empty()
+                    && m.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "guide_done" | "pending_private_claim" | "pending_names_request"
+                        )
+                    })
+            })
+            .unwrap_or(false);
         if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|_| {
             std::fs::write(
                 self.dir.join("settings.json"),
@@ -1896,6 +1915,9 @@ impl Module {
             )
         }) {
             return fail(format!("could not save the settings: {e}"));
+        }
+        if metadata_only && self.client.is_some() {
+            return self.settings();
         }
         self.client = None;
         self.network = None;
@@ -4859,6 +4881,10 @@ impl Module {
                                             parsed.get_mut("tx").and_then(Value::as_object_mut)
                                         {
                                             tx_obj.insert("block".into(), json!(fin.block));
+                                            if fin.block != init_blk {
+                                                tx_obj.remove("fee_charged");
+                                                tx_obj.remove("fee_charged_display");
+                                            }
                                         }
                                         PrivateClaimState::Done(parsed)
                                     }

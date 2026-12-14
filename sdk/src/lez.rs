@@ -349,6 +349,29 @@ pub fn is_tx_final(block: u64, tip: u64) -> bool {
     tx_confirmations(block, tip) >= TX_FINALITY_DEPTH
 }
 
+/// Compute the actual fee charged from the fee payer's native LEZ balance before and after
+/// inclusion, accounting for any known non-fee native LEZ delta (`expected_non_fee_delta`:
+/// positive when the payer received native LEZ such as a native claim to self, negative when the
+/// payer spent native LEZ such as a native create or sponsor float).
+/// Returns `None` when balances or non-fee delta aren't known cleanly, or when the delta isn't
+/// strictly positive (for example, if an unrelated incoming transfer landed in the same block).
+pub fn compute_fee_charged(
+    balance_before: Option<u128>,
+    balance_after: Option<u128>,
+    expected_non_fee_delta: Option<i128>,
+) -> Option<u128> {
+    let before = i128::try_from(balance_before?).ok()?;
+    let after = i128::try_from(balance_after?).ok()?;
+    let delta = expected_non_fee_delta?;
+    let expected_without_fee = before.checked_add(delta)?;
+    let charged = expected_without_fee.checked_sub(after)?;
+    if charged > 0 {
+        u128::try_from(charged).ok()
+    } else {
+        None
+    }
+}
+
 /// One observation of a submitted transaction against the chain tip while waiting for finality.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxChainObservation {
@@ -726,6 +749,9 @@ mod backend_impl {
         pub hash: String,
         pub block: u64,
         pub timestamp: u64,
+        /// Actual network fee charged in base LEZ units when readable from the fee payer's
+        /// balance delta across inclusion; `None` when not cleanly readable.
+        pub fee_charged: Option<u128>,
     }
 
     /// A send's outcome: included on chain, or (dry run) the wallet's simulation report.
@@ -1158,6 +1184,7 @@ mod backend_impl {
                 message,
                 vec![self.program],
                 payer.map(AccountId::new),
+                Some(0),
             )?;
             Ok(cfg.into_value())
         }
@@ -1526,6 +1553,22 @@ mod backend_impl {
             Ok(view.map_or_else(Vec::new, |found| found.data.actor_state(program).to_vec()))
         }
 
+        async fn public_native_balance(
+            wallet: &WalletCore<SequencerClient>,
+            account: AccountId,
+        ) -> Option<u128> {
+            if wallet.get_account_private(account).is_some() {
+                return None;
+            }
+            let bytes = Self::public_state(wallet, account, NATIVE_TOKEN_PROGRAM_ID)
+                .await
+                .ok()?;
+            if bytes.is_empty() {
+                return Some(0);
+            }
+            lee_core::native_token::decode_balance(&bytes).ok()
+        }
+
         fn chain_state_rpc(
             &self,
             address: AccountId,
@@ -1664,6 +1707,7 @@ mod backend_impl {
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
         ) -> Result<Sent, BackendError> {
             self.verify_zone()?;
             wallet.set_dry_run(self.dry_run);
@@ -1675,6 +1719,15 @@ mod backend_impl {
                     _ => None,
                 })
                 .or(fee_payer);
+            let payer_for_fee = fee_payer.or(signer);
+            let balance_before = if !self.dry_run && expected_non_fee_delta.is_some() {
+                match payer_for_fee {
+                    Some(p) => Self::public_native_balance(wallet, p).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let nonce = if !self.dry_run {
                 signer.and_then(|s| self.account_nonce_rpc(s))
             } else {
@@ -1794,14 +1847,25 @@ mod backend_impl {
                     block.header.block_id
                 )));
             }
+            let balance_after = if balance_before.is_some() {
+                match payer_for_fee {
+                    Some(p) => Self::public_native_balance(wallet, p).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let fee_charged =
+                super::compute_fee_charged(balance_before, balance_after, expected_non_fee_delta);
             eprintln!(
-                "lez: tx {hash_str} applied in block {} (timestamp {})",
-                block.header.block_id, block.header.timestamp
+                "lez: tx {hash_str} applied in block {} (timestamp {}, fee_charged {:?})",
+                block.header.block_id, block.header.timestamp, fee_charged
             );
             Ok(Sent::Applied(LastTx {
                 hash: hash_str,
                 block: block.header.block_id,
                 timestamp: block.header.timestamp,
+                fee_charged,
             }))
         }
 
@@ -2076,7 +2140,32 @@ mod backend_impl {
                 }
                 let (accounts, message, programs) =
                     self.build_create_tx_with_wallet(wallet, items)?;
-                self.runtime_send_with_wallet(wallet, accounts, message, programs, None)?;
+                let mut native_spent: u128 = 0;
+                let mut overflow = false;
+                for (_, s) in items {
+                    let add = if s.token == [0u8; 32] {
+                        s.total
+                    } else {
+                        self.sponsor.map_or(0, |sp| sp.deposit)
+                    };
+                    match native_spent.checked_add(add) {
+                        Some(v) => native_spent = v,
+                        None => overflow = true,
+                    }
+                }
+                let non_fee_delta = if overflow {
+                    None
+                } else {
+                    i128::try_from(native_spent).ok().map(|v| -v)
+                };
+                self.runtime_send_with_wallet(
+                    wallet,
+                    accounts,
+                    message,
+                    programs,
+                    None,
+                    non_fee_delta,
+                )?;
                 Ok(())
             })();
             if let Err(err) = result {
@@ -2108,9 +2197,17 @@ mod backend_impl {
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
         ) -> Result<(), BackendError> {
             let mut wallet = self.wallet()?;
-            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, fee_payer)
+            self.runtime_send_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                expected_non_fee_delta,
+            )
         }
 
         fn runtime_send_with_wallet(
@@ -2120,10 +2217,16 @@ mod backend_impl {
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            expected_non_fee_delta: Option<i128>,
         ) -> Result<(), BackendError> {
-            let sent = self
-                .runtime
-                .block_on(self.send_with_wallet(wallet, accounts, message, programs, fee_payer))?;
+            let sent = self.runtime.block_on(self.send_with_wallet(
+                wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                expected_non_fee_delta,
+            ))?;
             match sent {
                 Sent::Applied(last) => {
                     self.last = Some(last);
@@ -2357,9 +2460,41 @@ mod backend_impl {
                 );
             }
             dedup_mentions(&mut accounts);
+            let non_fee_delta = match (&instruction, event) {
+                (Instruction::ClaimAsOf { to, to_private, .. }, Event::Claimed { amount, .. }) => {
+                    if !*to_private && matches!(asset, Asset::Native) && *to == caller {
+                        i128::try_from(*amount).ok()
+                    } else if chain.float > 0 && state.creator == *caller.value() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+                (Instruction::Cancel { .. }, _) => {
+                    if matches!(asset, Asset::Native) || chain.float > 0 {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+                (
+                    Instruction::MakeIrrevocable { .. }
+                    | Instruction::SignalMilestone { .. }
+                    | Instruction::TransferBeneficiary { .. },
+                    _,
+                ) => Some(0),
+                _ => None,
+            };
             let message = borsh::to_vec(&instruction).expect("borsh");
             let programs = self.programs_for(asset);
-            self.runtime_send_with_wallet(wallet, accounts, message, programs, fee_payer)
+            self.runtime_send_with_wallet(
+                wallet,
+                accounts,
+                message,
+                programs,
+                fee_payer,
+                non_fee_delta,
+            )
         }
     }
 
@@ -2449,7 +2584,7 @@ mod backend_impl {
                 holding: holder,
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], None)?;
+            self.runtime_send(accounts, message, vec![token_program], None, Some(0))?;
             Ok(definition.into_value())
         }
 
@@ -2488,7 +2623,13 @@ mod backend_impl {
             drop(wallet);
             let message = borsh::to_vec(&lee_core::native_token::Message::Transfer { to, amount })
                 .expect("borsh");
-            self.runtime_send(accounts, message, Vec::new(), None)
+            self.runtime_send(
+                accounts,
+                message,
+                Vec::new(),
+                None,
+                i128::try_from(amount).ok().map(|v| -v),
+            )
         }
 
         /// Token program helper: an empty holding of `definition` on `account` (a public signer, or
@@ -2513,7 +2654,7 @@ mod backend_impl {
                 definition: AccountId::new(definition),
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], fee_payer)
+            self.runtime_send(accounts, message, vec![token_program], fee_payer, Some(0))
         }
 
         /// Resolve the token-holding account for `(owner, definition)` under the single destination
@@ -2674,7 +2815,7 @@ mod backend_impl {
             let mut wallet = self.wallet()?;
             let (ata, accounts, message, programs) = self
                 .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
-            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, None)?;
+            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, None, Some(0))?;
             Ok(ata)
         }
 
@@ -3586,6 +3727,41 @@ mod tests {
             ]
         );
         assert_eq!(sleeps.len(), 7);
+    }
+
+    #[test]
+    fn compute_fee_charged_handles_token_claim_native_claim_create_and_concurrent_credit() {
+        use super::compute_fee_charged;
+
+        // Public token claim where execution base fee moved 8 -> 9:
+        // balance dropped by exactly 866,016 LEZ with 0 non-fee native delta.
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(9_133_984), Some(0)),
+            Some(866_016)
+        );
+        // Public native claim to self (claimed 500,000 LEZ, paid 466,192 LEZ fee):
+        // net balance increased by 33,808 LEZ; fee = (10,000,000 + 500,000) - 10,033,808.
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(10_033_808), Some(500_000)),
+            Some(466_192)
+        );
+        // Native create depositing 1,000,000 LEZ and paying 734,968 LEZ fee:
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(8_265_032), Some(-1_000_000)),
+            Some(734_968)
+        );
+        // Unrelated incoming transfer in the same block exceeds fee -> None (never bogus/negative).
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(15_000_000), Some(0)),
+            None
+        );
+        // Unknown balance or unknown non-fee delta -> None.
+        assert_eq!(compute_fee_charged(None, Some(9_000_000), Some(0)), None);
+        assert_eq!(compute_fee_charged(Some(10_000_000), None, Some(0)), None);
+        assert_eq!(
+            compute_fee_charged(Some(10_000_000), Some(9_000_000), None),
+            None
+        );
     }
 
     #[test]
