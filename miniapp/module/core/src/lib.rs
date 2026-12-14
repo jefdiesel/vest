@@ -6411,6 +6411,80 @@ impl Module {
     /// running send nor an undelivered finished send.
     pub fn wallet_send_status(&mut self, job_id: &str) -> String {
         let trimmed = job_id.trim();
+        // Lightweight single-shot finality check for any submitted transaction hash (used by
+        // Names Wallet sends so they get the exact same 6-block finality wait and reorg recovery
+        // as wallet-folder sends without changing the module's FFI contract).
+        if let Some(raw_hash) = trimmed.strip_prefix("tx:") {
+            let hash = raw_hash.trim();
+            if hash.is_empty() {
+                return fail("transaction hash is required");
+            }
+            return answer(|| {
+                let net = match &self.network {
+                    Some(net) => net.clone(),
+                    None => self.effective_network()?,
+                };
+                let via = if let Some(ref g) = self.guard {
+                    g.url().to_string()
+                } else if !net.rpc.trim().is_empty() {
+                    self.rpc_url(&net.rpc).unwrap_or_else(|_| net.rpc.clone())
+                } else {
+                    String::new()
+                };
+                let depth = vesting_sdk::lez::TX_FINALITY_DEPTH;
+                if via.trim().is_empty() {
+                    return Ok(ok(json!({
+                        "state": "unknown",
+                        "tx_hash": hash,
+                        "finality_depth": depth,
+                        "final": false,
+                    })));
+                }
+                match Self::check_tx_on_chain(&via, hash) {
+                    vesting_sdk::lez::TxCheckOutcome::NotInBlock => Ok(ok(json!({
+                        "state": "pending",
+                        "tx_hash": hash,
+                        "included_block": Value::Null,
+                        "confirmations": 0,
+                        "finality_depth": depth,
+                        "final": false,
+                    }))),
+                    vesting_sdk::lez::TxCheckOutcome::InBlock {
+                        block,
+                        tip,
+                        reverted,
+                    } => {
+                        let confirmations = vesting_sdk::lez::tx_confirmations(block, tip);
+                        let is_final = vesting_sdk::lez::is_tx_final(block, tip);
+                        let state = if is_final {
+                            if reverted == Some(true) {
+                                "reverted"
+                            } else {
+                                "final"
+                            }
+                        } else {
+                            "included"
+                        };
+                        Ok(ok(json!({
+                            "state": state,
+                            "tx_hash": hash,
+                            "included_block": block,
+                            "tip": tip,
+                            "confirmations": confirmations,
+                            "finality_depth": depth,
+                            "final": is_final,
+                            "reverted": reverted,
+                        })))
+                    }
+                    vesting_sdk::lez::TxCheckOutcome::TransientError => Ok(ok(json!({
+                        "state": "unknown",
+                        "tx_hash": hash,
+                        "finality_depth": depth,
+                        "final": false,
+                    }))),
+                }
+            });
+        }
         if trimmed.is_empty() && self.wallet_open && !self.is_worker {
             self.resume_persisted_pending_sends();
         }
@@ -7062,6 +7136,27 @@ impl Module {
         })
     }
 
+    /// Derive the deterministic fixed token account (ATA PDA) for `(schedule.beneficiary,
+    /// schedule.token)` under this deployment's verified canonical token program and configured
+    /// ATA program. Returns `None` for native LEZ schedules or if ATA/canonical config is absent.
+    fn beneficiary_fixed_token_account(&self, schedule: &Schedule) -> Option<AccountId> {
+        if schedule.token == [0u8; 32] {
+            return None;
+        }
+        let AppBackend::Names(backend) = self.client.as_ref()?.backend() else {
+            return None;
+        };
+        let ata_prog = backend.ata_program()?;
+        let tok_prog = backend.canonical_token_program().ok()?;
+        let (ata, _seed) = vesting_sdk::lez::derive_token_account(
+            ata_prog,
+            tok_prog,
+            schedule.beneficiary,
+            schedule.token,
+        );
+        Some(ata)
+    }
+
     /// The answer of `claim_call` (`to`: None) and `claim_call_to`.
     fn claim_call_answer(&mut self, id: u64, to: Option<AccountId>) -> Result<String, String> {
         if !self.names_mode() {
@@ -7070,19 +7165,42 @@ impl Module {
             );
         }
         let mine = self.wallet_accounts()?;
-        if let Some(to) = to {
-            if !mine.iter().any(|a| !a.private && a.id == to) {
-                return Err(
-                    "that account hasn't been shared with Vest: share it in Names Wallet first"
-                        .into(),
+        if let Some(to_id) = to {
+            let to_is_shared_public = mine.iter().any(|a| !a.private && a.id == to_id);
+            if !to_is_shared_public {
+                let has_shared_public = mine.iter().any(|a| !a.private);
+                let has_ata_program = matches!(
+                    self.client.as_ref().map(|c| c.backend()),
+                    Some(AppBackend::Names(b)) if b.ata_program().is_some()
                 );
+                if !has_shared_public || !has_ata_program {
+                    return Err(
+                        "that account hasn't been shared with Vest: share it in Names Wallet first"
+                            .into(),
+                    );
+                }
             }
         }
         let schedule = self.schedule(id)?;
-        if !mine
+        let beneficiary_shared = mine
             .iter()
-            .any(|a| !a.private && a.id == schedule.beneficiary)
-        {
+            .any(|a| !a.private && a.id == schedule.beneficiary);
+        if let Some(to_id) = to {
+            let to_is_shared_public = mine.iter().any(|a| !a.private && a.id == to_id);
+            if !to_is_shared_public {
+                let to_is_beneficiary_fixed = beneficiary_shared
+                    && self
+                        .beneficiary_fixed_token_account(&schedule)
+                        .is_some_and(|ata| ata == to_id);
+                if !to_is_beneficiary_fixed {
+                    return Err(
+                        "that account hasn't been shared with Vest: share it in Names Wallet first"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if !beneficiary_shared {
             return Err("this schedule pays an account Names Wallet hasn't shared with Vest: connect that account in Names Wallet".into());
         }
         let to = to.unwrap_or(schedule.beneficiary);

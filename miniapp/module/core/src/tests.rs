@@ -2656,6 +2656,12 @@ fn names_wallet_claims_to_another_shared_account() {
         "{call}"
     );
 
+    // Schedule read needed when ATA is configured so the module can confirm the address is neither
+    // a shared public account nor the beneficiary's own fixed token account.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, vesting_program::Asset::Native),
+    );
     let unshared = parse(module.claim_call_to(0, &names::base58(&[4; 32])));
     assert_eq!(unshared["ok"], false, "{unshared}");
     assert!(
@@ -5880,6 +5886,530 @@ fn job_o_token_setup_plan_simulates_exact_fee_when_requested_and_keeps_fast_path
     assert_eq!(exact["setup_reserve"], "587672", "{exact}");
     assert_eq!(exact["fee_payer_balance"], "9500000", "{exact}");
     assert_eq!(exact["covered"], true, "{exact}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn names_ata_token_module(
+    rpc: Arc<MockRpc>,
+    program: [u8; 32],
+    token_program: [u8; 32],
+) -> (Module, PathBuf, [u8; 32]) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-p-names-ata-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let net_file = dir.join("net.json");
+    let ata_b58 = "6mQ47y5C6cH5a4T2kQ2cN5Q8r3p6L9m2N5p8Q1r4S7t";
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": {
+                "vesting": { "id": names::base58(&program), "floor_block": 1 },
+                "token": names::base58(&token_program),
+                "ata": ata_b58
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut module = Module::new(&dir);
+    module.set_chain_client(RpcClient::new(rpc));
+    let configured = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "network_file": net_file.display().to_string(),
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(configured["ok"], true, "{configured}");
+    let ata_prog = module.effective_network().unwrap().ata_program.unwrap();
+    (module, dir, ata_prog)
+}
+
+#[test]
+fn job_p_names_claim_call_for_owner_with_existing_fixed_account_returns_fixed_dest() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_def = [0x93u8; 32];
+    let creator = [0x11u8; 32];
+    let owner = [0x22u8; 32];
+    let other_shared = [0x23u8; 32];
+    let sched_addr = [0x44u8; 32];
+
+    let (mut module, dir, ata_prog) = names_ata_token_module(rpc.clone(), program, tok_prog);
+    let (ata, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
+    let ata_b58 = names::base58(&ata);
+    let other_b58 = names::base58(&other_shared);
+
+    assert_eq!(
+        parse(
+            module.set_accounts(
+                &json!([
+                    { "account": format!("Public/{}", names::base58(&owner)), "account_kind": "public", "balance": "5000000" },
+                    { "account": format!("Public/{}", other_b58), "account_kind": "public", "balance": "5000000" },
+                ])
+                .to_string(),
+            )
+        )["ok"],
+        true
+    );
+
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let schedule = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, owner, tok_def, 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    // Import schedule: state_of + canonical config (cached afterwards).
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    assert_eq!(
+        parse(module.import_schedule(&hex::encode(sched_addr)))["ok"],
+        true
+    );
+
+    // 1. Check claim via claim_call_to passing the beneficiary's existing fixed account directly.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    ); // self.schedule(0)
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    ); // backend.claim_call_to state_of
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 250), // fixed ATA already exists!
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    let via_to = parse(module.claim_call_to(0, &format!("Public/{ata_b58}")));
+    assert_eq!(via_to["ok"], true, "{via_to}");
+    assert_ne!(via_to["needs_holding"], true, "{via_to}");
+    assert_eq!(via_to["to"], format!("Public/{ata_b58}"), "{via_to}");
+    assert_eq!(via_to["to_hex"], hex::encode(ata), "{via_to}");
+    assert_eq!(via_to["ata_account"], ata_b58, "{via_to}");
+    assert_eq!(via_to["ata_account_hex"], hex::encode(ata), "{via_to}");
+    let bytes = hex::decode(via_to["instruction_hex"].as_str().unwrap()).unwrap();
+    let vesting_program::Instruction::ClaimAsOf { to, to_private, .. } =
+        borsh::from_slice(&bytes).unwrap()
+    else {
+        panic!("expected ClaimAsOf");
+    };
+    assert_eq!(to.into_value(), ata);
+    assert!(!to_private);
+
+    // 2. Check claim via claim_call (NO receiver) resolves to the existing fixed account by rule.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    ); // self.schedule(0)
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    ); // backend.claim_call_to state_of
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok("getAccountView", Value::Null); // owner has no ordinary holding
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 250), // fixed ATA exists
+    );
+    let via_default = parse(module.claim_call(0));
+    assert_eq!(via_default["ok"], true, "{via_default}");
+    assert_ne!(via_default["needs_holding"], true, "{via_default}");
+    assert_eq!(
+        via_default["to"],
+        format!("Public/{ata_b58}"),
+        "{via_default}"
+    );
+    assert_eq!(via_default["to_hex"], hex::encode(ata), "{via_default}");
+    assert_eq!(via_default["ata_account"], ata_b58, "{via_default}");
+
+    // 3. Check claim via claim_call (NO receiver) when fixed ATA does NOT exist yet, but another
+    //    shared ordinary account ALREADY holds the token: picks that ordinary account by rule.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    rpc.push_ok("getAccountView", clock_answer(500));
+    rpc.push_ok("getAccountView", Value::Null); // owner ordinary holding: none
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA: does not exist
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 100), // other_shared holds the token
+    );
+    let via_ordinary = parse(module.claim_call(0));
+    assert_eq!(via_ordinary["ok"], true, "{via_ordinary}");
+    assert_ne!(via_ordinary["needs_holding"], true, "{via_ordinary}");
+    assert_eq!(
+        via_ordinary["to"],
+        format!("Public/{other_b58}"),
+        "{via_ordinary}"
+    );
+    assert_eq!(
+        via_ordinary["to_hex"],
+        hex::encode(other_shared),
+        "{via_ordinary}"
+    );
+    assert!(via_ordinary["ata_account"].is_null(), "{via_ordinary}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_p_names_second_claim_after_setup_works_from_fresh_check_claim() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_def = [0x94u8; 32];
+    let creator = [0x11u8; 32];
+    let owner = [0x22u8; 32];
+    let sched_addr = [0x45u8; 32];
+
+    let (mut module, dir, ata_prog) = names_ata_token_module(rpc.clone(), program, tok_prog);
+    let (ata, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
+    let ata_b58 = names::base58(&ata);
+
+    assert_eq!(
+        parse(
+            module.set_accounts(
+                &json!([
+                    { "account": format!("Public/{}", names::base58(&owner)), "account_kind": "public", "balance": "5000000" },
+                ])
+                .to_string(),
+            )
+        )["ok"],
+        true
+    );
+
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let schedule1 = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, owner, tok_def, 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule1, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    assert_eq!(
+        parse(module.import_schedule(&hex::encode(sched_addr)))["ok"],
+        true
+    );
+
+    // Step 1: Before set-up, Check claim asks to set up the fixed account.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule1, asset.clone()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule1, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", clock_answer(300));
+    rpc.push_ok("getAccountView", Value::Null); // owner holding: none
+    rpc.push_ok("getAccountView", Value::Null); // fixed ATA: does not exist
+    rpc.push_ok(
+        "getFeeState",
+        json!({ "fee_state": { "base_fee_exec": 8, "base_fee_stor": 8 } }),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        token_definition_answer(&tok_prog, "Names"),
+    );
+    let setup = parse(module.claim_call(0));
+    assert_eq!(setup["ok"], true, "{setup}");
+    assert_eq!(setup["needs_holding"], true, "{setup}");
+    assert_eq!(setup["needs_ata"], true, "{setup}");
+    assert_eq!(setup["ata_account"], ata_b58, "{setup}");
+
+    // Step 2: Set-up landed (ATA exists at 0 balance); first claim goes through.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule1, asset.clone()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule1, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", clock_answer(300));
+    rpc.push_ok("getAccountView", Value::Null); // owner holding: none
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 0), // fixed ATA now exists
+    );
+    let first_claim = parse(module.claim_call(0));
+    assert_eq!(first_claim["ok"], true, "{first_claim}");
+    assert_ne!(first_claim["needs_holding"], true, "{first_claim}");
+    assert_eq!(first_claim["amount"], "300", "{first_claim}");
+    assert_eq!(
+        first_claim["to"],
+        format!("Public/{ata_b58}"),
+        "{first_claim}"
+    );
+
+    // Step 3: After first claim landed (claimed = 300, ATA balance = 300), a fresh Check claim
+    // later (time = 800, claimable = 500) works both via claim_call_to(ATA) and claim_call().
+    let mut schedule2 = schedule1;
+    schedule2.claimed = 300;
+    schedule2.last_time = 300;
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule2, asset.clone()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule2, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", clock_answer(800));
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 300),
+    );
+    let second_via_to = parse(module.claim_call_to(0, &format!("Public/{ata_b58}")));
+    assert_eq!(second_via_to["ok"], true, "{second_via_to}");
+    assert_eq!(second_via_to["amount"], "500", "{second_via_to}");
+    assert_eq!(
+        second_via_to["to"],
+        format!("Public/{ata_b58}"),
+        "{second_via_to}"
+    );
+    assert_eq!(second_via_to["ata_account"], ata_b58, "{second_via_to}");
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule2, asset.clone()),
+    );
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule2, asset),
+    );
+    rpc.push_ok("getAccountView", clock_answer(800));
+    rpc.push_ok("getAccountView", Value::Null); // owner holding: none
+    rpc.push_ok(
+        "getAccountView",
+        token_holding_answer(&tok_prog, tok_def, 300),
+    );
+    let second_via_default = parse(module.claim_call(0));
+    assert_eq!(second_via_default["ok"], true, "{second_via_default}");
+    assert_eq!(second_via_default["amount"], "500", "{second_via_default}");
+    assert_eq!(
+        second_via_default["to"],
+        format!("Public/{ata_b58}"),
+        "{second_via_default}"
+    );
+    assert_eq!(
+        second_via_default["ata_account"], ata_b58,
+        "{second_via_default}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_p_names_claim_call_to_other_owners_fixed_account_is_refused() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_def = [0x95u8; 32];
+    let creator = [0x11u8; 32];
+    let owner_a = [0x22u8; 32];
+    let owner_b = [0x33u8; 32];
+    let unshared_owner = [0x34u8; 32];
+    let sched_addr = [0x46u8; 32];
+
+    let (mut module, dir, ata_prog) = names_ata_token_module(rpc.clone(), program, tok_prog);
+    let (ata_b, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner_b, tok_def);
+    let (ata_unshared, _) =
+        vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, unshared_owner, tok_def);
+
+    // Both owner_a (beneficiary) and owner_b are shared, yet owner_b's fixed account is NOT
+    // owner_a's fixed account and is NOT itself a shared public account -> must be refused!
+    assert_eq!(
+        parse(
+            module.set_accounts(
+                &json!([
+                    { "account": format!("Public/{}", names::base58(&owner_a)), "account_kind": "public", "balance": "5000000" },
+                    { "account": format!("Public/{}", names::base58(&owner_b)), "account_kind": "public", "balance": "5000000" },
+                ])
+                .to_string(),
+            )
+        )["ok"],
+        true
+    );
+
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let schedule = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, owner_a, tok_def, 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    assert_eq!(
+        parse(module.import_schedule(&hex::encode(sched_addr)))["ok"],
+        true
+    );
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    let refused_other_shared =
+        parse(module.claim_call_to(0, &format!("Public/{}", names::base58(&ata_b))));
+    assert_eq!(refused_other_shared["ok"], false, "{refused_other_shared}");
+    assert!(
+        refused_other_shared["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hasn't been shared with Vest"),
+        "{refused_other_shared}"
+    );
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    let refused_other_unshared =
+        parse(module.claim_call_to(0, &format!("Public/{}", names::base58(&ata_unshared))));
+    assert_eq!(
+        refused_other_unshared["ok"], false,
+        "{refused_other_unshared}"
+    );
+    assert!(
+        refused_other_unshared["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hasn't been shared with Vest"),
+        "{refused_other_unshared}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_p_names_claim_call_to_unshared_ordinary_account_is_refused() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let program = [0x91u8; 32];
+    let tok_prog = [0x92u8; 32];
+    let tok_def = [0x96u8; 32];
+    let creator = [0x11u8; 32];
+    let owner = [0x22u8; 32];
+    let unshared_ordinary = [0xeeu8; 32];
+    let sched_addr = [0x47u8; 32];
+
+    let (mut module, dir, ata_prog) = names_ata_token_module(rpc.clone(), program, tok_prog);
+    let (owner_ata, _) = vesting_sdk::lez::derive_token_account(ata_prog, tok_prog, owner, tok_def);
+
+    assert_eq!(
+        parse(
+            module.set_accounts(
+                &json!([
+                    { "account": format!("Public/{}", names::base58(&owner)), "account_kind": "public", "balance": "5000000" },
+                ])
+                .to_string(),
+            )
+        )["ok"],
+        true
+    );
+
+    let asset = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new(tok_prog),
+        definition: lee_core::account::AccountId::new(tok_def),
+    };
+    let schedule = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, owner, tok_def, 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    rpc.push_ok("getAccountView", config_answer(&program, &tok_prog));
+    assert_eq!(
+        parse(module.import_schedule(&hex::encode(sched_addr)))["ok"],
+        true
+    );
+
+    // 1. Unshared ordinary account is refused.
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset.clone()),
+    );
+    let refused =
+        parse(module.claim_call_to(0, &format!("Public/{}", names::base58(&unshared_ordinary))));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hasn't been shared with Vest"),
+        "{refused}"
+    );
+
+    // 2. If the beneficiary itself is NOT shared, even the beneficiary's own fixed ATA is refused.
+    assert_eq!(parse(module.set_accounts("[]"))["ok"], true);
+    rpc.push_ok(
+        "getAccountView",
+        schedule_answer(&program, &schedule, asset),
+    );
+    let refused_unshared_ben =
+        parse(module.claim_call_to(0, &format!("Public/{}", names::base58(&owner_ata))));
+    assert_eq!(refused_unshared_ben["ok"], false, "{refused_unshared_ben}");
+    assert!(
+        refused_unshared_ben["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hasn't been shared with Vest"),
+        "{refused_unshared_ben}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

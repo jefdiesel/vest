@@ -3211,3 +3211,268 @@ fn pending_send_reorg_included_then_gone_then_re_included_final_at_6_blocks() {
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_list() {
+    let _serial = lock();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vesting-job-p-cold-restart-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clock_view = |ts: u64| {
+        let clock_prog = vesting_program::clock::clock_account_id().into_value();
+        let bytes = borsh::to_vec(&(1u64, ts)).unwrap();
+        json!({ "data": { "actor_states": { names::base58(&clock_prog): bytes } } })
+    };
+    let program = [0x91u8; 32];
+    let prog_b58 = names::base58(&program);
+    let creator = [0x11u8; 32];
+    let payee = [0x22u8; 32];
+    let s1 = [0x61u8; 32];
+    let s2 = [0x62u8; 32];
+    let sched1 = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, payee, [0; 32], 1_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+    let sched2 = vesting_core::create(
+        vesting_core::CreateParams::linear(creator, [0x33u8; 32], [0; 32], 2_000, 0, 1_000),
+        0,
+    )
+    .unwrap()
+    .0;
+
+    let net_file = dir.join("net.json");
+    std::fs::write(
+        &net_file,
+        json!({
+            "format": "names-network/2", "lez": "0.4", "name": "Local",
+            "rpc": "http://127.0.0.1:9", "chain_id": "",
+            "programs": { "vesting": { "id": prog_b58, "floor_block": 1 } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Persist settings.json pointing to net_file in Names mode (no signer yet on restart).
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({
+            "signer": "names",
+            "network_file": net_file.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Persist a complete ScanState on disk (at tip 500, 2 known schedules, 0 pending).
+    let mut state = discover::ScanState::fresh("", &program, 1);
+    state.tip = 500;
+    state.last_block = Some(500);
+    state.tip_scanned = Some(500);
+    state.schedules.insert(
+        names::base58(&s1),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&sched1).unwrap()),
+            native: true,
+            token_program: None,
+            block: 100,
+        },
+    );
+    state.schedules.insert(
+        names::base58(&s2),
+        discover::Known {
+            schedule: hex::encode(borsh::to_vec(&sched2).unwrap()),
+            native: true,
+            token_program: None,
+            block: 200,
+        },
+    );
+    state.save(&dir).unwrap();
+
+    // Cold restart: Module::new(&dir) starts with connected == false until first list().
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = Module::new(&dir);
+    module.set_chain_client(RpcClient::new(rpc.clone()));
+    let initial_settings = parse(module.settings());
+    assert_eq!(initial_settings["connected"], false, "{initial_settings}");
+
+    // First list() on cold start (no signer): opens chain and returns both disk-known schedules at once.
+    rpc.push_ok("getAccountView", clock_view(500));
+    let listed = parse(module.list());
+    assert_eq!(listed["ok"], true, "{listed}");
+    let rows = listed["schedules"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "first cold-start list must return disk-known schedules: {listed}"
+    );
+    assert_eq!(parse(module.settings())["connected"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_p_names_wallet_tx_status_6_block_finality_and_reorg() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[end..]).to_string()
+    }
+
+    // 0: not yet in a block
+    // 1: included in block 16812, tip 16812 (0 deep -> not final)
+    // 2: block 16812 un-done (getTransaction -> null -> back to pending)
+    // 3: re-included in block 16827, tip 16832 (5 deep -> still not final)
+    // 4: re-included in block 16827, tip 16833 (6 deep -> final!)
+    // 5: shutdown
+    let phase = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rpc_url = format!("http://{addr}");
+    let phase_srv = Arc::clone(&phase);
+    let server = std::thread::spawn(move || loop {
+        if phase_srv.load(Ordering::SeqCst) >= 5 {
+            break;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                let req_body = read_http_request(&mut stream);
+                let parsed: Value = serde_json::from_str(&req_body).unwrap_or_default();
+                let method = parsed["method"].as_str().unwrap_or("");
+                let cur = phase_srv.load(Ordering::SeqCst);
+                let result = match (method, cur) {
+                    ("getTransaction", 0) => Value::Null,
+                    ("getTransaction", 1) => json!([{"Public": {}}, 16_812]),
+                    ("getLastBlockId", 1) => json!(16_812),
+                    ("getTransaction", 2) => Value::Null,
+                    ("getLastBlockId", 2) => json!(16_812),
+                    ("getTransaction", 3) => json!([{"Public": {}}, 16_827]),
+                    ("getLastBlockId", 3) => json!(16_832),
+                    ("getTransaction", 4) => json!([{"Public": {}}, 16_827]),
+                    ("getLastBlockId", 4) => json!(16_833),
+                    _ => Value::Null,
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "vest-job-p-names-finality-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut module = Module::new(&dir);
+    let cfg = parse(
+        module.configure(
+            &json!({
+                "signer": "names",
+                "rpc": rpc_url,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cfg["ok"], true, "{cfg}");
+
+    let tx_hash = "c6d0f1aabbccddeeff00112233445566778899aabbccddeeff00112233443e3a";
+    let key = format!("tx:{tx_hash}");
+
+    // 0: pending (not yet included in any block).
+    let st0 = parse(module.wallet_send_status(&key));
+    assert_eq!(st0["ok"], true, "{st0}");
+    assert_eq!(st0["state"], "pending");
+    assert!(st0["included_block"].is_null());
+    assert_eq!(st0["confirmations"], 0);
+    assert_eq!(st0["finality_depth"], 6);
+    assert_eq!(st0["final"], false);
+
+    // 1: included in block 16812, 0 deep -> NOT final yet.
+    phase.store(1, Ordering::SeqCst);
+    let st1 = parse(module.wallet_send_status(&key));
+    assert_eq!(st1["ok"], true, "{st1}");
+    assert_eq!(st1["state"], "included");
+    assert_eq!(st1["included_block"], 16_812);
+    assert_eq!(st1["confirmations"], 0);
+    assert_eq!(st1["final"], false);
+
+    // 2: block 16812 un-done -> back to pending.
+    phase.store(2, Ordering::SeqCst);
+    let st2 = parse(module.wallet_send_status(&key));
+    assert_eq!(st2["ok"], true, "{st2}");
+    assert_eq!(st2["state"], "pending");
+    assert!(st2["included_block"].is_null());
+    assert_eq!(st2["final"], false);
+
+    // 3: re-included in block 16827, tip 16832 (5 deep) -> STILL not final.
+    phase.store(3, Ordering::SeqCst);
+    let st3 = parse(module.wallet_send_status(&key));
+    assert_eq!(st3["ok"], true, "{st3}");
+    assert_eq!(st3["state"], "included");
+    assert_eq!(st3["included_block"], 16_827);
+    assert_eq!(st3["confirmations"], 5);
+    assert_eq!(st3["final"], false);
+
+    // 4: tip reaches 16833 (6 deep) -> NOW final!
+    phase.store(4, Ordering::SeqCst);
+    let st4 = parse(module.wallet_send_status(&key));
+    assert_eq!(st4["ok"], true, "{st4}");
+    assert_eq!(st4["state"], "final");
+    assert_eq!(st4["included_block"], 16_827);
+    assert_eq!(st4["confirmations"], 6);
+    assert_eq!(st4["final"], true);
+
+    phase.store(5, Ordering::SeqCst);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -581,8 +581,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
       qml.includes("if (!chainOpen || (activeSigner === \"names\" && !accountsSent) || scanStarted) return"),
       qml.includes('if (!scanStarted && namesState === "connected")')
     ], [true, true, false]);
-    check("Main.qml refreshes list when discover reports changed or found",
-      qml.includes("if (Logic.scanHasChanges(r)) scanFoundUnread = true"), true);
+    check("Main.qml refreshes list when discover reports changed, found, or an unloaded complete disk scan",
+      qml.includes("if (Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)) scanFoundUnread = true"), true);
     check("Main.qml stops scanTimer, resets scan state, clears module accounts, and drops stale discover replies on disconnect", [
       qml.includes("running: root.chainOpen && root.scanStarted && root.scanDone && !root.scanBusy && root.scanFailures === 0"),
       qml.includes('call("set_accounts", ["[]"], function() {})'),
@@ -1064,9 +1064,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, false,
     false, false, true, false,
     tx,
-    "Sent · transaction c6d0f1…3e3a; waiting for its block.",
-    "Sent; waiting for its block.",
-    "Sent · transaction c6d0f1…3e3a; waiting for its block."
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Sent · waiting for the network to include it (10+ minutes on this network).",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network)."
   ]);
   check("P1: Main.qml handles isSentWaiting as progress and polls with pendingPollTimer", [
     qml.includes("Logic.isSentWaiting(v)"),
@@ -1983,15 +1983,15 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("function resetScan()"));
   const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
   const acctGuard = 'Logic.answerCurrent(gen, root.connGen, root.hasSigner)';
-  const chainGuard = 'Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading)';
+  const listGuard = 'Logic.listAnswerCurrent(gen, root.connGen, root.canReadChain, root.loading, ';
   check("C1: Main.qml drops stale accounts, holdings, now and list answers and bumps the generation on disconnect", [
     readAccountsBlock.includes("var gen = connGen") && readAccountsBlock.indexOf(acctGuard) < readAccountsBlock.indexOf("applyWalletAccounts(a.accounts"),
     holdingsBlock.includes("var gen = connGen") && holdingsBlock.indexOf(acctGuard) < holdingsBlock.indexOf("tokenHoldings = r.holdings"),
-    // vt2 item 2: the `now` read moved to readClock, with the same guard.
-    readChainBlock.includes(chainGuard) && readChainBlock.includes("readClock(false)")
-      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + chainGuard + ') return'),
-    readChainBlock.indexOf("if (!current()) return") < readChainBlock.indexOf("schedules = Logic.mergeScheduleList("),
-    readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!current()) return"),
+    // vt2 item 2 + Job P #3: readClock and readChain guard via listAnswerCurrent (before loading = false).
+    readChainBlock.includes(listGuard + 'l)') && readChainBlock.includes("readClock(false)")
+      && qml.slice(qml.indexOf("function readClock(refresh)"), qml.indexOf("function findById(")).includes('if (!n.ok || !' + listGuard + 'n)) return'),
+    readChainBlock.indexOf("if (!stillCurrent) return") < readChainBlock.indexOf("schedules = Logic.mergeScheduleList("),
+    readChainBlock.indexOf('call("settings"') < readChainBlock.indexOf("if (!stillCurrent) return"),
     discBlock.includes("connGen += 1") && discBlock.includes("grantedAccounts = []"),
     qml.includes("readonly property bool showGuide: Logic.guideShown(guideOpen, connected, guideDone, tab)"),
   ], [true, true, true, true, true, true, true]);
@@ -2830,8 +2830,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     null,
     { line: "Names Wallet is sending the new schedule…", next: "" },
     { line: "Names Wallet is sending the request…", next: "" },
-    { line: "Sent; waiting for its block.", next: "It can take 10+ minutes on this network. Vest shows the result here." },
-    { line: "Sent · transaction c6d0f1…3e3a; waiting for its block.", next: "It can take 10+ minutes on this network. Vest shows the result here." },
+    { line: "Sent · waiting for the network to include it (10+ minutes on this network).", next: "Vest keeps checking and shows the result here." },
+    { line: "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).", next: "Vest keeps checking and shows the result here." },
     null,
   ]);
   const writeBlock = between("function namesWrite(", "function checkPayee(");
@@ -4695,7 +4695,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     prepLine,
     sentWaitLine.includes("Sent · transaction " + L.short(TX_SETUP)),
     sentWaitLine.includes(L.NETWORK_WAIT_TIME),
-    namesSentProg.next.includes(L.NETWORK_WAIT_TIME),
+    namesSentProg.line.includes(L.NETWORK_WAIT_TIME),
     guideRecv[4].detail.includes(L.NETWORK_WAIT_TIME),
     !prepLine.includes("few minutes"),
   ], [
@@ -5841,4 +5841,261 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     ownerShortO4,
     true,
   ]);
+}
+
+// ── Job P: Names Wallet round-9 fixes ──────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+
+  // Item 2: Names mode claim sheet "Receives" line shows the real destination (fixed account or
+  // ordinary account that holds the token), never the owner when the call pays another account.
+  const OWNER_P2 = "71".repeat(32);
+  const ATA_P2 = "72".repeat(32);
+  const ORD_P2 = "73".repeat(32);
+  const ownerB58 = L.base58Of(OWNER_P2);
+  const ataB58 = L.base58Of(ATA_P2);
+  const ordB58 = L.base58Of(ORD_P2);
+  const ataReply = {
+    ok: true,
+    is_token: true,
+    token_name: "Names",
+    caller_hex: OWNER_P2,
+    to: "Public/" + ataB58,
+    to_hex: ATA_P2,
+    ata_account: ataB58,
+    ata_account_hex: ATA_P2,
+  };
+  const ordReply = {
+    ok: true,
+    is_token: true,
+    token_name: "Names",
+    caller_hex: OWNER_P2,
+    to: "Public/" + ordB58,
+    to_hex: ORD_P2,
+  };
+  const resolvedAta = L.namesClaimDestination(ataReply, "", OWNER_P2, null);
+  const resolvedOrd = L.namesClaimDestination(ordReply, "", OWNER_P2, null);
+  const ataConfirm = {
+    isPrivate: false,
+    isToken: true,
+    isAta: resolvedAta.isAta,
+    tokenName: "Names",
+    destAccount: resolvedAta.destAccount,
+    feePayer: OWNER_P2,
+    to: "",
+  };
+  const ordConfirm = {
+    isPrivate: false,
+    isToken: true,
+    isAta: resolvedOrd.isAta,
+    tokenName: "Names",
+    destAccount: resolvedOrd.destAccount,
+    feePayer: OWNER_P2,
+    to: "",
+  };
+  const beginClaimBlock = qml.slice(qml.indexOf("function beginClaim()"), qml.indexOf("function beginPrivateClaim("));
+  check("Job P #2: Names mode claim sheet Receives shows the real destination (fixed account or ordinary holding), never the owner", [
+    resolvedAta.destAccount,
+    resolvedAta.isAta,
+    L.claimSheetReceivesValue(ataConfirm, {}),
+    L.claimSheetReceivesValue(ataConfirm, {}).includes(L.short(ownerB58)),
+    resolvedOrd.destAccount,
+    resolvedOrd.isAta,
+    L.claimSheetReceivesValue(ordConfirm, {}),
+    L.claimSheetReceivesValue(ordConfirm, {}).includes(L.short(ownerB58)),
+    L.claimResultToLabel(ataConfirm, {}),
+    beginClaimBlock.includes("Logic.namesClaimDestination(r, to, s.beneficiary, receiverToken)"),
+    beginClaimBlock.includes('to = "Public/" + receiverToken.destAccount'),
+  ], [
+    ATA_P2,
+    true,
+    L.short(ataB58) + " (public)",
+    false,
+    ORD_P2,
+    false,
+    L.short(ordB58) + ": the account in this wallet that already holds Names",
+    false,
+    L.short(ataB58),
+    true,
+    false,
+  ]);
+
+  // Item 3: Cold-start list reply is never dropped before async settings() sets chainOpen,
+  // and a completed disk scan (known > 0, changed: false) triggers a list reload if the view
+  // has not loaded yet (without looping once listLoadedOnce is true).
+  const readChainBlock = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("Timer { id: listRetryTimer"));
+  const stillCurrentIdx = readChainBlock.indexOf("var stillCurrent = Logic.listAnswerCurrent");
+  const loadingFalseIdx = readChainBlock.indexOf("loading = false");
+  const readNamesBlock = qml.slice(qml.indexOf("function readNames()"), qml.indexOf("property bool namesCheckPending"));
+  const discoverBlock = qml.slice(qml.indexOf("function discoverOnce()"), qml.indexOf("Timer {\n        id: scanTimer"));
+  const completeDiskScan = { ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] };
+  const completeDiskScanWallet = { ok: true, done: true, known: 263, incoming: 12, changed: false, found: [] };
+  check("Job P #3: cold-start list reply accepted before settings() opens chainOpen; complete disk scan reloads empty unloaded view without looping", [
+    // Cold start with no signer (canReadChain=false, wasLoading=true): accepted!
+    L.listAnswerCurrent(0, 0, false, true, { ok: true, schedules: [{}] }),
+    // Cold start where loading was already cleared by an earlier read, reply ok=true, same connGen: accepted!
+    L.listAnswerCurrent(0, 0, false, false, { ok: true, schedules: [{}] }),
+    // Stale reply from before a disconnect / wallet switch (connGen bumped): dropped!
+    L.listAnswerCurrent(0, 1, true, true, { ok: true, schedules: [{}] }),
+    // Failed reply while disconnected and not loading: dropped.
+    L.listAnswerCurrent(0, 0, false, false, { ok: false, error: "offline" }),
+    // Main.qml captures stillCurrent BEFORE setting loading = false.
+    stillCurrentIdx >= 0 && loadingFalseIdx > stillCurrentIdx,
+    // Complete disk scan (259 known, changed: false) with 0 rows and listLoadedOnce=false -> reloads!
+    L.scanNeedsListReload(completeDiskScan, 0, false, false),
+    L.scanNeedsListReload(completeDiskScanWallet, 0, true, false),
+    // Once listLoadedOnce=true (even if wallet legitimately has 0 matching rows) -> does NOT loop!
+    L.scanNeedsListReload(completeDiskScan, 0, true, true),
+    L.scanNeedsListReload(completeDiskScan, 259, false, true),
+    // Actual scan changes always trigger reload even when listLoadedOnce=true.
+    L.scanNeedsListReload({ ok: true, done: true, known: 260, changed: true, found: ["abc"] }, 259, false, true),
+    // Main.qml wiring for readNames and discoverOnce.
+    readNamesBlock.includes("if (earlyChainRead && chainOpen && listLoadedOnce)"),
+    discoverBlock.includes("Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)"),
+  ], [
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Once a private claim is sent (txHash present), the button must not say "Proving…"
+  // (it hides the button and shows Close, and walletPrivateClaimBusyLabel returns "Sent").
+  const privConf = { id: "7", walletSigner: true, isPrivate: true, needsHolding: false, fee: { ok: true } };
+  const privJobProving = { job: "pc-1", scheduleId: "7", txHash: "" };
+  const privJobSent = { job: "pc-1", scheduleId: "7", txHash: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" };
+  const stateProving = L.ataSetupSheetActionState(privConf, null, privJobProving);
+  const stateSent = L.ataSetupSheetActionState(privConf, null, privJobSent);
+  check("Job P #4: private claim button stops saying Proving… once sent (hides button, shows Close, busyLabel is Sent)", [
+    L.walletPrivateClaimBusyLabel(null),
+    L.walletPrivateClaimBusyLabel(privJobProving),
+    L.walletPrivateClaimBusyLabel(privJobSent),
+    L.privateBusyLabel({ state: "running", tx: privJobSent.txHash }),
+    stateProving.showConfirmClaimButton,
+    stateProving.showCloseButton,
+    stateSent.showConfirmClaimButton,
+    stateSent.showCloseButton,
+    stateSent.privateSent,
+    qml.includes("Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob, root.walletPrivateJob)"),
+    qml.includes("Logic.walletPrivateClaimBusyLabel(root.walletPrivateJob)"),
+  ], [
+    "Starting…",
+    "Proving…",
+    "Sent",
+    "Waiting for its block…",
+    true,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 5: Names Wallet sends use the same sent-waiting wording and the same 6-block finality
+  // wait ("Included in block N (not final yet)", back to waiting if the block is un-done).
+  const TX_NAMES = "c6d0f1abcdef0123456789abcdef0123456789abcdef0123456789abcdef3e3a";
+  const paStart = { kind: "claim", scheduleId: "42", at: "claim", tx: TX_NAMES, includedBlock: 0, confirmations: 0, finalityDepth: 6 };
+  const outPend0 = L.namesPendingTxOutcome(paStart, { ok: true, state: "pending", included_block: null, confirmations: 0, finality_depth: 6, final: false });
+  const outInc1 = L.namesPendingTxOutcome(paStart, { ok: true, state: "included", included_block: 16812, confirmations: 0, finality_depth: 6, final: false });
+  const paInc1 = Object.assign({}, paStart, { includedBlock: outInc1.block, confirmations: outInc1.confirmations });
+  const outReorg = L.namesPendingTxOutcome(paInc1, { ok: true, state: "pending", included_block: null, confirmations: 0, finality_depth: 6, final: false });
+  const paReorg = Object.assign({}, paInc1, { includedBlock: 0, confirmations: 0 });
+  const outInc2 = L.namesPendingTxOutcome(paReorg, { ok: true, state: "included", included_block: 16827, confirmations: 5, finality_depth: 6, final: false });
+  const paInc2 = Object.assign({}, paReorg, { includedBlock: outInc2.block, confirmations: outInc2.confirmations });
+  const outFinal = L.namesPendingTxOutcome(paInc2, { ok: true, state: "final", included_block: 16827, confirmations: 6, finality_depth: 6, final: true });
+  const outRev = L.namesPendingTxOutcome(paInc2, { ok: true, state: "reverted", included_block: 16827, confirmations: 6, finality_depth: 6, final: true, reverted: true });
+  const sched42 = { id: 42, token: "00".repeat(32), claimable: "100", claimable_display: "100 LEZ", claimed: "0", total: "1000" };
+  const pollBlock = qml.slice(qml.indexOf("function pollPendingAction()"), qml.indexOf("Timer { id: pendingPollTimer"));
+  check("Job P #5: Names Wallet sends match wallet-folder sent wording and wait 6 blocks for finality (with reorg recovery)", [
+    L.sentWaitingLine({ tx: TX_NAMES }),
+    L.namesPendingStatusLine(paStart),
+    L.namesPendingStatusLine(paInc1),
+    L.namesPendingStatusLine(paReorg),
+    L.namesPendingStatusLine(paInc2),
+    outPend0.action,
+    outPend0.reorged,
+    outInc1.action,
+    outInc1.block,
+    outReorg.action,
+    outReorg.reorged,
+    outInc2.action,
+    outInc2.confirmations,
+    outFinal.action,
+    outRev.action,
+    L.rowState(sched42, { pendingAction: paStart }),
+    L.rowState(sched42, { pendingAction: paInc1 }),
+    L.rowState(sched42, { pendingAction: paReorg }),
+    pollBlock.includes('call("wallet_send_status", ["tx:" + txHash]'),
+    pollBlock.includes("Logic.namesPendingTxOutcome("),
+    pollBlock.includes("Logic.namesPendingStatusLine("),
+    qml.includes("if (pendingAction !== null && pendingAction.snapshot && !pendingAction.tx)"),
+  ], [
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Included in block 16,812 (not final yet · 0 of 6 blocks) · transaction c6d0f1…3e3a.",
+    "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network).",
+    "Included in block 16,827 (not final yet · 5 of 6 blocks) · transaction c6d0f1…3e3a.",
+    "pending",
+    false,
+    "included",
+    16812,
+    "pending",
+    true,
+    "included",
+    5,
+    "final",
+    "reverted",
+    "claim sent, waiting for the network",
+    "included in block 16,812 (not final yet)",
+    "claim sent, waiting for the network",
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 6: Names-mode set-up fee always keeps "About"/"about" (never presented as exact;
+  // Names Wallet shows the exact figure before approval).
+  const namesSetupOffer = L.ataSetupSheetOffer({
+    signer: "names",
+    tokenName: "Names",
+    tokenBase58: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    ataAccount: ataB58,
+    feeDisplay: "471,224 LEZ",
+    reserveDisplay: "587,672 LEZ",
+    fee_simulated: true, // even if true were passed accidentally, Names mode still keeps "About"
+    feePayer: ownerB58,
+    covered: true,
+  });
+  const namesAddView = L.addTokenPlanView({
+    signer: "names",
+    definition: "F21hegrubm5UKSFQ8MienJXEqMrHL4J46GZUy9MBXEnk",
+    name: "Names",
+    symbol: "Names",
+    ready: false,
+    is_ata: true,
+    account: ataB58,
+    fee_payer: ownerB58,
+    setup_fee_display: "471,224 LEZ",
+    setup_reserve_display: "587,672 LEZ",
+    fee_simulated: true,
+    covered: true,
+  }, 0);
+  check("Job P #6: Names-mode set-up fee always shows About/about and never presents the estimate as exact", [
+    namesSetupOffer.feeLine.startsWith("About 471,224 LEZ"),
+    namesAddView.feeLine.includes("about 471,224 LEZ"),
+    namesAddView.feeLine.includes("confirmed in Names Wallet"),
+    beginClaimBlock.includes('signer: "names"'),
+    beginClaimBlock.includes("fee_simulated: false"),
+    beginClaimBlock.includes("Names Wallet confirms the exact network fee before you approve."),
+  ], [true, true, true, true, true, true]);
 }

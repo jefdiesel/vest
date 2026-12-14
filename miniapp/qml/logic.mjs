@@ -774,10 +774,19 @@ export function privateBusyLabel(request) {
     if (r.state === "running") {
         var phase = String(r.phase || "")
         if (phase === "submit") return "Sending…"
-        if (phase === "confirm") return "Waiting for its block…"
+        if (phase === "confirm" || requestTx(r) !== "") return "Waiting for its block…"
         return "Proving in Names…"
     }
     return "Working…"
+}
+
+/// Busy label for the wallet-folder private-claim action button:
+/// `"Starting…"` before the job starts, `"Proving…"` while proving locally, and `"Sent"` once the
+/// transaction hash exists (never `"Proving…"` after the private claim is sent).
+export function walletPrivateClaimBusyLabel(walletPrivateJob) {
+    if (!walletPrivateJob) return "Starting…"
+    if (clean(String(walletPrivateJob.txHash || "")).trim() !== "") return "Sent"
+    return "Proving…"
 }
 
 /// Plain-words explanation of a `quote.refusal` code from Names Wallet.
@@ -980,7 +989,7 @@ export function pendingClaimRowPhase(s, pending) {
     }
     var act = pending.pendingAction || null
     if (act && act.kind === "claim" && String(act.scheduleId || "") === sid) {
-        return "sent"
+        return Number(act.includedBlock) > 0 ? "included" : "sent"
     }
     var req = pending.claimRequest || null
     var conf = pending.confirm || null
@@ -1007,6 +1016,10 @@ function pendingClaimIncludedBlock(s, pending) {
     var privJob = pending.walletPrivateJob || null
     if (privJob && privJob.job && String(privJob.scheduleId || "") === sid && Number(privJob.includedBlock) > 0) {
         return Number(privJob.includedBlock)
+    }
+    var act = pending.pendingAction || null
+    if (act && act.kind === "claim" && String(act.scheduleId || "") === sid && Number(act.includedBlock) > 0) {
+        return Number(act.includedBlock)
     }
     return 0
 }
@@ -1327,10 +1340,60 @@ export function isSentWaiting(v) {
 }
 
 /// Progress line when a transaction was submitted and is waiting for a block.
+/// Uses the exact same waiting wording as wallet-folder mode.
 export function sentWaitingLine(v) {
     var tx = requestTx(v)
-    return tx ? "Sent · transaction " + short(tx) + "; waiting for its block."
-              : "Sent; waiting for its block."
+    return tx ? "Sent · transaction " + short(tx) + " · waiting for the network to include it (" + NETWORK_WAIT_TIME + ")."
+              : "Sent · waiting for the network to include it (" + NETWORK_WAIT_TIME + ")."
+}
+
+/// Live status line for a Names Wallet send waiting for 6-block finality:
+/// - Once seen in a block before 6-block finality: "Included in block <N> (not final yet · <c> of 6 blocks) · transaction <short>."
+/// - While not in any block (or after its block was un-done): same sent-waiting wording as wallet-folder mode.
+export function namesPendingStatusLine(pa) {
+    var p = pa || {}
+    var tx = String(p.tx || "").trim()
+    var blk = Number(p.includedBlock) || 0
+    if (tx !== "" && blk > 0) {
+        var depth = Number(p.finalityDepth) > 0 ? Number(p.finalityDepth) : TX_FINALITY_DEPTH
+        var conf = Math.max(0, Number(p.confirmations) || 0)
+        return "Included in block " + grouped(blk)
+            + " (not final yet · " + conf + " of " + depth + " blocks)"
+            + " · transaction " + short(tx) + "."
+    }
+    return sentWaitingLine({ tx: tx })
+}
+
+/// Classify one `wallet_send_status("tx:<hash>")` poll answer for a Names Wallet send:
+/// - `"final"`: 6+ blocks deep and not reverted;
+/// - `"reverted"`: 6+ blocks deep and reverted;
+/// - `"included"`: in block `block` with `confirmations` < 6;
+/// - `"pending"`: not in any block (`reorged: true` when it was previously included in an un-done block);
+/// - `"unknown"`: transient RPC error (keep current state and retry).
+export function namesPendingTxOutcome(pa, reply) {
+    var prevBlk = Number((pa && pa.includedBlock) || 0)
+    var prevConf = Number((pa && pa.confirmations) || 0)
+    var r = reply || {}
+    if (!r.ok) {
+        return { action: "unknown", block: prevBlk, confirmations: prevConf, finalityDepth: TX_FINALITY_DEPTH, changed: false, reorged: false }
+    }
+    var st = String(r.state || "")
+    var depth = Number(r.finality_depth) > 0 ? Number(r.finality_depth) : TX_FINALITY_DEPTH
+    var blk = r.included_block !== undefined && r.included_block !== null ? Number(r.included_block) : 0
+    var conf = r.confirmations !== undefined && r.confirmations !== null ? Number(r.confirmations) : 0
+    if (st === "final" || (r["final"] === true && r.reverted !== true)) {
+        return { action: "final", block: blk, confirmations: conf, finalityDepth: depth, changed: true, reorged: false }
+    }
+    if (st === "reverted" || (r["final"] === true && r.reverted === true)) {
+        return { action: "reverted", block: blk, confirmations: conf, finalityDepth: depth, changed: true, reorged: false }
+    }
+    if (st === "included" && blk > 0) {
+        return { action: "included", block: blk, confirmations: conf, finalityDepth: depth, changed: blk !== prevBlk || conf !== prevConf, reorged: false }
+    }
+    if (st === "pending") {
+        return { action: "pending", block: 0, confirmations: 0, finalityDepth: depth, changed: prevBlk > 0, reorged: prevBlk > 0 }
+    }
+    return { action: "unknown", block: prevBlk, confirmations: prevConf, finalityDepth: depth, changed: false, reorged: false }
 }
 
 /// Progress wording for an open write request (create, cancel, make permanent, milestone,
@@ -1341,7 +1404,7 @@ export function writeProgress(v, thing) {
     if (isSentWaiting(r)) {
         return {
             line: sentWaitingLine(r),
-            next: "It can take " + NETWORK_WAIT_TIME + ". Vest shows the result here."
+            next: "Vest keeps checking and shows the result here."
         }
     }
     if (r.state === "running") {
@@ -2064,7 +2127,7 @@ export function ataSetupSheetOffer(info) {
     var payer = String(x.feePayer || x.fee_payer || "").trim()
     var payerBal = String(x.feePayerBalanceDisplay || x.fee_payer_balance_display || "").trim()
     var feeLine = ""
-    var simulated = x.fee_simulated === true || x.feeSimulated === true
+    var simulated = x.signer !== "names" && (x.fee_simulated === true || x.feeSimulated === true)
     if (feeDisp !== "") {
         feeLine = simulated ? feeDisp : ("About " + feeDisp)
         if (resDisp !== "") feeLine += " (reserves " + resDisp + ")"
@@ -3138,6 +3201,21 @@ export function scanHasChanges(r) {
     return !!(r && (r.changed || (r.found && r.found.length)))
 }
 
+/// Whether a `discover` reply should trigger a `list` reload into the view:
+/// - Always when `scanHasChanges(r)` reports new or updated schedules, OR
+/// - When the view still has 0 schedules and no `list` reply has loaded yet for this connection
+///   (`!listLoadedOnce`), while the scan state on disk already has known schedules (`known > 0`
+///   or `incoming > 0`). Prevents an empty screen after restart when disk scan state is complete.
+export function scanNeedsListReload(r, schedulesCount, hasSigner, listLoadedOnce) {
+    if (scanHasChanges(r)) return true
+    if (!r || r.ok !== true) return false
+    if ((Number(schedulesCount) || 0) > 0 || listLoadedOnce === true) return false
+    var known = Number(r.known) || 0
+    var incoming = Number(r.incoming) || 0
+    if (incoming > 0) return true
+    return known > 0 && (r.done === true || !hasSigner)
+}
+
 /// Plain scan-error line without repeated "Try again in a minute." or doubled punctuation.
 export function scanProblemLine(problem) {
     var reason = clean(problem).trim().replace(/\s*Try again in a minute\.?$/i, "").replace(/[.!?;:\s]+$/, "")
@@ -3248,6 +3326,17 @@ export function reshareLine(before, after) {
 /// disconnect cleared.
 export function answerCurrent(gen, current, namesConnected) {
     return gen === current && namesConnected === true
+}
+
+/// Whether a `list` (or initial `now`) reply still belongs to the active session.
+/// Drops replies from before a disconnect or wallet switch (`gen !== current`), while accepting
+/// the cold-start reply that opens the chain connection before the follow-up async `settings`
+/// call updates `chainOpen` (checked via `wasLoading` captured before clearing `loading`, or
+/// `reply.ok === true`).
+export function listAnswerCurrent(gen, current, canReadChain, wasLoading, reply) {
+    if (gen !== current) return false
+    if (canReadChain === true || wasLoading === true) return true
+    return !!(reply && reply.ok === true)
 }
 
 /// C1: whether the steps card (which holds Connect) shows: always while disconnected (except on
@@ -4684,19 +4773,21 @@ export function claimSheetHeading(confirm) {
 /// transaction is in flight:
 /// - No button that sends again while one is pending for the same account.
 /// - Shows `"Close"` instead of `"Don't claim"` while pending so closing never says `"Nothing was sent."`.
-export function ataSetupSheetActionState(confirm, walletSendJob) {
+export function ataSetupSheetActionState(confirm, walletSendJob, walletPrivateJob) {
     var c = confirm || null
     var needsHolding = !!(c && c.needsHolding)
     var pendingForAcct = !!(c && c.walletSigner && walletSendPendingForAccount(walletSendJob, c.feePayer || c.ownerBase58 || ""))
     var sendingSetup = !!(walletSendJob && walletSendJob.kind === "add_token")
     var sendingClaim = !!(walletSendJob && walletSendJob.kind === "claim" && c && String(c.id) === String(walletSendJob.scheduleId || ""))
+    var privateSent = !!(walletPrivateJob && walletPrivateJob.job && c && String(c.id) === String(walletPrivateJob.scheduleId || "") && clean(String(walletPrivateJob.txHash || "")).trim() !== "")
     var alreadyPending = !!(c && c.pendingAlreadyLine)
-    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "")
+    var hasSubmittedTx = !!(walletSendJob && walletSendJob.txHash && String(walletSendJob.txHash).trim() !== "") || privateSent
     var pendingSetup = needsHolding && (sendingSetup || pendingForAcct || alreadyPending)
-    var pendingClaim = !needsHolding && (sendingClaim || pendingForAcct || alreadyPending)
+    var pendingClaim = !needsHolding && (sendingClaim || privateSent || pendingForAcct || alreadyPending)
     return {
         sendingSetup: sendingSetup,
         sendingClaim: sendingClaim,
+        privateSent: privateSent,
         pendingSetup: pendingSetup,
         pendingClaim: pendingClaim,
         hasSubmittedTx: hasSubmittedTx,
@@ -5262,6 +5353,27 @@ export function syncDestCacheFromHoldings(destCache, holdings) {
         }
     }
     return changed ? out : destCache
+}
+
+/// Resolve the actual receiving account and fixed-account flag for a Names Wallet public claim
+/// sheet from the module's `claim_call` / `claim_call_to` reply `r`. Always prefers the module's
+/// resolved destination (`r.to_hex`, `r.ata_account_hex`, `r.to`, `r.ata_account`) over `beneficiary`
+/// so the sheet's "Receives" row shows the real destination (the fixed account, or the ordinary
+/// account that already holds the token), never the owner when the call pays another account.
+export function namesClaimDestination(reply, explicitTo, beneficiary, receiverToken) {
+    var r = reply || {}
+    var stripPub = function(v) { return String(v || "").trim().replace(/^Public\//, "") }
+    var destAccount = stripPub(r.to_hex)
+        || stripPub(r.ata_account_hex)
+        || stripPub(r.to)
+        || stripPub(r.ata_account)
+        || stripPub(explicitTo)
+        || stripPub(beneficiary)
+    var destKey = normalizeAccountKey(destAccount)
+    var isAta = !!(r.ata_account && destKey !== "" && destKey === normalizeAccountKey(r.ata_account))
+        || !!(r.ata_account_hex && destKey !== "" && destKey === normalizeAccountKey(r.ata_account_hex))
+        || !!(receiverToken && receiverToken.isAta && receiverToken.destAccount && destKey !== "" && destKey === normalizeAccountKey(receiverToken.destAccount))
+    return { destAccount: destAccount, isAta: isAta }
 }
 
 /// Plain-words value for the confirm sheet's "Receives" row:

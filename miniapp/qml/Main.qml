@@ -181,6 +181,7 @@ Item {
     property string lastDetail: ""
     property bool loading: false
     property bool listPending: false  // found schedules being read (round 9 N2): no empty card meanwhile
+    property bool listLoadedOnce: false // true once a `list` reply succeeded for the active connection
     property bool listStale: false    // true after a write until the next successful `list`
     property string listQuietLine: "" // small plain "Still loading your schedules…" on background timeout
     property int listRetryCount: 0
@@ -414,7 +415,7 @@ Item {
         var before = effectiveTime
         clockReadAt = Date.now()
         call("now", [], function(n) {
-            if (!n.ok || !Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading)) return
+            if (!n.ok || !Logic.listAnswerCurrent(gen, root.connGen, root.canReadChain, root.loading, n)) return
             setChainTime(n.time)
             if (refresh && Logic.unlockPassed(root.timedSchedules, before, n.time)) readChain()
         })
@@ -520,7 +521,7 @@ Item {
             if (w.state !== "connected" || root.zoneMismatch) {
                 // Read-only chain view still lists and opens schedules without a wallet.
                 // Already opened by namesSlowTimer while Names Wallet was slow to answer: once is enough.
-                if (earlyChainRead && chainOpen) { earlyChainRead = false; return }
+                if (earlyChainRead && chainOpen && listLoadedOnce) { earlyChainRead = false; return }
                 earlyChainRead = false
                 readChain()
                 return
@@ -638,14 +639,14 @@ Item {
                 sent: function() {},
                 update: function() {},
                 done: function(v) {
-                    if (v.state === "done") {
+                    var tx = Logic.requestTx(v)
+                    var finishAddToken = function() {
                         call("add_token", [plan.definition], function(r) {
                             if (r && r.ok && Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
                             var src = sheetNow.source
                             addTokenSheet = null
                             resultAt = src === "pay" ? "create" : (src === "receive" ? "claim" : "settings")
                             resultFor = src === "receive" && selected ? String(selected.id) : ""
-                            var tx = Logic.requestTx(v)
                             say("Set up " + label + (plan.account ? " at " + Logic.short(plan.account) : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
                             if (src === "pay") {
                                 cAssetMode = "holding"
@@ -653,10 +654,22 @@ Item {
                             }
                             readTokenHoldings()
                         }, 30000)
+                    }
+                    if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
+                        addTokenSheet = null
+                        var addTargetAt = sheetNow.source === "pay" ? "create" : (sheetNow.source === "receive" ? "claim" : "settings")
+                        var addTargetFor = sheetNow.source === "receive" && selected ? String(selected.id) : ""
+                        resultAt = addTargetAt
+                        resultFor = addTargetFor
+                        var addWaitNext = "Once it is final (6 blocks), your fixed " + label + " account is ready."
+                        say(Logic.sentWaitingLine({ tx: tx }), false, addWaitNext, false, tx, true)
+                        startPendingPoll({ kind: "add_token", scheduleId: addTargetFor, at: addTargetAt, tx: tx, nextWaiting: addWaitNext, onFinal: finishAddToken })
+                    } else if (v.state === "done") {
+                        finishAddToken()
                     } else if (Logic.isSentWaiting(v)) {
                         addTokenSheet = null
                         resultAt = sheetNow.source === "pay" ? "create" : (sheetNow.source === "receive" ? "claim" : "settings")
-                        say(Logic.sentWaitingLine(v), false, "Once it has landed, your fixed " + label + " account is ready.", false, Logic.requestTx(v), true)
+                        say(Logic.sentWaitingLine(v), false, "Once it has landed, your fixed " + label + " account is ready.", false, tx, true)
                     } else {
                         if (addTokenSheet) {
                             addTokenSheet = Object.assign({}, addTokenSheet, {
@@ -898,6 +911,7 @@ Item {
         stopBalanceRetry()
         newFound = []
         walletSwitchPending = true
+        listLoadedOnce = false
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
         root.grantedAccounts = Logic.grantedRows(granted)
         if (schedules.length > 0 && root.grantedAccounts.length > 0)
@@ -1091,6 +1105,7 @@ Item {
             connGen += 1
             newFound = []
             walletSwitchPending = true
+            listLoadedOnce = false
             invalidateReceiverDest(false)
             var gotWalletAccounts = Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0
             if (gotWalletAccounts) {
@@ -1106,6 +1121,7 @@ Item {
                 listGen += 1
                 schedules = immediateRows
                 walletSwitchPending = false
+                if (immediateRows.length > 0) listLoadedOnce = true
                 if (r.cached_names && typeof r.cached_names === "object")
                     names = Object.assign({}, names, r.cached_names)
                 if (r.cached_time) setChainTime(r.cached_time)
@@ -1190,6 +1206,7 @@ Item {
             listGen += 1
             schedules = roRows
             walletSwitchPending = false
+            listLoadedOnce = roRows.length > 0
             if (roRows.length > 0)
                 allScannedSchedules = Logic.mergeScheduleList(allScannedSchedules, roRows, { walletChanged: false })
             if (r.cached_names && typeof r.cached_names === "object")
@@ -1253,6 +1270,7 @@ Item {
                 cCreator = ""
                 walletDirInput = ""
                 var roRowsNames = Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)
+                listLoadedOnce = roRowsNames.length > 0
                 if (roRowsNames.length > 0) {
                     listGen += 1
                     schedules = roRowsNames
@@ -1324,9 +1342,11 @@ Item {
         var gen = connGen
         listGen += 1
         var lGen = listGen
-        var current = function() { return Logic.answerCurrent(gen, root.connGen, root.canReadChain || root.loading) }
         readClock(false)
         call("list", [], function(l) {
+            // Capture loading before clearing it so the cold-start `list` reply (which itself opens
+            // `chainOpen` before the follow-up async `settings` call returns) is never dropped.
+            var stillCurrent = Logic.listAnswerCurrent(gen, root.connGen, root.canReadChain, root.loading, l)
             loading = false
             listPending = false
             // The settings read is what opens chainOpen after the first list, so it always runs.
@@ -1342,7 +1362,7 @@ Item {
                 }
             })
             // C1 + Job J #4: drop replies from before a disconnect or a newer immediate local update.
-            if (!current()) return
+            if (!stillCurrent) return
             if (lGen !== root.listGen) return
             var listOutcome = Logic.listRefreshOutcome(l, {
                 background: bg,
@@ -1366,6 +1386,7 @@ Item {
             listRetryCount = 0
             listQuietLine = ""
             listStale = false
+            listLoadedOnce = true
             listRetryTimer.stop()
             var prevSelectedAddr = selected ? (selected.address_base58 || Logic.base58Of(selected.address || "")) : ""
             var incomingRows = (l.schedules || []).map(Logic.fromModule)
@@ -1395,7 +1416,7 @@ Item {
                 if (freshSheet && !Logic.isClosed(freshSheet) && !((sheet.kind === "cancel" || sheet.kind === "irrevocable") && Logic.nothingToCancel(freshSheet, viewTime()))) sheet = Object.assign({}, sheet, { schedule: freshSheet })
                 else sheet = null
             }
-            if (pendingAction !== null && pendingAction.snapshot) {
+            if (pendingAction !== null && pendingAction.snapshot && !pendingAction.tx) {
                 var afterPending = findById(schedules, pendingAction.scheduleId)
                 if (Logic.scheduleActionLanded(pendingAction.snapshot, afterPending, pendingAction.kind)) {
                     var pa = pendingAction
@@ -1483,13 +1504,85 @@ Item {
 
     function startPendingPoll(info) {
         pendingPollTimer.stop()
-        pendingAction = Object.assign({ tries: 0 }, info)
+        pendingAction = Object.assign({
+            tries: 0,
+            includedBlock: 0,
+            confirmations: 0,
+            finalityDepth: Logic.TX_FINALITY_DEPTH
+        }, info)
         failedAction = null
-        pendingPollTimer.restart()
+        if (pendingAction.tx) pollPendingAction()
+        else pendingPollTimer.restart()
     }
 
     function pollPendingAction() {
         if (!pendingAction || !connected) { pendingPollTimer.stop(); return }
+        if (pendingAction.tx) {
+            var paTx = pendingAction
+            var txHash = String(paTx.tx)
+            call("wallet_send_status", ["tx:" + txHash], function(r) {
+                if (!pendingAction || String(pendingAction.tx || "") !== txHash) return
+                var prevBlock = Number(pendingAction.includedBlock) || 0
+                var outcome = Logic.namesPendingTxOutcome(pendingAction, r)
+                if (outcome.action === "final") {
+                    var donePa = pendingAction
+                    pendingAction = null
+                    pendingPollTimer.stop()
+                    if (donePa.onFinal) {
+                        donePa.onFinal(outcome.block)
+                    } else {
+                        resultAt = donePa.at
+                        resultFor = donePa.scheduleId || ""
+                        var afterFinal = donePa.scheduleId ? findById(schedules, donePa.scheduleId) : null
+                        say(Logic.confirmedLine(donePa.kind, Logic.cancelRefund(afterFinal), donePa.tx), false, Logic.nextLine(donePa.kind, { isPrivate: !!donePa.isPrivate, allClaimed: donePa.kind === "claim" && Logic.isFullyClaimed(afterFinal) }), false, donePa.tx, true)
+                        readChain(true)
+                    }
+                    return
+                }
+                if (outcome.action === "reverted") {
+                    var revPa = pendingAction
+                    pendingAction = null
+                    pendingPollTimer.stop()
+                    resultAt = revPa.at
+                    resultFor = revPa.scheduleId || ""
+                    say("The transaction was reverted on the network. Nothing changed.", true, "", false, "", true)
+                    readChain(true)
+                    return
+                }
+                if (outcome.action === "included") {
+                    pendingAction = Object.assign({}, pendingAction, {
+                        includedBlock: outcome.block,
+                        confirmations: outcome.confirmations,
+                        finalityDepth: outcome.finalityDepth
+                    })
+                    if (outcome.changed) {
+                        resultAt = pendingAction.at
+                        resultFor = pendingAction.scheduleId || ""
+                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
+                    }
+                    if (outcome.block !== prevBlock) readChain(true)
+                    if (connected) pendingPollTimer.restart()
+                    return
+                }
+                if (outcome.action === "pending") {
+                    if (outcome.reorged) {
+                        pendingAction = Object.assign({}, pendingAction, {
+                            includedBlock: 0,
+                            confirmations: 0,
+                            finalityDepth: outcome.finalityDepth
+                        })
+                        resultAt = pendingAction.at
+                        resultFor = pendingAction.scheduleId || ""
+                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
+                        readChain(true)
+                    }
+                    if (connected) pendingPollTimer.restart()
+                    return
+                }
+                if (connected) pendingPollTimer.restart()
+            }, 30000)
+            return
+        }
         if (pendingAction.tries >= 36) { pendingPollTimer.stop(); return }
         pendingAction.tries += 1
         if (pendingAction.kind === "create" && pendingAction.scheduleAddress) {
@@ -1521,6 +1614,7 @@ Item {
         grantedAccounts = []
         loading = false
         listPending = false
+        listLoadedOnce = false
         stopBalanceRetry()
         resetScan()
         pendingPollTimer.stop()
@@ -1617,8 +1711,9 @@ Item {
                 return
             }
             // New or changed schedules are read with the rest (`list`): when the scan is done, or at most
-            // every 30 s while it runs (each read asks the chain for every schedule).
-            if (Logic.scanHasChanges(r)) scanFoundUnread = true
+            // every 30 s while it runs (each read asks the chain for every schedule). Also reload if
+            // the disk scan already has known schedules while the view has not loaded a list yet.
+            if (Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)) scanFoundUnread = true
             if (scanFoundUnread && (r.done || !r.ok || Date.now() - scanReadAt > 30000)) {
                 scanFoundUnread = false
                 scanReadAt = Date.now()
@@ -2015,13 +2110,23 @@ Item {
                 root.claimWatch = null
                 var sid = String(scheduleId || "")
                 var tx = Logic.requestTx(v)
-                if (v.state === "done") {
+                var finishPrivateClaim = function() {
                     root.confirm = null
                     root.resultAt = "claim"
                     root.resultFor = sid
                     root.failedAction = null
                     root.say("Claimed " + (amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { isPrivate: true, native: !isToken, allClaimed: Logic.claimTakesTheRest(root.findById(root.schedules, sid)) }), false, tx, true)
                     root.refresh()
+                }
+                if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
+                    root.confirm = null
+                    root.resultAt = "claim"
+                    root.resultFor = sid
+                    var privWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
+                    root.say(Logic.sentWaitingLine({ tx: tx }), false, privWaitNext, false, tx, true)
+                    root.startPendingPoll({ kind: "claim", isPrivate: true, scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)), at: "claim", tx: tx, nextWaiting: privWaitNext, onFinal: finishPrivateClaim })
+                } else if (v.state === "done") {
+                    finishPrivateClaim()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
                     root.resultAt = "claim"
@@ -2985,10 +3090,6 @@ Item {
         var tokenProblem = Logic.tokenWriteProblem(wallet.features, !Logic.isNative(s.token), "claim")
         if (tokenProblem !== "") { say(tokenProblem, true); return }
         var to = claimDest.indexOf("Public/") === 0 ? claimDest : ""
-        if (to === "" && !Logic.isNative(s.token) && receiverToken && receiverToken.destAccount) {
-            if (receiverToken.destAccount !== Logic.base58Of(s.beneficiary))
-                to = "Public/" + receiverToken.destAccount
-        }
         busy = true
         workingOn = "summary"
         claimCheckStartedAt = Date.now()
@@ -3006,16 +3107,19 @@ Item {
             // Built for the Vest program the schedule lives in (an earlier deployment's own), or not sent.
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
-            var dest = to !== "" ? (r.to_hex || to) : s.beneficiary
+            var resolved = Logic.namesClaimDestination(r, to, s.beneficiary, receiverToken)
+            var dest = resolved.destAccount
             // No holding of the token yet: offer one-sheet fixed account set-up first; claim follows once it lands.
             if (r.needs_holding === true) {
                 if (r.needs_ata === true) {
                     var ataOffer = Logic.ataSetupSheetOffer({
+                        signer: "names",
                         tokenName: r.token_name,
                         tokenBase58: r.token_base58,
                         ataAccount: r.ata_account,
                         feeDisplay: r.setup_fee_display,
                         reserveDisplay: r.setup_reserve_display,
+                        fee_simulated: false,
                         feePayer: Logic.base58Of(s.beneficiary),
                         covered: true
                     })
@@ -3040,9 +3144,7 @@ Item {
             var namesJustDone = setupDone && setupDone.id === String(s.id)
                 ? { label: setupDone.tokenLabel || s.tokenLabel || "token", tx: setupDone.tx || "", account: setupDone.account || "" }
                 : null
-            var namesIsAta = !!(r.ata_account && Logic.base58Of(dest) === r.ata_account)
-                || !!(receiverToken && receiverToken.isAta && Logic.base58Of(dest) === receiverToken.destAccount)
-            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), isAta: namesIsAta, tokenName: s.tokenLabel || "",
+            confirm = { id: String(s.id), isPrivate: false, isToken: !Logic.isNative(s.token), isAta: resolved.isAta, tokenName: r.token_name || s.tokenLabel || "",
                         setupJustDone: namesJustDone,
                         vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
@@ -3153,13 +3255,24 @@ Item {
                 root.resultAt = "claim"
                 root.resultFor = sid
                 var tx = Logic.requestTx(v)
-                if (v.state === "done") {
+                var finishSetupHolding = function() {
                     root.confirm = null
+                    root.resultAt = "claim"
+                    root.resultFor = sid
                     // Vest 0.10.3+: said before the claim card that follows.
                     root.setupDone = { id: sid, tokenLabel: token, tx: tx, account: c.ataAccount || "", line: Logic.setupDoneLine(c.needsAtaSetup && c.ataAccount ? Logic.short(c.ataAccount) : Logic.labelled(c.destAccount, root.names), token) }
                     root.say((c.needsAtaSetup ? "Your fixed " + token + " account" : (c.to ? "The " + token + " holding on " + Logic.labelled(c.destAccount, root.names) : "Your " + token + " holding")) + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                    root.invalidateReceiverDest(true)
                     root.readTokenHoldings()
                     if (root.selected && String(root.selected.id) === sid) root.beginClaim()
+                }
+                if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
+                    root.confirm = null
+                    var setupWaitNext = "Once it is final (6 blocks), Vest checks the claim automatically."
+                    root.say(Logic.sentWaitingLine({ tx: tx }), false, setupWaitNext, false, tx, true)
+                    root.startPendingPoll({ kind: "setup", scheduleId: sid, at: "claim", tx: tx, nextWaiting: setupWaitNext, onFinal: finishSetupHolding })
+                } else if (v.state === "done") {
+                    finishSetupHolding()
                 } else if (Logic.isSentWaiting(v)) {
                     root.confirm = null
                     root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx, true)
@@ -3214,20 +3327,31 @@ Item {
                 root.resultAt = "claim"
                 root.resultFor = sid
                 var tx = Logic.requestTx(v)
-                if (v.state === "done") {
+                var finishPublicClaim = function() {
                     root.failedAction = null
                     root.setupDone = null
+                    root.resultAt = "claim"
+                    root.resultFor = sid
                     root.applyImmediateClaimUpdate(sid, { amount: c.amount || "", claimed_total: "" })
                     root.say("Claimed " + (v.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("claim", { toLabel: Logic.claimResultToLabel(c, root.names), native: c.isToken === false, allClaimed: !!c.allClaimed }), false, tx, true)
+                    root.refresh()
+                }
+                if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
+                    var claimWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
+                    root.say(Logic.sentWaitingLine({ tx: tx }), false, claimWaitNext, false, tx, true)
+                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx, nextWaiting: claimWaitNext, onFinal: finishPublicClaim })
+                } else if (v.state === "done") {
+                    finishPublicClaim()
                 } else if (Logic.isSentWaiting(v)) {
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
                     root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
+                    root.refresh()
                 } else {
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
                     root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
+                    root.refresh()
                 }
-                root.refresh()
             },
             failed: function(r) {
                 root.claimRequest = null
@@ -3429,19 +3553,32 @@ Item {
                     root.resultAt = targetAt
                     root.resultFor = targetFor
                     var tx = Logic.requestTx(v)
-                    if (v.state === "done") {
+                    var finishWrite = function() {
+                        root.resultAt = targetAt
+                        root.resultFor = targetFor
                         root.failedAction = null
                         done(r, v)
+                        root.readTokenHoldings()
+                        root.refresh()
+                    }
+                    if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
+                        var writeWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
+                        root.say(Logic.sentWaitingLine({ tx: tx }), false, writeWaitNext, false, tx, true)
+                        root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx, nextWaiting: writeWaitNext, onFinal: finishWrite })
+                    } else if (v.state === "done") {
+                        finishWrite()
                     } else if (Logic.isSentWaiting(v)) {
                         root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx, true)
                         root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx })
+                        root.readTokenHoldings()
+                        root.refresh()
                     } else {
                         var bad = Logic.isSendFailure(v)
                         root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
                         root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
+                        root.readTokenHoldings()
+                        root.refresh()
                     }
-                    root.readTokenHoldings()
-                    root.refresh()
                 },
                 failed: function(e) {
                     root.writeRequest = null
@@ -4606,7 +4743,7 @@ Item {
                     id: claimSheet
                     // Vt1 item 3: only under the schedule it is for.
                     visible: root.confirm !== null && !!root.selected && String(root.confirm.id) === String(root.selected.id)
-                    readonly property var sheetActions: Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob)
+                    readonly property var sheetActions: Logic.ataSetupSheetActionState(root.confirm, root.walletSendJob, root.walletPrivateJob)
                     readonly property var feeNotes: root.confirm && root.confirm.isPrivate && root.confirm.checkResult
                         ? Logic.privateFeeNotes(root.confirm.checkResult, {
                             isToken: root.confirm.isToken,
@@ -4689,9 +4826,9 @@ Item {
                     }
                     FactRow {
                         look: root.look; key: "Signs and pays the fee"
-                        visible: !!(root.confirm && (root.confirm.isPrivate || (root.confirm.to && !root.confirm.needsHolding) || root.confirm.walletSigner))
+                        visible: !!(root.confirm && (root.confirm.isPrivate || (!root.confirm.needsHolding && (root.confirm.to || Logic.claimResultToLabel(root.confirm, root.names) !== "")) || root.confirm.walletSigner))
                         value: root.confirm && root.confirm.isPrivate ? Logic.labelled(root.confirm.signerHex || root.confirm.signer, root.names)
-                            : root.confirm && (root.confirm.to || root.confirm.walletSigner) ? Logic.labelled(root.confirm.feePayer, root.names) : ""
+                            : root.confirm && root.confirm.feePayer ? Logic.labelled(root.confirm.feePayer, root.names) : ""
                     }
                     FactRow {
                         look: root.look; key: "Network fee"
@@ -4830,7 +4967,7 @@ Item {
                                 ? (root.confirm.isPrivate ? "Claim privately" : "Claim")
                                 : (root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"))
                             busyLabel: root.confirm && root.confirm.walletSigner
-                                ? (root.confirm.isPrivate ? (root.walletPrivateJob !== null ? "Proving…" : "Starting…") : (root.walletSendJob !== null ? "Sending…" : "Claiming…"))
+                                ? (root.confirm.isPrivate ? Logic.walletPrivateClaimBusyLabel(root.walletPrivateJob) : (root.walletSendJob !== null ? "Sending…" : "Claiming…"))
                                 : (root.confirm && root.confirm.isPrivate ? Logic.privateBusyLabel(root.claimRequest) : (root.claimRequest !== null && Logic.isSentWaiting(root.claimRequest) ? "Waiting for its block…" : "Waiting for Names…"))
                             working: root.workingOn === "claim" || root.walletPrivateJob !== null || (root.walletSendJob !== null && root.walletSendJob.kind === "claim") || !!(root.confirm && root.confirm.isPrivate && (root.confirm.checkingFee || (root.claimRequest !== null && (root.claimRequest.state === "running" || root.claimRequest.state === "sent"))))
                             onPressed: root.confirm && root.confirm.isPrivate ? root.openPrivateClaim() : root.confirmClaim()
