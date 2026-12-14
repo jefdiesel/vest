@@ -3459,6 +3459,139 @@ mod tests {
     }
 
     #[test]
+    fn pr3_lez_client_claim_private_refuses_public_target_via_wallet_lookup() {
+        use crate::{AccountRef, Backend, Client, ScheduleId};
+        use std::collections::BTreeMap;
+        use vesting_core::{CreateParams, Event, Schedule, Timestamp};
+
+        struct WalletLookupBackend {
+            now: Timestamp,
+            next: ScheduleId,
+            schedules: BTreeMap<ScheduleId, Schedule>,
+            pending: Option<(ScheduleId, Schedule)>,
+            claim_target: Option<[u8; 32]>,
+            private_accounts: Vec<[u8; 32]>,
+            submitted_txs: usize,
+        }
+
+        impl Backend for WalletLookupBackend {
+            fn now(&self) -> Timestamp {
+                self.now
+            }
+            fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
+                self.schedules
+                    .get(&id)
+                    .cloned()
+                    .ok_or(BackendError::NotFound(id))
+            }
+            fn store(&mut self, id: ScheduleId, state: &Schedule) -> Result<(), BackendError> {
+                self.pending = Some((id, state.clone()));
+                Ok(())
+            }
+            fn next_id(&mut self) -> ScheduleId {
+                let id = self.next;
+                self.next += 1;
+                id
+            }
+            fn list(&self) -> Vec<(ScheduleId, Schedule)> {
+                self.schedules
+                    .iter()
+                    .map(|(&id, s)| (id, s.clone()))
+                    .collect()
+            }
+            fn set_claim_target(&mut self, target: [u8; 32]) {
+                self.claim_target = Some(target);
+            }
+            fn submit(&mut self, event: &Event) -> Result<(), BackendError> {
+                let (id, state) = self.pending.take().unwrap();
+                let target = self.claim_target.take();
+                if let Event::Claimed { to_private, .. } = event {
+                    let private_accounts = &self.private_accounts;
+                    resolve_claim_destination(*to_private, state.beneficiary, target, |t| {
+                        private_accounts.contains(&t).then_some(t)
+                    })?;
+                }
+                self.submitted_txs += 1;
+                self.schedules.insert(id, state);
+                Ok(())
+            }
+            fn estimate_fee(
+                &mut self,
+                _id: ScheduleId,
+                state: &Schedule,
+                event: &Event,
+            ) -> Result<Option<crate::FeeEstimate>, BackendError> {
+                let target = self.claim_target.take();
+                if let Event::Claimed { to_private, .. } = event {
+                    let private_accounts = &self.private_accounts;
+                    resolve_claim_destination(*to_private, state.beneficiary, target, |t| {
+                        private_accounts.contains(&t).then_some(t)
+                    })?;
+                }
+                Ok(None)
+            }
+        }
+
+        let creator = [0x01; 32];
+        let beneficiary_public = [0x02; 32];
+        let other_public = [0x03; 32];
+        let private_acct = [0x04; 32];
+
+        let backend = WalletLookupBackend {
+            now: 500,
+            next: 0,
+            schedules: BTreeMap::new(),
+            pending: None,
+            claim_target: None,
+            private_accounts: vec![private_acct],
+            submitted_txs: 0,
+        };
+        let mut client = Client::new(backend);
+        let (id, _, _) = client
+            .create(CreateParams::linear(
+                creator,
+                beneficiary_public,
+                [0u8; 32],
+                1_000,
+                0,
+                1_000,
+            ))
+            .unwrap();
+        assert_eq!(client.backend().submitted_txs, 1);
+
+        // Even when CLI `claim --to-private <public>` wraps a PUBLIC account in AccountRef::private,
+        // the LEZ wallet lookup refuses both `pre_claim_summary` and `claim_private` before submit.
+        let sum_err = client
+            .pre_claim_summary(id, beneficiary_public, AccountRef::private(other_public))
+            .unwrap_err();
+        assert!(
+            sum_err
+                .to_string()
+                .contains("not a private account of this wallet"),
+            "{sum_err}"
+        );
+        let claim_err = client
+            .claim_private(id, beneficiary_public, AccountRef::private(other_public))
+            .unwrap_err();
+        assert!(
+            claim_err
+                .to_string()
+                .contains("not a private account of this wallet"),
+            "{claim_err}"
+        );
+        assert_eq!(client.backend().submitted_txs, 1);
+        assert_eq!(client.backend().load(id).unwrap().claimed, 0);
+
+        // A real private account known to the wallet succeeds.
+        let (_, amount, _) = client
+            .claim_private(id, beneficiary_public, AccountRef::private(private_acct))
+            .unwrap();
+        assert_eq!(amount, 500);
+        assert_eq!(client.backend().submitted_txs, 2);
+        assert_eq!(client.backend().load(id).unwrap().claimed, 500);
+    }
+
+    #[test]
     fn resolve_token_account_uses_owner_else_ata_else_wallet_holding_else_fixed_ata() {
         let owner = [0x11; 32];
         let def = [0x22; 32];

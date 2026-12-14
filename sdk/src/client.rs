@@ -8,6 +8,20 @@ use vesting_core::{
     Timestamp,
 };
 
+/// LEZ v0.4.1 execution cap for one public transaction (zkVM cycles).
+/// Single source of truth shared with `docs/COSTS.md` and `sdk/tests/docs_guards.rs`.
+pub const LEZ_PUBLIC_TX_CYCLE_CAP: u64 = 10_000_000;
+
+/// Measured per-schedule cycle cost for a native batch create on LEZ v0.4.1 (`Ag79c…`,
+/// 2026-12-13, `docs/COSTS.md`): 129 native schedules took 9,939,042 cycles
+/// (`ceil(9_939_042 / 129) = 77_047`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 77_047 == 129`).
+pub const MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE: u64 = 77_047;
+
+/// Measured per-schedule cycle cost for a canonical token batch create on LEZ v0.4.1 (`Ag79c…`,
+/// 2026-12-13, `docs/COSTS.md`): 63 token schedules took 9,965,887 cycles
+/// (`ceil(9_965_887 / 63) = 158_189`, so `LEZ_PUBLIC_TX_CYCLE_CAP / 158_189 == 63`).
+pub const MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE: u64 = 158_189;
+
 /// The most token schedules one create batch may carry. Measured maximum on LEZ v0.4.1
 /// (2026-12-13, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
 /// margin for heavier schedule kinds (cliff, milestone).

@@ -35,6 +35,12 @@ jobs:
           node-version: 22
       - name: Mini-app, QML SDK and viewer logic (node)
         run: node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs sdk/qml/VestSDK.test.mjs reference/faucet-miniapp/logic.test.mjs
+      # Note on `miniapp/tools/render.py` (offscreen QML screenshot & error checks):
+      # Not run in ubuntu-24.04 CI because it requires Qt 6 `qml` plus Logos Basecamp's
+      # `Logos.Theme` QML module on `QML_IMPORT_PATH` (not available in Ubuntu apt).
+      # Run locally or on a Basecamp host with:
+      #   QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=... QT_PLUGIN_PATH=... \
+      #     python3 miniapp/tools/render.py <qml-bin> <out-dir>
 
   e2e:
     runs-on: ubuntu-24.04
@@ -68,6 +74,10 @@ jobs:
           TOKEN_ELF: ${{ github.workspace }}/target/riscv-guest/vesting-methods/token_guest/riscv32im-risc0-zkvm-elf/release/token_guest.bin
           E2E_DIR: ${{ runner.temp }}/e2e
           RISC0_DEV_MODE: "1"
+          # Explicit opt-in for standalone sequencer's mocked Bedrock (0 stored events past genesis);
+          # e2e prints a loud SKIP line when 0 events are stored, and program/tests/events.rs guards
+          # Response.events emission for every event kind in the `unit` job above.
+          E2E_ALLOW_EMPTY_EVENTS: "1"
         run: cargo test --release -p vesting-e2e -- --ignored --nocapture
       - name: Logs
         if: always()

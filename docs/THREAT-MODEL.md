@@ -1,0 +1,251 @@
+# Vest — threat model
+
+Who can do what in Vest, what they cannot do, and which code or test backs each claim.
+Applies to Vest `0.11.0` / module `0.10.0` on LEZ v0.4.1 (current program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, official token program `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`, ATA program `CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`).
+
+## 1. Actors: who can do what
+
+### Creator
+
+**Can do:**
+- Create one schedule or a batch of schedules (`MAX_BATCH = 120` native, `MAX_TOKEN_BATCH = 60` token) by locking native LEZ or canonical tokens in a per-schedule escrow PDA `(S, native)` or `(S, T)`.
+- Set all schedule terms at creation: beneficiary, total, kind (linear, cliff+linear, milestone), cancelable (default `true`), transferable (default `false`), separate `cancel_authority`, separate `milestone_authority`, and optional native LEZ fee float (`Sponsor { deposit, per_claim }`) for token schedules.
+- Cancel or make irrevocable when `cancel_authority` was left at the default (`creator`), and receive the unvested refund (and unused fee float once nothing more can be claimed).
+- Signal milestones when `milestone_authority` was left at the default (`creator`).
+
+**Cannot do:**
+- Claim vested tokens, or transfer the beneficiary position.
+- Cancel an irrevocable schedule, or turn an irrevocable schedule back into a cancelable one.
+- Take back tokens that already vested before a cancel.
+- Change `transferable` after creation.
+- Cancel or signal a milestone when a separate `cancel_authority` or `milestone_authority` was nominated.
+- Use a non-canonical token program or a zero token definition.
+- Learn which private account a beneficiary used for a private claim.
+- Overwrite an existing schedule at the same `(creator, nonce)` PDA.
+
+**Backed by:** `core/src/ops.rs` (`create`, `claim`, `cancel`, `make_irrevocable`, `signal_milestone`, `transfer_beneficiary`), `program/src/lib.rs` (`on_instruction`, `Internal::Create`, `run_op`), `core/tests/unit.rs` (`create_defaults_and_rejects_bad_params`, `cancel_refunds_unvested_and_keeps_vested_claimable`, `cancel_twice_and_irrevocable_are_rejected`, `transfer_is_frozen_at_creation_and_authorised`), `program/tests/config.rs` (`token_create_with_rogue_program_fails_with_code_24`, `token_create_rejects_zero_definition`).
+
+---
+
+### Beneficiary
+
+**Can do:**
+- Claim vested, unclaimed tokens to a public account or to a private (shielded) account using a one-time blinded alias.
+- Claim tokens that already vested before a schedule was cancelled.
+- Transfer the beneficiary right to a new public account if and only if `transferable == true` was set at creation.
+- Choose a public token receive account (or use the default: existing wallet holding or the deterministic fixed account / ATA).
+
+**Cannot do:**
+- Claim before the cliff, before a milestone is signalled, or more than `vested_at(t) - claimed`.
+- Claim twice for the same unlocked amount, or claim after transferring beneficiary rights to someone else.
+- Cancel the schedule, make it irrevocable, signal milestones, or change `transferable`.
+- Rewind the schedule clock (`last_time` high-water mark moves forward only).
+- Pass a public account to `claim --to-private` through the SDK or LEZ backend (refused before submission by `AccountKind::Private` and wallet lookup).
+- Drain more native LEZ from a token schedule's sponsor fee float than the creator's `deposit` (see [The fee float limit](#2-the-fee-float-limit)).
+
+**Backed by:** `core/src/types.rs` (`effective_time`, `vested_at`, `claimable_at`), `core/src/ops.rs` (`claim`, `transfer_beneficiary`), `program/src/lib.rs` (`Instruction::ClaimAsOf`, `run_op`), `sdk/src/client.rs` (`claim_private`), `sdk/src/lez.rs` (`resolve_claim_destination`), `core/tests/unit.rs` (`claim_requires_beneficiary_and_reports_next_unlock`, `time_backwards_uses_a_high_water_mark`, `failed_operations_leave_no_new_state`), `sdk/tests/client.rs` (`claim_private_refuses_a_public_target`), `sdk/src/lez.rs` (`pr3_lez_rejects_private_claim_target_not_in_wallet_private_accounts`, `pr3_lez_client_claim_private_refuses_public_target_via_wallet_lookup`).
+
+---
+
+### Cancel authority
+
+**Can do:**
+- Cancel a cancelable schedule once. Unvested tokens (`total - vested_at_cancel`) return to the **creator** (never to the cancel authority).
+- Convert a cancelable schedule to irrevocable (one-way).
+
+**Cannot do:**
+- Redirect the unvested refund or unused fee float to itself; the program always pays `state.creator`.
+- Cancel an irrevocable schedule, cancel twice, or claw back tokens already vested at cancellation.
+- Claim tokens, signal milestones, or transfer the beneficiary.
+- Use a coarse clock granularity to round `now` down and take back already-vested tokens (`FIXED_GRANULARITY = 1` ms).
+
+**Backed by:** `core/src/ops.rs` (`cancel`, `make_irrevocable`), `program/src/lib.rs` (`FIXED_GRANULARITY`, `Op::Cancel`, `pay`), `core/tests/unit.rs` (`cancel_twice_and_irrevocable_are_rejected`), `cli/tests/lifecycle.rs` (`create_batch_and_authorities`), `scripts/e2e.sh` (`cancel-by-creator`, `cancel-by-authority`).
+
+---
+
+### Milestone authority
+
+**Can do:**
+- Signal each milestone tranche index `0..tranches.len()` at most once, unlocking that tranche's fixed amount for the beneficiary.
+
+**Cannot do:**
+- Signal the same tranche twice (deterministic error `MilestoneAlreadySignalled`, code `18`).
+- Signal an out-of-range index, signal on a non-milestone schedule, or signal after the schedule was cancelled.
+- Claim, cancel, make irrevocable, or transfer the beneficiary.
+
+**Backed by:** `core/src/types.rs` (`signalled` bitmap), `core/src/ops.rs` (`signal_milestone`), `core/tests/unit.rs` (`milestone_is_idempotent_and_authorised`), `core/tests/property.rs` (`a_second_milestone_signal_never_unlocks_twice`), `program/tests/events.rs` (`a_repeated_milestone_signal_is_refused`), `sdk/tests/reliability.rs` (`r4_signalling_a_milestone_twice_is_a_deterministic_error_and_never_unlocks_twice`).
+
+---
+
+### Any other account
+
+**Can do:**
+- Read all public on-chain schedule state `(S, V)`, config state `(C, V)`, and emitted `ProgramEvent` logs.
+- Create new schedules for any beneficiary using its own funds (which appear in discovery only if backed by the canonical token program or native LEZ).
+
+**Cannot do:**
+- Claim, cancel, make irrevocable, signal a milestone, or transfer any schedule it has no role in (`NotBeneficiary` code 10, `NotCancelAuthority` code 11, `NotMilestoneAuthority` code 12).
+- Forge a clock reply or internal message (`on_instruction` requires `input.is_authorized()`, `on_internal` requires `input.from_own_program()`, and `on_clock` requires `input.from == Some(clock::clock_actor())`).
+- Initialize or overwrite `(C, V)` (requires `(V, V)` header-key authorization and empty pre-state).
+- Spoof a token schedule with a fake token program (blocked on-chain by `AssertTokenProgram` code `24` and filtered out by all clients).
+- Corrupt another schedule by sending concurrent claims (every schedule lives in its own PDA `(S, V)` with no mutable shared state).
+
+**Backed by:** `program/src/lib.rs` (`handle`, `on_instruction`, `on_internal`, `on_clock`), `core/tests/unit.rs` (`failed_operations_leave_no_new_state`), `program/tests/events.rs` (`a_forged_clock_reply_as_a_root_call_is_refused`, `only_the_beneficiary_claims`, `r3_same_block_concurrent_claims_on_independent_schedules_preserve_states_and_balances`), `program/tests/config.rs` (`init_config_from_non_header_account_panics`, `init_config_second_call_panics`, `schedule_op_targeting_config_account_panics`, `assert_token_program_targeting_schedule_account_panics`).
+
+---
+
+### The sequencer
+
+**Can do:**
+- Order transactions, delay or censor inclusion, and include a transaction in a block that the network later un-does (reorgs).
+- Observe all public transaction data: sender, schedule id, claim amount, timestamp, `to_private` flag, and one-time blinded alias.
+- Execute a public transaction that reverts and still charge its gas fee.
+
+**Cannot do:**
+- Forge a user signature or alter schedule rules inside the zkVM program (every state change is checked by the vesting guest ELF).
+- Steal funds from `(S, native)` or `(S, T)` without a valid authorized transition from `(S, V)`.
+- Learn which private account owns a private claim's one-time alias `P.blinded(o)` or trace private moves after the claim.
+- Trick Vest into accepting a wrong chain or zone: clients verify `getZoneId` against the pinned profile `zone_id` before signing.
+- Trick a schedule into paying twice by stepping block timestamps backwards: `Schedule.last_time` is a monotonic high-water mark, and `ClaimAsOf` sets `validity.timestamps.start() = Some(as_of)` so a claim cannot execute before `as_of`.
+
+**Backed by:** `core/src/types.rs` (`effective_time`), `program/src/lib.rs` (`Internal::ClaimAsOf` `.timestamp_window(as_of..)`), `sdk/src/lez.rs` (`verify_zone`, `check_batch_simulation_revert`, `poll_for_tx_finality`, `TX_FINALITY_DEPTH`), `core/tests/unit.rs` (`time_backwards_uses_a_high_water_mark`), `sdk/src/lez.rs` (`poll_for_tx_finality_handles_included_gone_re_included_and_final_at_6_blocks`, `batch_simulation_revert_refuses_submission_with_clear_message`).
+
+---
+
+### An indexer
+
+**Can do:**
+- Read and index all public on-chain schedule parameters, public claim amounts, timestamps, cancellations, milestone signals, and transfers (`getEvents` / `getAccountView`).
+- Link every schedule and every claim event to the schedule's public beneficiary address.
+- Lag behind chain head by finality, drop events (as a standalone sequencer with mocked Bedrock does), or go offline.
+
+**Cannot do:**
+- Modify chain state or authorize any transaction.
+- Determine which private account holds privately claimed tokens or trace post-claim private transfers.
+- Fool Vest clients into hiding or faking schedule state: Vest reads schedule state directly from `(S, V)` via `getAccountView` and verifies canonical token config `(C, V)` on chain.
+
+**Backed by:** `program/src/lib.rs` (`VestingEvent` never carries a private address), `sdk/src/lez.rs` (`fetch_on_chain_config_with_client`, `list_checked`), `docs/EVENTS.md`, `program/tests/events.rs` (`f6_every_transition_emits_its_response_event_covering_all_event_kinds`).
+
+---
+
+### A hostile wallet folder on disk
+
+**Can do:**
+- Supply corrupted or tampered `storage.json` / `wallet_config.json`, point to a wrong chain or zone, or hold keys controlled by an attacker if the user knowingly opens an untrusted folder.
+- Cause a wrong-password or malformed-storage error when opened.
+- Corrupt wallet state if another app or CLI writes to the exact same folder at the same time as Vest (Vest warns never to share an open wallet folder concurrently).
+
+**Cannot do:**
+- Cause Vest to save the user's password to `settings.json`, logs, or error text (the password lives in memory only inside the `vesting` module, is stripped/redacted from error text, and is dropped on restart, `close_wallet`, or switching signers).
+- Bypass Vest's zone check or canonical token program check: Vest checks `getZoneId` against the profile and checks `(C, V)` before sending token transactions.
+- Send a transaction without showing Vest's confirmation sheet first (in wallet-folder mode, every write is confirmed in Vest UI before `wallet_send_start` or `claim_private_start` runs).
+- Force a private claim to a public account: `LezBackend` checks `resolve_claim_destination` against the wallet's own private accounts before building or sending the transaction.
+
+**Backed by:** `miniapp/module/core/src/lib.rs` (`configure`, `close_wallet`, `classify_wallet_error`, `classify_wallet_decrypt_error`), `sdk/src/lez.rs` (`verify_zone`, `resolve_claim_destination`), `miniapp/module/core/src/tests.rs` (`close_wallet_and_switch_to_names_drop_password_and_wallet`, `wallet_error_classification_and_home_expansion`, `pr3_lez_rejects_private_claim_target_not_in_wallet_private_accounts`).
+
+---
+
+### Another app in Basecamp
+
+**Can do:**
+- Read public on-chain schedule state from the network, like any public observer.
+- If another app implements the Names Wallet SDK, offer itself as a signer (when more than one wallet module is installed, Vest asks the user once which wallet to use).
+- Call exported remote methods on Basecamp's module bus if Basecamp grants IPC access to another module.
+
+**Cannot do:**
+- Read private keys from Names Wallet through Vest: when Vest uses Names Wallet, keys stay inside Names Wallet and every signature requires the user's approval on Names Wallet's own screen.
+- Read a wallet-folder password from Vest's `settings.json` on disk (it is never persisted) or from Vest's `settings()` JSON response (it returns only `has_password: bool`, never the password string).
+- Make Vest import or display a spoofed non-canonical token schedule or push an untrusted token ELF into Names Wallet: `discover.rs`, `NamesBackend`, and `LezBackend` verify `asset.program == canonical_token_program` and `(C, V)` before importing or building any call.
+
+**Backed by:** `miniapp/module/core/src/lib.rs` (`settings`, `close_wallet`), `miniapp/module/core/src/discover.rs`, `miniapp/module/core/src/names_backend.rs`, `miniapp/module/core/src/tests.rs` (`close_wallet_and_switch_to_names_drop_password_and_wallet`, `check_token_names_the_earlier_token_program_for_an_earlier_token`).
+
+---
+
+## 2. The fee float limit
+
+Token schedules may include an optional native LEZ fee float (`Sponsor { deposit, per_claim }`) held in `(S, native)` to help pay for private token claims (`program/src/lib.rs`, `docs/IDL.md`).
+
+- On LEZ v0.4.1, the vesting program cannot tell a one-time blinded alias of a private account from a public account the beneficiary signs for (both are 32-byte account ids).
+- Because `to_private` is stated by the claimant, a beneficiary can send a `ClaimAsOf { to_private: true }` to a public account they control and draw `min(per_claim, float)` as plain native LEZ, repeating this with small claims.
+- **Bound on loss:** the creator's maximum loss is strictly capped by the `deposit` the creator chose at schedule creation (which was budgeted for that beneficiary's claim fees). Size `deposit` as `expected_private_claims × fee`.
+- **Refund of remainder:** once nothing more can ever be claimed (`claimed >= total`, or `claimed >= vested_at_cancel` after cancel), any unused float in `(S, native)` returns automatically to the creator in the same transaction (`program/src/lib.rs:796-810`).
+
+---
+
+## 3. The write-once config
+
+Token schedules are restricted to one canonical token program pinned on chain in the singleton config PDA `(C, V)`, where `C = PDA(V, SHA256("/RFP017/vesting/config/v1"))` (`program/src/lib.rs:12-15, 215, 235-237`; design in [`docs/CANONICAL-TOKEN-DESIGN.md`](CANONICAL-TOKEN-DESIGN.md)).
+
+- **Write-once bootstrap:** only the program's own header key `(V, V)` can call `Instruction::InitConfig { token_program }`, and only while `(C, V)` is empty. A second call panics (`"vesting: config already initialized"`). Zero, self, native, and clock addresses are rejected.
+- **No front-running:** nobody without `V`'s signing key can authorize `(V, V)`.
+- **Fail closed:** every token `Create`, `Claim`, `ClaimAsOf`, and `Cancel` sends a read-only `Internal::AssertTokenProgram` message to `(C, V)` before any external token CPI. If `(C, V)` is uninitialized or does not match, the transaction panics with `vesting error 24` and reverts atomically.
+- **Read-only during normal use:** `AssertTokenProgram` returns `Response::keep_state()`, so `(C, V)` adds zero mutable shared state. Native LEZ schedules never touch `(C, V)`.
+- **Type separation:** `ConfigState.tag = 0xC0` cannot collide with `ScheduleState.version = 1`, and `load` / `load_config` check the receiver address against `config_address(&V)`.
+- **Current testnet pin:** `Ag79c…` is pinned to `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y` (`init-config` tx `c19bbbee…d611`, block `12614`). All clients (SDK, CLI, Basecamp module/UI, web viewer) also pin `programs.token` in `networks/lez-testnet.json` and fail closed on mismatch.
+- **Updatability note:** while `V` remains updatable in `program_loader`, the holder of `V`'s upgrade key could replace the guest binary itself. Locking `V` immutable in `program_loader` freezes both the program and `(C, V)` permanently.
+
+**Backed by:** `program/tests/config.rs` (all 19 tests), `sdk/src/lez.rs` (`fetch_on_chain_config_with_client` tests), `scripts/e2e.sh` (`init-config-*`, `create-token-rogue`).
+
+---
+
+## 4. A block the network un-does (6-block wait)
+
+On LEZ v0.4.1 testnet, a transaction can appear in a block that the network later un-does (a chain reorg) before it is re-included in a later block.
+
+- **6-block finality wait:** `sdk/src/lez.rs` defines `TX_FINALITY_DEPTH = 6` and `poll_for_tx_finality`. After a transaction is seen in block `B`, Vest keeps checking until chain tip reaches `B + 6` (`confirmations >= 6`).
+- **Reorg handling:** if a previously included transaction disappears from blocks (`NotInBlock`), Vest moves its status back to `Pending` instead of treating it as confirmed, and keeps watching until it is re-included and reaches 6 confirmations. Transient RPC errors do not falsely flip an included transaction back to `Pending`.
+- **Never send twice:** `rpc_guard` (`tx_hash_hook`) checks `getTransaction` before retrying a write, and Vest's background senders track the submitted transaction hash so a slow block never causes a duplicate send.
+- **Time high-water mark:** if a reorg or clock jitter causes a timestamp to move backwards, `Schedule.effective_time(t) = t.max(self.last_time)` (`core/src/types.rs:97-99`) prevents double-vesting or rewinding.
+
+**Backed by:** `sdk/src/lez.rs` (`TX_FINALITY_DEPTH`, `poll_for_tx_finality`, test `poll_for_tx_finality_handles_included_gone_re_included_and_final_at_6_blocks`), `core/tests/unit.rs` (`time_backwards_uses_a_high_water_mark`).
+
+---
+
+## 5. What is public on a private claim
+
+When a beneficiary claims to a private account (`ClaimAsOf { to_private: true }`), privacy covers the destination account and post-claim activity, not the schedule itself (`docs/RFP-017.md`, `sdk/src/words.rs`).
+
+**Visible on-chain (public):**
+- All schedule parameters: creator, beneficiary address, token, total amount, schedule kind, cliff/start/end dates or milestone tranches, cancelable/transferable flags, authorities.
+- Every claim event: claim amount, effective timestamp, running `claimed_total`, `to_private: true` flag, and schedule address.
+- The public account that signed the claim and paid the network fee (and any native LEZ fee draw from a sponsor float).
+
+**Not recorded in public on-chain state:**
+- Which private account holds the claimed tokens (the program credits a one-time blinded alias `P.blinded(o)` whose opening `o` stays inside the claimant's local ZK proof; only the beneficiary's wallet can link it to `P`).
+- Any subsequent movements of the claimed tokens after they reach the private account.
+
+Before every private claim, the CLI (`cli/src/main.rs`) and Basecamp mini-app (`miniapp/module/core/src/lib.rs`, `miniapp/qml/Main.qml`) display this disclosure from `sdk/src/words.rs` (`privacy_disclosure`) and require explicit confirmation.
+
+**Backed by:** `sdk/src/words.rs` (`privacy_disclosure_names_public_fee_and_one_time_address`), `cli/tests/lifecycle.rs` (`private_claim_needs_confirmation_and_prints_disclosure`), `miniapp/module/core/src/tests.rs` (`pre_claim_summary_includes_privacy_disclosure_for_private_target`).
+
+---
+
+## 6. The two signers
+
+Vest opens in read-only mode with no wallet required. To sign transactions, the user chooses one of two signers:
+
+1. **Names Wallet (default when installed):**
+   - Keys stay inside the separate Names Wallet app. Vest never sees a private key or password.
+   - Every transaction opens Names Wallet's own independent approval screen showing what will be signed and the network fee.
+   - Private claims are proven inside Names Wallet (`0.20+`).
+2. **LEZ wallet folder (built-in, no other app needed):**
+   - Vest's `vesting` core module opens a local LEZ v0.4.1 wallet folder (for example `~/.lee/wallet`) directly.
+   - The folder's password stays in memory only inside the `vesting` module. It is never written to `settings.json`, logs, or error messages.
+   - Restarting Basecamp or Vest locks the folder again; pressing **Stop using this folder** (`close_wallet`) or switching back to Names Wallet drops the opened wallet and clears the password from memory.
+   - Every write shows Vest's own confirmation sheet first (with simulated fee, gas check, and privacy disclosure for private claims) and runs on a background thread (`wallet_send_start` / `claim_private_start`).
+   - **Operational rule:** never use the same wallet folder in another app or CLI at the same time as Vest, or concurrent writes to `storage.json` can corrupt wallet state.
+
+**Backed by:** `miniapp/module/core/src/lib.rs`, `miniapp/module/core/src/names_backend.rs`, `miniapp/module/core/src/tests.rs` (`close_wallet_and_switch_to_names_drop_password_and_wallet`, `wallet_error_classification_and_home_expansion`).
+
+---
+
+## 7. One token per account and the fixed account per owner and token
+
+These rules come from Logos's official 0.4 token program (`FWX7CE…`) and ATA program (`CvZx4r…`), not from Vest alone:
+
+- **One token per account:** each public token holding account holds at most one token definition. Sending a different token to an account that already holds another token fails on chain.
+- **One fixed account per owner and token:** each `(owner, token)` pair has one deterministic Associated Token Account (ATA) derived under `programs.ata` (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`) via `ata_core::compute_ata_seed(token_program, owner, definition)`.
+- **Public claims:** Vest resolves the destination with `resolve_token_account` (`sdk/src/lez.rs`): (a) the beneficiary account if it already holds that token, (b) the beneficiary's fixed account (ATA) if it exists, (c) another ordinary wallet account holding that token, else (d) the beneficiary's fixed account (created once via `ata_core::Message::Create` before the first claim).
+- **Paying out (`Create`):** a fixed account (ATA) is a PDA with no signing key of its own, so it cannot sign a token `Transfer` directly inside `Instruction::Create`. Creators fund token schedules from an ordinary wallet account that holds the token.
+
+**Backed by:** `sdk/src/lez.rs` (`derive_token_account`, `encode_ata_create`, `resolve_token_account`), `sdk/src/lez.rs` tests (`resolve_token_account_uses_owner_else_ata_else_wallet_holding_else_fixed_ata`, `derive_token_account_is_deterministic_and_encodes_ata_create`), `sdk/tests/client.rs` (`client_token_account_for_routes_default_public_token_claims_and_creates_ata`).

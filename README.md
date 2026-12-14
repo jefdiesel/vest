@@ -70,6 +70,7 @@ $V cancel 0
 
 ### Live evidence
 
+- [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — *(pending live CLI round on current program `Ag79c…` / `FWX7CE…`)*
 - [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md) — **current program `Ag79c…`**, Vest 0.11.0 / module 0.10.0 in Basecamp 0.4.1 with a LEZ wallet folder and no Names Wallet installed: read-only start, password unlock, linear create, public claim (with fee check and 0-LEZ shortfall refusal), real-proof private claim (with disclosure and fee check), cancel, and background sends.
 - [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — *(earlier program `H4BEP7…`)* every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
 - [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — *(earlier program `H4BEP7…`)* all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
@@ -92,7 +93,7 @@ $V cancel 0
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
-[reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
+[threat model](docs/THREAT-MODEL.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
 [the user guide](docs/USER-GUIDE.md) · [Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
 
 ## Build and test
@@ -119,7 +120,7 @@ taking LEZ's `networks/local.json` and the built CLI/guest binaries; dev-mode pr
 
 ```sh
 LOCAL_JSON=... VESTING_BIN=target/release/vesting VESTING_ELF=... TOKEN_ELF=... \
-  RISC0_DEV_MODE=1 cargo test --release -p vesting-e2e -- --ignored --nocapture
+  RISC0_DEV_MODE=1 E2E_ALLOW_EMPTY_EVENTS=1 cargo test --release -p vesting-e2e -- --ignored --nocapture
 ```
 
 ## Trying the rules offline (JSON backend)
@@ -351,7 +352,7 @@ serves none. Details in [`docs/EVENTS.md`](docs/EVENTS.md).
   ([`docs/CANONICAL-TOKEN-DESIGN.md`](docs/CANONICAL-TOKEN-DESIGN.md)).
 - The token fee float of private token claims can be drawn by a beneficiary as plain LEZ (the
   program cannot tell a private destination from a public one on LEZ v0.4.1); the creator's loss is
-  capped by the deposit. Details in [`docs/IDL.md`](docs/IDL.md).
+  capped by the deposit. Details in [`docs/IDL.md`](docs/IDL.md) and [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 - A standalone sequencer stores no program events; on the official LEZ v0.4.1 testnet, events are
   read through `indexer_service` (`getEvents`, [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md))
   and lag wall-clock time by chain finality ([`docs/EVENTS.md`](docs/EVENTS.md)).

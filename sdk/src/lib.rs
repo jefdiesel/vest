@@ -27,7 +27,8 @@ pub mod words;
 pub use backend::{Backend, BackendError, FeeEstimate, FeePayer, ScheduleId, TokenAccount};
 pub use client::{
     check_token_batch_limit, pre_claim_summary, AccountKind, AccountRef, Client, PreClaimSummary,
-    MAX_TOKEN_BATCH, MAX_TOKEN_BATCH_MSG,
+    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_TOKEN_BATCH, MAX_TOKEN_BATCH_MSG,
+    MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE, MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE,
 };
 pub use error::SdkError;
 #[cfg(feature = "lez")]
