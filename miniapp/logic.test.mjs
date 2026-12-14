@@ -4799,7 +4799,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     // When list() replaces base58 read-only id with numeric id, selection follows by address_base58:
     L.findScheduleMatch(walletList, SADDR1, SADDR1).id,
     qml.includes("Logic.relabelSchedulesForWallet(schedules, accounts)"),
-    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded)"),
+    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded, pendingClaimState)"),
   ], [2, 2, 2, 2, true, false, 1, 1, 7, true, true]);
 
   // Item 3: 60 s timeout watchdog for user reads + receiverTokenStatus recovers from timeout with button enabled.
@@ -6098,4 +6098,195 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     beginClaimBlock.includes("fee_simulated: false"),
     beginClaimBlock.includes("Names Wallet confirms the exact network fee before you approve."),
   ], [true, true, true, true, true, true]);
+}
+
+// ── Job Q: live round 10 fixes (Vest 0.11.0) ───────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const ACCT_ME = "11".repeat(32);
+  const ACCT_OTHER = "22".repeat(32);
+  const CREATOR = "33".repeat(32);
+  const ADDR_KNOWN = "a1".repeat(32);
+  const ADDR_NEW = "a2".repeat(32);
+  const myAccts = [{ id: ACCT_ME, base58: L.base58Of(ACCT_ME), private: false }];
+
+  const mkSched = (id, addrHex, benHex, claimable, claimed, total, extra) => Object.assign(L.fromModule({
+    id,
+    address: addrHex,
+    address_base58: L.base58Of(addrHex),
+    creator: CREATOR,
+    beneficiary: benHex,
+    total: String(total),
+    claimed: String(claimed),
+    claimable: String(claimable),
+    locked: String(Math.max(0, total - claimed - claimable)),
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: benHex === ACCT_ME, creator: false, cancel_authority: false, milestone_authority: false },
+  }), extra || {});
+
+  // Item 1: No false "New:" banners on signer open / switch / restart; real new schedule after load shows 1.
+  const knownRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100);
+  const incomingKnown = [{ id: 1, address: ADDR_KNOWN, address_base58: L.base58Of(ADDR_KNOWN), creator: CREATOR, beneficiary: ACCT_ME }];
+  const incomingFresh = [{ id: 2, address: ADDR_NEW, address_base58: L.base58Of(ADDR_NEW), creator: CREATOR, beneficiary: ACCT_ME }];
+  const namesReadBlockQ = qml.slice(qml.indexOf("function namesAccountsRead("), qml.indexOf("function retryBalances("));
+  const discoverBlockQ = qml.slice(qml.indexOf("function discoverOnce()"), qml.indexOf("Timer {\n        id: scanTimer"));
+  const applyClaimBlockQ = qml.slice(qml.indexOf("function applyImmediateClaimUpdate("), qml.indexOf("function startWalletSend("));
+  check("Job Q #1: mergeNewFound suppresses false New banners on open/restart and announces a schedule created after load", [
+    // Opening signer before initial list loads -> no banner.
+    L.mergeNewFound([], incomingFresh, [], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: false, activeSignerAccounts: myAccts }).length,
+    // Stale discover from earlier connection generation -> no banner.
+    L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: true, cGen: 1, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }).length,
+    // Read-only mode -> no banner.
+    L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: false, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: [] }).length,
+    // Schedule already present in loaded list (e.g. restart with complete scan on disk) -> no banner.
+    L.mergeNewFound([], incomingKnown, [knownRow], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }).length,
+    // Brand-new schedule created after load -> banner with 1!
+    L.newLine(
+      L.mergeNewFound([], incomingFresh, [knownRow], { hasSigner: true, cGen: 2, connGen: 2, listLoadedOnce: true, activeSignerAccounts: myAccts }),
+      { [CREATOR]: "alice" }
+    ),
+    namesReadBlockQ.includes("connGen += 1"),
+    discoverBlockQ.includes("Logic.mergeNewFound("),
+    applyClaimBlockQ.includes("Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts)"),
+  ], [
+    0,
+    0,
+    0,
+    0,
+    "New: 1 schedule from alice",
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 2: "Fully claimed." must NOT appear while a claim is waiting for 6-block finality
+  // (tested for BOTH wallet-folder sends and Names Wallet sends, including block inclusion & reorg).
+  const includedOnChain = mkSched(42, ADDR_KNOWN, ACCT_ME, 0, 100, 100);
+  const TX_Q2 = "d00d0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+  const pendWalletInc = { walletSendJob: { kind: "claim", scheduleId: "42", job: "ws-1", txHash: TX_Q2, includedBlock: 17053, confirmations: 1, finalityDepth: 6 } };
+  const pendWalletReorg = { walletSendJob: { kind: "claim", scheduleId: "42", job: "ws-1", txHash: TX_Q2, includedBlock: 0, confirmations: 0, finalityDepth: 6, reorgedFrom: 17053 } };
+  const pendPrivateInc = { walletPrivateJob: { scheduleId: "42", job: "pc-1", txHash: TX_Q2, includedBlock: 17053, confirmations: 2, finalityDepth: 6 } };
+  const pendNamesInc = { pendingAction: { kind: "claim", scheduleId: "42", tx: TX_Q2, includedBlock: 17053, confirmations: 0, finalityDepth: 6 } };
+  const pendNamesReorg = { pendingAction: { kind: "claim", scheduleId: "42", tx: TX_Q2, includedBlock: 0, confirmations: 0, finalityDepth: 6 } };
+  const pendNone = { walletSendJob: null, walletPrivateJob: null, pendingAction: null, claimRequest: null, confirm: null };
+
+  check("Job Q #2: schedule stays Claimable and never shows 'Fully claimed.' until 6-block finality (wallet-folder & Names Wallet)", [
+    // Wallet-folder public claim included in block 17053 (1 of 6):
+    L.receiveCategory(includedOnChain, pendWalletInc),
+    L.visibleSchedules([includedOnChain], "claimable", true, true, pendWalletInc).length,
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendWalletInc).length,
+    L.rowState(includedOnChain, pendWalletInc),
+    L.statusLine(includedOnChain, pendWalletInc),
+    L.showSeeInFinishedLink("claim", "42", false, true, "claimable", [includedOnChain], true, true, pendWalletInc),
+    // Wallet-folder public claim reorged back to waiting:
+    L.receiveCategory(includedOnChain, pendWalletReorg),
+    L.statusLine(includedOnChain, pendWalletReorg),
+    // Wallet-folder private claim included in block 17053 (2 of 6):
+    L.receiveCategory(includedOnChain, pendPrivateInc),
+    L.statusLine(includedOnChain, pendPrivateInc),
+    // Names Wallet claim included in block 17053 (0 of 6):
+    L.receiveCategory(includedOnChain, pendNamesInc),
+    L.visibleSchedules([includedOnChain], "claimable", true, true, pendNamesInc).length,
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendNamesInc).length,
+    L.rowState(includedOnChain, pendNamesInc),
+    L.statusLine(includedOnChain, pendNamesInc),
+    // Names Wallet claim reorged back to waiting:
+    L.receiveCategory(includedOnChain, pendNamesReorg),
+    L.statusLine(includedOnChain, pendNamesReorg),
+    // Once final (pending cleared): moves to Finished and shows "Fully claimed."
+    L.receiveCategory(includedOnChain, pendNone),
+    L.visibleSchedules([includedOnChain], "closed", true, true, pendNone).length,
+    L.rowState(includedOnChain, pendNone),
+    L.statusLine(includedOnChain, pendNone),
+    // Main.qml wiring:
+    qml.includes("readonly property var pendingClaimState:"),
+    qml.includes("Logic.visibleSchedules(schedules, \"claimable\", hasSigner, accountsLoaded, pendingClaimState)"),
+    qml.includes("Logic.statusLine(root.selected, root.pendingClaimState)"),
+    qml.includes("Logic.hasPendingClaimForSchedule(managed.modelData, root.pendingClaimState)"),
+  ], [
+    "claimable",
+    1,
+    0,
+    "included in block 17,053 (not final yet)",
+    "Claim included in block 17,053, not final yet.",
+    false,
+    "claimable",
+    "Claim sent, waiting for the network.",
+    "claimable",
+    "Claim included in block 17,053, not final yet.",
+    "claimable",
+    1,
+    0,
+    "included in block 17,053 (not final yet)",
+    "Claim included in block 17,053, not final yet.",
+    "claimable",
+    "Claim sent, waiting for the network.",
+    "closed",
+    1,
+    "Fully claimed",
+    "Fully claimed.",
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Item 4: Every signer change (disconnect Names, connect Names, open folder, stop using folder,
+  // restart where wallet folder reopens after first list reply) reloads / preserves schedules cleanly.
+  const discBlock = qml.slice(qml.indexOf("function onDisconnected()"), qml.indexOf("function discoverOnce()"));
+  const readChainBlockQ = qml.slice(qml.indexOf("function readChain()"), qml.indexOf("Timer { id: listRetryTimer"));
+  const openBlockQ = qml.slice(qml.indexOf("function openWalletFolder("), qml.indexOf("function closeWalletFolder("));
+  const closeBlockQ = qml.slice(qml.indexOf("function closeWalletFolder("), qml.indexOf("function chooseConnectNames("));
+  const connectBlockQ = qml.slice(qml.indexOf("function connectNames("), qml.indexOf("function openWalletSetup("));
+  const roRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100, { read_only: true });
+  const walletRow = mkSched(1, ADDR_KNOWN, ACCT_ME, 100, 0, 100, { read_only: false });
+  check("Job Q #4: Disconnect Names Wallet and every signer change (including restart auto-reopen) reloads schedules without staying empty", [
+    // 1. Disconnect Names Wallet: restores read-only rows, calls readChain(true) after set_accounts("[]"), never resets scan.
+    discBlock.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, [])"),
+    discBlock.includes("readChain(true)"),
+    discBlock.includes("if (chainOpen && !scanStarted) startScan()"),
+    discBlock.includes("resetScan()"),
+    // 2. Connect Names Wallet: populates matching schedules immediately and calls readChain(); reloads on cancel/fail if empty.
+    namesReadBlockQ.includes("Logic.schedulesForWalletSwitch("),
+    namesReadBlockQ.includes("readChain()"),
+    connectBlockQ.includes("if (!root.hasSigner && root.schedules.length === 0) readChain(true)"),
+    // 3. Open wallet folder: populates matching schedules immediately and calls readChain.
+    openBlockQ.includes("Logic.schedulesForWalletSwitch(allScannedSchedules, accounts, r.cached_schedules)"),
+    openBlockQ.includes("readChain(false, gotWalletAccounts)"),
+    // 4. Stop using folder: restores read-only rows and calls readChain(true).
+    closeBlockQ.includes("Logic.readOnlySchedulesFromCache(allScannedSchedules, r.cached_schedules)"),
+    closeBlockQ.includes("readChain(true)"),
+    // 5. Restart where wallet folder reopens by itself after the first list reply:
+    L.signerRestoredNeedsListReload([], true),
+    L.signerRestoredNeedsListReload([roRow], true),
+    L.signerRestoredNeedsListReload([walletRow], false),
+    L.signerRestoredNeedsListReload([walletRow], true),
+    readChainBlockQ.includes("if (Logic.signerRestoredNeedsListReload(root.schedules, root.listLoadedOnce))"),
+    readChainBlockQ.includes("readChain(true, gotAccounts)"),
+    // 6. scanNeedsListReload catches 0-row view when disk scan has matching rows (even if listLoadedOnce=true), without looping at incoming=0.
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 12, changed: false, found: [] }, 0, true, true),
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] }, 0, false, true),
+    L.scanNeedsListReload({ ok: true, done: true, known: 259, incoming: 0, changed: false, found: [] }, 0, true, true),
+  ], [
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    false,
+  ]);
 }

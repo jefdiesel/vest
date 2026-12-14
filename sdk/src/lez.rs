@@ -1318,9 +1318,36 @@ mod backend_impl {
                 .collect()
         }
 
+        /// Merge any externally persisted id-map entries from `self.map_path` into `self.map`
+        /// so concurrent updates (e.g. a background send worker plus foreground `discover`) never
+        /// lose entries.
+        fn merge_disk_map(&mut self) {
+            let Ok(bytes) = std::fs::read(&self.map_path) else {
+                return;
+            };
+            let Ok(disk) = serde_json::from_slice::<IdMap>(&bytes) else {
+                return;
+            };
+            if disk.next > self.map.next {
+                self.map.next = disk.next;
+            }
+            for (id, hex_addr) in disk.ids {
+                let already_known = self.map.ids.values().any(|v| v == &hex_addr);
+                if !already_known && !self.map.ids.contains_key(&id) {
+                    self.map.ids.insert(id, hex_addr);
+                }
+            }
+            if let Some(&max_id) = self.map.ids.keys().max() {
+                if self.map.next <= max_id {
+                    self.map.next = max_id.saturating_add(1);
+                }
+            }
+        }
+
         /// Assign local IDs to already-verified canonical schedule accounts from the chain scan
         /// with zero network reads, persisting the id map once if anything changed.
         pub fn register_known(&mut self, accounts: &[[u8; 32]]) -> Result<usize, BackendError> {
+            self.merge_disk_map();
             let mut added = 0usize;
             for account in accounts {
                 if self.id_of(account).is_some() {
@@ -1350,6 +1377,7 @@ mod backend_impl {
             &mut self,
             account: [u8; 32],
         ) -> Result<(ScheduleId, Option<Schedule>), BackendError> {
+            self.merge_disk_map();
             if let Some(id) = self.id_of(&account) {
                 return Ok((id, None));
             }
@@ -1409,7 +1437,16 @@ mod backend_impl {
             if let Some(parent) = self.map_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| BackendError::Io(e.to_string()))?;
             }
-            std::fs::write(&self.map_path, bytes).map_err(|e| BackendError::Io(e.to_string()))
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = self
+                .map_path
+                .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+            std::fs::write(&tmp, bytes).map_err(|e| BackendError::Io(e.to_string()))?;
+            std::fs::rename(&tmp, &self.map_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                BackendError::Io(e.to_string())
+            })
         }
 
         fn nonce(&self, id: ScheduleId) -> [u8; 32] {

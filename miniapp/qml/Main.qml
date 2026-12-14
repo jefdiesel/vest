@@ -272,16 +272,23 @@ Item {
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
     readonly property bool canReadChain: chainOpen || hasSigner
+    readonly property var pendingClaimState: ({
+        walletSendJob: root.walletSendJob,
+        walletPrivateJob: root.walletPrivateJob,
+        pendingAction: root.pendingAction,
+        claimRequest: root.claimRequest,
+        confirm: root.confirm
+    })
     readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded)
-    readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded)
-    readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded)
-    readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner, accountsLoaded)
+    readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pendingClaimState)
+    readonly property var unvestedSchedules: Logic.visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded, pendingClaimState)
+    readonly property var closedSchedules: Logic.visibleSchedules(schedules, "closed", hasSigner, accountsLoaded, pendingClaimState)
     readonly property bool receiving: tab === "claimable" || tab === "unvested"
     onReceivingChanged: if (receiving && hasSigner && selected) ensureReceiverDest(selected, false)
     // The schedules of the menu entry on screen; the detail shows the chosen one (or the first).
     readonly property var shownSchedules: tab === "claimable" ? claimableSchedules
         : tab === "unvested" ? unvestedSchedules.concat(closedSchedules) : []
-    readonly property var menu: Logic.visibleMenuItems(schedules, hasSigner, accountsLoaded)
+    readonly property var menu: Logic.visibleMenuItems(schedules, hasSigner, accountsLoaded, pendingClaimState)
     // A wide window has the menu on the left; a narrow one has it as a row at the top.
     readonly property bool wide: width >= 860
     readonly property bool menuShown: chainOpen || hasSigner
@@ -909,13 +916,22 @@ Item {
 
     function namesAccountsRead(granted) {
         stopBalanceRetry()
+        connGen += 1
         newFound = []
         walletSwitchPending = true
         listLoadedOnce = false
         // "Acting for" says what Names Wallet gave just now, not the last connection's accounts.
         root.grantedAccounts = Logic.grantedRows(granted)
-        if (schedules.length > 0 && root.grantedAccounts.length > 0)
-            schedules = Logic.relabelSchedulesForWallet(schedules, root.grantedAccounts)
+        if (root.grantedAccounts.length > 0 && (allScannedSchedules.length > 0 || schedules.length > 0)) {
+            var immediateNamesRows = Logic.schedulesForWalletSwitch(
+                allScannedSchedules.length > 0 ? allScannedSchedules : schedules,
+                root.grantedAccounts,
+                []
+            )
+            listGen += 1
+            schedules = immediateNamesRows
+            pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+        }
         balanceAccounts = granted || []
         balanceTries = 1
         var gen = balanceGen
@@ -1035,14 +1051,17 @@ Item {
                     say(Logic.reshareLine(sharedBefore || [], wallet.accounts), false, Logic.nextLine("connect"))
                 } else if (v.state === "failed") {
                     root.connectError = Logic.connectProblem(v.error).text || Logic.requestLine(v, "the connection")
+                    if (!root.hasSigner && root.schedules.length === 0) readChain(true)
                 } else {
                     say(Logic.requestLine(v, "the connection"), true)
+                    if (!root.hasSigner && root.schedules.length === 0) readChain(true)
                 }
             },
             failed: function(r) {
                 root.accessRequest = null
                 root.connecting = false
                 root.connectError = Logic.connectProblem(r.error).text
+                if (!root.hasSigner && root.schedules.length === 0) readChain(true)
             }
         })
     }
@@ -1353,10 +1372,20 @@ Item {
             call("settings", [], function(again) {
                 if (again.ok) {
                     var wasOpen = root.walletFolderOpen
+                    var wasConnected = root.chainOpen
                     info = again
                     if (again.wallet_open && !wasOpen) {
-                        readAccounts()
+                        var gotAccounts = Array.isArray(again.wallet_accounts) && again.wallet_accounts.length > 0
+                        if (gotAccounts) applyWalletAccounts(again.wallet_accounts)
+                        else readAccounts()
                         readTokenHoldings()
+                        if (Logic.signerRestoredNeedsListReload(root.schedules, root.listLoadedOnce)) {
+                            walletSwitchPending = true
+                            listLoadedOnce = false
+                            readChain(true, gotAccounts)
+                        }
+                    } else if (again.connected && !wasConnected && !root.listLoadedOnce && !root.loading && root.schedules.length === 0) {
+                        readChain(true)
                     }
                     if (again.connected) startScan()
                 }
@@ -1609,14 +1638,19 @@ Item {
     Timer { id: pendingPollTimer; interval: 5000; repeat: false; onTriggered: root.pollPendingAction() }
 
     function onDisconnected() {
+        var willReconnect = arguments.length > 0 && !!arguments[0]
         connGen += 1
+        var gen = connGen
+        newFound = []
         walletSwitchPending = true
         grantedAccounts = []
+        accounts = []
+        cCreator = ""
+        accountsLoaded = false
         loading = false
         listPending = false
         listLoadedOnce = false
         stopBalanceRetry()
-        resetScan()
         pendingPollTimer.stop()
         pendingAction = null
         failedAction = null
@@ -1628,9 +1662,6 @@ Item {
         claimDest = "public"
         clearPendingPrivateClaim()
         accountsSent = false
-        accounts = []
-        cCreator = ""
-        accountsLoaded = false
         listRetryTimer.stop()
         listRetryCount = 0
         listQuietLine = ""
@@ -1645,9 +1676,22 @@ Item {
         cAssetMode = "lez"
         cTokenDef = ""
         cSponsorOn = false
-        schedules = []
         hiddenSchedules = []
-        call("set_accounts", ["[]"], function() {})
+        if (!willReconnect) {
+            var roRows = Logic.readOnlySchedulesFromCache(allScannedSchedules, [])
+            listGen += 1
+            schedules = roRows
+            pickQuietly(function() { recipientId = recipientSchedules.length ? recipientSchedules[0].id : null })
+        } else {
+            schedules = []
+        }
+        call("set_accounts", ["[]"], function() {
+            if (gen !== root.connGen) return
+            if (!willReconnect && !root.hasSigner) {
+                readChain(true)
+                if (chainOpen && !scanStarted) startScan()
+            }
+        })
     }
 
     /// Look for schedules on the chain: one `discover` call at a time, the next as soon as the
@@ -1749,7 +1793,13 @@ Item {
             if (r.tip) scanSeen = r
             skippedNonCanonical = r.skipped_non_canonical || []
             if (cGen === connGen && hasSigner && r["new"] && r["new"].length)
-                newFound = Logic.pruneNewFound(newFound.concat(r["new"]), schedules, hasSigner, activeSignerAccounts)
+                newFound = Logic.mergeNewFound(newFound, r["new"], schedules, {
+                    hasSigner: hasSigner,
+                    cGen: cGen,
+                    connGen: connGen,
+                    listLoadedOnce: listLoadedOnce,
+                    activeSignerAccounts: activeSignerAccounts
+                })
             if (r.done) {
                 scanDone = true
                 if (pendingPollDueKind !== "") runNextBackgroundTurn()
@@ -2008,7 +2058,7 @@ Item {
         lastDetail = ""
         say("")
         wallet.disconnect(function() {
-            onDisconnected()
+            onDisconnected(true)
             creatorWanted = keepCreator
             sharingPrivate = false
             busy = false
@@ -2499,7 +2549,7 @@ Item {
         if (!sid) return
         listGen += 1
         schedules = Logic.applyClaimResultToSchedules(schedules, sid, claimRes, root.nativeDecimals)
-        newFound = Logic.pruneNewFound(newFound, schedules)
+        newFound = Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts)
         var acted = findById(recipientSchedules, sid)
         if (acted) pickQuietly(function() { recipientId = acted.id })
     }
@@ -4412,13 +4462,7 @@ Item {
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData, {
-                            walletSendJob: root.walletSendJob,
-                            walletPrivateJob: root.walletPrivateJob,
-                            pendingAction: root.pendingAction,
-                            claimRequest: root.claimRequest,
-                            confirm: root.confirm
-                        })
+                        detail: Logic.rowState(modelData, root.pendingClaimState)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
@@ -4457,13 +4501,7 @@ Item {
                         Layout.fillWidth: true
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData, {
-                            walletSendJob: root.walletSendJob,
-                            walletPrivateJob: root.walletPrivateJob,
-                            pendingAction: root.pendingAction,
-                            claimRequest: root.claimRequest,
-                            confirm: root.confirm
-                        })
+                        detail: Logic.rowState(modelData, root.pendingClaimState)
                         chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: { root.recipientId = modelData.id; if (!root.claimRequest) root.confirm = null }
                     }
@@ -4505,9 +4543,9 @@ Item {
                 }
                 Heading { text: root.selected ? Logic.scheduleHeading(root.selected) : "" }
                 Body { objectName: "vest.detailMark"; visible: !!root.selected && Logic.deploymentLabel(root.selected) !== ""; text: root.selected ? Logic.deploymentLabel(root.selected) : "" }
-                Body { visible: !!root.selected && Logic.isClosed(root.selected); text: root.selected ? Logic.statusLine(root.selected) : ""; color: look.ink }
+                Body { objectName: "vest.detailStatusLine"; visible: !!root.selected && Logic.statusLine(root.selected, root.pendingClaimState) !== ""; text: root.selected ? Logic.statusLine(root.selected, root.pendingClaimState) : ""; color: look.ink }
                 Body {
-                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "unvested"
+                    visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "unvested"
                     text: root.selected ? Logic.untilLine(root.selected, root.viewTime()) : ""
                     color: look.ink
                     font.weight: Font.DemiBold
@@ -4532,10 +4570,10 @@ Item {
                         }
                     }
                 }
-                FactRow { look: root.look; key: "Total"; visible: !!root.selected && Logic.receiveCategory(root.selected) === "unvested"; value: root.selected ? root.selected.total_display : "" }
+                FactRow { look: root.look; key: "Total"; visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "unvested"; value: root.selected ? root.selected.total_display : "" }
                 FactRow {
                     look: root.look; key: "Claimable now"
-                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable"
+                    visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "claimable" && Logic.above(root.selected.claimable || "0", "0")
                     value: root.selected ? root.selected.claimable_display + (root.selected.cancelled ? " (unlocked before the cancel)" : "") : ""
                 }
                 FactRow { look: root.look; key: "Claimed"; value: root.selected ? root.selected.claimed_display + (root.selected.cancelled ? "" : " of " + root.selected.total_display) : "" }
@@ -4580,11 +4618,11 @@ Item {
                 // Claim: read-only notice when no signer is active; otherwise destination + confirmation.
                 SignerNeeded {
                     objectName: "vest.claimNeedsSigner"
-                    visible: !!root.selected && Logic.receiveCategory(root.selected) === "claimable" && !root.hasSigner
+                    visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "claimable" && !root.hasSigner
                     action: "claim"
                 }
                 ColumnLayout {
-                    visible: !!root.selected && root.hasSigner && Logic.receiveCategory(root.selected) === "claimable" && (root.confirm === null || (!root.claimRequest && !root.walletPrivateJob && String(root.confirm.id) !== String(root.selected.id)))
+                    visible: !!root.selected && root.hasSigner && Logic.receiveCategory(root.selected, root.pendingClaimState) === "claimable" && !Logic.hasPendingClaimForSchedule(root.selected, root.pendingClaimState) && (root.confirm === null || (!root.claimRequest && !root.walletPrivateJob && String(root.confirm.id) !== String(root.selected.id)))
                     Layout.fillWidth: true
                     Layout.topMargin: 8
                     spacing: 10
@@ -5614,7 +5652,7 @@ Item {
                         Body { visible: Logic.deploymentLabel(managed.modelData) !== ""; text: Logic.deploymentLabel(managed.modelData) }
                         Body {
                             text: "Receives " + Logic.labelled(managed.modelData.beneficiary, root.names) + " · claimed " + managed.modelData.claimed_display
-                                + (managed.modelData.cancelled ? " · cancelled" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
+                                + (managed.modelData.cancelled ? " · cancelled" : Logic.hasPendingClaimForSchedule(managed.modelData, root.pendingClaimState) ? " · claim not final yet" : Logic.isFullyClaimed(managed.modelData) ? " · fully claimed" : managed.modelData.cancelable ? "" : " · permanent")
                         }
                         ColumnLayout {
                             visible: !Logic.isNative(managed.modelData.token)
@@ -6082,7 +6120,7 @@ Item {
         id: rl
         property bool active: false
         property bool copiedTx: false
-        readonly property bool seeFinished: Logic.showSeeInFinishedLink(root.resultAt, root.resultFor, root.resultBad, root.resultSent, root.tab, root.schedules, root.hasSigner, root.accountsLoaded)
+        readonly property bool seeFinished: Logic.showSeeInFinishedLink(root.resultAt, root.resultFor, root.resultBad, root.resultSent, root.tab, root.schedules, root.hasSigner, root.accountsLoaded, root.pendingClaimState)
         readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy
         Connections {
             target: root

@@ -957,9 +957,19 @@ export function isFinished(s) {
     return isClosed(s) && !above(s.claimable || "0", "0")
 }
 
-/// The words for a closed schedule: its status line, and the list row's right side.
-export function statusLine(s) {
+/// The words for a schedule's status line: while a claim for it is still in flight (including
+/// after block inclusion before 6-block finality), never say "Fully claimed." yet.
+export function statusLine(s, pending) {
     s = s || {}
+    var phase = pendingClaimRowPhase(s, pending)
+    if (phase === "preparing") return "Preparing the claim…"
+    if (phase === "included") {
+        var blk = pendingClaimIncludedBlock(s, pending)
+        return blk > 0
+            ? "Claim included in block " + grouped(blk) + ", not final yet."
+            : "Claim sent, waiting for the network."
+    }
+    if (phase === "sent") return "Claim sent, waiting for the network."
     if (s.cancelled)
         return "Cancelled" + (s.cancelled_at ? " on " + dateText(s.cancelled_at) : "") + ". "
             + (s.refund_display || "The amount still locked") + " went back to the creator."
@@ -2892,19 +2902,20 @@ export const MENU = [
     { key: "settings", label: "Settings" }
 ]
 
-/// Where a schedule paying you belongs: "claimable" (something to claim now), "closed" (all
-/// claimed, or cancelled with nothing left) or "unvested" (nothing now, more to come). The same
-/// words as the module's incoming().
-export function receiveCategory(s) {
+/// Where a schedule paying you belongs: "claimable" (something to claim now, or a claim for it
+/// is still in flight / waiting for 6-block finality), "closed" (all claimed, or cancelled with
+/// nothing left) or "unvested" (nothing now, more to come). The same words as the module's incoming().
+export function receiveCategory(s, pending) {
     s = s || {}
+    if (hasPendingClaimForSchedule(s, pending)) return "claimable"
     if (above(s.claimable || "0", "0")) return "claimable"
     if (s.cancelled || isFullyClaimed(s)) return "closed"
     return "unvested"
 }
 
 /// The schedules paying you that are in `category`.
-export function paying(schedules, category) {
-    return (schedules || []).filter(function(s) { return s && s.mine && s.mine.beneficiary && receiveCategory(s) === category })
+export function paying(schedules, category, pending) {
+    return (schedules || []).filter(function(s) { return s && s.mine && s.mine.beneficiary && receiveCategory(s, pending) === category })
 }
 
 /// The menu with a count badge on Claimable and Unvested: `[{key, label, count}]` (count -1: none).
@@ -3203,17 +3214,32 @@ export function scanHasChanges(r) {
 
 /// Whether a `discover` reply should trigger a `list` reload into the view:
 /// - Always when `scanHasChanges(r)` reports new or updated schedules, OR
-/// - When the view still has 0 schedules and no `list` reply has loaded yet for this connection
-///   (`!listLoadedOnce`), while the scan state on disk already has known schedules (`known > 0`
-///   or `incoming > 0`). Prevents an empty screen after restart when disk scan state is complete.
+/// - When the view currently shows 0 schedules while the scan knows schedules that belong in the
+///   view (`incoming > 0`, or read-only mode with canonical `known > 0`), OR
+/// - When no `list` reply has loaded yet for this connection (`!listLoadedOnce`) and the disk scan
+///   is complete with `known > 0`.
+/// Never loops when a signed-in wallet legitimately has 0 schedules (`hasSigner && incoming === 0`
+/// after `listLoadedOnce === true`).
 export function scanNeedsListReload(r, schedulesCount, hasSigner, listLoadedOnce) {
     if (scanHasChanges(r)) return true
     if (!r || r.ok !== true) return false
-    if ((Number(schedulesCount) || 0) > 0 || listLoadedOnce === true) return false
+    if ((Number(schedulesCount) || 0) > 0) return false
     var known = Number(r.known) || 0
     var incoming = Number(r.incoming) || 0
     if (incoming > 0) return true
-    return known > 0 && (r.done === true || !hasSigner)
+    var skipped = Array.isArray(r.skipped_non_canonical) ? r.skipped_non_canonical.length : 0
+    if (!hasSigner && known > skipped) return true
+    if (listLoadedOnce === true) return false
+    return known > 0 && r.done === true
+}
+
+/// Whether restoring a wallet folder after an earlier `list` reply (for example, on restart when
+/// the wallet folder opens on the first `list()` call) needs an immediate follow-up `list` reload:
+/// true when the view is still empty, hasn't finished loading a list yet, or still holds read-only rows.
+export function signerRestoredNeedsListReload(schedules, listLoadedOnce) {
+    var rows = toList(schedules)
+    if (rows.length === 0 || listLoadedOnce !== true) return true
+    return rows.some(function(s) { return !!(s && s.read_only === true) })
 }
 
 /// Plain scan-error line without repeated "Try again in a minute." or doubled punctuation.
@@ -3864,18 +3890,18 @@ export function visibleMySchedules(schedules, hasSigner, accountsLoaded) {
 /// waiting for the newly opened wallet's accounts (`accountsLoaded === false`) so the list never
 /// blanks on wallet open.
 /// Without a signer (read-only mode): all schedules read from the chain in that category.
-export function visibleSchedules(schedules, category, hasSigner, accountsLoaded) {
+export function visibleSchedules(schedules, category, hasSigner, accountsLoaded, pending) {
     var list = schedules || []
     if (!hasSigner || keepUnlabeledReadOnly(list, hasSigner, accountsLoaded))
-        return list.filter(function(s) { return receiveCategory(s) === category })
-    return paying(list, category)
+        return list.filter(function(s) { return receiveCategory(s, pending) === category })
+    return paying(list, category, pending)
 }
 
 /// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
-export function visibleMenuItems(schedules, hasSigner, accountsLoaded) {
+export function visibleMenuItems(schedules, hasSigner, accountsLoaded, pending) {
     var counts = {
-        claimable: visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded).length,
-        unvested: visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded).length
+        claimable: visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pending).length,
+        unvested: visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded, pending).length
     }
     return MENU.map(function(m) {
         return { key: m.key, label: m.label, count: counts[m.key] === undefined ? -1 : counts[m.key] }
@@ -4433,11 +4459,11 @@ export function postClaimTab(schedules, scheduleId, currentTab, hasSigner) {
 /// Whether the result line should offer a `"See it under Finished"` link: shown after a claim
 /// succeeded and moved `resultFor` into Finished (`closed`) while the user stayed on another tab
 /// (e.g. Claimable).
-export function showSeeInFinishedLink(resultAt, resultFor, resultBad, resultSent, tab, schedules, hasSigner, accountsLoaded) {
+export function showSeeInFinishedLink(resultAt, resultFor, resultBad, resultSent, tab, schedules, hasSigner, accountsLoaded, pending) {
     if (String(resultAt || "") !== "claim" || resultBad || !resultSent) return false
     var sid = String(resultFor == null ? "" : resultFor).trim()
     if (sid === "" || String(tab || "") === "unvested") return false
-    return visibleSchedules(schedules || [], "closed", !!hasSigner, accountsLoaded).some(function(s) {
+    return visibleSchedules(schedules || [], "closed", !!hasSigner, accountsLoaded, pending).some(function(s) {
         return s && String(s.id) === sid
     })
 }
@@ -4950,6 +4976,35 @@ export function pruneNewFound(newFound, schedules, hasSigner, accounts) {
         if (hasSigner === true && all.length > 0) return false
         return true
     })
+}
+
+/// Merge incoming `discover` `"new"` items into `prevNewFound` only when the current signer's list
+/// has already loaded (`listLoadedOnce`), the connection generation matches (`cGen === connGen`),
+/// a signer is open (`hasSigner`), and the item is not already present as a beneficiary schedule in
+/// `schedules`. Prevents false `"New:"` banners on signer open, switch, or restart.
+export function mergeNewFound(prevNewFound, incomingNew, schedules, opts) {
+    var prev = toList(prevNewFound)
+    var o = opts || {}
+    var all = toList(schedules)
+    if (o.hasSigner !== true || o.cGen !== o.connGen || o.listLoadedOnce !== true) {
+        return pruneNewFound(prev, all, o.hasSigner, o.activeSignerAccounts)
+    }
+    var inc = toList(incomingNew).filter(function(item) {
+        if (!item) return false
+        var itemId = item.id !== undefined && item.id !== null ? String(item.id) : ""
+        var itemAddr = normalizeAccountKey(item.address_base58 || item.address || "")
+        for (var i = 0; i < all.length; i++) {
+            var sc = all[i]
+            if (!sc) continue
+            var sameById = itemId !== "" && String(sc.id) === itemId
+            var sameByAddr = itemAddr !== "" && normalizeAccountKey(sc.address_base58 || sc.address || "") === itemAddr
+            if ((sameById || sameByAddr) && sc.mine && sc.mine.beneficiary) {
+                return false
+            }
+        }
+        return true
+    })
+    return pruneNewFound(prev.concat(inc), all, o.hasSigner, o.activeSignerAccounts)
 }
 
 // ── Job J: Check-token elapsed, sheet scroll anchoring, instant import, holdings & intro ──

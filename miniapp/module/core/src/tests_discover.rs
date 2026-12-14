@@ -3476,3 +3476,179 @@ fn job_p_names_wallet_tx_status_6_block_finality_and_reorg() {
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn job_q_no_false_new_banner_on_signer_open_wallet_switch_or_restart_but_real_new_announces() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+
+    // 1. Read-only scan discovers S1 onto disk (no signer open).
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getBlockRange", block_2776());
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    let ro = parse(module.discover(""));
+    assert_eq!(ro["ok"], true, "{ro}");
+    assert_eq!(ro["known"], 1);
+    assert_eq!(ro["new"], json!([]));
+
+    // 2. Open signer with schedules already on disk: imports silently, NO "New:" banner.
+    give(&mut module, &[d.payee.as_str()]);
+    start(&rpc, BLOCK_CREATE1);
+    rpc.push_ok("getAccountView", view_s1()); // import into id map
+    let opened = parse(module.discover(""));
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["incoming"], 1);
+    assert_eq!(
+        opened["new"],
+        json!([]),
+        "opening a signer with schedules already on disk must not flash New: {opened}"
+    );
+
+    // 3. Switch to another wallet (or read-only), scan, then restart & reopen original signer:
+    //    state.announced must NOT be wiped and restart must produce zero "New:" rows.
+    give(&mut module, &[d.new_payee.as_str()]);
+    start(&rpc, BLOCK_CREATE1);
+    let other_wallet = parse(module.discover(""));
+    assert_eq!(other_wallet["ok"], true, "{other_wallet}");
+    assert_eq!(other_wallet["new"], json!([]));
+
+    let dir = module.dir.clone();
+    let mut restarted = Module::new(&dir);
+    restarted.set_chain_client(RpcClient::new(rpc.clone()));
+    restarted.set_scan_client(RpcClient::new(rpc.clone()));
+    restarted.set_scan_pacing(Duration::ZERO, Duration::from_secs(60));
+    give(&mut restarted, &[d.payee.as_str()]);
+    start(&rpc, BLOCK_CREATE1);
+    let after_restart = parse(restarted.discover(""));
+    assert_eq!(after_restart["ok"], true, "{after_restart}");
+    assert_eq!(after_restart["incoming"], 1);
+    assert_eq!(
+        after_restart["new"],
+        json!([]),
+        "restarting with a complete scan on disk must not flash New: {after_restart}"
+    );
+
+    // 4. A brand-new schedule (S2) lands in a new block after load -> "New:" has exactly 1!
+    start(&rpc, BLOCK_CREATE2);
+    rpc.push_ok(
+        "getBlockRange",
+        range_with(
+            BLOCK_CREATE1 + 1,
+            BLOCK_CREATE2,
+            BLOCK_CREATE2,
+            block_2784(),
+        ),
+    );
+    rpc.push_ok("getAccountView", view_s2_before_transfer());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s2_before_transfer()); // import
+    let fresh = parse(restarted.discover(""));
+    assert_eq!(fresh["ok"], true, "{fresh}");
+    assert_eq!(fresh["incoming"], 2);
+    assert_eq!(
+        fresh["new"].as_array().unwrap().len(),
+        1,
+        "schedule created after load must announce in new: {fresh}"
+    );
+    assert_eq!(fresh["new"][0]["address_base58"], d.s2);
+}
+
+#[test]
+fn job_q_new_schedules_land_immediately_during_pending_wallet_send() {
+    let _serial = lock();
+    let d = derived();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    let net_file = module.settings.network_file.clone();
+
+    // Open in wallet-folder mode with payee's account (so `!self.names_mode()`).
+    let cfg = parse(
+        module.configure(
+            &json!({
+                "signer": "wallet",
+                "network_file": net_file,
+                "now": 1_765_700_000_000u64,
+                "accounts": [{ "id": d.payee, "private": false, "balance": "10000000" }],
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(cfg["ok"], true, "{cfg}");
+    assert!(!module.names_mode());
+
+    // Simulate a wallet-folder claim currently running in the background (waiting for finality).
+    module.wallet_send_jobs.insert(
+        "ws-running".into(),
+        WalletSendJob {
+            kind: "claim".into(),
+            schedule_id: Some(0),
+            action_key: pending_send::action_key_claim(0, None),
+            signer: Some(d.payee.clone()),
+            definition: None,
+            owner: None,
+            account: None,
+            token_label: None,
+            started_ms: now_epoch_ms(),
+            state: Arc::new(std::sync::Mutex::new(WalletSendState::Running {
+                step: None,
+                steps: None,
+                step_label: None,
+                tx_hash: Some("aa".repeat(32)),
+                signer: Some(d.payee.clone()),
+                nonce: Some(1),
+                submitted_at: Some(now_epoch_ms()),
+                included_block: Some(BLOCK_CREATE1),
+                confirmations: Some(1),
+                reorged_from: None,
+                needs_chain_refresh: false,
+            })),
+            refreshed_parent: false,
+        },
+    );
+    assert!(module.wallet_job_running());
+
+    // Two new schedules (S1 in block 2776, S2 in block 2784) arrive while the claim is pending.
+    let mut range_blocks = Vec::new();
+    for id_blk in BLOCK_CREATE1..=BLOCK_CREATE2 {
+        if id_blk == BLOCK_CREATE1 {
+            range_blocks.push(block_2776()[0].clone());
+        } else if id_blk == BLOCK_CREATE2 {
+            range_blocks.push(block_2784()[0].clone());
+        } else {
+            range_blocks.push(empty_block(id_blk));
+        }
+    }
+    start(&rpc, BLOCK_CREATE2);
+    rpc.push_ok("getBlockRange", Value::Array(range_blocks));
+    // Touch order in blocks 2776 and 2784: s1, creator, s2 (creator already touched).
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s2_before_transfer());
+
+    let res = parse(module.discover(""));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(
+        res["pending"], 0,
+        "new schedules must not wait in 'still loading' during a pending wallet send: {res}"
+    );
+    assert_eq!(res["done"], true, "{res}");
+    assert_eq!(res["changed"], true, "{res}");
+    assert_eq!(res["incoming"], 2, "{res}");
+    let found_addrs: Vec<&str> = res["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(found_addrs.contains(&d.s1.as_str()), "{res}");
+    assert!(found_addrs.contains(&d.s2.as_str()), "{res}");
+    assert_eq!(res["new"].as_array().unwrap().len(), 2, "{res}");
+
+    // Both schedules are already registered in the local id map with zero extra RPCs.
+    let backend = module.client.as_ref().unwrap().backend();
+    assert!(backend.schedule_id(&id(&d.s1)).is_some());
+    assert!(backend.schedule_id(&id(&d.s2)).is_some());
+}

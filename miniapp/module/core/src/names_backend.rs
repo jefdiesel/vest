@@ -343,7 +343,7 @@ pub const TOKEN_VIEW_BATCH_SIZE: usize = 10;
 /// Batch-read `token_state_rpc` for `accounts` under `token_program`, combining up to
 /// [`TOKEN_VIEW_BATCH_SIZE`] `getAccountView` calls per JSON-RPC batch when the endpoint supports
 /// batching, and falling back cleanly to single reads when batches are unsupported/rejected.
-fn token_states_batch_rpc(
+pub(crate) fn token_states_batch_rpc(
     rpc: &RpcClient,
     accounts: &[AccountId],
     token_program: &AccountId,

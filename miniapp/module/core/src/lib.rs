@@ -434,6 +434,11 @@ pub struct Module {
     /// Schedule accounts modified by a local write since the last live read, so `list()` refreshes
     /// them directly from the chain even when serving a large wallet from `ScanState`.
     dirty_schedules: std::collections::BTreeSet<AccountId>,
+    /// Schedule addresses (base58) newly decoded from the chain (or newly transferred to the open
+    /// signer) during this session. Only these may populate `discover`'s `"new"` banner list —
+    /// schedules already on disk when a signer opens or restarts are imported silently without
+    /// flashing a `"New:"` banner.
+    session_discovered: std::collections::BTreeSet<String>,
     /// Open clients of the earlier deployments (`programs.vesting_legacy`), by Vest program.
     earlier: std::collections::BTreeMap<AccountId, Client<AppBackend>>,
     /// Tests: the Names signer of an earlier deployment reads the chain through this client.
@@ -664,6 +669,7 @@ impl Module {
             scan_batch_supported: None,
             token_names: std::collections::BTreeMap::new(),
             dirty_schedules: std::collections::BTreeSet::new(),
+            session_discovered: std::collections::BTreeSet::new(),
             earlier: std::collections::BTreeMap::new(),
             earlier_chain_client: None,
             #[cfg(test)]
@@ -1896,6 +1902,7 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.dirty_schedules.clear();
+        self.session_discovered.clear();
         self.accounts_cache = None;
         self.scan_chain_cache = None;
         self.scan_batch_supported = None;
@@ -1953,6 +1960,7 @@ impl Module {
         self.earlier.clear();
         self.token_names.clear();
         self.dirty_schedules.clear();
+        self.session_discovered.clear();
         self.accounts_cache = None;
         self.scan_chain_cache = None;
         self.scan_batch_supported = None;
@@ -2709,15 +2717,30 @@ impl Module {
                     );
                     return Ok((ta.account, ta.exists, ta.is_ata, ta.balance));
                 }
-                let mut wallet_holdings = Vec::new();
-                for a in accounts
+                let other_ids: Vec<AccountId> = accounts
                     .iter()
                     .filter(|a| !a.private && a.id != *owner && a.id != ata)
-                {
-                    if let Ok(Some(names_backend::TokenState::Holding(h))) =
-                        names_backend::token_state_rpc(rpc, &a.id, token_program)
-                    {
-                        wallet_holdings.push((a.id, *h.definition_id.value(), h.balance));
+                    .map(|a| a.id)
+                    .collect();
+                let mut wallet_holdings = Vec::new();
+                if !other_ids.is_empty() {
+                    let states =
+                        match names_backend::token_states_batch_rpc(rpc, &other_ids, token_program)
+                        {
+                            Ok(states) => states,
+                            Err(_) => other_ids
+                                .iter()
+                                .map(|id| {
+                                    names_backend::token_state_rpc(rpc, id, token_program)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .collect(),
+                        };
+                    for (acct_id, st) in other_ids.into_iter().zip(states.into_iter()) {
+                        if let Some(names_backend::TokenState::Holding(h)) = st {
+                            wallet_holdings.push((acct_id, *h.definition_id.value(), h.balance));
+                        }
                     }
                 }
                 let ta = vesting_sdk::resolve_token_account(
@@ -3632,6 +3655,9 @@ impl Module {
                     Some(net) => net.clone(),
                     None => self.effective_network()?,
                 };
+                if !mine.is_empty() && self.client.is_some() {
+                    self.adopt_known_wallet_schedules(&own, discover::STATE_FILE, &mine);
+                }
                 let (mut rows, mut hidden, mut partial, mut removed) =
                     self.list_here_rpc(&own, discover::STATE_FILE, &mine, now, &mut labels)?;
                 for row in rows.iter_mut() {
@@ -3780,7 +3806,11 @@ impl Module {
         }
         wanted.sort_by_key(|(prio, _)| *prio);
         let accounts: Vec<AccountId> = wanted.into_iter().map(|(_, acct)| acct).collect();
-        if let Ok(client) = self.client() {
+        if self.wallet_job_running() {
+            if let Some(client) = self.client.as_mut() {
+                let _ = client.backend_mut().register_known_accounts(&accounts);
+            }
+        } else if let Ok(client) = self.client() {
             let _ = client.backend_mut().register_known_accounts(&accounts);
         }
     }
@@ -4210,12 +4240,49 @@ impl Module {
         let trimmed = private_target.trim();
         let (caller, destination, resolved_dest, dest_is_ata) = if trimmed.is_empty() {
             let (dest, is_ata) = if state.token != [0u8; 32] {
-                self.client()?
-                    .token_account_for(state.beneficiary, state.token)
-                    .ok()
-                    .flatten()
-                    .filter(|ta| ta.exists)
-                    .map_or((state.beneficiary, false), |ta| (ta.account, ta.is_ata))
+                let fast_resolved = if cfg!(feature = "lez")
+                    && !self.names_mode()
+                    && !self.last_accounts.is_empty()
+                {
+                    let net = match &self.network {
+                        Some(net) => Some(net.clone()),
+                        None => self.effective_network().ok(),
+                    };
+                    match net {
+                        Some(ref n) if n.token_program.is_some() && n.ata_program.is_some() => {
+                            let tp = n.token_program.unwrap();
+                            let accounts = self.last_accounts.clone();
+                            self.resolve_token_account_with_accounts(
+                                &state.beneficiary,
+                                &state.token,
+                                &tp,
+                                n.ata_program.as_ref(),
+                                &accounts,
+                            )
+                            .ok()
+                            .map(|(acct, exists, is_ata, _)| {
+                                if exists {
+                                    (acct, is_ata)
+                                } else {
+                                    (state.beneficiary, false)
+                                }
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match fast_resolved {
+                    Some(pair) => pair,
+                    None => self
+                        .client()?
+                        .token_account_for(state.beneficiary, state.token)
+                        .ok()
+                        .flatten()
+                        .filter(|ta| ta.exists)
+                        .map_or((state.beneficiary, false), |ta| (ta.account, ta.is_ata)),
+                }
             } else {
                 (state.beneficiary, false)
             };
@@ -7085,6 +7152,7 @@ impl Module {
             self.names_accounts = accounts.clone();
             self.last_accounts = accounts.clone();
             self.accounts_cache = None;
+            self.session_discovered.clear();
             if let Some(AppBackend::Names(backend)) = self.client.as_mut().map(|c| c.backend_mut())
             {
                 backend.set_accounts(accounts.clone());
@@ -8176,12 +8244,14 @@ impl Module {
         found: Option<vesting_program::ScheduleState>,
         mine: &[AccountId],
         changed: &mut bool,
-    ) {
+    ) -> bool {
         let prev = state.schedules.get(account).cloned();
-        let was_involved = prev
+        let prev_sched = prev.as_ref().and_then(discover::Known::decoded);
+        let was_involved = prev_sched.as_ref().is_some_and(|s| involves(s, mine));
+        let was_pays_me = prev_sched
             .as_ref()
-            .and_then(discover::Known::decoded)
-            .is_some_and(|s| involves(&s, mine));
+            .is_some_and(|s| mine.contains(&s.beneficiary));
+        let prev_ben = prev_sched.as_ref().map(|s| s.beneficiary);
         let block = state
             .touched
             .get(account)
@@ -8189,7 +8259,15 @@ impl Module {
             .map_or(0, |t| t.0);
         match found.as_ref().and_then(|s| discover::known_of(s, block)) {
             Some(known) => {
-                let now_involved = known.decoded().is_some_and(|s| involves(&s, mine));
+                let new_sched = known.decoded();
+                let now_involved = new_sched.as_ref().is_some_and(|s| involves(s, mine));
+                let now_pays_me = new_sched
+                    .as_ref()
+                    .is_some_and(|s| mine.contains(&s.beneficiary));
+                let new_ben = new_sched.as_ref().map(|s| s.beneficiary);
+                if prev_ben.is_some() && prev_ben != new_ben {
+                    state.announced.remove(account);
+                }
                 let same = prev
                     .as_ref()
                     .is_some_and(|p| p.schedule == known.schedule && p.native == known.native);
@@ -8197,14 +8275,17 @@ impl Module {
                     *changed = true;
                 }
                 state.schedules.insert(account.to_string(), known);
+                now_pays_me && !was_pays_me
             }
             // Being created (no schedule yet): read again when touched again.
-            None if found.is_some() => {}
+            None if found.is_some() => false,
             None => {
                 if was_involved || (mine.is_empty() && prev.is_some()) {
                     *changed = true;
                 }
                 state.schedules.remove(account);
+                state.announced.remove(account);
+                false
             }
         }
     }
@@ -8268,7 +8349,9 @@ impl Module {
                         *reads_used = reads_used.saturating_add(1);
                         self.scan_batch_supported = Some(true);
                         for ((acct, _), view) in batch_accts.iter().zip(views.into_iter()) {
-                            Self::apply_scanned_view(state, acct, view, mine, changed);
+                            if Self::apply_scanned_view(state, acct, view, mine, changed) {
+                                self.session_discovered.insert(acct.clone());
+                            }
                             state.priority_pending.remove(acct);
                         }
                         state.pending.drain(0..batch_accts.len());
@@ -8300,7 +8383,9 @@ impl Module {
             pace.mark();
             match view {
                 Ok(found) => {
-                    Self::apply_scanned_view(state, &acct, found, mine, changed);
+                    if Self::apply_scanned_view(state, &acct, found, mine, changed) {
+                        self.session_discovered.insert(acct.clone());
+                    }
                     state.pending.remove(0);
                     state.priority_pending.remove(&acct);
                     *dirty = true;
@@ -8408,8 +8493,6 @@ impl Module {
             let pays_me = mine.contains(&schedule.beneficiary);
             if pays_me {
                 incoming += 1;
-            } else if state.announced.remove(&address) {
-                *dirty = true;
             }
             let roles = involves(&schedule, mine);
             let Some(account) = discover::parse_b58(&address) else {
@@ -8419,28 +8502,50 @@ impl Module {
                 continue;
             }
             if !self.names_mode() && self.wallet_job_running() {
-                if let Some(local_id) = self
+                // Register newly discovered canonical schedules into the local id map immediately
+                // (0 RPCs, never touches WalletCore / storage.json), so new schedules never wait
+                // in "still loading" while a wallet-folder send or private claim is in flight.
+                let mut local_id = self
                     .client
                     .as_ref()
-                    .and_then(|c| c.backend().schedule_id(&account))
-                {
+                    .and_then(|c| c.backend().schedule_id(&account));
+                let mut freshly_registered = false;
+                if local_id.is_none() {
+                    if let Some(client) = self.client.as_mut() {
+                        if client
+                            .backend_mut()
+                            .register_known_accounts(&[account])
+                            .is_ok()
+                        {
+                            local_id = client.backend().schedule_id(&account);
+                            freshly_registered = local_id.is_some();
+                        }
+                    }
+                }
+                if let Some(local_id) = local_id {
                     let previously_imported = state.imported.contains(&address);
                     if state.imported.insert(address.clone()) {
                         *dirty = true;
                     }
+                    let is_session_new = self.session_discovered.remove(&address);
+                    if freshly_registered {
+                        *changed = true;
+                    }
                     if pays_me && !state.announced.contains(&address) {
                         state.announced.insert(address.clone());
                         *dirty = true;
-                        if previously_imported {
+                        if freshly_registered || (previously_imported && is_session_new) {
                             *changed = true;
                             found.push(json!(address));
-                            new_rows.push(json!({
-                                "id": local_id,
-                                "address": hex::encode(account),
-                                "address_base58": address,
-                                "creator": hex::encode(schedule.creator),
-                                "beneficiary": hex::encode(schedule.beneficiary),
-                            }));
+                            if is_session_new {
+                                new_rows.push(json!({
+                                    "id": local_id,
+                                    "address": hex::encode(account),
+                                    "address_base58": address,
+                                    "creator": hex::encode(schedule.creator),
+                                    "beneficiary": hex::encode(schedule.beneficiary),
+                                }));
+                            }
                         }
                     }
                 } else {
@@ -8455,10 +8560,11 @@ impl Module {
                 if state.imported.insert(address.clone()) {
                     *dirty = true;
                 }
+                let is_session_new = self.session_discovered.remove(&address);
                 if pays_me && !state.announced.contains(&address) {
                     state.announced.insert(address.clone());
                     *dirty = true;
-                    if previously_imported {
+                    if previously_imported && is_session_new {
                         *changed = true;
                         found.push(json!(address));
                         new_rows.push(json!({
@@ -8487,17 +8593,20 @@ impl Module {
                     if state.imported.insert(address.clone()) {
                         *dirty = true;
                     }
+                    let is_session_new = self.session_discovered.remove(&address);
                     if pays_me && !state.announced.contains(&address) {
                         state.announced.insert(address.clone());
                         *dirty = true;
                         found.push(json!(address));
-                        new_rows.push(json!({
-                            "id": id,
-                            "address": hex::encode(account),
-                            "address_base58": address,
-                            "creator": hex::encode(schedule.creator),
-                            "beneficiary": hex::encode(schedule.beneficiary),
-                        }));
+                        if is_session_new {
+                            new_rows.push(json!({
+                                "id": id,
+                                "address": hex::encode(account),
+                                "address_base58": address,
+                                "creator": hex::encode(schedule.creator),
+                                "beneficiary": hex::encode(schedule.beneficiary),
+                            }));
+                        }
                     }
                 }
                 Err(e) => {

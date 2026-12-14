@@ -131,6 +131,9 @@ mod json {
         sponsor: Option<(u128, u128)>,
         submitted_sponsors: Vec<Option<(u128, u128)>>,
         ata_fee_estimate: Option<vesting_sdk::FeeEstimate>,
+        /// In-memory schedule account id map for `discover` / `adopt_known_wallet_schedules` tests.
+        id_map: BTreeMap<ScheduleId, AccountId>,
+        next_map_id: ScheduleId,
     }
 
     impl JsonFileBackend {
@@ -159,6 +162,8 @@ mod json {
                 sponsor: None,
                 submitted_sponsors: Vec::new(),
                 ata_fee_estimate: None,
+                id_map: BTreeMap::new(),
+                next_map_id: 0,
             })
         }
 
@@ -270,8 +275,33 @@ mod json {
             Err("importing a schedule account needs the chain (the lez feature)".into())
         }
 
-        fn schedule_address(&self, _id: ScheduleId) -> Option<AccountId> {
-            None
+        fn register_known_accounts(&mut self, accounts: &[AccountId]) -> Result<usize, String> {
+            let mut added = 0usize;
+            for &account in accounts {
+                if self.schedule_id(&account).is_some() {
+                    continue;
+                }
+                let id = self.next_map_id;
+                self.next_map_id = id.saturating_add(1);
+                self.id_map.insert(id, account);
+                added += 1;
+            }
+            Ok(added)
+        }
+
+        fn id_map_entries(&self) -> Vec<(ScheduleId, AccountId)> {
+            self.id_map.iter().map(|(&id, &a)| (id, a)).collect()
+        }
+
+        fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
+            self.id_map.get(&id).copied()
+        }
+
+        fn schedule_id(&self, account: &AccountId) -> Option<ScheduleId> {
+            self.id_map
+                .iter()
+                .find(|(_, a)| *a == account)
+                .map(|(&id, _)| id)
         }
     }
 }
