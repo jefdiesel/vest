@@ -1,4 +1,4 @@
-# Vest 0.11.0 (app) / 0.10.0 (module) *(unreleased; last published release is 0.10.6)*: read-only without a wallet, a signer picker, and testnet reliability
+# Vest 0.11.0 (app) / 0.10.0 (module) *(released 2026-12-14 as `vest-0.11.0-rc1`; superseded by 0.11.1)*: read-only without a wallet, a signer picker, and testnet reliability
 
 Vest now opens directly on a working read-only view even with no wallet installed. You can sign with **Names Wallet** (default when installed) or a local **LEZ wallet folder**.
 
