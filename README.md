@@ -106,7 +106,7 @@ $V cancel 0
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
-[integrating from launchpads](docs/INTEGRATING.md) · [threat model](docs/THREAT-MODEL.md) · [claiming without Vest](docs/CLAIM-WITHOUT-VEST.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
+[integrating from launchpads](docs/INTEGRATING.md) · [threat model](docs/THREAT-MODEL.md) · [claiming without Vest](docs/CLAIM-WITHOUT-VEST.md) · [how versions treat existing schedules](docs/UPGRADES.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
 [the user guide](docs/USER-GUIDE.md) · [Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
 
 ## Build and test
