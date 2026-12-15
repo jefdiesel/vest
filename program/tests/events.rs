@@ -1611,3 +1611,410 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         expected.difference(&seen).collect::<Vec<_>>()
     );
 }
+
+/// V-15 #4: `ClaimAsOf` at the same `as_of` (double claim) panics with code 9 and leaves state
+/// unchanged; after `Cancel`, `ClaimAsOf` with an `as_of` lower than `last_time` pays the frozen
+/// vested-at-cancel remainder once and a second claim panics with code 9.
+#[test]
+fn v15_claim_as_of_lower_than_last_time_after_cancel_and_double_claim_refused() {
+    let (s, state, _) = create(
+        ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        10_000,
+        false,
+    );
+
+    // First ClaimAsOf at 6_000 pays 5_000 and advances last_time to 6_000.
+    let r1 = deliver(
+        s,
+        Some(Actor::new(BENE, V)),
+        false,
+        &state,
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: BENE,
+            to_private: false,
+            as_of: 6_000,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        one_event(&r1, s),
+        Event::Claimed {
+            amount: 5_000,
+            claimed_total: 5_000,
+            ..
+        }
+    ));
+    let state = state_of(&r1, &state);
+
+    // Second ClaimAsOf at the exact same as_of = 6_000 (double claim) panics with code 9.
+    let double = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deliver(
+            s,
+            Some(Actor::new(BENE, V)),
+            false,
+            &state,
+            borsh::to_vec(&Internal::ClaimAsOf {
+                to: BENE,
+                to_private: false,
+                as_of: 6_000,
+            })
+            .unwrap(),
+        )
+    }));
+    assert!(double.is_err(), "double claim at same as_of must panic");
+
+    // Cancel at 8_000: 7_000 vested_at_cancel, 3_000 refunded, last_time = 8_000.
+    let (state, cancel_r) = at_clock(s, &state, CREATOR, Op::Cancel, 8_000);
+    assert!(matches!(
+        one_event(&cancel_r, s),
+        Event::Cancelled {
+            vested_at_cancel: 7_000,
+            refund: 3_000,
+            at: 8_000,
+        }
+    ));
+
+    // ClaimAsOf with as_of = 4_000 (< last_time = 8_000) pays the frozen 2_000 remainder.
+    let r2 = deliver(
+        s,
+        Some(Actor::new(BENE, V)),
+        false,
+        &state,
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: BENE,
+            to_private: false,
+            as_of: 4_000,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        one_event(&r2, s),
+        Event::Claimed {
+            amount: 2_000,
+            claimed_total: 7_000,
+            ..
+        }
+    ));
+    let state = state_of(&r2, &state);
+
+    // Further ClaimAsOf panics with code 9 (cancelled and fully claimed).
+    let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deliver(
+            s,
+            Some(Actor::new(BENE, V)),
+            false,
+            &state,
+            borsh::to_vec(&Internal::ClaimAsOf {
+                to: BENE,
+                to_private: false,
+                as_of: 9_000,
+            })
+            .unwrap(),
+        )
+    }));
+    assert!(
+        after.is_err(),
+        "claim after full post-cancel claim must panic"
+    );
+}
+
+/// V-15 #6 & #11: repeated `to_private` claims never draw more than `deposit`, `float + draws +
+/// refund == deposit` holds at every step, and after a cancel with unclaimed vested tokens the
+/// remaining float stays locked in escrow until the final claim (V-04).
+#[test]
+fn v15_fee_float_conservation_and_stuck_float_after_cancel_with_unclaimed_vested() {
+    let token_program = AccountId::new([0xBB; 32]);
+    let definition = AccountId::new([0xCC; 32]);
+    let deposit: u128 = 1_000;
+    let per_claim: u128 = 350;
+
+    let make_sponsored = |nonce: [u8; 32]| -> (AccountId, Vec<u8>) {
+        let s = schedule_address(&V, &CREATOR, &nonce);
+        let params = NewSchedule {
+            nonce,
+            beneficiary: BENE,
+            asset: Asset::Token {
+                program: token_program,
+                definition,
+            },
+            total: 10_000,
+            kind: ScheduleKind::Linear {
+                start: 1_000,
+                end: 11_000,
+            },
+            cancelable: Some(true),
+            transferable: Some(false),
+            cancel_authority: None,
+            milestone_authority: None,
+            sponsor: Some(vesting_program::Sponsor { deposit, per_claim }),
+        };
+        let r = deliver(
+            s,
+            Some(Actor::new(CREATOR, V)),
+            true,
+            &[],
+            borsh::to_vec(&Internal::Create(params)).unwrap(),
+        );
+        let pending = state_of(&r, &[]);
+        let reply = deliver(
+            s,
+            Some(clock::clock_actor()),
+            false,
+            &pending,
+            borsh::to_vec(&clock::Reply::Timestamp(1_000)).unwrap(),
+        );
+        (s, state_of(&reply, &pending))
+    };
+
+    let native_transfers_from = |r: &Response, s: AccountId| -> Vec<(AccountId, u128)> {
+        r.sync_messages
+            .iter()
+            .filter(|m| m.to == Actor::new(s, native_token::NATIVE_TOKEN_PROGRAM_ID))
+            .map(|m| {
+                let native_token::Message::Transfer { to, amount } =
+                    borsh::from_slice(&m.message).expect("native transfer")
+                else {
+                    panic!("expected native transfer");
+                };
+                (to, amount)
+            })
+            .collect()
+    };
+
+    // Part A: repeated `to_private: true` claims to a signed public account (BENE) never draw
+    // more than `deposit`, and `float + draws + refund == deposit` holds at every step.
+    let (s1, mut st1) = make_sponsored([0x71; 32]);
+    let mut draws: u128 = 0;
+    let mut refunds: u128 = 0;
+    for as_of in [2_000u64, 3_000, 4_000, 5_000, 11_000] {
+        let r = deliver(
+            s1,
+            Some(Actor::new(BENE, V)),
+            false,
+            &st1,
+            borsh::to_vec(&Internal::ClaimAsOf {
+                to: BENE,
+                to_private: true,
+                as_of,
+            })
+            .unwrap(),
+        );
+        for (to, amt) in native_transfers_from(&r, s1) {
+            if to == BENE {
+                draws += amt;
+            } else if to == CREATOR {
+                refunds += amt;
+            }
+        }
+        st1 = state_of(&r, &st1);
+        let decoded = ScheduleState::try_from_slice(&st1).unwrap();
+        assert!(draws <= deposit, "draws {draws} exceeded deposit {deposit}");
+        assert_eq!(
+            decoded.float + draws + refunds,
+            deposit,
+            "float conservation violated at as_of={as_of}"
+        );
+    }
+    assert_eq!(draws, deposit, "350 + 350 + 300 exhausts deposit 1000");
+    assert_eq!(refunds, 0);
+
+    // Part B: cancel with unclaimed vested tokens leaves the float in escrow (V-04) until the
+    // final claim empties `claimable_ever`, at which point the remainder returns to CREATOR.
+    let (s2, st2) = make_sponsored([0x72; 32]);
+    let r_claim1 = deliver(
+        s2,
+        Some(Actor::new(BENE, V)),
+        false,
+        &st2,
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: BENE,
+            to_private: true,
+            as_of: 3_000,
+        })
+        .unwrap(),
+    );
+    let draw1: u128 = native_transfers_from(&r_claim1, s2)
+        .into_iter()
+        .filter(|(to, _)| *to == BENE)
+        .map(|(_, a)| a)
+        .sum();
+    assert_eq!(draw1, 350);
+    let st2 = state_of(&r_claim1, &st2);
+
+    // Cancel at 6_000: 5_000 vested, 2_000 claimed -> 3_000 remains claimable -> float stays put!
+    let (st2, r_cancel) = at_clock(s2, &st2, CREATOR, Op::Cancel, 6_000);
+    assert!(
+        native_transfers_from(&r_cancel, s2).is_empty(),
+        "V-04: float is NOT refunded on cancel while vested tokens remain unclaimed"
+    );
+    let after_cancel = ScheduleState::try_from_slice(&st2).unwrap();
+    assert_eq!(after_cancel.float, 650);
+    assert_eq!(after_cancel.float + draw1, deposit);
+
+    // Final public claim of remaining 3_000 vested tokens triggers the 650 float refund to CREATOR.
+    let r_final = deliver(
+        s2,
+        Some(Actor::new(BENE, V)),
+        false,
+        &st2,
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: BENE,
+            to_private: false,
+            as_of: 6_000,
+        })
+        .unwrap(),
+    );
+    let refund_to_creator: u128 = native_transfers_from(&r_final, s2)
+        .into_iter()
+        .filter(|(to, _)| *to == CREATOR)
+        .map(|(_, a)| a)
+        .sum();
+    assert_eq!(refund_to_creator, 650);
+    let final_state = ScheduleState::try_from_slice(&state_of(&r_final, &st2)).unwrap();
+    assert_eq!(final_state.float, 0);
+    assert_eq!(final_state.float + draw1 + refund_to_creator, deposit);
+}
+
+/// V-15 #7: documents the deployed program's V-05 behaviour when `to == S` (no on-chain sink
+/// check): `claimed` advances and the payout transfer is addressed back to `S` itself. SDK and
+/// CLI guard against this off-chain until a future program version enforces `to != S`.
+#[test]
+fn v15_program_level_claim_to_schedule_own_account_documents_v05() {
+    let (s, state, _) = create(
+        ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        10_000,
+        false,
+    );
+    let r = deliver(
+        s,
+        Some(Actor::new(BENE, V)),
+        false,
+        &state,
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: s,
+            to_private: false,
+            as_of: 6_000,
+        })
+        .unwrap(),
+    );
+    let post = ScheduleState::try_from_slice(&state_of(&r, &state))
+        .unwrap()
+        .schedule
+        .unwrap();
+    assert_eq!(post.claimed, 5_000);
+    let native_token::Message::Transfer { to, amount } =
+        borsh::from_slice(&r.sync_messages[0].message).unwrap()
+    else {
+        panic!("expected native transfer");
+    };
+    assert_eq!(to, s);
+    assert_eq!(amount, 5_000);
+}
+
+/// V-15 #8: documents V-10 at program level — the creator can call `MakeIrrevocable` even when a
+/// separate `cancel_authority` was nominated, permanently removing that authority's right to cancel.
+#[test]
+fn v15_creator_can_make_irrevocable_with_separate_cancel_authority_documents_v10() {
+    let nonce = [0x78; 32];
+    let s = schedule_address(&V, &CREATOR, &nonce);
+    let params = NewSchedule {
+        nonce,
+        beneficiary: BENE,
+        asset: Asset::Native,
+        total: 10_000,
+        kind: ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        cancelable: Some(true),
+        transferable: Some(false),
+        cancel_authority: Some(BENE2),
+        milestone_authority: None,
+        sponsor: None,
+    };
+    let r = deliver(
+        s,
+        Some(Actor::new(CREATOR, V)),
+        true,
+        &[],
+        borsh::to_vec(&Internal::Create(params)).unwrap(),
+    );
+    let pending = state_of(&r, &[]);
+    let reply = deliver(
+        s,
+        Some(clock::clock_actor()),
+        false,
+        &pending,
+        borsh::to_vec(&clock::Reply::Timestamp(1_000)).unwrap(),
+    );
+    let state = state_of(&reply, &pending);
+
+    // Creator (not BENE2) calls MakeIrrevocable and succeeds.
+    let (state, irrev_r) = at_clock(s, &state, CREATOR, Op::MakeIrrevocable, 2_000);
+    assert!(matches!(
+        one_event(&irrev_r, s),
+        Event::MadeIrrevocable { at: 2_000 }
+    ));
+
+    // Nominated cancel authority BENE2 can no longer cancel (code 14: NotCancelable).
+    let cancel_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        at_clock(s, &state, BENE2, Op::Cancel, 3_000)
+    }));
+    assert!(
+        cancel_attempt.is_err(),
+        "cancel authority must be refused after creator made schedule irrevocable"
+    );
+}
+
+/// V-06 (open, needs a sequencer test): builds a `ClaimAsOf` transaction WITHOUT declaring the
+/// recipient's escrow actor `(to, T)` / `(to, native)`.
+///
+/// The in-process `program/tests` harness invokes `vesting_program::handle()` directly and does
+/// not run LEZ's `lee` state-machine executor, async-message promotion, or recovery-binding check
+/// (`LEZ:lee/state_machine/src/validated_state_diff/mod.rs:598-607`). Settling V-06 requires
+/// submitting this hand-built transaction to a real LEZ v0.4.1 standalone sequencer:
+/// 1. once with an unbound destination account (asserting whether the tx reverts with `claimed`
+///    unchanged, or publishes a pending credit), and
+/// 2. once with a bound destination holding another token (asserting whether the tx reverts or
+///    leaves an unclaimable published credit).
+#[test]
+#[ignore = "open, needs a sequencer test: program/tests runs vesting_program::handle() directly without LEZ's lee executor, async-credit promotion, or recovery-binding rules"]
+fn v06_claim_without_declared_recipient_actor_needs_sequencer_executor() {
+    let token_program = AccountId::new([0xBB; 32]);
+    let definition = AccountId::new([0xCC; 32]);
+    let undeclared_recipient = AccountId::new([0xEE; 32]);
+    let (s, state) = create_with(
+        [0x76; 32],
+        BENE,
+        Asset::Token {
+            program: token_program,
+            definition,
+        },
+        ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        10_000,
+    );
+
+    // Build the exact ClaimAsOf instruction payload that a hand-built tx would send with only
+    // [(BENE, V), (s, V), (s, token_program), (config_address(&V), V)] — omitting
+    // `(undeclared_recipient, token_program)`.
+    let _msg = borsh::to_vec(&Instruction::ClaimAsOf {
+        schedule: s,
+        to: undeclared_recipient,
+        to_private: false,
+        as_of: 6_000,
+    })
+    .unwrap();
+    let _initial_state = state;
+    unimplemented!(
+        "run against a real LEZ v0.4.1 sequencer (omitting `(to, T)` from declared actors) and assert whether the tx reverts with `claimed == 0` or publishes a pending async credit"
+    );
+}

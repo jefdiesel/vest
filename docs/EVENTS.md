@@ -83,14 +83,15 @@ rebuild the whole schedule from this event alone.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `amount` | `Amount` | Tokens released by this claim. |
-| `to_private` | `bool` | `true` when claimed to a private (shielded) account. |
+| `to_private` | `bool` | Claimant-declared flag from `ClaimAsOf` (intended to be `true` for a private destination; the program cannot prove whether the 32-byte destination is a blinded private alias or a public account, so indexers must not treat this flag as proof of shielding, and on native schedules it has no on-chain effect). |
 | `claimed_total` | `Amount` | Running total claimed from this schedule after the claim. |
 | `at` | `Timestamp` | Effective time of the claim. |
 
 Total size: 1 + 16 + 1 + 16 + 8 = **42 bytes**.
 
-Observers can see the claim amount and timestamp, but not which private
-account received the tokens when `to_private` is `true`.
+Observers can see the claim amount and timestamp, but when the claimant uses a
+one-time blinded alias (as Vest's SDK does when `to_private` is `true`),
+observers cannot tell which private account received the tokens.
 
 ### 2 — `Cancelled`
 

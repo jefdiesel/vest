@@ -28,6 +28,11 @@ pub struct PendingSend {
     /// (`TX_FINALITY_DEPTH` blocks deep). Cleared back to `None` if the block is un-done.
     #[serde(default)]
     pub included_block: Option<u64>,
+    /// True after the person pressed "Stop waiting here" (after 3+ minutes without block
+    /// inclusion): unlocks the rest of Vest while keeping this record alive so the result still
+    /// appears if it lands and the same action stays blocked until inclusion or nonce reuse.
+    #[serde(default)]
+    pub detached: bool,
     pub wallet_dir: String,
     pub network_rpc: String,
     pub schedule_id: Option<u64>,
@@ -149,6 +154,31 @@ pub fn set_included_block(
         let same_hash = tx_hash.is_some_and(|h| !h.is_empty() && r.tx_hash == h);
         if (same_job || same_hash) && r.included_block != block {
             r.included_block = block;
+            changed = true;
+        }
+    }
+    if changed {
+        save_unlocked(dir, &records)?;
+    }
+    Ok(())
+}
+
+/// Mark a persisted pending send as detached ("Stop waiting here") so it stays detached across
+/// restarts while still tracking inclusion and blocking a duplicate send of the same action.
+pub fn set_detached(
+    dir: &Path,
+    job_id: &str,
+    tx_hash: Option<&str>,
+    detached: bool,
+) -> Result<(), String> {
+    let _guard = FILE_LOCK.lock().ok();
+    let mut records = load_unlocked(dir);
+    let mut changed = false;
+    for r in &mut records {
+        let same_job = !job_id.is_empty() && r.job_id == job_id;
+        let same_hash = tx_hash.is_some_and(|h| !h.is_empty() && r.tx_hash == h);
+        if (same_job || same_hash) && r.detached != detached {
+            r.detached = detached;
             changed = true;
         }
     }

@@ -53,9 +53,11 @@ wait_claimable() { # id: until the chain says something is claimable
 
 echo "== setup in $W"
 if [ -z "${CREATOR:-}" ]; then
+  [ -f "$WC/storage.json" ] || c wallet init --allow-empty-password > "$W/init-creator.out" 2>&1 || { cat "$W/init-creator.out"; exit 1; }
   c wallet account import public --secret "$PAYER_KEY" > "$W/import.out" 2>&1 || { cat "$W/import.out"; exit 1; }
   CREATOR=$(b58 Public < "$W/import.out")
 fi
+[ -f "$WB/storage.json" ] || b wallet init --allow-empty-password > "$W/init-bene.out" 2>&1 || { cat "$W/init-bene.out"; exit 1; }
 b wallet check-health > /dev/null 2>&1
 acct() { b wallet account new "$1" 2>&1; }
 # LEZ v0.4.1 public accounts have a 66-hex (33-byte) initial key; funding an unseen account requires --to-initial-key.
@@ -80,11 +82,11 @@ id() { echo "$LAST_OUT" | grep -oE 'created schedule [0-9]+' | head -1 | awk '{p
 echo "== config before init: show-config reports uninitialized; token create fails closed; native still works"
 NOW=$(nowms)
 r show-config-uninit ok c "${common[@]}" show-config
-r create-token-before-config fail c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000))
+r create-token-before-config fail c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000)) --yes
 
 echo "== native linear: public claim, private claim into a fresh account"
 NOW=$(nowms)
-r create-linear ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 500000000 --kind linear --start $((NOW-60000)) --end $((NOW+120000)); L=$(id)
+r create-linear ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 500000000 --kind linear --start $((NOW-60000)) --end $((NOW+120000)) --yes; L=$(id)
 r summary-public ok fee_ok b "${common[@]}" summary "$L"
 r claim-public ok b "${common[@]}" claim "$L" --yes
 r claim-private-public-target fail b "${common[@]}" claim "$L" --to-private "$BH" --yes
@@ -94,7 +96,7 @@ r balance-P1 ok b "${common[@]}" balance "$P1H"
 
 echo "== cliff: refused before, claimed after; cancel refunds, vested stays claimable"
 NOW=$(nowms)
-r create-cliff ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 10000000 --kind cliff-linear --start $((NOW-10000)) --cliff $((NOW+40000)) --end $((NOW+600000)); K=$(id)
+r create-cliff ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 10000000 --kind cliff-linear --start $((NOW-10000)) --cliff $((NOW+40000)) --end $((NOW+600000)) --yes; K=$(id)
 r claim-before-cliff fail b "${common[@]}" claim "$K" --yes
 wait_claimable "$K"
 r claim-after-cliff ok b "${common[@]}" claim "$K" --yes
@@ -104,7 +106,7 @@ r claim-after-cancel ok b "${common[@]}" claim "$K" --yes
 r show-cancelled ok b "${common[@]}" show "$K"
 
 echo "== milestone: signal, idempotency, irrevocable, transfer"
-r create-milestone ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 5000000 --kind milestone --tranche 3000000 --tranche 2000000 --transferable true; M=$(id)
+r create-milestone ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 5000000 --kind milestone --tranche 3000000 --tranche 2000000 --transferable true --yes; M=$(id)
 r claim-before-signal fail b "${common[@]}" claim "$M" --yes
 r signal-0 ok c "${common[@]}" signal-milestone "$M" 0 --as-account "$C"
 r signal-0-again fail c "${common[@]}" signal-milestone "$M" 0 --as-account "$C"
@@ -117,7 +119,7 @@ r claim-old-beneficiary fail b "${common[@]}" claim "$M" --as-account "$BH" --ye
 r claim-new-beneficiary ok b "${common[@]}" claim "$M" --as-account "$B2H" --yes
 
 echo "== separate authorities: only they cancel and signal; the refund still goes to the creator"
-r create-authorities ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 4000000 --kind milestone --tranche 1000000 --tranche 3000000 --cancel-authority "$B2H" --milestone-authority "$B2H"; A=$(id)
+r create-authorities ok c "${common[@]}" create --creator "$C" --beneficiary "$BH" --token $ZERO --total 4000000 --kind milestone --tranche 1000000 --tranche 3000000 --cancel-authority "$B2H" --milestone-authority "$B2H" --yes; A=$(id)
 r signal-by-creator fail c "${common[@]}" signal-milestone "$A" 0 --as-account "$C"
 r signal-by-authority ok b "${common[@]}" signal-milestone "$A" 0 --as-account "$B2H"
 r cancel-by-creator fail c "${common[@]}" cancel "$A" --as-account "$C"
@@ -136,7 +138,7 @@ print(json.dumps([
   {"creator": c, "beneficiary": b, "token": z, "total": "3000000", "kind": {"type": "milestone", "tranches": ["1000000", "2000000"]}},
 ]))
 PY
-r create-batch ok c "${common[@]}" create-batch "$W/batch.json"
+r create-batch ok c "${common[@]}" create-batch "$W/batch.json" --yes
 
 echo "== config init (write-once by header key) and canonical token enforcement"
 r init-config-non-header fail c "${common[@]}" init-config --payer "$C" --as-account "$C"
@@ -149,7 +151,7 @@ r show-config ok c "${common[@]}" show-config
 
 echo "== token: escrow holding, public claim, private claim into a fresh account (sponsored), cancel"
 NOW=$(nowms)
-r create-token ok c "${common[@]}" --sponsor-deposit 30000000 --sponsor-per-claim 12000000 create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 600000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000)); T=$(id)
+r create-token ok c "${common[@]}" --sponsor-deposit 30000000 --sponsor-per-claim 12000000 create --creator "$C" --beneficiary "$BH" --token "$DEF" --total 600000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000)) --yes; T=$(id)
 r claim-token-public ok b "${common[@]}" claim "$T" --yes
 r summary-token-private ok fee_ok b "${common[@]}" summary "$T" --to-private "$P2H"
 r claim-token-private ok ${PROVE:-} "$V" --network "$RPC" --wallet "$WB" "${common[@]}" claim "$T" --to-private "$P2H" --yes
@@ -162,7 +164,7 @@ echo "== rogue token program: second token program is refused"
 r deploy-token-rogue ok c deploy --elf "$TOKEN_ELF" --payer "$C"; TP2=$(echo "$LAST_OUT" | sed -n 's/^program //p')
 r token-new-rogue ok c --program "$VP" --token-program "$TP2" --lez-map "$MAP" token-new --holder "$C" --supply 1000000000000; DEF2=$(echo "$LAST_OUT" | sed -n 's/^definition //p')
 NOW=$(nowms)
-r create-token-rogue fail c --program "$VP" --token-program "$TP2" --lez-map "$MAP" ${clock[@]+"${clock[@]}"} create --creator "$C" --beneficiary "$BH" --token "$DEF2" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000))
+r create-token-rogue fail c --program "$VP" --token-program "$TP2" --lez-map "$MAP" ${clock[@]+"${clock[@]}"} create --creator "$C" --beneficiary "$BH" --token "$DEF2" --total 1000000 --kind linear --start $((NOW-60000)) --end $((NOW+600000)) --yes
 
 echo "== done (fail=$fail); log $W/log.txt"
 exit $fail

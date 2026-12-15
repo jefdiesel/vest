@@ -78,8 +78,21 @@ pub fn is_response_too_big(err: &str) -> bool {
         || lower.contains("too large")
 }
 
+/// Extract the on-chain schedule id (`u64`) embedded in a structured `ScheduleState.nonce`
+/// (bytes 25..=32 of the Borsh `ScheduleState` record, i.e. `nonce[24..32]` little-endian).
+/// Structured nonces produced by the CLI/SDK write a tag (up to 16 bytes) at `nonce[0..16]`,
+/// zeros at `nonce[16..24]`, and `id.to_le_bytes()` at `nonce[24..32]`. Random 32-byte nonces
+/// (e.g. from Names Wallet `random_nonce()`) have non-zero bytes in `nonce[16..24]` and return `None`.
+pub fn chain_id_from_nonce(nonce: &[u8; 32]) -> Option<u64> {
+    if nonce[16..24] != [0u8; 8] {
+        return None;
+    }
+    let bytes: [u8; 8] = nonce[24..32].try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 /// What the scan remembers of one schedule account.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Known {
     /// hex(borsh(Schedule)) as last read.
     pub schedule: String,
@@ -90,12 +103,36 @@ pub struct Known {
     pub token_program: Option<String>,
     /// The block whose transaction made the scan read it last.
     pub block: u64,
+    /// hex(ScheduleState.nonce) (32 bytes) when read from on-chain state.
+    #[serde(default)]
+    pub nonce: Option<String>,
+    /// On-chain schedule id decoded from `ScheduleState.nonce[24..32]` when structured.
+    #[serde(default)]
+    pub chain_id: Option<u64>,
+    /// True once `chain_id` has been read from on-chain `ScheduleState` (older scan files default
+    /// to `false` so one lazy background backfill pass populates `chain_id`).
+    #[serde(default)]
+    pub chain_id_checked: bool,
+    /// The block at which the module first saw the current `schedule.claimed` amount (when
+    /// `claimed > 0`). Used as a 6-block finality fallback when no pending-send record is present.
+    #[serde(default)]
+    pub claimed_seen_block: Option<u64>,
 }
 
 impl Known {
     pub fn decoded(&self) -> Option<Schedule> {
         let bytes = hex::decode(&self.schedule).ok()?;
         borsh::from_slice(&bytes).ok()
+    }
+
+    /// Return `chain_id`, decoding it from cached `nonce` bytes if `chain_id` wasn't saved yet.
+    pub fn effective_chain_id(&self) -> Option<u64> {
+        if self.chain_id.is_some() {
+            return self.chain_id;
+        }
+        let hex_nonce = self.nonce.as_deref()?;
+        let bytes: [u8; 32] = hex::decode(hex_nonce).ok()?.try_into().ok()?;
+        chain_id_from_nonce(&bytes)
     }
 
     /// True for native LEZ schedules, or token schedules whose token program equals `canonical`.
@@ -676,6 +713,7 @@ pub fn incoming_row_named(
         None
     };
     Some(json!({
+        "chain_id": known.effective_chain_id(),
         "address": hex::encode(address),
         "address_base58": base58(address),
         "creator": hex::encode(s.creator),
@@ -703,11 +741,17 @@ pub fn known_of(state: &ScheduleState, block: u64) -> Option<Known> {
         Asset::Native => (true, None),
         Asset::Token { program, .. } => (false, Some(base58(program.value()))),
     };
+    let chain_id = chain_id_from_nonce(&state.nonce);
+    let claimed_seen_block = (schedule.claimed > 0 && block > 0).then_some(block);
     Some(Known {
         schedule: hex::encode(borsh::to_vec(schedule).ok()?),
         native,
         token_program,
         block,
+        nonce: Some(hex::encode(state.nonce)),
+        chain_id,
+        chain_id_checked: true,
+        claimed_seen_block,
     })
 }
 

@@ -40,12 +40,19 @@ Item {
     onInfoChanged: {
         if (info && info.settings && Array.isArray(info.settings.added_tokens) && addedTokens.length === 0)
             addedTokens = Logic.filterAddedTokens(info.settings.added_tokens, info.network ? info.network.token_program : "")
+        maybeResumePendingFinality()
     }
     property real effectiveTime: 0             // `now`: the network's clock
     property real effectiveTimeAt: 0           // this computer's time when effectiveTime was read (countdowns)
     readonly property bool bridgeReady: typeof logos !== "undefined" && !!logos.callModule
     readonly property bool chainOpen: info !== null && info.connected === true
-    onChainOpenChanged: if (chainOpen) startScan()
+    onChainOpenChanged: {
+        if (chainOpen) {
+            startScan()
+            maybeResumePendingFinality()
+            kickPendingPoll()
+        }
+    }
 
     // ── Signer seam: Names Wallet (default) or a local LEZ wallet folder ───────────
     property string namesInstallState: "unknown" // "unknown" | "installed" | "not_installed"
@@ -73,7 +80,11 @@ Item {
     readonly property bool walletFolderLocked: walletFolderMode && !walletFolderOpen && info.wallet_locked === true
     // "" (read-only) | "names" | "wallet"
     readonly property string activeSigner: walletFolderOpen ? "wallet" : (namesState === "connected" && !walletFolderMode ? "names" : "")
-    onActiveSignerChanged: newFound = []
+    onActiveSignerChanged: {
+        newFound = []
+        maybeResumePendingFinality()
+        kickPendingPoll()
+    }
     readonly property bool hasSigner: activeSigner !== ""
     onHasSignerChanged: { newFound = []; invalidateReceiverDest(hasSigner) }
     function isWalletSigner() { return activeSigner === "wallet" }
@@ -89,6 +100,9 @@ Item {
     property bool walletProvingResumeInFlight: false
     property int walletProvingResumeTries: 0
     property var walletSendJob: null           // {token, job, pendingStart, kind, workingOn, resultAt, resultFor, scheduleId, startedAt, startSentAt, pollNote, pollFailures, idleHits, sentValues, onDone, onFailed, fallbackError}
+    property var detachedWalletSends: []       // wallet-folder sends detached via "Stop waiting here"
+    property var detachedNamesActions: []      // Names Wallet sends detached via "Stop waiting here"
+    property bool pendingActionPollInFlight: false
     property int walletSendTokenSeq: 0
     property bool walletSendResumeChecked: false
     property bool walletSendResumeInFlight: false
@@ -128,11 +142,17 @@ Item {
     onConnectedChanged: {
         if (connected) {
             startScan()
+            maybeResumePendingFinality()
+            kickPendingPoll()
         } else {
             if (!chainOpen) resetScan()
             if (namesState !== "connected" && !walletFolderMode && accountsSent) {
                 accountsSent = false
                 call("set_accounts", ["[]"], function() {})
+            }
+            if (chainOpen) {
+                maybeResumePendingFinality()
+                kickPendingPoll()
             }
         }
     }
@@ -288,12 +308,30 @@ Item {
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
     readonly property bool canReadChain: chainOpen || hasSigner
-    readonly property var pendingClaimState: ({
+    readonly property real currentScanTip: (scan && scan.tip) ? Number(scan.tip) : ((scanSeen && scanSeen.tip) ? Number(scanSeen.tip) : 0)
+    readonly property bool pendingActionResultVisible: pendingAction !== null && !!pendingAction.tx
+        && resultTx === String(pendingAction.tx) && resultLine !== ""
+        && ((resultAt === "claim" && receiving && selected !== null && (resultFor === "" || String(selected.id) === resultFor))
+            || (resultAt === "transfer" && receiving && canWrite && selected !== null && selected.transferable && !Logic.isClosed(selected) && (resultFor === "" || String(selected.id) === resultFor))
+            || (resultAt === "create" && tab === "pay" && connected)
+            || (resultAt === "manage" && tab === "pay" && connected)
+            || (resultAt === "settings" && tab === "settings"))
+    readonly property string pendingSendRefusalText: Logic.pendingSendRefusal({
         walletSendJob: root.walletSendJob,
         walletPrivateJob: root.walletPrivateJob,
         pendingAction: root.pendingAction,
         claimRequest: root.claimRequest,
-        confirm: root.confirm
+        writeRequest: root.writeRequest
+    })
+    readonly property bool pendingSendBlocked: root.pendingSendRefusalText !== ""
+    readonly property var pendingClaimState: ({
+        walletSendJob: root.walletSendJob,
+        walletPrivateJob: root.walletPrivateJob,
+        pendingAction: root.pendingAction,
+        detachedSends: root.detachedWalletSends.concat(root.detachedNamesActions),
+        claimRequest: root.claimRequest,
+        confirm: root.confirm,
+        scanTip: root.currentScanTip
     })
     readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded, pendingClaimState)
     readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pendingClaimState)
@@ -757,7 +795,6 @@ Item {
                 },
                 done: function(v) {
                     root.writeWatch = null
-                    clearPendingNamesRequest()
                     var tx = Logic.requestTx(v)
                     var finishAddToken = function() {
                         call("add_token", [plan.definition], function(r) {
@@ -782,14 +819,17 @@ Item {
                         resultFor = addTargetFor
                         var addWaitNext = "Once it is final (6 blocks), your fixed " + label + " account is ready."
                         say(Logic.sentWaitingLine({ tx: tx }), false, addWaitNext, false, tx, true)
-                        startPendingPoll({ kind: "add_token", scheduleId: addTargetFor, at: addTargetAt, tx: tx, nextWaiting: addWaitNext, onFinal: finishAddToken })
+                        startPendingPoll({ kind: "add_token", scheduleId: addTargetFor, at: addTargetAt, tx: tx, nextWaiting: addWaitNext, source: sheetNow.source, definition: plan.definition, label: label, account: plan.account || "", onFinal: finishAddToken })
                     } else if (v.state === "done") {
+                        clearPendingNamesRequest()
                         finishAddToken()
                     } else if (Logic.isSentWaiting(v)) {
+                        clearPendingNamesRequest()
                         addTokenSheet = null
                         resultAt = sheetNow.source === "pay" ? "create" : (sheetNow.source === "receive" ? "claim" : "settings")
                         say(Logic.sentWaitingLine(v), false, "Once it has landed, your fixed " + label + " account is ready.", false, tx, true)
                     } else {
+                        clearPendingNamesRequest()
                         if (addTokenSheet) {
                             addTokenSheet = Object.assign({}, addTokenSheet, {
                                 working: false,
@@ -1563,6 +1603,8 @@ Item {
             if (!r.ok) { loading = false; if (r.missing) say(r.error, true); return }
             info = r
             fillSettings(r)
+            maybeResumePendingFinality()
+            kickPendingPoll()
             if (r.signer === "wallet") {
                 if (r.wallet_open && Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
                     applyWalletAccounts(r.wallet_accounts)
@@ -1584,6 +1626,10 @@ Item {
         if (chainOpen && !scanBusy) {
             scanProblem = ""
             discoverOnce()
+        }
+        if (chainOpen) {
+            kickPendingPoll()
+            if (detachedNamesActions.length > 0) pollDetachedSends()
         }
     }
 
@@ -1766,87 +1812,113 @@ Item {
         discoverOnce()
     }
 
+    function showBlockedReason(at, forId) {
+        resultAt = String(at || "")
+        resultFor = String(forId || "")
+        lastDetail = ""
+        say(pendingSendRefusalText || Logic.PENDING_SEND_REFUSAL_LINE, true)
+    }
+
+    function isDetachedBlocked(kind, sid, addrOrSched) {
+        var addr = typeof addrOrSched === "string"
+            ? addrOrSched
+            : (addrOrSched ? (addrOrSched.address_base58 || addrOrSched.address || "") : "")
+        return Logic.isActionBlockedByDetached(detachedWalletSends.concat(detachedNamesActions), kind, sid, addr)
+    }
+
     function startPendingPoll(info) {
         pendingPollTimer.stop()
-        pendingAction = Object.assign({
+        pendingActionPollInFlight = false
+        var nowMs = Date.now()
+        var merged = Object.assign({
             tries: 0,
             includedBlock: 0,
             confirmations: 0,
-            finalityDepth: Logic.TX_FINALITY_DEPTH
+            finalityDepth: Logic.TX_FINALITY_DEPTH,
+            startedAt: nowMs,
+            submittedAt: nowMs,
+            includedAt: 0,
+            lastAdvancedAt: nowMs,
+            detached: false
         }, info)
+        if (!merged.startedAt) merged.startedAt = nowMs
+        if (!merged.submittedAt) merged.submittedAt = merged.startedAt
+        if (!merged.lastAdvancedAt) merged.lastAdvancedAt = merged.includedAt || merged.submittedAt
+        if (Number(merged.includedBlock) > 0 && !merged.includedAt) merged.includedAt = merged.submittedAt
+        pendingAction = merged
         failedAction = null
-        if (pendingAction.tx) pollPendingAction()
-        else pendingPollTimer.restart()
+        if (pendingAction.tx) {
+            savePendingNamesAction(pendingAction)
+            kickPendingPoll()
+        } else {
+            pendingPollTimer.restart()
+        }
+    }
+
+    function kickPendingPoll() {
+        if (!pendingAction) { pendingPollTimer.stop(); return }
+        if (Logic.shouldPollPendingAction(pendingAction, chainOpen, pendingActionPollInFlight, hasSigner)) {
+            pendingPollTimer.stop()
+            pollPendingAction()
+        }
     }
 
     function pollPendingAction() {
-        if (!pendingAction || !connected) { pendingPollTimer.stop(); return }
+        if (!pendingAction) { pendingPollTimer.stop(); return }
         if (pendingAction.tx) {
-            var paTx = pendingAction
-            var txHash = String(paTx.tx)
+            if (!chainOpen) { pendingPollTimer.stop(); return }
+            if (pendingActionPollInFlight) return
+            pendingActionPollInFlight = true
+            var txHash = String(pendingAction.tx)
             call("wallet_send_status", ["tx:" + txHash], function(r) {
+                pendingActionPollInFlight = false
                 if (!pendingAction || String(pendingAction.tx || "") !== txHash) return
-                var prevBlock = Number(pendingAction.includedBlock) || 0
-                var outcome = Logic.namesPendingTxOutcome(pendingAction, r)
-                if (outcome.action === "final") {
+                var step = Logic.applyPendingTxPoll(pendingAction, r, Date.now(), root.currentScanTip)
+                if (step.action === "final") {
                     var donePa = pendingAction
                     pendingAction = null
                     pendingPollTimer.stop()
+                    clearPendingNamesRequest()
                     if (donePa.onFinal) {
-                        donePa.onFinal(outcome.block)
+                        donePa.onFinal(step.outcome.block)
                     } else {
+                        var matchedFinal = Logic.findScheduleMatch(schedules, donePa.scheduleId, donePa.scheduleAddress)
                         resultAt = donePa.at
-                        resultFor = donePa.scheduleId || ""
-                        var afterFinal = donePa.scheduleId ? findById(schedules, donePa.scheduleId) : null
-                        say(Logic.confirmedLine(donePa.kind, Logic.cancelRefund(afterFinal), donePa.tx), false, Logic.nextLine(donePa.kind, { isPrivate: !!donePa.isPrivate, allClaimed: donePa.kind === "claim" && Logic.isFullyClaimed(afterFinal) }), false, donePa.tx, true)
+                        resultFor = matchedFinal ? String(matchedFinal.id) : (donePa.scheduleId || "")
+                        say(Logic.confirmedLine(donePa.kind, Logic.cancelRefund(matchedFinal), donePa.tx), false, Logic.nextLine(donePa.kind, { isPrivate: !!donePa.isPrivate, allClaimed: donePa.kind === "claim" && Logic.isFullyClaimed(matchedFinal) }), false, donePa.tx, true)
                         readChain(true)
                     }
                     return
                 }
-                if (outcome.action === "reverted") {
+                if (step.action === "reverted") {
                     var revPa = pendingAction
                     pendingAction = null
                     pendingPollTimer.stop()
+                    clearPendingNamesRequest()
                     resultAt = revPa.at
                     resultFor = revPa.scheduleId || ""
                     say("The transaction was reverted on the network. Nothing changed.", true, "", false, "", true)
                     readChain(true)
                     return
                 }
-                if (outcome.action === "included") {
-                    pendingAction = Object.assign({}, pendingAction, {
-                        includedBlock: outcome.block,
-                        confirmations: outcome.confirmations,
-                        finalityDepth: outcome.finalityDepth
-                    })
-                    if (outcome.changed) {
-                        resultAt = pendingAction.at
-                        resultFor = pendingAction.scheduleId || ""
-                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
-                    }
-                    if (outcome.block !== prevBlock) readChain(true)
-                    if (connected) pendingPollTimer.restart()
-                    return
+                pendingAction = step.next
+                if (step.action === "included" && step.outcome.changed) {
+                    savePendingNamesAction(pendingAction)
+                    resultAt = pendingAction.at
+                    resultFor = pendingAction.scheduleId || ""
+                    say(step.statusLine, false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
+                } else if (step.action === "pending" && step.outcome.reorged) {
+                    savePendingNamesAction(pendingAction)
+                    resultAt = pendingAction.at
+                    resultFor = pendingAction.scheduleId || ""
+                    say(step.statusLine, false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
                 }
-                if (outcome.action === "pending") {
-                    if (outcome.reorged) {
-                        pendingAction = Object.assign({}, pendingAction, {
-                            includedBlock: 0,
-                            confirmations: 0,
-                            finalityDepth: outcome.finalityDepth
-                        })
-                        resultAt = pendingAction.at
-                        resultFor = pendingAction.scheduleId || ""
-                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
-                        readChain(true)
-                    }
-                    if (connected) pendingPollTimer.restart()
-                    return
-                }
-                if (connected) pendingPollTimer.restart()
+                if (step.needsListRefresh) readChain(true)
+                if (chainOpen && step.keepPolling) pendingPollTimer.restart()
             }, 30000)
             return
         }
+        if (!connected) { pendingPollTimer.stop(); return }
         if (pendingAction.tries >= 36) { pendingPollTimer.stop(); return }
         pendingAction.tries += 1
         if (pendingAction.kind === "create" && pendingAction.scheduleAddress) {
@@ -1860,7 +1932,11 @@ Item {
                     resultAt = "create"
                     resultFor = ""
                     var createdCode = Logic.scheduleCodeShort(pa.scheduleAddress)
-                    say("Created schedule " + imp.id + (createdCode ? " · " + createdCode : "") + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: imp.id, code: pa.scheduleAddress }), false, pa.tx, true)
+                    var createdChainId = imp.chain_id !== undefined && imp.chain_id !== null ? imp.chain_id : ""
+                    var createdLabel = createdChainId !== ""
+                        ? "schedule " + createdChainId + (createdCode ? " · " + createdCode : "")
+                        : (createdCode ? "schedule " + createdCode : "the schedule")
+                    say("Created " + createdLabel + (pa.tx ? " · transaction " + Logic.short(pa.tx) : "") + ".", false, Logic.nextLine("create", { id: createdChainId, code: pa.scheduleAddress }), false, pa.tx, true)
                     readChain(true)
                 } else if (connected && pa.tries < 36) {
                     pendingPollTimer.restart()
@@ -1887,7 +1963,10 @@ Item {
         listLoadedOnce = false
         stopBalanceRetry()
         pendingPollTimer.stop()
+        pendingActionPollInFlight = false
         pendingAction = null
+        detachedWalletSends = []
+        detachedNamesActions = []
         failedAction = null
         sheet = null
         privateClaimGen += 1
@@ -1998,6 +2077,9 @@ Item {
             // every 30 s while it runs (each read asks the chain for every schedule). Also reload if
             // the disk scan already has known schedules while the view has not loaded a list yet.
             if (Logic.scanNeedsListReload(r, schedules.length, hasSigner, listLoadedOnce)) scanFoundUnread = true
+            if (r.ok && Number(r.tip) > 0 && schedules.some(function(sc) { return Logic.claimChainUnconfirmed(sc) && Number(r.tip) > Number(sc.chain_tip || 0) })) {
+                scanFoundUnread = true
+            }
             if (scanFoundUnread && (r.done || !r.ok || Date.now() - scanReadAt > 30000)) {
                 scanFoundUnread = false
                 scanReadAt = Date.now()
@@ -2029,8 +2111,18 @@ Item {
             scanFailures = 0
             scanFirstFailureAt = 0
             scanProblem = ""
+            var prevScanTip = scan && scan.tip ? Number(scan.tip) : 0
             scan = r
             if (r.tip) scanSeen = r
+            if (r.tip && Number(r.tip) !== prevScanTip) {
+                if (pendingAction !== null && pendingAction.tx) {
+                    if (resultTx === String(pendingAction.tx)) {
+                        resultLine = Logic.namesPendingStatusLine(pendingAction, Number(r.tip))
+                    }
+                    kickPendingPoll()
+                }
+                if (detachedNamesActions.length > 0) pollDetachedSends()
+            }
             skippedNonCanonical = r.skipped_non_canonical || []
             if (cGen === connGen && hasSigner && r["new"] && r["new"].length)
                 newFound = Logic.mergeNewFound(newFound, r["new"], schedules, {
@@ -2040,13 +2132,15 @@ Item {
                     listLoadedOnce: listLoadedOnce,
                     activeSignerAccounts: activeSignerAccounts
                 })
-            if (r.done) {
+            if (r.done && !(Number(r.chain_id_backfill_pending) > 0)) {
                 scanDone = true
                 if (pendingPollDueKind !== "") runNextBackgroundTurn()
             } else if (pendingPollDueKind !== "") {
+                if (r.done) scanDone = true
                 scanDeferred = true
                 runNextBackgroundTurn()
             } else {
+                if (r.done) scanDone = true
                 scanNextTimer.restart()
             }
         }, 120000)
@@ -2226,6 +2320,7 @@ Item {
         resultAt = "import"
         resultFor = ""
         lastDetail = ""
+        if (pendingSendBlocked) { showBlockedReason("import", ""); return }
         var a = Logic.parseScheduleCode(importField.text)
         if (!a.ok) { say("Paste the schedule code the person paying you sent.", true); return }
         var existing = Logic.findScheduleByCode(schedules, importField.text)
@@ -2380,11 +2475,258 @@ Item {
         call("configure", [JSON.stringify({ pending_names_request: kept })], function(r) { if (r.network) info = r })
     }
 
+    function savePendingNamesAction(pa) {
+        var kept = Logic.serializePendingNamesAction(pa)
+        if (kept === "" || kept === lastSavedNamesRequest) return
+        lastSavedNamesRequest = kept
+        call("configure", [JSON.stringify({ pending_names_request: kept })], function(r) { if (r.network) info = r })
+    }
+
     function clearPendingNamesRequest() {
         var cur = info && info.settings && info.settings.pending_names_request ? String(info.settings.pending_names_request) : ""
         if (cur === "" && lastSavedNamesRequest === "") return
         lastSavedNamesRequest = ""
         call("configure", [JSON.stringify({ pending_names_request: "" })], function(r) { if (r.network) info = r })
+    }
+
+    function buildResumedFinalityHandler(pa) {
+        var tx = String(pa.tx || "")
+        var sid = String(pa.scheduleId || "")
+        if (pa.kind === "setup") {
+            var tokLabel = pa.tokenName || "token"
+            return function() {
+                root.resultAt = "claim"
+                root.resultFor = sid
+                root.setupDone = { id: sid, tokenLabel: tokLabel, tx: tx, account: pa.ataAccount || "", line: Logic.setupDoneLine(pa.needsAtaSetup && pa.ataAccount ? Logic.short(pa.ataAccount) : Logic.labelled(pa.destAccount, root.names), tokLabel) }
+                root.say((pa.needsAtaSetup ? "Your fixed " + tokLabel + " account" : "Your " + tokLabel + " holding") + " is set up" + (tx ? " · transaction " + Logic.short(tx) : "") + ". Checking the claim…", false, "", false, tx, true)
+                root.invalidateReceiverDest(true)
+                root.readTokenHoldings()
+                if (root.selected && String(root.selected.id) === sid) root.beginClaim()
+            }
+        }
+        if (pa.kind === "claim") {
+            return function() {
+                var matched = Logic.findScheduleMatch(root.schedules, sid, pa.scheduleAddress)
+                var matchId = matched ? String(matched.id) : sid
+                root.failedAction = null
+                root.setupDone = null
+                root.resultAt = "claim"
+                root.resultFor = matchId
+                if (matchId !== "") root.applyImmediateClaimUpdate(matchId, { amount: pa.amount || "", claimed_total: "" })
+                var claimText = pa.isPrivate
+                    ? "Claimed " + (pa.amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + "."
+                    : "Claimed " + (pa.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + "."
+                root.say(claimText, false, Logic.nextLine("claim", { isPrivate: !!pa.isPrivate, toLabel: pa.isPrivate ? "" : Logic.claimResultToLabel(pa, root.names), native: !pa.isToken, allClaimed: !!pa.allClaimed }), false, tx, true)
+                root.refresh()
+            }
+        }
+        if (pa.kind === "add_token") {
+            var addLbl = pa.label || "token"
+            return function() {
+                root.resultAt = pa.at || "settings"
+                root.resultFor = sid
+                if (pa.definition) {
+                    call("add_token", [pa.definition], function(r) {
+                        if (r && r.ok && Array.isArray(r.added_tokens)) addedTokens = r.added_tokens
+                        root.say("Set up " + addLbl + (pa.account ? " at " + Logic.short(pa.account) : "") + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                        root.readTokenHoldings()
+                    }, 30000)
+                } else {
+                    root.say("Set up " + addLbl + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                    root.readTokenHoldings()
+                }
+            }
+        }
+        return function() {
+            root.resultAt = pa.at || ""
+            root.resultFor = sid
+            root.failedAction = null
+            var afterFinal = sid !== "" ? findById(schedules, sid) : null
+            root.say(Logic.confirmedLine(pa.actionKind || pa.kind || "write", Logic.cancelRefund(afterFinal), tx), false, "", false, tx, true)
+            root.readTokenHoldings()
+            root.refresh()
+        }
+    }
+
+    function detachPendingAction() {
+        if (!pendingAction || !pendingAction.tx) return
+        var det = Object.assign({}, pendingAction, { detached: true })
+        pendingAction = null
+        pendingPollTimer.stop()
+        detachedNamesActions = detachedNamesActions.filter(function(item) {
+            return String(item.tx || "") !== String(det.tx || "")
+        }).concat([det])
+        savePendingNamesAction(det)
+        busy = false
+        workingOn = ""
+        resultAt = det.at || ""
+        resultFor = det.scheduleId || ""
+        say("Stopped waiting here. " + Logic.STOP_WAITING_NOTE, false, "", false, det.tx, true)
+        detachedPollTimer.restart()
+    }
+
+    function detachCurrentSend(job) {
+        if (!job || !job.job) return
+        var jobId = String(job.job)
+        var isPriv = walletPrivateJob !== null && String(walletPrivateJob.job || "") === jobId
+        var snapshot = Object.assign({}, job, {
+            kind: isPriv ? "claim_private" : String(job.kind || ""),
+            detached: true
+        })
+        call("wallet_send_status", ["detach:" + jobId], function(r) {
+            if (isPriv) {
+                walletPrivatePollTimer.stop()
+                walletPrivateJob = null
+            } else if (walletSendJob !== null && String(walletSendJob.job || "") === jobId) {
+                walletSendPollTimer.stop()
+                walletSendJob = null
+            }
+            pendingPollInFlight = false
+            pendingPollDueKind = ""
+            busy = false
+            workingOn = ""
+            if (snapshot.kind === "claim" || snapshot.kind === "claim_private") confirm = null
+            if (snapshot.kind === "add_token") addTokenSheet = null
+            detachedWalletSends = detachedWalletSends.filter(function(item) {
+                return String(item.job || "") !== jobId
+            }).concat([snapshot])
+            resultAt = snapshot.resultAt || ""
+            resultFor = snapshot.resultFor || ""
+            say("Stopped waiting here. " + Logic.STOP_WAITING_NOTE, false, "", false, snapshot.txHash || "", true)
+            detachedPollTimer.restart()
+            Qt.callLater(root.runNextBackgroundTurn)
+        }, 30000)
+    }
+
+    function pollDetachedSends() {
+        if (!chainOpen) return
+        if (walletFolderOpen) {
+            call("wallet_send_status", ["detached"], function(r) {
+                if (!r || !r.ok || !Array.isArray(r.jobs)) return
+                var stillRunning = []
+                for (var i = 0; i < r.jobs.length; i++) {
+                    var item = r.jobs[i]
+                    if (!item || !item.job) continue
+                    var st = String(item.state || item.status || "")
+                    var existing = null
+                    for (var k = 0; k < detachedWalletSends.length; k++) {
+                        if (String(detachedWalletSends[k].job || "") === String(item.job)) { existing = detachedWalletSends[k]; break }
+                    }
+                    if (st === "done" || st === "failed") {
+                        var kind = String(item.kind || (existing && existing.kind) || "")
+                        var sid = item.schedule_id !== undefined && item.schedule_id !== null ? String(item.schedule_id) : (existing ? String(existing.scheduleId || "") : "")
+                        var tx = (item.tx_hash ? String(item.tx_hash) : "") || (item.result && item.result.tx && item.result.tx.hash ? String(item.result.tx.hash) : "") || (existing && existing.txHash ? String(existing.txHash) : "")
+                        if (st === "done") {
+                            resultAt = (existing && existing.resultAt) || (kind === "claim" || kind === "claim_private" ? "claim" : (kind === "create" ? "create" : ""))
+                            resultFor = (existing && existing.resultFor) || sid
+                            var resObj = item.result || item
+                            if (existing && existing.onDone) {
+                                existing.onDone(resObj, existing.sentValues || null)
+                            } else if (kind === "claim" || kind === "claim_private") {
+                                if (sid !== "") applyImmediateClaimUpdate(sid, resObj)
+                                say("Claimed" + (resObj.amount_display ? " " + resObj.amount_display : "") + (kind === "claim_private" ? " privately" : "") + Logic.txFeeSuffix(resObj, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                            } else {
+                                say("Transaction confirmed" + Logic.txFeeSuffix(resObj, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, "", false, tx, true)
+                            }
+                            refreshAfterWalletWrite()
+                        } else {
+                            var errText = (item.result && item.result.error) || item.error || "The transaction failed."
+                            resultAt = (existing && existing.resultAt) || ""
+                            resultFor = (existing && existing.resultFor) || sid
+                            say(Logic.mapAlreadyPendingError(errText, item.signer || ""), true, "", false, "", true)
+                            refreshAfterWalletWrite()
+                        }
+                    } else if (st === "running") {
+                        stillRunning.push(Object.assign({}, existing || {}, {
+                            job: String(item.job),
+                            kind: String(item.kind || (existing && existing.kind) || ""),
+                            scheduleId: item.schedule_id !== undefined && item.schedule_id !== null ? String(item.schedule_id) : (existing ? String(existing.scheduleId || "") : ""),
+                            txHash: item.tx_hash ? String(item.tx_hash) : (existing ? String(existing.txHash || "") : ""),
+                            includedBlock: Number(item.included_block) || 0,
+                            confirmations: Number(item.confirmations) || 0,
+                            finalityDepth: Number(item.finality_depth) > 0 ? Number(item.finality_depth) : Logic.TX_FINALITY_DEPTH,
+                            detached: true
+                        }))
+                    }
+                }
+                detachedWalletSends = stillRunning
+            }, 30000)
+        }
+        if (detachedNamesActions.length > 0) {
+            var currentDetNames = detachedNamesActions.slice()
+            for (var n = 0; n < currentDetNames.length; n++) {
+                (function(detPa) {
+                    var txHash = String(detPa.tx || "")
+                    if (!txHash) return
+                    call("wallet_send_status", ["tx:" + txHash], function(r) {
+                        var outcome = Logic.namesPendingTxOutcome(detPa, r)
+                        if (outcome.action === "final") {
+                            detachedNamesActions = detachedNamesActions.filter(function(x) { return String(x.tx || "") !== txHash })
+                            clearPendingNamesRequest()
+                            var handler = detPa.onFinal || buildResumedFinalityHandler(detPa)
+                            handler(outcome.block)
+                        } else if (outcome.action === "reverted") {
+                            detachedNamesActions = detachedNamesActions.filter(function(x) { return String(x.tx || "") !== txHash })
+                            clearPendingNamesRequest()
+                            resultAt = detPa.at || ""
+                            resultFor = detPa.scheduleId || ""
+                            say("The transaction was reverted on the network. Nothing changed.", true, "", false, "", true)
+                            readChain(true)
+                        } else if (outcome.action === "included") {
+                            detachedNamesActions = detachedNamesActions.map(function(x) {
+                                if (String(x.tx || "") !== txHash) return x
+                                return Object.assign({}, x, { includedBlock: outcome.block, confirmations: outcome.confirmations, finalityDepth: outcome.finalityDepth })
+                            })
+                            if (outcome.changed) readChain(true)
+                        } else if (outcome.action === "pending" && outcome.reorged) {
+                            detachedNamesActions = detachedNamesActions.map(function(x) {
+                                if (String(x.tx || "") !== txHash) return x
+                                var reset = Object.assign({}, x, { includedBlock: 0, confirmations: 0, includedAt: 0, finalityDepth: outcome.finalityDepth })
+                                savePendingNamesAction(reset)
+                                return reset
+                            })
+                            readChain(true)
+                        }
+                    }, 30000)
+                })(currentDetNames[n])
+            }
+        }
+    }
+    Timer {
+        id: detachedPollTimer
+        interval: 15000
+        repeat: true
+        running: root.chainOpen && (root.detachedWalletSends.length > 0 || root.detachedNamesActions.length > 0)
+        onTriggered: root.pollDetachedSends()
+    }
+
+    function maybeResumePendingFinality() {
+        var raw = info && info.settings && info.settings.pending_names_request ? String(info.settings.pending_names_request) : ""
+        if (raw === "") return
+        var pa = Logic.parseResumablePendingFinality(raw, pendingAction, detachedNamesActions)
+        if (!pa) return
+        lastSavedNamesRequest = raw
+        pa.onFinal = buildResumedFinalityHandler(pa)
+        if (pa.detached) {
+            detachedNamesActions = detachedNamesActions.filter(function(item) {
+                return String(item.tx || "") !== String(pa.tx || "")
+            }).concat([pa])
+            if (chainOpen) pollDetachedSends()
+            detachedPollTimer.restart()
+            return
+        }
+        if (hasSigner && (pa.kind === "claim" || pa.kind === "setup") && pa.scheduleId !== "") {
+            pickQuietly(function() { root.recipientId = pa.scheduleId })
+            if (!receiving) {
+                autoTabSwitching = true
+                tab = "claimable"
+                autoTabSwitching = false
+            }
+        }
+        resultAt = pa.at
+        resultFor = pa.scheduleId || ""
+        say(Logic.namesPendingStatusLine(pa, root.currentScanTip), false, pa.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, pa.tx, true)
+        startPendingPoll(pa)
     }
 
     function withdrawResumedNamesRequest() {
@@ -2410,13 +2752,18 @@ Item {
     }
 
     function maybeResumeNamesRequest() {
-        if (namesRequestResumeDone || claimRequest !== null || writeRequest !== null) return
+        if (namesRequestResumeDone || claimRequest !== null || writeRequest !== null || pendingAction !== null) return
         namesRequestResumeDone = true
         var raw = info && info.settings && info.settings.pending_names_request ? String(info.settings.pending_names_request) : ""
         if (raw === "") return
         var saved = Logic.parsePendingNamesRequest(raw)
         if (!saved) { clearPendingNamesRequest(); return }
         lastSavedNamesRequest = raw
+        if (saved.phase === "finality" && saved.tx !== "") {
+            maybeResumePendingFinality()
+            kickPendingPoll()
+            return
+        }
         if (saved.kind === "claim" || saved.kind === "setup") {
             var sid = saved.id
             if (sid !== "") pickQuietly(function() { root.recipientId = sid })
@@ -2450,7 +2797,6 @@ Item {
                     savePendingNamesRequest(saved.kind, v, saved)
                 },
                 done: function(v) {
-                    clearPendingNamesRequest()
                     root.busy = false
                     root.workingOn = ""
                     root.claimRequest = null
@@ -2459,6 +2805,8 @@ Item {
                     root.resultAt = "claim"
                     root.resultFor = sid
                     var tx = Logic.requestTx(v)
+                    var schedRow = findById(schedules, sid)
+                    var schedAddr = (saved.scheduleAddress || (schedRow && (schedRow.address_base58 || schedRow.address)) || "")
                     if (isSetup) {
                         var finishResumedSetup = function() {
                             root.resultAt = "claim"
@@ -2472,12 +2820,15 @@ Item {
                         if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                             var rSetupNext = "Once it is final (6 blocks), Vest checks the claim automatically."
                             root.say(Logic.sentWaitingLine({ tx: tx }), false, rSetupNext, false, tx, true)
-                            root.startPendingPoll({ kind: "setup", scheduleId: sid, at: "claim", tx: tx, nextWaiting: rSetupNext, onFinal: finishResumedSetup })
+                            root.startPendingPoll({ kind: "setup", scheduleId: sid, scheduleAddress: schedAddr, at: "claim", tx: tx, nextWaiting: rSetupNext, tokenName: tokLabel, needsAtaSetup: !!saved.needsAtaSetup, ataAccount: saved.ataAccount || "", destAccount: saved.destAccount || "", to: saved.to || "", onFinal: finishResumedSetup })
                         } else if (v.state === "done") {
+                            clearPendingNamesRequest()
                             finishResumedSetup()
                         } else if (Logic.isSentWaiting(v)) {
+                            clearPendingNamesRequest()
                             root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx, true)
                         } else {
+                            clearPendingNamesRequest()
                             var sBad = Logic.isSendFailure(v)
                             root.say(Logic.sendFailedLine(v, "the " + tokLabel + " account set-up"), sBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", sBad)
                         }
@@ -2495,16 +2846,19 @@ Item {
                     if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                         var rClaimNext = "Vest keeps checking until the transaction is final (6 blocks)."
                         root.say(Logic.sentWaitingLine({ tx: tx }), false, rClaimNext, false, tx, true)
-                        root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(findById(schedules, sid)), at: "claim", tx: tx, nextWaiting: rClaimNext, onFinal: finishResumedClaim })
+                        root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, scheduleAddress: schedAddr, snapshot: saved.snapshot || Logic.scheduleSnapshot(schedRow), at: "claim", tx: tx, nextWaiting: rClaimNext, amount: saved.amount || "", amountDisplay: saved.amountDisplay || "", destAccount: saved.destAccount || "", feePayer: saved.feePayer || "", isToken: !!saved.isToken, isAta: !!saved.isAta, tokenName: saved.tokenName || "", to: saved.to || "", allClaimed: !!saved.allClaimed, onFinal: finishResumedClaim })
                     } else if (v.state === "done") {
+                        clearPendingNamesRequest()
                         finishResumedClaim()
                     } else if (Logic.isSentWaiting(v)) {
+                        clearPendingNamesRequest()
                         root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
-                        root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(findById(schedules, sid)), at: "claim", tx: tx })
+                        root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, scheduleAddress: schedAddr, snapshot: saved.snapshot || Logic.scheduleSnapshot(schedRow), at: "claim", tx: tx })
                         root.refresh()
                     } else {
+                        clearPendingNamesRequest()
                         var cBad = Logic.isSendFailure(v)
-                        root.failedAction = cBad ? { kind: "claim", scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(findById(schedules, sid)) } : null
+                        root.failedAction = cBad ? { kind: "claim", scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(schedRow) } : null
                         root.say(Logic.sendFailedLine(v, "the claim"), cBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", cBad)
                         root.refresh()
                     }
@@ -2547,7 +2901,6 @@ Item {
                 savePendingNamesRequest(saved.kind, v, saved)
             },
             done: function(v) {
-                clearPendingNamesRequest()
                 root.writeWatch = null
                 root.writeRequest = null
                 root.busy = false
@@ -2574,12 +2927,15 @@ Item {
                     if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                         var addNext = "Once it is final (6 blocks), your fixed " + tokLbl + " account is ready."
                         root.say(Logic.sentWaitingLine({ tx: tx }), false, addNext, false, tx, true)
-                        root.startPendingPoll({ kind: "add_token", scheduleId: targetFor, at: targetAt, tx: tx, nextWaiting: addNext, onFinal: finishResumedAdd })
+                        root.startPendingPoll({ kind: "add_token", scheduleId: targetFor, at: targetAt, tx: tx, nextWaiting: addNext, source: saved.source || "", definition: saved.definition || "", label: tokLbl, account: saved.account || "", onFinal: finishResumedAdd })
                     } else if (v.state === "done") {
+                        clearPendingNamesRequest()
                         finishResumedAdd()
                     } else if (Logic.isSentWaiting(v)) {
+                        clearPendingNamesRequest()
                         root.say(Logic.sentWaitingLine(v), false, "Once it has landed, your fixed " + tokLbl + " account is ready.", false, tx, true)
                     } else {
+                        clearPendingNamesRequest()
                         var aBad = Logic.isSendFailure(v)
                         root.say(Logic.sendFailedLine(v, thing), aBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", aBad)
                     }
@@ -2596,14 +2952,17 @@ Item {
                 if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                     var wNext = "Vest keeps checking until the transaction is final (6 blocks)."
                     root.say(Logic.sentWaitingLine({ tx: tx }), false, wNext, false, tx, true)
-                    root.startPendingPoll({ kind: saved.actionKind || "write", scheduleId: targetFor, snapshot: saved.snapshot, scheduleAddress: saved.scheduleAddress || "", at: targetAt, tx: tx, nextWaiting: wNext, onFinal: finishResumedWrite })
+                    root.startPendingPoll({ kind: saved.actionKind || "write", actionKind: saved.actionKind || "write", scheduleId: targetFor, snapshot: saved.snapshot, scheduleAddress: saved.scheduleAddress || "", at: targetAt, tx: tx, nextWaiting: wNext, onFinal: finishResumedWrite })
                 } else if (v.state === "done") {
+                    clearPendingNamesRequest()
                     finishResumedWrite()
                 } else if (Logic.isSentWaiting(v)) {
+                    clearPendingNamesRequest()
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx, true)
                     root.startPendingPoll({ kind: saved.actionKind || "write", scheduleId: targetFor, snapshot: saved.snapshot, scheduleAddress: saved.scheduleAddress || "", at: targetAt, tx: tx })
                     root.refresh()
                 } else {
+                    clearPendingNamesRequest()
                     var wBad = Logic.isSendFailure(v)
                     root.say(Logic.sendFailedLine(v, thing), wBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", wBad)
                     root.refresh()
@@ -2706,9 +3065,11 @@ Item {
                     root.confirm = null
                     root.resultAt = "claim"
                     root.resultFor = sid
+                    var privSched = findById(root.schedules, sid)
+                    var privAddr = privSched ? (privSched.address_base58 || privSched.address || "") : ""
                     var privWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
                     root.say(Logic.sentWaitingLine({ tx: tx }), false, privWaitNext, false, tx, true)
-                    root.startPendingPoll({ kind: "claim", isPrivate: true, scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)), at: "claim", tx: tx, nextWaiting: privWaitNext, onFinal: finishPrivateClaim })
+                    root.startPendingPoll({ kind: "claim", isPrivate: true, scheduleId: sid, scheduleAddress: privAddr, amountDisplay: amountDisplay || "", isToken: !!isToken, allClaimed: Logic.claimTakesTheRest(privSched), snapshot: snapshot || Logic.scheduleSnapshot(privSched), at: "claim", tx: tx, nextWaiting: privWaitNext, onFinal: finishPrivateClaim })
                 } else if (v.state === "done") {
                     finishPrivateClaim()
                 } else if (Logic.isSentWaiting(v)) {
@@ -3247,6 +3608,7 @@ Item {
             if (r && r.ok && (st === "running" || st === "done" || st === "failed" || st === "idle")) {
                 walletSendResumeChecked = true
                 walletSendResumeTries = 0
+                pollDetachedSends()
                 if (st === "idle") return
                 var kind = String(r.kind || "")
                 var sid = r.schedule_id !== undefined && r.schedule_id !== null ? String(r.schedule_id) : ""
@@ -3394,6 +3756,12 @@ Item {
                 var nextDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
                 var nextReorg = Number(next.reorgedFrom) || 0
                 if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "") || nextTx !== (j.txHash || "") || nextSigner !== (j.signer || "") || nextNonce !== j.nonce || nextSub !== (j.submittedAt || 0) || nextBlk !== prevBlk || nextConf !== (Number(j.confirmations) || 0) || nextReorg !== (Number(j.reorgedFrom) || 0)) {
+                    var nowWs = Date.now()
+                    var wsChanged = nextBlk !== prevBlk || nextConf !== (Number(j.confirmations) || 0)
+                    var nextIncAt = nextBlk > 0
+                        ? (prevBlk === nextBlk ? (Number(j.includedAt) || nowWs) : nowWs)
+                        : 0
+                    var nextAdvAt = wsChanged ? nowWs : (Number(j.lastAdvancedAt) || nextIncAt || nextSub || j.startedAt || 0)
                     walletSendJob = Object.assign({}, j, {
                         stepLabel: nextStep,
                         txHash: nextTx,
@@ -3401,6 +3769,8 @@ Item {
                         nonce: nextNonce,
                         submittedAt: nextSub,
                         includedBlock: nextBlk,
+                        includedAt: nextIncAt,
+                        lastAdvancedAt: nextAdvAt,
                         confirmations: nextConf,
                         finalityDepth: nextDepth,
                         reorgedFrom: nextReorg,
@@ -3592,9 +3962,17 @@ Item {
                 var nextPDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
                 var nextPReorg = Number(next.reorgedFrom) || 0
                 if (j.pollNote || j.pollFailures || nextTx !== (j.txHash || "") || nextPBlk !== prevPBlk || nextPConf !== (Number(j.confirmations) || 0) || nextPReorg !== (Number(j.reorgedFrom) || 0)) {
+                    var nowWp = Date.now()
+                    var wpChanged = nextPBlk !== prevPBlk || nextPConf !== (Number(j.confirmations) || 0)
+                    var nextPIncAt = nextPBlk > 0
+                        ? (prevPBlk === nextPBlk ? (Number(j.includedAt) || nowWp) : nowWp)
+                        : 0
+                    var nextPAdvAt = wpChanged ? nowWp : (Number(j.lastAdvancedAt) || nextPIncAt || j.startedAt || 0)
                     walletPrivateJob = Object.assign({}, j, {
                         txHash: nextTx,
                         includedBlock: nextPBlk,
+                        includedAt: nextPIncAt,
+                        lastAdvancedAt: nextPAdvAt,
                         confirmations: nextPConf,
                         finalityDepth: nextPDepth,
                         reorgedFrom: nextPReorg,
@@ -3662,6 +4040,10 @@ Item {
         resultAt = "claim"
         resultFor = String(s.id)
         lastDetail = ""
+        if (Logic.isActionBlockedByDetached(root.detachedWalletSends.concat(root.detachedNamesActions), "claim", s.id, s.address_base58 || s.address)) {
+            say(Logic.DETACHED_ACTION_BLOCKED_LINE, true)
+            return
+        }
         say("")
         if (isWalletSigner()) { beginWalletPublicClaim(s); return }
         // A token schedule is claimed publicly only through Names Wallet 0.21 or later.
@@ -3754,6 +4136,10 @@ Item {
         resultAt = "claim"
         resultFor = String(s.id)
         lastDetail = ""
+        if (Logic.isActionBlockedByDetached(root.detachedWalletSends.concat(root.detachedNamesActions), "claim_private", s.id, s.address_base58 || s.address)) {
+            say(Logic.DETACHED_ACTION_BLOCKED_LINE, true)
+            return
+        }
         say("")
         if (isWalletSigner()) { beginWalletPrivateClaim(s, privateAccount); return }
         busy = true
@@ -3827,7 +4213,6 @@ Item {
             sent: function(v, watch) { v.scheduleId = sid; v.isSetup = true; root.claimWatch = watch; root.claimRequest = v; savePendingNamesRequest("setup", v, setupMeta) },
             update: function(v) { v.scheduleId = sid; v.isSetup = true; root.claimRequest = v; savePendingNamesRequest("setup", v, setupMeta) },
             done: function(v) {
-                clearPendingNamesRequest()
                 root.busy = false
                 root.workingOn = ""
                 root.claimRequest = null
@@ -3835,6 +4220,8 @@ Item {
                 root.resultAt = "claim"
                 root.resultFor = sid
                 var tx = Logic.requestTx(v)
+                var setupSched = findById(schedules, sid)
+                var setupAddr = setupSched ? (setupSched.address_base58 || setupSched.address || "") : ""
                 var finishSetupHolding = function() {
                     root.confirm = null
                     root.resultAt = "claim"
@@ -3850,13 +4237,16 @@ Item {
                     root.confirm = null
                     var setupWaitNext = "Once it is final (6 blocks), Vest checks the claim automatically."
                     root.say(Logic.sentWaitingLine({ tx: tx }), false, setupWaitNext, false, tx, true)
-                    root.startPendingPoll({ kind: "setup", scheduleId: sid, at: "claim", tx: tx, nextWaiting: setupWaitNext, onFinal: finishSetupHolding })
+                    root.startPendingPoll({ kind: "setup", scheduleId: sid, scheduleAddress: setupAddr, at: "claim", tx: tx, nextWaiting: setupWaitNext, tokenName: token, needsAtaSetup: !!c.needsAtaSetup, ataAccount: c.ataAccount || "", destAccount: c.destAccount || "", to: c.to || "", onFinal: finishSetupHolding })
                 } else if (v.state === "done") {
+                    clearPendingNamesRequest()
                     finishSetupHolding()
                 } else if (Logic.isSentWaiting(v)) {
+                    clearPendingNamesRequest()
                     root.confirm = null
                     root.say(Logic.sentWaitingLine(v), false, "Once it has landed, press Check claim again: the claim follows.", false, tx, true)
                 } else {
+                    clearPendingNamesRequest()
                     var setupBad = Logic.isSendFailure(v)
                     if (c.needsAtaSetup && setupBad && root.confirm && String(root.confirm.id) === sid) {
                         root.confirm = Object.assign({}, root.confirm, { ataFallback: Logic.namesAtaFallbackLine(token, c.tokenBase58) })
@@ -3912,7 +4302,6 @@ Item {
             sent: function(v, watch) { root.claimWatch = watch; shown(v) },
             update: shown,
             done: function(v) {
-                clearPendingNamesRequest()
                 v.amountDisplay = c.amountDisplay
                 root.busy = false
                 root.workingOn = ""
@@ -3922,6 +4311,8 @@ Item {
                 root.resultAt = "claim"
                 root.resultFor = sid
                 var tx = Logic.requestTx(v)
+                var claimSched = findById(schedules, sid)
+                var claimAddr = claimSched ? (claimSched.address_base58 || claimSched.address || "") : ""
                 var finishPublicClaim = function() {
                     root.failedAction = null
                     root.setupDone = null
@@ -3934,14 +4325,17 @@ Item {
                 if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                     var claimWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
                     root.say(Logic.sentWaitingLine({ tx: tx }), false, claimWaitNext, false, tx, true)
-                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx, nextWaiting: claimWaitNext, onFinal: finishPublicClaim })
+                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, scheduleAddress: claimAddr, snapshot: snap, at: "claim", tx: tx, nextWaiting: claimWaitNext, amount: c.amount || "", amountDisplay: c.amountDisplay || "", destAccount: c.destAccount || "", feePayer: c.feePayer || "", isToken: !!c.isToken, isAta: !!c.isAta, tokenName: c.tokenName || "", to: c.to || "", allClaimed: !!c.allClaimed, onFinal: finishPublicClaim })
                 } else if (v.state === "done") {
+                    clearPendingNamesRequest()
                     finishPublicClaim()
                 } else if (Logic.isSentWaiting(v)) {
+                    clearPendingNamesRequest()
                     root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the claim.", false, tx, true)
-                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, snapshot: snap, at: "claim", tx: tx })
+                    root.startPendingPoll({ kind: "claim", isPrivate: false, scheduleId: sid, scheduleAddress: claimAddr, snapshot: snap, at: "claim", tx: tx })
                     root.refresh()
                 } else {
+                    clearPendingNamesRequest()
                     var bad = Logic.isSendFailure(v)
                     root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
                     root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
@@ -4052,10 +4446,10 @@ Item {
             fallbackError: "Couldn't transfer schedule.",
             onDone: function(r, sent) {
                 var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
-                var transferCode = Logic.scheduleCodeShort(w.schedule ? w.schedule.address_base58 || w.schedule.address : "")
+                var transferRef = Logic.scheduleRef(w.schedule, w.schedule ? (w.schedule.address_base58 || w.schedule.address) : "")
                 var sentText = sent && sent.transferText !== undefined ? sent.transferText : sentTransferText
                 if (transferField.text.trim() === String(sentText || "").trim()) transferField.text = ""
-                say("Schedule " + (w.schedule ? Logic.scheduleNumber(w.schedule) : w.id) + (transferCode ? " · " + transferCode : "") + " now goes to " + w.target + Logic.txFeeSuffix(r, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
+                say((transferRef ? "Schedule " + transferRef : "This schedule") + " now goes to " + w.target + Logic.txFeeSuffix(r, root.nativeDecimals) + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
             }
         })
     }
@@ -4064,15 +4458,16 @@ Item {
         resultAt = "transfer"
         resultFor = String(id)
         lastDetail = ""
+        if (isDetachedBlocked("transfer", id, selected)) { say(Logic.DETACHED_ACTION_BLOCKED_LINE, true); return }
         var typed = Logic.accountInput(target)
         if (!typed.ok) { say("Enter the address or LNS name of the person receiving.", true); return }
         if (Logic.problemRole(typed.account) !== "") { say(Logic.problemRole(typed.account), true); return }
         if (isWalletSigner()) { askWalletTransfer(id, typed); return }
         namesWrite("transfer", "transfer_call", [String(id), typed.account], function(built, v) {
             var tx = Logic.requestTx(v)
-            var transferCode = Logic.scheduleCodeShort(built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
+            var transferRef = Logic.scheduleRef(selected, built.schedule_address || (selected ? selected.address_base58 || selected.address : ""))
             transferField.text = ""
-            say("Schedule " + (selected ? Logic.scheduleNumber(selected) : id) + (transferCode ? " · " + transferCode : "") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
+            say((transferRef ? "Schedule " + transferRef : "This schedule") + " now goes to " + typed.account + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("transfer"), false, tx, true)
         }, null, selected)
     }
 
@@ -4161,7 +4556,6 @@ Item {
                     root.say(progress.line, false, progress.next, false, tx, Logic.isSentWaiting(v))
                 },
                 done: function(v) {
-                    clearPendingNamesRequest()
                     root.writeWatch = null
                     root.writeRequest = null
                     root.busy = false
@@ -4180,15 +4574,18 @@ Item {
                     if ((v.state === "done" || Logic.isSentWaiting(v)) && tx !== "") {
                         var writeWaitNext = "Vest keeps checking until the transaction is final (6 blocks)."
                         root.say(Logic.sentWaitingLine({ tx: tx }), false, writeWaitNext, false, tx, true)
-                        root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx, nextWaiting: writeWaitNext, onFinal: finishWrite })
+                        root.startPendingPoll({ kind: actionKind, actionKind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx, nextWaiting: writeWaitNext, onFinal: finishWrite })
                     } else if (v.state === "done") {
+                        clearPendingNamesRequest()
                         finishWrite()
                     } else if (Logic.isSentWaiting(v)) {
+                        clearPendingNamesRequest()
                         root.say(Logic.sentWaitingLine(v), false, "Vest refreshes until the schedule shows the change.", false, tx, true)
-                        root.startPendingPoll({ kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx })
+                        root.startPendingPoll({ kind: actionKind, actionKind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "", at: targetAt, tx: tx })
                         root.readTokenHoldings()
                         root.refresh()
                     } else {
+                        clearPendingNamesRequest()
                         var bad = Logic.isSendFailure(v)
                         root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
                         root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
@@ -4265,6 +4662,10 @@ Item {
         resultAt = "create"
         resultFor = ""
         lastDetail = ""
+        if (Logic.isActionBlockedByDetached(root.detachedWalletSends.concat(root.detachedNamesActions), "create", "", "")) {
+            say(Logic.DETACHED_ACTION_BLOCKED_LINE, true)
+            return
+        }
         var isTok = root.isTokenCreate
         if (!isTok && cCreator === "") { say("Choose which of your accounts pays.", true); return }
         if (Logic.payeeBlocksCreate(root.payee, root.activeSigner)) { say(root.payee.text, true); return }
@@ -4404,7 +4805,7 @@ Item {
             var tx = Logic.requestTx(v)
             call("import_schedule", [built.schedule_address], function(imp) {
                 if (imp.ok) applyImportedSchedule(imp)
-                var id = imp.ok ? imp.id : ""
+                var id = imp.ok && imp.chain_id !== undefined && imp.chain_id !== null ? imp.chain_id : ""
                 var payerAcct = payer
                     var shown = function(nm) {
                         var toAddr = Logic.receiptTo(sentPayee, p.beneficiary, typed, built.resolved)
@@ -4464,7 +4865,9 @@ Item {
                     trancheEdits += 1
                 }
                 var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
-                var id = r.id !== undefined && r.id !== null ? r.id : ""
+                var id = r.chain_id !== undefined && r.chain_id !== null
+                    ? r.chain_id
+                    : (r.schedule && r.schedule.chain_id !== undefined && r.schedule.chain_id !== null ? r.schedule.chain_id : "")
                 var code = r.schedule_address || ""
                 var amtDisp = (r.schedule && r.schedule.total_display) || wc.amountDisplay || ""
                 var toAddr = Logic.receiptTo(wc.sentPayee, wc.p.beneficiary, wc.typed, r.resolved)
@@ -4501,10 +4904,16 @@ Item {
         resultFor = String(s.id)
         lastDetail = ""
         sheet = null
+        var sendKindCheck = k === "cancel" ? "cancel" : (k === "irrevocable" ? "make_irrevocable" : "signal_milestone")
+        if (Logic.isActionBlockedByDetached(root.detachedWalletSends.concat(root.detachedNamesActions), sendKindCheck, s.id, s.address_base58 || s.address)
+                || Logic.isActionBlockedByDetached(root.detachedNamesActions, k, s.id, s.address_base58 || s.address)) {
+            say(Logic.DETACHED_ACTION_BLOCKED_LINE, true)
+            return
+        }
         // Vt1 item 6 (cancel), vt2 item 6 (permanent): everything unlocked while the sheet was open: nothing to send.
         if ((k === "cancel" || k === "irrevocable") && Logic.nothingToCancel(findById(schedules, s.id) || s, viewTime())) { say(k === "cancel" ? Logic.NOTHING_TO_CANCEL : Logic.NOTHING_TO_MAKE_PERMANENT); return }
         if (isWalletSigner()) {
-            var sendKind = k === "cancel" ? "cancel" : (k === "irrevocable" ? "make_irrevocable" : "signal_milestone")
+            var sendKind = sendKindCheck
             var sendArgs = k === "signal"
                 ? { id: Logic.scheduleArg(s), index: String(idx) }
                 : { id: Logic.scheduleArg(s) }
@@ -4517,13 +4926,14 @@ Item {
                 onDone: function(r) {
                     var tx = r.tx && r.tx.hash ? String(r.tx.hash) : ""
                     var code = Logic.scheduleCodeShort(s.address_base58 || s.address)
+                    var ref = Logic.scheduleRef(s, code)
                     var feePart = Logic.txFeeSuffix(r, root.nativeDecimals)
                     if (k === "cancel") {
                         say(Logic.cancelResultLine(Logic.scheduleNumber(s), code, r.refund_display || "", "", false, tx).replace(/\.$/, "") + feePart + ".", false, Logic.nextLine("cancel"), false, tx, true)
                     } else if (k === "irrevocable") {
-                        say("Schedule " + Logic.scheduleNumber(s) + (code ? " · " + code : "") + " is now permanent" + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
+                        say((ref ? "Schedule " + ref : "This schedule") + " is now permanent" + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
                     } else {
-                        say("Unlocked milestone " + (Number(idx) + 1) + " of schedule " + Logic.scheduleNumber(s) + (code ? " · " + code : "") + ": " + (r.amount_display || "") + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
+                        say("Unlocked milestone " + (Number(idx) + 1) + " of " + (ref ? "schedule " + ref : "this schedule") + ": " + (r.amount_display || "") + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
                     }
                 }
             })
@@ -4540,8 +4950,8 @@ Item {
         else
             namesWrite("irrevocable:" + s.id, "irrevocable_call", [Logic.scheduleArg(s)], function(built, v) {
                 var tx = Logic.requestTx(v)
-                var permCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-                say("Schedule " + Logic.scheduleNumber(s) + (permCode ? " · " + permCode : "") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
+                var permRef = Logic.scheduleRef(s, built.schedule_address || s.address_base58 || s.address)
+                say((permRef ? "Schedule " + permRef : "This schedule") + " is now permanent" + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
             }, null, s)
     }
 
@@ -4549,6 +4959,11 @@ Item {
         resultAt = "manage"
         resultFor = String(s.id)
         lastDetail = ""
+        if (Logic.isActionBlockedByDetached(root.detachedWalletSends.concat(root.detachedNamesActions), "signal_milestone", s.id, s.address_base58 || s.address)
+                || Logic.isActionBlockedByDetached(root.detachedNamesActions, "signal", s.id, s.address_base58 || s.address)) {
+            say(Logic.DETACHED_ACTION_BLOCKED_LINE, true)
+            return
+        }
         if (isWalletSigner()) {
             var amtDisp = s.tranches && s.tranches[index] !== undefined
                 ? (Logic.isNative(s.token)
@@ -4560,8 +4975,8 @@ Item {
         }
         namesWrite("signal:" + s.id + ":" + index, "signal_call", [Logic.scheduleArg(s), String(index)], function(built, v) {
             var tx = Logic.requestTx(v)
-            var sigCode = Logic.scheduleCodeShort(built.schedule_address || s.address_base58 || s.address)
-            say("Unlocked milestone " + (index + 1) + " of schedule " + Logic.scheduleNumber(s) + (sigCode ? " · " + sigCode : "") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
+            var sigRef = Logic.scheduleRef(s, built.schedule_address || s.address_base58 || s.address)
+            say("Unlocked milestone " + (index + 1) + " of " + (sigRef ? "schedule " + sigRef : "this schedule") + ": " + built.amount_display + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
         }, null, s)
     }
 
@@ -4642,17 +5057,34 @@ Item {
                     objectName: "vest.walletProvingResumeLine"
                     text: root.walletPrivateJob !== null
                         ? (root.walletPrivateJob.txHash
-                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
+                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth, root.currentScanTip)
                             : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                         : ""
                     color: look.ink
                     font.weight: Font.Medium
                 }
-                Link {
-                    look: root.look
-                    visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash)
-                    text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
-                    onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                Flow {
+                    visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash) || (root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick))
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Link {
+                        look: root.look
+                        visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash)
+                        text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                        onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                    }
+                    Link {
+                        objectName: "vest.walletProvingCardStopWaitingLink"
+                        look: root.look
+                        visible: root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                        text: "Stop waiting here"
+                        onPressed: root.detachCurrentSend(root.walletPrivateJob)
+                    }
+                }
+                Body {
+                    visible: root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                    text: Logic.STOP_WAITING_NOTE
+                    color: look.dim
                 }
             }
 
@@ -4664,6 +5096,47 @@ Item {
                 WalletSendStatus {
                     job: root.walletSendJob
                     lineObjectName: "vest.walletSendingLine"
+                }
+            }
+
+            // ── Active Names Wallet finality watch (shown after reopen, without signer, or away from its row) ──
+            Card {
+                objectName: "vest.namesPendingCard"
+                visible: root.pendingAction !== null && !!root.pendingAction.tx && !root.pendingActionResultVisible
+                Heading { text: root.pendingAction !== null ? Logic.walletSendHeading(root.pendingAction.kind) : "" }
+                Body {
+                    objectName: "vest.namesPendingCardLine"
+                    text: root.pendingAction !== null ? Logic.namesPendingStatusLine(root.pendingAction, root.currentScanTip) : ""
+                    color: look.ink
+                    font.weight: Font.Medium
+                }
+                Body {
+                    visible: !!(root.pendingAction && root.pendingAction.nextWaiting)
+                    text: root.pendingAction ? (root.pendingAction.nextWaiting || "") : ""
+                    color: look.dim
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Link {
+                        objectName: "vest.namesPendingCardCopyTx"
+                        look: root.look
+                        visible: !!(root.pendingAction && root.pendingAction.tx)
+                        text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "paTx:" + (root.pendingAction ? root.pendingAction.tx : ""))
+                        onPressed: root.copy(root.pendingAction ? root.pendingAction.tx : "", "paTx:" + (root.pendingAction ? root.pendingAction.tx : ""))
+                    }
+                    Link {
+                        objectName: "vest.namesPendingCardStopWaiting"
+                        look: root.look
+                        visible: root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
+                        text: "Stop waiting here"
+                        onPressed: root.detachPendingAction()
+                    }
+                }
+                Body {
+                    visible: root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
+                    text: Logic.STOP_WAITING_NOTE
+                    color: look.dim
                 }
             }
 
@@ -5426,10 +5899,12 @@ Item {
                     Action {
                         objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
+                        notifyBlocked: root.pendingSendBlocked
                         enabledNow: root.claimDestUsable
                         enabled: root.claimDestUsable
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
+                        onBlockedPressed: root.showBlockedReason("claim", root.selected ? String(root.selected.id) : "")
                     }
                     Body {
                         objectName: "vest.schedulePendingSendNote"
@@ -5621,7 +6096,7 @@ Item {
                         visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId
                         text: root.walletPrivateJob !== null
                             ? (root.walletPrivateJob.txHash
-                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
+                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth, root.currentScanTip)
                                 : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                             : ""
                         color: look.ink
@@ -5632,6 +6107,19 @@ Item {
                         visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId)
                         text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
                         onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                    }
+                    Link {
+                        objectName: "vest.walletPrivateStopWaitingLink"
+                        look: root.look
+                        visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                        text: "Stop waiting here"
+                        onPressed: root.detachCurrentSend(root.walletPrivateJob)
+                    }
+                    Body {
+                        objectName: "vest.walletPrivateStopWaitingNote"
+                        visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                        text: Logic.STOP_WAITING_NOTE
+                        color: look.dim
                     }
                     WalletSendStatus {
                         visible: root.walletSendJob !== null && root.walletSendJob.kind === "claim" && root.confirm !== null && String(root.confirm.id) === root.walletSendJob.scheduleId
@@ -5687,6 +6175,7 @@ Item {
                             visible: claimSheet.sheetActions.showConfirmClaimButton
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)
+                            enabled: Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)
                             label: root.confirm && root.confirm.walletSigner
                                 ? (root.confirm.isPrivate ? "Claim privately" : "Claim")
                                 : (root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"))
@@ -5765,8 +6254,10 @@ Item {
                         objectName: "vest.transferButton"
                         visible: root.walletTransferSheet === null && !(root.walletSendJob !== null && root.walletSendJob.kind === "transfer" && !!root.selected && String(root.selected.id) === root.walletSendJob.scheduleId)
                         look: root.look; changes: true; busy: root.busy
+                        notifyBlocked: root.pendingSendBlocked
                         label: "Transfer schedule"; busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "transfer" ? "Sending…" : "Transferring…"; working: root.workingOn === "transfer"
                         onPressed: root.doTransfer(root.selected.id, transferField.text)
+                        onBlockedPressed: root.showBlockedReason("transfer", root.selected ? String(root.selected.id) : "")
                     }
                     WalletSendStatus {
                         visible: root.walletSendJob !== null && root.walletSendJob.kind === "transfer" && !!root.selected && String(root.selected.id) === root.walletSendJob.scheduleId
@@ -5814,7 +6305,8 @@ Item {
             TechDetails {
                 visible: root.receiving && root.selected !== null
                 look: root.look
-                summary: root.selected && root.selected.address ? "Schedule " + Logic.short(Logic.base58Of(root.selected.address)) : ""
+                summary: root.selected ? Logic.scheduleHeading(root.selected) : ""
+                FactRow { look: root.look; visible: root.selected !== null && Logic.scheduleNumber(root.selected) !== ""; key: "Schedule number"; value: root.selected ? String(Logic.scheduleNumber(root.selected)) : ""; monospace: true }
                 FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? Logic.base58Of(root.selected.address) : ""; monospace: true }
                 FactRow { look: root.look; key: "Receives"; value: root.selected ? root.selected.beneficiary : ""; monospace: true }
                 FactRow { look: root.look; key: "Creator"; value: root.selected ? root.selected.creator : ""; monospace: true }
@@ -6218,12 +6710,20 @@ Item {
                     objectName: "vest.createButton"
                     visible: root.walletCreateSheet === null && !(root.walletSendJob !== null && root.walletSendJob.kind === "create")
                     look: root.look; strong: true; changes: true; busy: root.busy
+                    notifyBlocked: root.pendingSendBlocked
                     // C11: greyed and refusing presses on the same test; the line above says why.
                     enabledNow: root.createAllowed
                     enabled: root.createAllowed
                     label: "Create schedule"
                     busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "create" ? "Sending…" : "Creating…"; working: root.workingOn === "create"
                     onPressed: root.doCreate()
+                    onBlockedPressed: root.showBlockedReason("create", "")
+                }
+                Body {
+                    objectName: "vest.createPendingSendNote"
+                    visible: root.pendingSendBlocked && !(root.walletSendJob !== null && root.walletSendJob.kind === "create")
+                    text: root.pendingSendRefusalText
+                    color: look.dim
                 }
                 WalletSendStatus {
                     visible: root.walletSendJob !== null && root.walletSendJob.kind === "create"
@@ -6374,18 +6874,22 @@ Item {
                             Action {
                                 objectName: "vest.cancelSchedule-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
+                                notifyBlocked: root.pendingSendBlocked
                                 // Vt1 item 6: not offered when nothing is locked (the refund would be 0; only a fee).
                                 visible: managed.modelData.cancelable && managed.modelData.mine.cancel_authority && !Logic.nothingToCancel(managed.modelData, root.viewTime())
                                 label: "Cancel schedule"; busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "cancel" ? "Sending…" : "Cancelling…"; working: root.workingOn === "cancel:" + managed.modelData.id
                                 onPressed: root.askGrave("cancel", managed.modelData)
+                                onBlockedPressed: root.showBlockedReason("manage", String(managed.modelData.id))
                             }
                             Action {
                                 objectName: "vest.makePermanent-" + managed.modelData.id
                                 look: root.look; grave: true; changes: true; busy: root.busy
+                                notifyBlocked: root.pendingSendBlocked
                                 // Vt2 item 6: not offered when nothing is locked (it would change nothing; only a fee).
                                 visible: managed.modelData.cancelable && (managed.modelData.mine.cancel_authority || managed.modelData.mine.creator) && !Logic.nothingToCancel(managed.modelData, root.viewTime())
                                 label: "Make it permanent"; busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "make_irrevocable" ? "Sending…" : "Updating…"; working: root.workingOn === "irrevocable:" + managed.modelData.id
                                 onPressed: root.askGrave("irrevocable", managed.modelData)
+                                onBlockedPressed: root.showBlockedReason("manage", String(managed.modelData.id))
                             }
                             Repeater {
                                 model: managed.modelData.kind === "milestone" && managed.modelData.mine.milestone_authority ? managed.modelData.tranches : []
@@ -6393,10 +6897,12 @@ Item {
                                     required property int index
                                     objectName: "vest.unlockMilestone-" + managed.modelData.id + "-" + index
                                     look: root.look; changes: true; busy: root.busy
+                                    notifyBlocked: root.pendingSendBlocked
                                     visible: !managed.modelData.signalled[index]
                                     label: "Unlock milestone " + (index + 1); busyLabel: root.walletSendJob !== null && root.walletSendJob.kind === "signal_milestone" ? "Sending…" : "Unlocking…"
                                     working: root.workingOn === "signal:" + managed.modelData.id + ":" + index
                                     onPressed: root.doSignal(managed.modelData, index)
+                                    onBlockedPressed: root.showBlockedReason("manage", String(managed.modelData.id))
                                 }
                             }
                         }
@@ -6878,7 +7384,8 @@ Item {
         property bool active: false
         property bool copiedTx: false
         readonly property bool seeFinished: Logic.showSeeInFinishedLink(root.resultAt, root.resultFor, root.resultBad, root.resultSent, root.tab, root.schedules, root.hasSigner, root.accountsLoaded, root.pendingClaimState)
-        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy
+        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy && !(root.pendingAction !== null && root.pendingAction.tx)
+        readonly property bool canStopWaiting: rl.active && root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
         Connections {
             target: root
             function onResultTxChanged() { rl.copiedTx = false }
@@ -6891,7 +7398,9 @@ Item {
             textFormat: Text.PlainText
             visible: root.resultLine !== ""
             Layout.fillWidth: true
-            text: root.resultLine
+            text: (root.pendingAction !== null && root.pendingAction.tx && root.resultTx === String(root.pendingAction.tx))
+                ? Logic.namesPendingStatusLine(root.pendingAction, root.currentScanTip)
+                : root.resultLine
             color: root.resultBad ? root.look.alarm : root.look.ink
             font.family: root.look.sans
             font.pixelSize: root.look.px(16)
@@ -6899,7 +7408,7 @@ Item {
             wrapMode: Text.Wrap
         }
         Flow {
-            visible: (!root.resultBad && root.resultTx !== "") || rl.seeFinished || rl.closable
+            visible: (!root.resultBad && root.resultTx !== "") || rl.seeFinished || rl.closable || rl.canStopWaiting
             Layout.fillWidth: true
             spacing: 12
             Link {
@@ -6916,6 +7425,13 @@ Item {
                 text: rl.copiedTx ? "Transaction hash copied" : "Copy transaction hash"
                 onPressed: { root.copySilent(root.resultTx); rl.copiedTx = true }
             }
+            Link {
+                objectName: rl.active ? "vest.resultStopWaitingLink" : ""
+                visible: rl.canStopWaiting
+                look: root.look
+                text: "Stop waiting here"
+                onPressed: root.detachPendingAction()
+            }
             // Vt2 item 1: a send's result stays across tabs; Close puts it away.
             Link {
                 objectName: rl.active ? "vest.resultCloseLink" : ""
@@ -6924,6 +7440,12 @@ Item {
                 text: "Close"
                 onPressed: root.closeResult()
             }
+        }
+        Body {
+            objectName: rl.active ? "vest.resultStopWaitingNote" : ""
+            visible: rl.canStopWaiting
+            text: Logic.STOP_WAITING_NOTE
+            color: root.look.dim
         }
         Text {
             objectName: rl.active ? "vest.nextLine" : ""
@@ -7077,8 +7599,10 @@ Item {
         Action {
             objectName: "vest.importButton"
             look: root.look; changes: true; busy: root.busy
+            notifyBlocked: root.pendingSendBlocked
             label: "Add schedule"; busyLabel: "Adding…"; working: root.workingOn === "import"
             onPressed: { importField.text = importInput.text; root.doImport() }
+            onBlockedPressed: root.showBlockedReason("import", "")
         }
         Connections { target: importField; function onTextChanged() { if (importField.text === "") importInput.text = "" } }
     }
@@ -7227,20 +7751,39 @@ Item {
         id: wss
         property var job: null
         property string lineObjectName: ""
+        readonly property bool canStopWaiting: wss.job !== null && Logic.canStopWaiting(wss.job, root.tick)
         Layout.fillWidth: true
         spacing: 4
         Body {
             objectName: wss.lineObjectName
-            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash, wss.job.includedBlock, wss.job.confirmations, wss.job.finalityDepth) : ""
+            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash, wss.job.includedBlock, wss.job.confirmations, wss.job.finalityDepth, root.currentScanTip) : ""
             color: root.look.ink
             font.weight: Font.Medium
         }
-        Link {
-            objectName: wss.lineObjectName !== "" ? (wss.lineObjectName + "CopyTx") : ""
-            visible: !!(wss.job && wss.job.txHash)
-            look: root.look
-            text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "sendTx:" + (wss.job ? wss.job.txHash : ""))
-            onPressed: root.copy(wss.job ? wss.job.txHash : "", "sendTx:" + (wss.job ? wss.job.txHash : ""))
+        Flow {
+            visible: !!(wss.job && wss.job.txHash) || wss.canStopWaiting
+            Layout.fillWidth: true
+            spacing: 12
+            Link {
+                objectName: wss.lineObjectName !== "" ? (wss.lineObjectName + "CopyTx") : ""
+                visible: !!(wss.job && wss.job.txHash)
+                look: root.look
+                text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "sendTx:" + (wss.job ? wss.job.txHash : ""))
+                onPressed: root.copy(wss.job ? wss.job.txHash : "", "sendTx:" + (wss.job ? wss.job.txHash : ""))
+            }
+            Link {
+                objectName: wss.lineObjectName !== "" ? (wss.lineObjectName + "StopWaiting") : ""
+                visible: wss.canStopWaiting
+                look: root.look
+                text: "Stop waiting here"
+                onPressed: root.detachCurrentSend(wss.job)
+            }
+        }
+        Body {
+            objectName: wss.lineObjectName !== "" ? (wss.lineObjectName + "StopWaitingNote") : ""
+            visible: wss.canStopWaiting
+            text: Logic.STOP_WAITING_NOTE
+            color: root.look.dim
         }
     }
 

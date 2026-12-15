@@ -22,6 +22,18 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 
 Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.0` / module `0.10.0` unreleased in this tree; last published release `0.10.6` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
 
+### Who you trust
+
+On the current `lez-testnet` deployment, **Vest is updatable by one deployer header key** (the same key that ran `InitConfig`): its holder can replace the guest code via `program-loader update` and move every native escrow, token escrow, and fee float (and spend funds from signers who interact with it afterwards). This is deliberate on testnet so fixes can ship. **Before any deployment that holds real value**, Vest is locked immutable in `program_loader` (after `InitConfig`), and the pinned token program and ATA program headers are verified immutable on chain (see [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md#before-mainnet)).
+
+Programs and keys a user trusts today on `lez-testnet`:
+
+- **Vest program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`) & its deployer header key** (and earlier Vest `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` & its deployer header key): updatable on testnet.
+- **Canonical token program (`FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`) & its header key** (and `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` for earlier Vest): holds every token escrow; verify immutability on chain before mainnet.
+- **ATA program (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`) & its header key**: holds tokens claimed to fixed receive accounts; verify immutability on chain before mainnet.
+- **LEZ system clock program & block producers (sequencers)**: chain-governed clock and block timestamps used for vesting.
+- **RPC endpoint (`https://testnet.lez.logos.co`) & LNS registry (`7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`)**: unauthenticated RPC reads for views and name resolution.
+
 ### Basecamp mini-app (loads from git with no other app)
 
 You can load Vest in Basecamp directly from this git repository without installing any other app (`vesting_ui` `0.11.0` / `vesting` `0.10.0` is unreleased on this branch and built from source; the last published release with downloadable `.lgx` assets is `0.10.6`):
@@ -55,7 +67,7 @@ This is how the chain works. It is the token program's rule on Logos:
 
 ### CLI quick start (official testnet)
 
-Build the CLI with `--features vesting-cli/lez` (see [Build and test](#build-and-test)), create and fund a public account (`vesting --profile lez-testnet --wallet ./my-wallet wallet account new public`), then:
+Build the CLI with `--features vesting-cli/lez` (see [Build and test](#build-and-test)), initialize a wallet and create/fund a public account (`vesting --profile lez-testnet --wallet ./my-wallet wallet init` then `vesting --profile lez-testnet --wallet ./my-wallet wallet account new public`), then:
 
 ```sh
 V="target/release/vesting --profile lez-testnet --wallet ./my-wallet"
@@ -94,7 +106,7 @@ $V cancel 0
 | `vendor/logos-sdk/` | The `lns`, `rpc` and `accounts` crates of logos-sdk, vendored for LNS name resolution. |
 
 Documentation: [program IDL](docs/IDL.md) · [events](docs/EVENTS.md) · [costs and batch limit](docs/COSTS.md) ·
-[integrating from launchpads](docs/INTEGRATING.md) · [threat model](docs/THREAT-MODEL.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
+[integrating from launchpads](docs/INTEGRATING.md) · [threat model](docs/THREAT-MODEL.md) · [claiming without Vest](docs/CLAIM-WITHOUT-VEST.md) · [how versions treat existing schedules](docs/UPGRADES.md) · [reliability tests](docs/RELIABILITY-TESTS.md) · [canonical token design](docs/CANONICAL-TOKEN-DESIGN.md) · [deploy runbook](deploy/RUNBOOK.md) · [SPEL notes](docs/SPEL-GAP.md) ·
 [the user guide](docs/USER-GUIDE.md) · [Basecamp click-through test](docs/BASECAMP-TEST.md) · [RFP-017 requirements → evidence](docs/REQUIREMENTS-MAP.md).
 
 ## Build and test
@@ -293,6 +305,7 @@ display convenience, never chain state.
 ```sh
 cargo build --release -p vesting-cli -p vesting-methods --features vesting-cli/lez
 V="target/release/vesting --network http://127.0.0.1:3290 --wallet ~/my-wallet"
+$V wallet init                                     # explicit create: prints recovery phrase once, requires password
 $V wallet account new public                       # the LEZ wallet's own command line
 $V deploy --elf target/riscv-guest/vesting-methods/vesting_guest/riscv32im-risc0-zkvm-elf/release/vesting_guest.bin --payer <hex>
 P="--program <program hex> --lez-map ids.json"     # add --token-program <hex> for token schedules

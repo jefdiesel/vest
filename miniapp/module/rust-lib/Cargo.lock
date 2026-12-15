@@ -9282,7 +9282,7 @@ dependencies = [
 
 [[package]]
 name = "vesting-module-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "borsh",
  "bs58",
@@ -9342,7 +9342,7 @@ dependencies = [
 
 [[package]]
 name = "vesting_module"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "logos-rust-sdk",
  "rust-rapidsnark",

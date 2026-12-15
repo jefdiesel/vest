@@ -91,6 +91,7 @@ Notes:
 - When nothing more can ever be claimed (claimed = total, or = vested at cancellation), the unused
   float goes back to the creator in the same transaction.
 - **Cancel** refunds `total − vested_at_cancel` to the creator; what vested stays claimable.
+- **MakeIrrevocable (V-10)** accepts either `cancel_authority` **or** `creator` (`core/src/ops.rs:256`). When a separate `cancel_authority` was nominated, the creator can still end that authority's right to cancel (giving up its own potential refund).
 
 ## State
 

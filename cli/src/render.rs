@@ -127,6 +127,74 @@ pub fn show_with_token_program(
     lines.join("\n")
 }
 
+fn vested_percent(vested: u128, total: u128) -> u128 {
+    if total == 0 {
+        return 0;
+    }
+    vested
+        .checked_mul(100)
+        .map(|n| n / total)
+        .unwrap_or_else(|| vested / (total / 100).max(1))
+}
+
+/// Summary printed before `create` sends (V-08): full resolved addresses, UTC dates,
+/// how much is vested right now, and whether the schedule is cancelable.
+pub fn create_summary(
+    state: &Schedule,
+    now: Timestamp,
+    display_full: impl Fn(&AccountId) -> String,
+) -> String {
+    let vested = state.vested_at(now);
+    let pct = vested_percent(vested, state.total);
+    let token_line = if state.token == [0u8; 32] {
+        "token: native LEZ".to_string()
+    } else {
+        format!("token: {}", display_full(&state.token))
+    };
+    let mut lines = vec![
+        "Schedule summary:".to_string(),
+        format!("  creator: {}", display_full(&state.creator)),
+        format!("  beneficiary: {}", display_full(&state.beneficiary)),
+        format!("  {}", token_line),
+        format!("  total: {}", state.total),
+        format!("  {}", schedule_kind_line(state)),
+        format!("  vested now: {} of {} ({}%)", vested, state.total, pct),
+        format!(
+            "  cancelable: {}",
+            if state.cancelable {
+                "yes"
+            } else {
+                "no, irrevocable"
+            }
+        ),
+        format!(
+            "  transferable: {}",
+            if state.transferable { "yes" } else { "no" }
+        ),
+    ];
+    if state.cancel_authority != state.creator {
+        lines.push(format!(
+            "  cancel authority: {}",
+            display_full(&state.cancel_authority)
+        ));
+    }
+    if matches!(state.kind, ScheduleKind::Milestone { .. })
+        && state.milestone_authority != state.creator
+    {
+        lines.push(format!(
+            "  milestone authority: {}",
+            display_full(&state.milestone_authority)
+        ));
+    }
+    if !state.cancelable {
+        lines.push(
+            "  note: irrevocable — verify the beneficiary address carefully (an unsignable beneficiary locks funds permanently)"
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
 pub fn error(error: &VestingError) -> String {
     format!("error: {} (code {})", error.message(), error.code())
 }

@@ -4,22 +4,51 @@ Plain-language guide for launchpad developers (RFP-016) and investor-allocation 
 with Vest (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` on official LEZ v0.4.1 testnet,
 canonical token program `FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`).
 
-## What works today
+## What works today (safe patterns first)
 
 There are two ways to create Vest schedules from a launchpad flow against the **deployed** program
-without changing Vest:
+without changing Vest. In **both** patterns, the launchpad should use **its own dedicated
+allocator account `A`** as creator/payer — **never ask end-users to grant `(user, V)` to a
+launchpad program** (see the authority warning below).
 
-1. **Direct batch from a launchpad wallet account (simplest):**
-   Your launchpad's signed public account `X` holds the native LEZ or canonical token balance and
-   sends `Instruction::Create { schedules }` directly to `(X, V)` in one transaction (up to 120
-   native or 60 token schedules per transaction).
-2. **Chained call from your own LEZ program `L` with a signed public payer `X`:**
-   Your operator/allocator public account `X` signs a root transaction addressed to `(X, L)` that
-   also signs for `(X, V)` and `(X, native)` / `(X, T)`. Your program `L` runs its own launchpad
-   logic (for example taking your own broker fee) and forwards
-   `Instruction::Create { schedules }` to `(X, V)` with those lent grants in the **same atomic
-   transaction**. See [`reference/launchpad-caller/`](../reference/launchpad-caller/src/lib.rs)
-   and `vesting_sdk::compose::build_chained_create_sync_message` ([`sdk/src/compose.rs`](../sdk/src/compose.rs)).
+1. **Recommended — Direct batch from the launchpad's own allocator account (safest, simplest):**
+   The launchpad holds the native LEZ or canonical token allocation in its **own dedicated public
+   account `A`** (an account that holds only the funds for the batch and holds no unrelated Vest
+   beneficiary or authority roles) and sends `Instruction::Create { schedules }` directly to
+   `(A, V)` in one transaction (up to 120 native or 60 token schedules per transaction). No third
+   program ever receives a grant over any user's Vest authority or token balance.
+2. **Advanced — Chained call from an immutable launchpad program `L` using the launchpad's own
+   dedicated allocator account `A`:**
+   If you must run custom launchpad logic (such as collecting your own broker fee) in the same
+   atomic transaction as Vest `Create`, have the launchpad's **own dedicated allocator account `A`**
+   sign a root transaction addressed to `(A, L)` that also signs for `(A, V)` and `(A, native)` /
+   `(A, T)`. Your program `L` runs its logic and forwards `Instruction::Create { schedules }` to
+   `(A, V)` with those lent grants in the **same atomic transaction**. See
+   [`reference/launchpad-caller/`](../reference/launchpad-caller/src/lib.rs) and
+   `vesting_sdk::compose::build_chained_create_sync_message`
+   ([`sdk/src/compose.rs`](../sdk/src/compose.rs)). Deploy `L` as **immutable**.
+
+### Security warning: what a grant over `(X, V)` allows (V-03)
+
+On LEZ, Vest's `on_instruction` verifies that the delivery carries a grant over `(X, V)` and
+cannot distinguish which program built the instruction. When an account `X` signs a root
+transaction addressed to another program `(X, L)` and also signs for `(X, V)` and
+`(X, native)` / `(X, T)`, **program `L` receives full authority as `X` for that entire
+transaction**:
+
+- **Every Vest right of `X`:** `L` can `ClaimAsOf` on any schedule where `X` is beneficiary and
+  route the payout to an account of `L`'s choosing, `TransferBeneficiary` on any transferable
+  schedule of `X`, or `Cancel`, `MakeIrrevocable`, and `SignalMilestone` on any schedule where `X`
+  holds those roles.
+- **Full balance of `X`:** with `(X, native)` or `(X, T)`, `L` can transfer `X`'s entire native
+  or token holding, not merely the amount intended for the schedules.
+
+**Rule for integrators:**
+- **Never** ask end-users to sign `(user, V)` (or `(user, native)` / `(user, T)`) under a
+  launchpad program's root.
+- Always fund and create allocations from the **launchpad's own dedicated allocator account `A`**
+  that holds no unrelated Vest beneficiary/authority roles and only the funds needed for the batch.
+- Keep `L` **immutable** so its behaviour cannot be changed after review.
 
 ## Not possible yet
 
@@ -138,6 +167,13 @@ actors your own program touches (for example `(fee_recipient, T)` for a broker f
 `ProgramCatalog` must include `V` (and `T` for token schedules, plus `L` when chaining through
 your program).
 
+**Hand-built `Claim`, `ClaimAsOf`, and `Cancel` transactions (V-06):** native and token transfers
+debit the escrow in the handler and credit the recipient via an async message. Always declare the
+destination's escrow actor (`(to, native)` or `(to, T)` for claims; `(creator, native)` /
+`(creator, T)` for cancels and float refunds) in the transaction so LEZ executes the credit
+atomically inside the same transaction (and reverts the whole transaction if the destination
+holding is missing or holds another token). Vest's SDK always declares these actors.
+
 ---
 
 ## What the caller must hold
@@ -172,7 +208,7 @@ in [`docs/COSTS.md`](COSTS.md)):
 | Single schedule create (milestone, 3 tranches) | 93,355 cycles · 910 B · 754,120 LEZ | 191,554 cycles |
 | Marginal cost per schedule in a batch | 77,047 cycles | 158,189 cycles |
 | Measured chain maximum under 10,000,000-cycle cap | 129 schedules (9,939,042 cycles, ~79.8M LEZ) | 63 schedules (9,965,887 cycles, ~79.9M LEZ) |
-| **SDK / program safe batch limit** | **`MAX_BATCH = 120`** | **`MAX_TOKEN_BATCH = 60`** |
+| **SDK / CLI safe batch limit** | **`MAX_BATCH = 120`** *(deployed `657e2f3` image allows up to 140 in core; chain cycle cap stops at 129)* | **`MAX_TOKEN_BATCH = 60`** *(chain cycle cap stops at 63)* |
 
 The binding limit is LEZ's `10,000,000`-cycle public transaction execution cap, not wire size.
 A reverted public transaction still pays its fee, so split larger investor lists into chunks of at

@@ -10,7 +10,7 @@ use args::{AccountArg, Cli, Command, KindArg};
 use backend::{Backend, JsonFileBackend, ScheduleId};
 use clap::Parser;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use vesting_core::{
     cancel, claim, create, create_batch, make_irrevocable, signal_milestone, transfer_beneficiary,
     CreateParams, Event, Schedule, ScheduleKind, VestingError,
@@ -89,6 +89,8 @@ struct NamesCtx {
     book: NameBook,
     path: std::path::PathBuf,
     now: u64,
+    resolved_names: Vec<(String, vesting_core::AccountId)>,
+    program_accounts: Vec<vesting_core::AccountId>,
 }
 
 impl NamesCtx {
@@ -110,6 +112,51 @@ impl NamesCtx {
             }
             (None, _) => (None, None),
         };
+        let mut program_accounts = Vec::new();
+        for opt in [
+            cli.program.as_ref(),
+            cli.token_program.as_ref(),
+            cli.ata_program.as_ref(),
+            cli.lns.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(id) = names::parse_address(opt.text()) {
+                program_accounts.push(id);
+            }
+        }
+        if let Some(p) = profile {
+            for id in [p.vesting, p.token, p.ata, p.lns_registry]
+                .into_iter()
+                .flatten()
+            {
+                program_accounts.push(id);
+            }
+            for legacy in &p.vesting_legacy {
+                program_accounts.push(legacy.id);
+                if let Some(tp) = legacy.token {
+                    program_accounts.push(tp);
+                }
+            }
+        }
+        #[cfg(feature = "lez")]
+        {
+            let mut vest_ids = Vec::new();
+            if let Some(arg) = &cli.program {
+                if let Some(id) = names::parse_address(arg.text()) {
+                    vest_ids.push(id);
+                }
+            }
+            if let Some(id) = profile.and_then(|p| p.vesting) {
+                vest_ids.push(id);
+            }
+            for id in vest_ids {
+                if id != [0u8; 32] {
+                    program_accounts.push(vesting_sdk::lez::config_account(id));
+                }
+            }
+        }
         Ok(Self {
             client,
             lns,
@@ -121,6 +168,8 @@ impl NamesCtx {
                     .unwrap_or_default()
                     .as_millis() as u64
             }),
+            resolved_names: Vec::new(),
+            program_accounts,
         })
     }
 
@@ -132,6 +181,7 @@ impl NamesCtx {
         // Print before the action so a mistyped name cannot silently pay a stranger.
         if let Some(name) = name {
             println!("{} resolves to {}", name, names::base58(&id));
+            self.resolved_names.push((name, id));
         }
         Ok(id)
     }
@@ -155,6 +205,18 @@ impl NamesCtx {
 
     fn display(&self, account: &vesting_core::AccountId) -> String {
         self.book.display(account)
+    }
+
+    fn display_full(&self, account: &vesting_core::AccountId) -> String {
+        let addr = names::base58(account);
+        match self.book.label(account) {
+            Some(name) => format!("{} ({})", name, addr),
+            None => addr,
+        }
+    }
+
+    fn has_resolved_names(&self) -> bool {
+        !self.resolved_names.is_empty()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -894,8 +956,95 @@ fn save_result<B: Backend>(
     }
 }
 
-fn confirm(disclosure: &str) -> Result<bool, String> {
-    println!("{}", disclosure);
+/// 2001-01-01 00:00:00 UTC in milliseconds. Timestamps below this almost always mean
+/// Unix seconds were passed where Vest expects milliseconds (V-08).
+const YEAR_2001_MS: u64 = 978_307_200_000;
+
+/// Checks a schedule about to be created for obvious mistakes (V-08):
+/// - any start/cliff/end before year 2001 when read as milliseconds (looks like Unix seconds),
+/// - end already in the past (`end <= now`),
+/// - more than 90% already vested at creation.
+fn create_sanity_errors(state: &Schedule, now: u64) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let check_ts = |label: &str, ts: u64, reasons: &mut Vec<String>| {
+        if ts < YEAR_2001_MS {
+            reasons.push(format!(
+                "{label} ({ts}, {}) is before 2001 when read as milliseconds; Vest takes Unix milliseconds, not seconds",
+                render::utc(ts)
+            ));
+        }
+    };
+    match &state.kind {
+        ScheduleKind::Linear { start, end } => {
+            check_ts("start", *start, &mut reasons);
+            check_ts("end", *end, &mut reasons);
+            if *end <= now {
+                reasons.push(format!(
+                    "end ({end}, {}) is already in the past (now is {})",
+                    render::utc(*end),
+                    render::utc(now)
+                ));
+            }
+        }
+        ScheduleKind::CliffLinear { start, cliff, end } => {
+            check_ts("start", *start, &mut reasons);
+            check_ts("cliff", *cliff, &mut reasons);
+            check_ts("end", *end, &mut reasons);
+            if *end <= now {
+                reasons.push(format!(
+                    "end ({end}, {}) is already in the past (now is {})",
+                    render::utc(*end),
+                    render::utc(now)
+                ));
+            }
+        }
+        ScheduleKind::Milestone { .. } => {}
+    }
+    let vested = state.vested_at(now);
+    let ninety_pct = (state.total / 10) * 9 + ((state.total % 10) * 9) / 10;
+    if vested > ninety_pct {
+        let pct = vested
+            .checked_mul(100)
+            .map(|n| n / state.total.max(1))
+            .unwrap_or_else(|| vested / (state.total / 100).max(1));
+        reasons.push(format!(
+            "more than 90% is already vested at creation ({vested} of {}, {pct}%)",
+            state.total
+        ));
+    }
+    reasons
+}
+
+fn check_create_sanity(state: &Schedule, now: u64, yes_really: bool) -> Result<(), String> {
+    if yes_really {
+        return Ok(());
+    }
+    let reasons = create_sanity_errors(state, now);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    let bullets = reasons
+        .into_iter()
+        .map(|r| format!("  - {r}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "refusing to create schedule:\n{bullets}\nCheck the summary above; pass --yes-really to create it anyway."
+    ))
+}
+
+fn stdin_is_interactive() -> bool {
+    if cfg!(test) {
+        false
+    } else {
+        io::stdin().is_terminal()
+    }
+}
+
+fn confirm_prompt() -> Result<bool, String> {
+    if !stdin_is_interactive() {
+        return Err("cannot prompt for confirmation without a terminal; re-run with --yes".into());
+    }
     print!("Proceed? [y/N] ");
     io::stdout().flush().map_err(|error| error.to_string())?;
     let mut answer = String::new();
@@ -907,6 +1056,50 @@ fn confirm(disclosure: &str) -> Result<bool, String> {
         )),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn confirm_create(
+    used_lns_name: bool,
+    yes: bool,
+    yes_really: bool,
+    interactive: bool,
+    prompt: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if yes || yes_really {
+        return Ok(true);
+    }
+    if interactive {
+        return prompt();
+    }
+    if used_lns_name {
+        return Err(
+            "refusing to create with an LNS name non-interactively without --yes; verify the resolved address above and re-run with --yes"
+                .into(),
+        );
+    }
+    Err(
+        "refusing to create non-interactively without --yes; review the summary above and re-run with --yes"
+            .into(),
+    )
+}
+
+fn confirm_disclosure(
+    disclosure: &str,
+    interactive: bool,
+    prompt: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    println!("{}", disclosure);
+    if !interactive {
+        return Err(
+            "refusing to submit private claim non-interactively without --yes; review the privacy disclosure above and re-run with --yes"
+                .into(),
+        );
+    }
+    prompt()
+}
+
+fn confirm(disclosure: &str) -> Result<bool, String> {
+    confirm_disclosure(disclosure, stdin_is_interactive(), confirm_prompt)
 }
 
 fn claim_failure(error: VestingError) -> String {
@@ -938,6 +1131,8 @@ fn run<B: Backend>(
             transferable,
             cancel_authority,
             milestone_authority,
+            yes,
+            yes_really,
         } => {
             let schedule_kind = build_kind(*kind, *start, *cliff, *end, tranches)?;
             let params = CreateParams {
@@ -958,6 +1153,28 @@ fn run<B: Backend>(
                 },
             };
             let (state, event) = create(params, now).map_err(core_error)?;
+            vesting_sdk::lez::check_sink_beneficiary(
+                state.beneficiary,
+                None,
+                &ctx.program_accounts,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                render::create_summary(&state, now, |id| ctx.display_full(id))
+            );
+            check_create_sanity(&state, now, *yes_really)?;
+            if !cli.dry_run
+                && !confirm_create(
+                    ctx.has_resolved_names(),
+                    *yes,
+                    *yes_really,
+                    stdin_is_interactive(),
+                    confirm_prompt,
+                )?
+            {
+                return Ok(vec!["cancelled: no schedule was created".to_string()]);
+            }
             let id = backend.next_id();
             if let Some(report) = save_result(backend, state.creator, id, &state, &event)? {
                 return Ok(dry_run_lines(report));
@@ -969,7 +1186,11 @@ fn run<B: Backend>(
             ])
         }
 
-        Command::CreateBatch { file } => {
+        Command::CreateBatch {
+            file,
+            yes,
+            yes_really,
+        } => {
             let bytes = fs::read(file).map_err(|error| format!("batch file: {}", error))?;
             let items: Vec<batch::BatchParams> =
                 serde_json::from_slice(&bytes).map_err(|error| format!("batch file: {}", error))?;
@@ -978,7 +1199,47 @@ fn run<B: Backend>(
                 params.push(item.into_params_with(&mut |text| ctx.resolve_text(text))?);
             }
             vesting_sdk::check_token_batch_limit(&params).map_err(|e| e.message())?;
+            for item in &params {
+                vesting_sdk::lez::check_sink_beneficiary(
+                    item.beneficiary,
+                    None,
+                    &ctx.program_accounts,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             let (states, events) = create_batch(params, now).map_err(core_error)?;
+            for (idx, state) in states.iter().enumerate() {
+                if !*yes_really {
+                    let reasons = create_sanity_errors(state, now);
+                    if !reasons.is_empty() {
+                        println!(
+                            "Batch item {}:\n{}",
+                            idx,
+                            render::create_summary(state, now, |id| ctx.display_full(id))
+                        );
+                        let bullets = reasons
+                            .into_iter()
+                            .map(|r| format!("  - {r}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return Err(format!(
+                            "refusing to create batch (item {idx}):\n{bullets}\nPass --yes-really to create it anyway."
+                        ));
+                    }
+                }
+            }
+            println!("Batch summary: {} schedule(s)", states.len());
+            if !cli.dry_run
+                && !confirm_create(
+                    ctx.has_resolved_names(),
+                    *yes,
+                    *yes_really,
+                    stdin_is_interactive(),
+                    confirm_prompt,
+                )?
+            {
+                return Ok(vec!["cancelled: no schedules were created".to_string()]);
+            }
             let items: Vec<(ScheduleId, Schedule, Event)> = states
                 .into_iter()
                 .zip(events)
@@ -1136,7 +1397,7 @@ fn run<B: Backend>(
                 Some(account) => ctx.resolve_public_role(account, "--as-account")?,
                 None => state.beneficiary,
             };
-            let (is_private, destination) = match (to_private, to) {
+            let (is_private, destination, public_dest_id) = match (to_private, to) {
                 (Some(account), _) => {
                     // The LEZ backend asks the wallet whether this account is private; a flag
                     // cannot make an account private. This only names the destination.
@@ -1158,7 +1419,7 @@ fn run<B: Backend>(
                     }
                     backend.clear_public_claim_target();
                     backend.set_claim_target(target);
-                    (true, ctx.display(&target))
+                    (true, ctx.display(&target), None)
                 }
                 (None, Some(account)) => {
                     let dest = ctx.resolve_public_role(account, "--to")?;
@@ -1167,7 +1428,7 @@ fn run<B: Backend>(
                     } else {
                         backend.clear_public_claim_target();
                     }
-                    (false, ctx.display(&dest))
+                    (false, ctx.display(&dest), Some(dest))
                 }
                 (None, None) => {
                     if state.token != [0u8; 32] {
@@ -1188,14 +1449,14 @@ fn run<B: Backend>(
                             } else {
                                 backend.clear_public_claim_target();
                             }
-                            (false, ctx.display(&ta.account))
+                            (false, ctx.display(&ta.account), Some(ta.account))
                         } else {
                             backend.clear_public_claim_target();
-                            (false, String::new())
+                            (false, String::new(), Some(caller))
                         }
                     } else {
                         backend.clear_public_claim_target();
-                        (false, String::new())
+                        (false, String::new(), Some(caller))
                     }
                 }
             };
@@ -1215,6 +1476,12 @@ fn run<B: Backend>(
             }
             let (next, _local, event) =
                 claim(&state, caller, now, is_private).map_err(claim_failure)?;
+            if !is_private {
+                let dest_id = public_dest_id.unwrap_or(caller);
+                vesting_sdk::lez::check_sink_claim_destination(dest_id, None)
+                    .map_err(|e| e.to_string())?;
+                println!("claiming to public account: {}", ctx.display_full(&dest_id));
+            }
             backend.set_claim_as_of(now);
             if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
                 return Ok(dry_run_lines(report));
@@ -1310,6 +1577,8 @@ fn run<B: Backend>(
                 None => state.beneficiary,
             };
             let new_beneficiary = ctx.resolve_public_role(new_beneficiary, "new_beneficiary")?;
+            vesting_sdk::lez::check_sink_beneficiary(new_beneficiary, None, &ctx.program_accounts)
+                .map_err(|e| e.to_string())?;
             let (next, event) =
                 transfer_beneficiary(&state, caller, new_beneficiary, now).map_err(core_error)?;
             if let Some(report) = save_result(backend, caller, *schedule, &next, &event)? {
@@ -1501,6 +1770,7 @@ mod tests {
             "1000",
             "--transferable",
             "true",
+            "--yes-really",
         ]);
         assert!(execute(&ok_create).is_ok());
 
@@ -1880,6 +2150,7 @@ mod tests {
             "1000",
             "create-batch",
             tok_60.to_str().unwrap(),
+            "--yes-really",
         ]);
         assert_eq!(execute(&cli_60).unwrap().len(), 60);
 
@@ -1895,6 +2166,7 @@ mod tests {
             "1000",
             "create-batch",
             nat_61.to_str().unwrap(),
+            "--yes-really",
         ]);
         assert_eq!(execute(&cli_nat_61).unwrap().len(), 61);
     }
@@ -2398,6 +2670,7 @@ mod tests {
             "0",
             "--end",
             "2000",
+            "--yes-really",
         ]);
         let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
         let mut backend = DryRunBackend;
@@ -2480,6 +2753,7 @@ mod tests {
             names_path.to_str().unwrap(),
             "create-batch",
             batch_path.to_str().unwrap(),
+            "--yes-really",
         ]);
         let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
         let mut backend = ReserveShortDryRunBackend;
@@ -2546,6 +2820,7 @@ mod tests {
             "0",
             "--end",
             "2000",
+            "--yes-really",
         ]);
         let mut ctx = NamesCtx::from_cli(&cli, None).unwrap();
         let mut backend = AlreadyExistsBackend;
@@ -2645,6 +2920,7 @@ mod tests {
             "0",
             "--end",
             "2000",
+            "--yes-really",
         ]);
         let mut ctx = NamesCtx::from_cli(&create_cli, None).unwrap();
         let mut backend = TimeoutThenLandBackend {
@@ -2680,5 +2956,411 @@ mod tests {
             after.iter().any(|l| l.contains("schedule 0")),
             "expected pending schedule 0 to appear in list once on chain: {after:?}"
         );
+    }
+
+    #[test]
+    fn v08_create_sanity_refuses_seconds_past_end_and_over_90_percent_with_yes_really_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let beneficiary = names::base58(&[0x22u8; 32]);
+        let zero = hex::encode([0u8; 32]);
+        // Real millisecond clock: 2026-12-14 00:00:00 UTC.
+        let now_ms: u64 = 1_797_206_400_000;
+        let now_str = now_ms.to_string();
+
+        // 1. Unix seconds passed where ms expected (before year 2001 when read as ms).
+        let sec_start = (now_ms / 1_000).to_string();
+        let sec_end = (now_ms / 1_000 + 86_400).to_string();
+        let bad_secs = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &sec_start,
+            "--end",
+            &sec_end,
+        ]);
+        let err = execute(&bad_secs).unwrap_err();
+        assert!(err.contains("before 2001"), "{err}");
+        assert!(err.contains("milliseconds"), "{err}");
+        assert!(err.contains("--yes-really"), "{err}");
+
+        // 2. End already in the past (real ms, but end < now).
+        let past_start = (now_ms - 200_000).to_string();
+        let past_end = (now_ms - 100_000).to_string();
+        let bad_past = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &past_start,
+            "--end",
+            &past_end,
+        ]);
+        let err = execute(&bad_past).unwrap_err();
+        assert!(err.contains("already in the past"), "{err}");
+        assert!(err.contains("--yes-really"), "{err}");
+
+        // 3. More than 90% vested at creation (95% vested), refused without --yes-really.
+        let s95 = (now_ms - 95_000).to_string();
+        let e95 = (now_ms + 5_000).to_string();
+        let bad_95 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &s95,
+            "--end",
+            &e95,
+        ]);
+        let err = execute(&bad_95).unwrap_err();
+        assert!(err.contains("more than 90%"), "{err}");
+        assert!(err.contains("--yes-really"), "{err}");
+
+        // `--yes` alone must NOT override the sanity refusal.
+        let bad_95_yes = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &s95,
+            "--end",
+            &e95,
+            "--yes",
+        ]);
+        assert!(execute(&bad_95_yes).is_err());
+
+        // `--yes-really` overrides the refusal and creates the schedule.
+        let ok_95 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &s95,
+            "--end",
+            &e95,
+            "--yes-really",
+        ]);
+        assert!(execute(&ok_95).is_ok());
+
+        // 4. Exactly 90% vested and future end in ms: refused non-interactively without --yes,
+        // succeeds with --yes (without needing --yes-really).
+        let s90 = (now_ms - 90_000).to_string();
+        let e90 = (now_ms + 10_000).to_string();
+        let no_yes_90 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &s90,
+            "--end",
+            &e90,
+        ]);
+        let err = execute(&no_yes_90).unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+
+        let ok_90 = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &beneficiary,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &s90,
+            "--end",
+            &e90,
+            "--yes",
+        ]);
+        assert!(execute(&ok_90).is_ok());
+    }
+
+    #[test]
+    fn v08_create_lns_name_requires_yes_non_interactively_and_interactive_prompt_works() {
+        use std::sync::Arc;
+
+        // Interactive terminal: asks y/N unless --yes or --yes-really is passed.
+        assert!(!confirm_create(false, false, false, true, || Ok(false)).unwrap());
+        assert!(confirm_create(false, false, false, true, || Ok(true)).unwrap());
+        assert!(confirm_create(true, false, false, true, || Ok(true)).unwrap());
+        assert!(!confirm_create(true, false, false, true, || Ok(false)).unwrap());
+        assert!(confirm_create(true, true, false, true, || panic!("must not prompt")).unwrap());
+        // Non-interactive without --yes: refused immediately for both LNS names and raw addresses.
+        let err = confirm_create(true, false, false, false, || panic!("no tty")).unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+        assert!(confirm_create(true, true, false, false, || panic!("no tty")).unwrap());
+        let err_raw = confirm_create(false, false, false, false, || panic!("no tty")).unwrap_err();
+        assert!(err_raw.contains("--yes"), "{err_raw}");
+        assert!(confirm_create(false, true, false, false, || panic!("no tty")).unwrap());
+        // Private claim disclosure confirmation: refuses immediately when non-interactive.
+        let err_priv = confirm_disclosure("disclosure", false, || panic!("no tty")).unwrap_err();
+        assert!(err_priv.contains("--yes"), "{err_priv}");
+        assert!(!confirm_disclosure("disclosure", true, || Ok(false)).unwrap());
+        assert!(confirm_disclosure("disclosure", true, || Ok(true)).unwrap());
+
+        // Full Command::Create with an LNS name resolved via MockRpc:
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let lns_id = [0x77u8; 32];
+        let alice_id = [0x22u8; 32];
+        let creator = names::base58(&[0x11u8; 32]);
+        let zero = hex::encode([0u8; 32]);
+        let now_ms: u64 = 1_797_206_400_000;
+        let start = now_ms.to_string();
+        let end = (now_ms + 86_400_000).to_string();
+
+        let mock_ctx = |rpc: Arc<names::MockRpc>| NamesCtx {
+            client: Some(Client::new(rpc)),
+            lns: Some(lns_id),
+            book: NameBook::default(),
+            path: names_path.clone(),
+            now: now_ms,
+            resolved_names: Vec::new(),
+            program_accounts: Vec::new(),
+        };
+
+        // Without --yes: refused in non-interactive run, and resolved name recorded.
+        let rpc1 = Arc::new(names::MockRpc::new());
+        rpc1.push_ok(
+            "getAccountView",
+            names::mock_record_answer(&lns_id, "alice", &alice_id, u64::MAX),
+        );
+        let mut ctx1 = mock_ctx(rpc1);
+        let mut backend = JsonFileBackend::open(&state_path, Some(now_ms)).unwrap();
+        let cli_no_yes = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            "alice",
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &start,
+            "--end",
+            &end,
+        ]);
+        let err = run(&mut backend, &cli_no_yes, now_ms, &mut ctx1).unwrap_err();
+        assert!(err.contains("LNS name") && err.contains("--yes"), "{err}");
+        assert_eq!(ctx1.resolved_names, vec![("alice".to_string(), alice_id)]);
+        assert!(backend.list().is_empty(), "must not create when refused");
+
+        // With --yes: succeeds.
+        let rpc2 = Arc::new(names::MockRpc::new());
+        rpc2.push_ok(
+            "getAccountView",
+            names::mock_record_answer(&lns_id, "alice", &alice_id, u64::MAX),
+        );
+        let mut ctx2 = mock_ctx(rpc2);
+        let cli_yes = Cli::parse_from([
+            "vesting",
+            "--state",
+            state_path.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            "alice",
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &start,
+            "--end",
+            &end,
+            "--yes",
+        ]);
+        let out = run(&mut backend, &cli_yes, now_ms, &mut ctx2).unwrap();
+        assert!(out[0].contains("created schedule 0"), "{out:?}");
+    }
+
+    #[test]
+    fn v05_cli_refuses_zero_and_program_account_beneficiaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let zero = hex::encode([0u8; 32]);
+        let now_ms: u64 = 1_797_206_400_000;
+        let now_str = now_ms.to_string();
+        let start = now_ms.to_string();
+        let end = (now_ms + 86_400_000).to_string();
+
+        // Zero beneficiary refused.
+        let bad_zero = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &zero,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &start,
+            "--end",
+            &end,
+        ]);
+        let err = execute(&bad_zero).unwrap_err();
+        assert!(err.contains("zero address"), "{err}");
+
+        // Beneficiary equal to `--program` account refused.
+        let bad_prog = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "--program",
+            NEW_VEST,
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            NEW_VEST,
+            "--token",
+            &zero,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            &start,
+            "--end",
+            &end,
+        ]);
+        let err = execute(&bad_prog).unwrap_err();
+        assert!(err.contains("program's own accounts"), "{err}");
     }
 }

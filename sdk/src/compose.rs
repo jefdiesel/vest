@@ -1,15 +1,23 @@
 //! Helpers for composing with Vest (`Instruction::Create`) from a launchpad (RFP-016),
 //! investor-allocation flow, or another LEZ v0.4.1 program.
 //!
-//! ## What works on the deployed Vest program today
+//! ## What works on the deployed Vest program today (safe patterns first)
 //!
-//! 1. **Launchpad operator wallet (`Instruction::Create` direct):** A signed public account `X`
-//!    holding native LEZ or an ordinary canonical token holding `(X, T)` sends
-//!    `Instruction::Create { schedules }` directly to `(X, V)`.
-//! 2. **Chained call from another LEZ program `L` with a signed public payer `X`:** `X` signs a
-//!    root transaction to `(X, L)` that also authorizes `(X, V)` and `(X, native)` / `(X, T)`.
-//!    `L` runs its own logic (including any optional integrator broker fee) and forwards
-//!    `Instruction::Create { schedules }` to `(X, V)` with those lent grants (`build_chained_create_sync_message`).
+//! 1. **Recommended — Launchpad's own allocator account (`Instruction::Create` direct):** A
+//!    dedicated public account `A` controlled by the launchpad (holding only the batch funds and
+//!    no unrelated Vest beneficiary or authority roles) sends `Instruction::Create { schedules }`
+//!    directly to `(A, V)`.
+//! 2. **Advanced — Chained call from an immutable LEZ program `L` using the launchpad's own
+//!    dedicated allocator account `A`:** `A` signs a root transaction to `(A, L)` that also
+//!    authorizes `(A, V)` and `(A, native)` / `(A, T)`. `L` runs its own logic (including any
+//!    optional integrator broker fee) and forwards `Instruction::Create { schedules }` to `(A, V)`
+//!    with those lent grants (`build_chained_create_sync_message`).
+//!
+//! **Authority warning (V-03):** signing for `(X, V)` under another program `L`'s root gives `L`
+//! full Vest authority as `X` for that transaction (`ClaimAsOf`, `Cancel`, `TransferBeneficiary`,
+//! `MakeIrrevocable`, `SignalMilestone`) and `(X, native)` / `(X, T)` lets `L` spend `X`'s full
+//! balance. Never ask end-users for a grant over `(user, V)`; always use the launchpad's own
+//! dedicated allocator account `A` and deploy `L` immutable.
 //!
 //! ## What is NOT possible yet without changing the deployed program
 //!

@@ -1,7 +1,6 @@
 //! Integration tests that drive the `vesting` binary with a temp state file.
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -31,6 +30,7 @@ impl Fixture {
             .arg("--now")
             .arg(now.to_string())
             .args(args)
+            .stdin(Stdio::null())
             .output()
             .unwrap()
     }
@@ -75,6 +75,7 @@ impl Fixture {
                 &start.to_string(),
                 "--end",
                 &end.to_string(),
+                "--yes-really",
             ],
         );
     }
@@ -101,8 +102,11 @@ fn linear_lifecycle() {
             "0",
             "--end",
             "1000",
+            "--yes-really",
         ],
     );
+    assert!(created.contains("Schedule summary:"));
+    assert!(created.contains("vested now: 0 of 1000 (0%)"));
     assert!(created.contains("created schedule 0"));
     assert!(created.contains("total: 1000"));
 
@@ -154,6 +158,7 @@ fn cliff_linear_lifecycle() {
             "5000",
             "--end",
             "10000",
+            "--yes-really",
         ],
     );
 
@@ -197,6 +202,7 @@ fn milestone_lifecycle() {
             "40",
             "--tranche",
             "60",
+            "--yes",
         ],
     );
 
@@ -242,7 +248,7 @@ fn create_batch_and_authorities() {
         A, B, TOKEN, A, B, TOKEN, B
     );
     fs::write(&file, json).unwrap();
-    let out = f.ok(0, &["create-batch", file.to_str().unwrap()]);
+    let out = f.ok(0, &["create-batch", file.to_str().unwrap(), "--yes-really"]);
     assert!(out.contains("created schedule 0"));
     assert!(out.contains("created schedule 1"));
     assert!(f.ok(0, &["list"]).contains("schedule 1"));
@@ -260,29 +266,16 @@ fn private_claim_needs_confirmation_and_prints_disclosure() {
     let f = Fixture::new();
     f.create_linear(1_000, 0, 1_000);
 
-    // Answering "n" at the prompt must not submit a claim.
-    let output = Command::new(env!("CARGO_BIN_EXE_vesting"))
-        .arg("--state")
-        .arg(&f.state)
-        .arg("--names")
-        .arg(f.dir.path().join("names.json"))
-        .arg("--now")
-        .arg("500")
-        .args(["claim", "0", "--to-private", B])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = output;
-    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
-    let declined = child.wait_with_output().unwrap();
+    // Without --yes and with closed (non-terminal) stdin, refuse immediately after printing the
+    // privacy disclosure and never read stdin or submit a claim.
+    let declined = f.run(500, &["claim", "0", "--to-private", B]);
     let stdout = String::from_utf8(declined.stdout).unwrap();
-    assert!(declined.status.success());
-    assert!(stdout.contains("Privacy disclosure"));
-    assert!(stdout.contains("Visible on-chain:"));
-    assert!(stdout.contains("Not traceable:"));
-    assert!(stdout.contains("cancelled: no claim was submitted"));
+    let stderr = String::from_utf8(declined.stderr).unwrap();
+    assert!(!declined.status.success());
+    assert!(stdout.contains("Privacy disclosure"), "{stdout}");
+    assert!(stdout.contains("Visible on-chain:"), "{stdout}");
+    assert!(stdout.contains("Not traceable:"), "{stdout}");
+    assert!(stderr.contains("--yes"), "{stderr}");
     assert!(f.ok(500, &["show", "0"]).contains("claimed: 0"));
 
     // With --yes the claim goes through and the event records the flag.
@@ -316,6 +309,7 @@ fn transfer_and_irrevocable_flags() {
             "100",
             "--transferable",
             "true",
+            "--yes-really",
         ],
     );
     assert!(f
@@ -328,5 +322,99 @@ fn transfer_and_irrevocable_flags() {
     assert!(f
         .fail(50, &["claim", "0", "--as-account", B])
         .contains("code 10"));
-    assert!(f.ok(50, &["claim", "0"]).contains("claimed 50"));
+    let claimed = f.ok(50, &["claim", "0"]);
+    assert!(claimed.contains("claiming to public account:"));
+    assert!(claimed.contains("claimed 50"));
+}
+
+#[test]
+fn create_prints_summary_and_refuses_seconds_or_mostly_vested_without_yes_really() {
+    let f = Fixture::new();
+    let now_ms: u64 = 1_797_206_400_000;
+
+    // Unix seconds passed instead of milliseconds: prints summary on stdout and refuses on stderr.
+    let output = f.run(
+        now_ms,
+        &[
+            "create",
+            "--creator",
+            A,
+            "--beneficiary",
+            B,
+            "--token",
+            TOKEN,
+            "--total",
+            "1000",
+            "--kind",
+            "linear",
+            "--start",
+            "1797206400",
+            "--end",
+            "1800000000",
+        ],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("Schedule summary:"), "{stdout}");
+    assert!(
+        stdout.contains("vested now: 1000 of 1000 (100%)"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("before 2001"), "{stderr}");
+    assert!(stderr.contains("--yes-really"), "{stderr}");
+
+    // Normal future schedule in ms without --yes is refused immediately when stdin is not a terminal.
+    let no_yes = f.run(
+        now_ms,
+        &[
+            "create",
+            "--creator",
+            A,
+            "--beneficiary",
+            B,
+            "--token",
+            TOKEN,
+            "--total",
+            "1000",
+            "--kind",
+            "cliff-linear",
+            "--start",
+            &now_ms.to_string(),
+            "--cliff",
+            &(now_ms + 86_400_000).to_string(),
+            "--end",
+            &(now_ms + 365 * 86_400_000).to_string(),
+        ],
+    );
+    assert!(!no_yes.status.success());
+    assert!(String::from_utf8(no_yes.stderr).unwrap().contains("--yes"));
+
+    // With --yes it succeeds without --yes-really and prints the summary first.
+    let ok_out = f.ok(
+        now_ms,
+        &[
+            "create",
+            "--creator",
+            A,
+            "--beneficiary",
+            B,
+            "--token",
+            TOKEN,
+            "--total",
+            "1000",
+            "--kind",
+            "cliff-linear",
+            "--start",
+            &now_ms.to_string(),
+            "--cliff",
+            &(now_ms + 86_400_000).to_string(),
+            "--end",
+            &(now_ms + 365 * 86_400_000).to_string(),
+            "--yes",
+        ],
+    );
+    assert!(ok_out.contains("Schedule summary:"), "{ok_out}");
+    assert!(ok_out.contains("2026-12-14 00:00 UTC"), "{ok_out}");
+    assert!(ok_out.contains("created schedule 0"), "{ok_out}");
 }

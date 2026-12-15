@@ -266,6 +266,21 @@ pub fn native_balance_rpc(rpc: &RpcClient, account: &AccountId) -> Result<u128, 
         .map_err(|e| format!("could not read native LEZ balance: {e}"))
 }
 
+/// On-chain account nonce for `account_b58`, read directly via `getAccountView` on the native
+/// token program. Returns `Some(0)` when the account has no view yet, `None` on RPC error.
+pub fn account_nonce_rpc(rpc: &RpcClient, account_b58: &str) -> Option<u64> {
+    let native_prog = base58(&lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value());
+    let value = rpc.get_account_view(account_b58, &native_prog).ok()?;
+    if value.is_null() {
+        return Some(0);
+    }
+    value
+        .get("data")
+        .and_then(|d| d.get("nonce"))
+        .or_else(|| value.get("nonce"))
+        .and_then(Value::as_u64)
+}
+
 /// Read the vesting program's write-once config PDA `(C, V)` directly via `rpc`.
 pub fn read_on_chain_config_rpc(
     rpc: &RpcClient,
@@ -604,13 +619,16 @@ pub fn load_id_map_entries(map_path: &Path) -> Vec<(ScheduleId, AccountId)> {
 /// List known schedules from `map_path` directly via `rpc`, without opening a wallet.
 /// Used while a background wallet job owns `storage.json` so `list()` keeps working.
 /// Uses JSON-RPC batching when the endpoint supports it.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::type_complexity)]
 pub fn list_checked_rpc(
     rpc: &RpcClient,
     program: &[u8; 32],
     token_program: Option<[u8; 32]>,
     map_path: &Path,
-) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+) -> (
+    Vec<(ScheduleId, Schedule, Option<AccountId>, Option<u64>)>,
+    Vec<Value>,
+) {
     let entries = load_id_map_entries(map_path);
     let mut valid = Vec::new();
     let mut hidden = Vec::new();
@@ -649,6 +667,7 @@ pub fn list_checked_rpc(
             let Some(state) = state else {
                 continue;
             };
+            let chain_id = crate::discover::chain_id_from_nonce(&state.nonce);
             let Some(schedule) = state.schedule else {
                 continue;
             };
@@ -667,6 +686,7 @@ pub fn list_checked_rpc(
                 if let Some(reason) = reason {
                     hidden.push(json!({
                         "id": id,
+                        "chain_id": chain_id,
                         "address": hex::encode(address),
                         "address_base58": base58(&address),
                         "token_program": base58(tok_prog.value()),
@@ -675,7 +695,7 @@ pub fn list_checked_rpc(
                     continue;
                 }
             }
-            valid.push((id, schedule, Some(address)));
+            valid.push((id, schedule, Some(address), chain_id));
         }
     }
     (valid, hidden)
@@ -696,6 +716,8 @@ pub struct NamesBackend {
     /// Cached canonical token program read once from the write-once config PDA `(C, V)`.
     /// Only an initialized value is cached; uninitialized config always re-checks and fails closed.
     canonical_token_cache: std::sync::Mutex<Option<[u8; 32]>>,
+    /// Cached on-chain schedule id decoded from `ScheduleState.nonce[24..32]` per local id.
+    chain_id_cache: std::sync::Mutex<BTreeMap<ScheduleId, Option<u64>>>,
     map_path: PathBuf,
     map: IdMap,
     accounts: Vec<WalletAccount>,
@@ -877,6 +899,7 @@ impl NamesBackend {
             token_program,
             ata_program: None,
             canonical_token_cache: std::sync::Mutex::new(None),
+            chain_id_cache: std::sync::Mutex::new(BTreeMap::new()),
             map_path: map_path.to_path_buf(),
             map,
             accounts,
@@ -971,7 +994,13 @@ impl NamesBackend {
     /// List known schedules, separating valid schedules from token schedules hidden because their
     /// token program is not canonical or `(C, V)` is uninitialized (never a silent drop).
     /// Uses JSON-RPC batching when the endpoint supports it.
-    pub fn list_checked(&self) -> (Vec<(ScheduleId, Schedule, Option<AccountId>)>, Vec<Value>) {
+    #[allow(clippy::type_complexity)]
+    pub fn list_checked(
+        &self,
+    ) -> (
+        Vec<(ScheduleId, Schedule, Option<AccountId>, Option<u64>)>,
+        Vec<Value>,
+    ) {
         let entries: Vec<(ScheduleId, AccountId)> = self
             .map
             .ids
@@ -1004,6 +1033,10 @@ impl NamesBackend {
                 let Some(state) = state else {
                     continue;
                 };
+                let chain_id = crate::discover::chain_id_from_nonce(&state.nonce);
+                if let Ok(mut cache) = self.chain_id_cache.lock() {
+                    cache.insert(id, chain_id);
+                }
                 let Some(schedule) = state.schedule else {
                     continue;
                 };
@@ -1011,6 +1044,7 @@ impl NamesBackend {
                     if let Err(reason) = self.verify_asset(&state.asset) {
                         hidden.push(json!({
                             "id": id,
+                            "chain_id": chain_id,
                             "address": hex::encode(address),
                             "address_base58": base58(&address),
                             "token_program": base58(program.value()),
@@ -1019,7 +1053,7 @@ impl NamesBackend {
                         continue;
                     }
                 }
-                valid.push((id, schedule, Some(address)));
+                valid.push((id, schedule, Some(address), chain_id));
             }
         }
         (valid, hidden)
@@ -1958,6 +1992,10 @@ impl Backend for NamesBackend {
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
         let address = self.address(id)?;
         let state = self.state_of(&address)?.ok_or(BackendError::NotFound(id))?;
+        let chain_id = crate::discover::chain_id_from_nonce(&state.nonce);
+        if let Ok(mut cache) = self.chain_id_cache.lock() {
+            cache.insert(id, chain_id);
+        }
         self.verify_asset(&state.asset).map_err(io)?;
         state
             .schedule
@@ -2077,10 +2115,11 @@ impl ModuleBackend for NamesBackend {
         if let Some((id, _)) = self.map.ids.iter().find(|(_, known)| **known == hex) {
             return Ok((*id, None));
         }
-        let schedule = match self.state_of(&account).map_err(|e| e.to_string())? {
+        let (schedule, chain_id) = match self.state_of(&account).map_err(|e| e.to_string())? {
             Some(state) if state.schedule.is_some() => {
                 self.verify_asset(&state.asset)?;
-                state.schedule
+                let chain_id = crate::discover::chain_id_from_nonce(&state.nonce);
+                (state.schedule, chain_id)
             }
             _ => {
                 return Err(format!(
@@ -2091,6 +2130,9 @@ impl ModuleBackend for NamesBackend {
         };
         let id = self.next_id();
         self.map.ids.insert(id, hex);
+        if let Ok(mut cache) = self.chain_id_cache.lock() {
+            cache.insert(id, chain_id);
+        }
         self.persist().map_err(|e| e.to_string())?;
         Ok((id, schedule))
     }
@@ -2121,6 +2163,15 @@ impl ModuleBackend for NamesBackend {
 
     fn schedule_address(&self, id: ScheduleId) -> Option<AccountId> {
         self.address(id).ok()
+    }
+
+    fn schedule_chain_id(&self, id: ScheduleId) -> Option<u64> {
+        if let Ok(cache) = self.chain_id_cache.lock() {
+            if let Some(&cached) = cache.get(&id) {
+                return cached;
+            }
+        }
+        None
     }
 
     fn schedule_id(&self, account: &AccountId) -> Option<ScheduleId> {

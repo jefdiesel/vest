@@ -835,6 +835,7 @@ fn incoming_sorts_schedules_into_unvested_claimable_and_closed() {
                 native: true,
                 token_program: None,
                 block: 1,
+                ..Default::default()
             },
         );
     }
@@ -930,6 +931,7 @@ fn imports_are_a_few_per_call() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
     }
@@ -1178,6 +1180,7 @@ fn imports_skip_after_scan_error_respect_budget_and_stop_on_first_error() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
     }
@@ -1226,6 +1229,7 @@ fn tip_below_last_block_resets_scan_state() {
             native: true,
             token_program: None,
             block: 39_000,
+            ..Default::default()
         },
     );
     old.save(&module.dir).unwrap();
@@ -1426,6 +1430,7 @@ fn near_u64_max_blocks_and_overflowing_milestone_do_not_panic() {
             native: true,
             token_program: None,
             block: 1,
+            ..Default::default()
         },
     );
     state.save(&module.dir).unwrap();
@@ -1515,6 +1520,7 @@ fn another_zone_id_resets_scan_state_and_isolates_id_map() {
             native: true,
             token_program: None,
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     saved.save(&module.dir).unwrap();
@@ -1586,6 +1592,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: true,
             token_program: None,
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -1595,6 +1602,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: false,
             token_program: Some(names::base58(&canonical_tp)),
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -1604,6 +1612,7 @@ fn discover_and_incoming_skip_non_canonical_token_schedules_with_reason() {
             native: false,
             token_program: Some(names::base58(&rogue_tp)),
             block: BLOCK_CREATE1,
+            ..Default::default()
         },
     );
     state.save(&module.dir).unwrap();
@@ -2300,6 +2309,7 @@ fn wallet_with_200_schedules_stays_within_read_budget_and_answers_user_reads_in_
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1 + u64::from(i % 50),
+                ..Default::default()
             },
         );
     }
@@ -2617,6 +2627,7 @@ fn tip_rollback_1_and_5_blocks_keeps_scan_position_and_found_schedules() {
                 native: true,
                 token_program: None,
                 block: 16_000 + u64::from(i),
+                ..Default::default()
             },
         );
     }
@@ -2704,6 +2715,7 @@ fn wallet_switch_and_close_return_cached_schedules_at_once_with_zero_rpcs() {
                 native: true,
                 token_program: None,
                 block: BLOCK_CREATE1,
+                ..Default::default()
             },
         );
         b58_addr
@@ -2832,6 +2844,8 @@ fn discover_keeps_following_tip_and_earlier_while_wallet_send_job_is_running() {
                 needs_chain_refresh: false,
             })),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     assert!(module.wallet_job_running());
@@ -3250,6 +3264,7 @@ fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_li
             native: true,
             token_program: None,
             block: 100,
+            ..Default::default()
         },
     );
     state.schedules.insert(
@@ -3259,6 +3274,7 @@ fn job_p_cold_restart_with_complete_disk_scan_serves_known_schedules_on_first_li
             native: true,
             token_program: None,
             block: 200,
+            ..Default::default()
         },
     );
     state.save(&dir).unwrap();
@@ -3569,6 +3585,8 @@ fn job_q_new_schedules_land_immediately_during_pending_wallet_send() {
                 needs_chain_refresh: false,
             })),
             refreshed_parent: false,
+            detached: false,
+            detached_delivered: false,
         },
     );
     assert!(module.wallet_job_running());
@@ -3740,7 +3758,7 @@ fn job_r_untracked_claim_on_known_schedule_updates_numbers_from_chain() {
         .expect("list_from_scan_state active above threshold");
     let row_s1 = valid
         .iter()
-        .find(|(sid, _, _)| *sid == 0)
+        .find(|(sid, _, _, _)| *sid == 0)
         .expect("S1 present in large-wallet list");
     assert_eq!(row_s1.1.claimed, after_claimed);
 
@@ -3899,4 +3917,206 @@ fn job_t_item13_scan_module_temp_dir_removed_on_drop() {
         "vesting-discover-* temp dir must be removed when Module drops: {}",
         dir.display()
     );
+}
+
+#[test]
+fn job_z_item1_tx_finality_poll_works_without_signer_tracks_tip_handles_reorg_and_tip_error() {
+    let _serial = lock();
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    // No signer connected (`mine.is_empty()`): tx finality polling must still work.
+    let hash = "7f6e5d0123456789abcdef0123456789abcdef0123456789abcdef012345abcd";
+    let key = format!("tx:{hash}");
+
+    // 1. Restored at 1 of 6 (block 17670, tip 17671).
+    rpc.push_ok("getTransaction", json!([{ "mock": true }, 17670]));
+    rpc.push_ok("getLastBlockId", json!(17671));
+    let r1 = parse(module.wallet_send_status(&key));
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["state"], "included", "{r1}");
+    assert_eq!(r1["included_block"], 17670, "{r1}");
+    assert_eq!(r1["tip"], 17671, "{r1}");
+    assert_eq!(r1["confirmations"], 1, "{r1}");
+    assert_eq!(r1["final"], false, "{r1}");
+
+    // 2. Tip advances to 17672 -> 2 of 6.
+    rpc.push_ok("getTransaction", json!([{ "mock": true }, 17670]));
+    rpc.push_ok("getLastBlockId", json!(17672));
+    let r2 = parse(module.wallet_send_status(&key));
+    assert_eq!(r2["state"], "included", "{r2}");
+    assert_eq!(r2["confirmations"], 2, "{r2}");
+    assert_eq!(r2["final"], false, "{r2}");
+
+    // 3. Transient getLastBlockId failure must return "unknown" (never bogus 0 of 6).
+    rpc.push_ok("getTransaction", json!([{ "mock": true }, 17670]));
+    rpc.push_ok("getLastBlockId", Value::Null);
+    let r_err = parse(module.wallet_send_status(&key));
+    assert_eq!(r_err["ok"], true, "{r_err}");
+    assert_eq!(r_err["state"], "unknown", "{r_err}");
+    assert_eq!(r_err["final"], false, "{r_err}");
+
+    // 4. Un-done block: getTransaction returns null -> back to "pending" (waiting).
+    rpc.push_ok("getTransaction", Value::Null);
+    let r_reorg = parse(module.wallet_send_status(&key));
+    assert_eq!(r_reorg["ok"], true, "{r_reorg}");
+    assert_eq!(r_reorg["state"], "pending", "{r_reorg}");
+    assert!(r_reorg["included_block"].is_null(), "{r_reorg}");
+    assert_eq!(r_reorg["confirmations"], 0, "{r_reorg}");
+    assert_eq!(r_reorg["final"], false, "{r_reorg}");
+
+    // 5. Re-included at 17675 and tip reaches 17681 (6 deep) -> "final" and unlocked!
+    rpc.push_ok("getTransaction", json!([{ "mock": true }, 17675]));
+    rpc.push_ok("getLastBlockId", json!(17681));
+    let r_final = parse(module.wallet_send_status(&key));
+    assert_eq!(r_final["ok"], true, "{r_final}");
+    assert_eq!(r_final["state"], "final", "{r_final}");
+    assert_eq!(r_final["included_block"], 17675, "{r_final}");
+    assert_eq!(r_final["confirmations"], 6, "{r_final}");
+    assert_eq!(r_final["final"], true, "{r_final}");
+}
+
+#[test]
+fn job_z_item2_fresh_scan_and_old_cache_backfill_populate_chain_id_across_modes() {
+    let _serial = lock();
+    let d = derived();
+    let s1_state = decode_view_state(view_s1(), &id(&d.s1));
+    let s2_state = decode_view_state(view_s2(), &id(&d.s2));
+    let expected_s1_cid = discover::chain_id_from_nonce(&s1_state.nonce);
+    let expected_s2_cid = discover::chain_id_from_nonce(&s2_state.nonce);
+    assert!(
+        expected_s1_cid.is_some() && expected_s2_cid.is_some(),
+        "real testnet fixtures must carry structured nonces: s1={expected_s1_cid:?}, s2={expected_s2_cid:?}"
+    );
+
+    // Part A: Fresh scan -> every row has its chain_id in read-only mode AND Names Wallet mode.
+    let rpc = Arc::new(MockRpc::new());
+    let mut module = scan_module(&rpc, BLOCK_CREATE1);
+    start(&rpc, BLOCK_CREATE2);
+    // Block range 2776..=2784 containing S1 (2776) and S2 (2784).
+    let b1 = block_2776().as_array().unwrap()[0].clone();
+    let b2 = block_2784().as_array().unwrap()[0].clone();
+    let range = Value::Array(
+        (BLOCK_CREATE1..=BLOCK_CREATE2)
+            .map(|h| {
+                if h == BLOCK_CREATE1 {
+                    b1.clone()
+                } else if h == BLOCK_CREATE2 {
+                    b2.clone()
+                } else {
+                    empty_block(h)
+                }
+            })
+            .collect(),
+    );
+    rpc.push_ok("getBlockRange", range);
+    // Accounts touched across 2776 and 2784: s1, creator, s2 (creator deduplicated).
+    rpc.push_ok("getAccountView", view_s1());
+    rpc.push_ok("getAccountView", view_creator());
+    rpc.push_ok("getAccountView", view_s2());
+    let scan = parse(module.discover(""));
+    assert_eq!(scan["ok"], true, "{scan}");
+    assert_eq!(scan["done"], true, "{scan}");
+
+    // Read-only mode (no signer): every row carries its exact chain_id.
+    rpc.push_ok("getAccountView", clock(1_800_000_000_000));
+    let ro_list = parse(module.list());
+    assert_eq!(ro_list["ok"], true, "{ro_list}");
+    let ro_rows = ro_list["schedules"].as_array().unwrap();
+    assert_eq!(ro_rows.len(), 2, "{ro_list}");
+    let ro_s1 = ro_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s1)
+        .unwrap();
+    let ro_s2 = ro_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s2)
+        .unwrap();
+    assert_eq!(ro_s1["chain_id"].as_u64(), expected_s1_cid, "{ro_s1}");
+    assert_eq!(ro_s2["chain_id"].as_u64(), expected_s2_cid, "{ro_s2}");
+
+    // Names Wallet mode (connected with payee account): identical chain_id even with different local id!
+    give(&mut module, &[&d.payee]);
+    rpc.push_ok("getAccountView", clock(1_800_000_000_000));
+    rpc.push_ok("getAccountView", view_s1());
+    let names_list = parse(module.list());
+    assert_eq!(names_list["ok"], true, "{names_list}");
+    let names_rows = names_list["schedules"].as_array().unwrap();
+    let names_s1 = names_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s1)
+        .unwrap();
+    assert_eq!(names_s1["chain_id"].as_u64(), expected_s1_cid, "{names_s1}");
+
+    // Cached wallet-open helper (same code path used by wallet-folder open/switch): identical chain_id!
+    let (cached_rows, _, _) = module
+        .cached_schedules_from_scan(&[id(&d.payee)])
+        .expect("cached schedules from scan");
+    let cached_s1 = cached_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s1)
+        .unwrap();
+    assert_eq!(
+        cached_s1["chain_id"].as_u64(),
+        expected_s1_cid,
+        "{cached_s1}"
+    );
+
+    // Part B: Pre-0.11.1 cache on disk (chain_id: None, chain_id_checked: false, no nonce):
+    // discover() lazily backfills newest-first (block 2784 before block 2776), marks changed=true,
+    // and persists chain_id + nonce so subsequent list() shows numbers on every row.
+    let rpc2 = Arc::new(MockRpc::new());
+    let mut module2 = scan_module(&rpc2, BLOCK_CREATE1);
+    let mut old_state = discover::ScanState::fresh(CHAIN, &id(PROGRAM), BLOCK_CREATE1);
+    old_state.last_block = Some(BLOCK_CREATE2);
+    old_state.tip_scanned = Some(BLOCK_CREATE2);
+    old_state.tip = BLOCK_CREATE2;
+    let mut old_k1 = discover::known_of(&s1_state, BLOCK_CREATE1).unwrap();
+    old_k1.chain_id = None;
+    old_k1.nonce = None;
+    old_k1.chain_id_checked = false;
+    let mut old_k2 = discover::known_of(&s2_state, BLOCK_CREATE2).unwrap();
+    old_k2.chain_id = None;
+    old_k2.nonce = None;
+    old_k2.chain_id_checked = false;
+    old_state.schedules.insert(d.s1.clone(), old_k1);
+    old_state.schedules.insert(d.s2.clone(), old_k2);
+    old_state.save(&module2.dir).unwrap();
+
+    start(&rpc2, BLOCK_CREATE2);
+    // Backfill reads newest-first: S2 (block 2784) then S1 (block 2776).
+    rpc2.push_ok("getAccountView", view_s2());
+    rpc2.push_ok("getAccountView", view_s1());
+    let bf = parse(module2.discover(""));
+    assert_eq!(bf["ok"], true, "{bf}");
+    assert_eq!(bf["done"], true, "{bf}");
+    assert_eq!(bf["changed"], true, "{bf}");
+    let backfill_order = viewed(&rpc2);
+    assert_eq!(
+        backfill_order,
+        vec![d.s2.clone(), d.s1.clone()],
+        "backfill must read newest schedules first (block 2784 before block 2776)"
+    );
+
+    rpc2.push_ok("getAccountView", clock(1_800_000_000_000));
+    let after_bf = parse(module2.list());
+    assert_eq!(after_bf["ok"], true, "{after_bf}");
+    let after_rows = after_bf["schedules"].as_array().unwrap();
+    assert_eq!(after_rows.len(), 2, "{after_bf}");
+    let bf_s1 = after_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s1)
+        .unwrap();
+    let bf_s2 = after_rows
+        .iter()
+        .find(|r| r["address_base58"] == d.s2)
+        .unwrap();
+    assert_eq!(bf_s1["chain_id"].as_u64(), expected_s1_cid, "{bf_s1}");
+    assert_eq!(bf_s2["chain_id"].as_u64(), expected_s2_cid, "{bf_s2}");
+
+    // Part C: Cache entry with cached nonce bytes but chain_id=None, chain_id_checked=false
+    // decodes chain_id locally with ZERO RPCs.
+    let mut cached_nonce_k1 = discover::known_of(&s1_state, BLOCK_CREATE1).unwrap();
+    cached_nonce_k1.chain_id = None;
+    cached_nonce_k1.chain_id_checked = false;
+    assert_eq!(cached_nonce_k1.effective_chain_id(), expected_s1_cid);
 }

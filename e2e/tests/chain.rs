@@ -141,6 +141,25 @@ fn run_r3_concurrent_claims(
 
     for i in 0..3 {
         let wb = work_run.join(format!("r3-wallet-bene-{i}"));
+        let init = Command::new(vesting_bin)
+            .args([
+                "--network",
+                rpc,
+                "--wallet",
+                wb.to_str().unwrap(),
+                "wallet",
+                "init",
+                "--allow-empty-password",
+            ])
+            .env("LEE_WALLET_PASSWORD", "")
+            .output()
+            .expect("init beneficiary wallet");
+        assert!(
+            init.status.success(),
+            "wallet init failed:\n{}\n{}",
+            String::from_utf8_lossy(&init.stdout),
+            String::from_utf8_lossy(&init.stderr)
+        );
         let out = Command::new(vesting_bin)
             .args([
                 "--network",
@@ -233,6 +252,7 @@ fn run_r3_concurrent_claims(
             creator_map.to_str().unwrap(),
             "create-batch",
             batch_path.to_str().unwrap(),
+            "--yes-really",
         ])
         .env("LEE_WALLET_PASSWORD", "")
         .output()
