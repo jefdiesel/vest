@@ -26,7 +26,7 @@ Rectangle {
     color: !live ? "transparent" : strong ? (actionArea.containsMouse ? Qt.lighter(look.brass, 1.08) : look.brass) : (actionArea.containsMouse ? look.raised : "transparent")
     border.width: strong && live && !activeFocus ? 0 : 1
     border.color: activeFocus ? look.brass : look.line
-    opacity: live ? 1 : 0.55
+    opacity: live ? 1 : 0.45
     activeFocusOnTab: live || notifyBlocked
     Accessible.role: Accessible.Button
     Accessible.name: actionText.text
@@ -41,7 +41,7 @@ Rectangle {
         maximumLineCount: 2
         elide: Text.ElideRight
         text: action.working && action.busyLabel !== "" ? action.busyLabel : action.label
-        color: action.strong && action.live ? look.slate : look.ink
+        color: !action.live ? look.dim : (action.strong ? look.slate : look.ink)
         font.family: look.sans
         font.pixelSize: look.px(18)
         font.weight: Font.DemiBold

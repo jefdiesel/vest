@@ -2,9 +2,10 @@
 
 ## What you notice
 
-- **A Names Wallet claim keeps its "k of 6 blocks" line through a restart.** Before, restarting Vest while such a claim was included but not yet 6 blocks deep could show "Fully claimed." early.
-- **Schedule numbers are the chain's.** "Schedule 785" is the same number in every wallet and in the CLI. Before, the app showed a local number that followed the order your wallet learned of schedules. While the chain's number is not known yet, Vest shows only the short code.
-- **A sent transaction that the network has not included no longer locks Vest without a word.** Every press that has to wait says why. After 3 minutes, "Stop waiting here" unlocks the app; Vest keeps the transaction's id and shows the result if it lands, and the same action stays blocked for that schedule until then, so nothing is sent twice.
+- **A Names Wallet claim keeps polling its "k of 6 blocks" line through a restart — even before Names Wallet reconnects.** Restored sent or included claims immediately resume the live finality poll on startup and on every signer or connection change, follow the scan tip cleanly (never sticking at "0 of 6" or freezing after restart), re-verify block inclusion before finishing at 6 blocks deep, and offer "Stop waiting here" after 3 minutes for both unincluded and included-but-not-final transactions so a slow block never locks Vest.
+- **Schedule numbers are read from the chain record for every row, not only ones acted on this session.** "Schedule 785 · <code>" is the same number across wallet folder, Names Wallet, and read-only views, including in Technical details, the cancel sheet, and the New banner. Older cached scans lazily backfill missing numbers in the background, newest first, without blocking clicks.
+- **A sent transaction that the network has not included (or that is taking more than 3 minutes to reach finality) no longer locks Vest without a word.** Every press that has to wait says why. After 3 minutes, "Stop waiting here" unlocks the app; Vest keeps the transaction's id and shows the result if it lands, and the same action stays blocked for that schedule until then, so nothing is sent twice.
+- **Claim button matches its disabled state during "Estimating the fee…".** The button now looks disabled in exact lockstep with when it is disabled while the fee estimate runs.
 - **Start date in the past:** the form now says what happens ("the part already unlocked can be claimed at once").
 
 ## SDK and CLI (from the independent security review, `docs/SECURITY-REVIEW.md`)

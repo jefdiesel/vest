@@ -103,11 +103,14 @@ pub struct Known {
     pub token_program: Option<String>,
     /// The block whose transaction made the scan read it last.
     pub block: u64,
+    /// hex(ScheduleState.nonce) (32 bytes) when read from on-chain state.
+    #[serde(default)]
+    pub nonce: Option<String>,
     /// On-chain schedule id decoded from `ScheduleState.nonce[24..32]` when structured.
     #[serde(default)]
     pub chain_id: Option<u64>,
     /// True once `chain_id` has been read from on-chain `ScheduleState` (older scan files default
-    /// to `false` so one backfill pass populates `chain_id`).
+    /// to `false` so one lazy background backfill pass populates `chain_id`).
     #[serde(default)]
     pub chain_id_checked: bool,
     /// The block at which the module first saw the current `schedule.claimed` amount (when
@@ -120,6 +123,16 @@ impl Known {
     pub fn decoded(&self) -> Option<Schedule> {
         let bytes = hex::decode(&self.schedule).ok()?;
         borsh::from_slice(&bytes).ok()
+    }
+
+    /// Return `chain_id`, decoding it from cached `nonce` bytes if `chain_id` wasn't saved yet.
+    pub fn effective_chain_id(&self) -> Option<u64> {
+        if self.chain_id.is_some() {
+            return self.chain_id;
+        }
+        let hex_nonce = self.nonce.as_deref()?;
+        let bytes: [u8; 32] = hex::decode(hex_nonce).ok()?.try_into().ok()?;
+        chain_id_from_nonce(&bytes)
     }
 
     /// True for native LEZ schedules, or token schedules whose token program equals `canonical`.
@@ -700,7 +713,7 @@ pub fn incoming_row_named(
         None
     };
     Some(json!({
-        "chain_id": known.chain_id,
+        "chain_id": known.effective_chain_id(),
         "address": hex::encode(address),
         "address_base58": base58(address),
         "creator": hex::encode(s.creator),
@@ -735,6 +748,7 @@ pub fn known_of(state: &ScheduleState, block: u64) -> Option<Known> {
         native,
         token_program,
         block,
+        nonce: Some(hex::encode(state.nonce)),
         chain_id,
         chain_id_checked: true,
         claimed_seen_block,

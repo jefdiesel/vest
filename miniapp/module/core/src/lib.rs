@@ -2244,7 +2244,7 @@ impl Module {
             };
             row["address"] = json!(hex::encode(account));
             row["address_base58"] = json!(address);
-            row["chain_id"] = json!(known.chain_id);
+            row["chain_id"] = json!(known.effective_chain_id());
             attach_claim_finality_fallback(
                 &mut row,
                 &schedule,
@@ -2314,7 +2314,7 @@ impl Module {
                 row["id"] = json!(address);
                 row["address"] = json!(hex::encode(account));
                 row["address_base58"] = json!(address);
-                row["chain_id"] = json!(known.chain_id);
+                row["chain_id"] = json!(known.effective_chain_id());
                 attach_claim_finality_fallback(
                     &mut row,
                     &schedule,
@@ -3994,7 +3994,7 @@ impl Module {
                 row["id"] = json!(address);
                 row["address"] = json!(hex::encode(account));
                 row["address_base58"] = json!(address);
-                row["chain_id"] = json!(known.chain_id);
+                row["chain_id"] = json!(known.effective_chain_id());
                 attach_claim_finality_fallback(
                     &mut row,
                     &schedule,
@@ -4069,12 +4069,13 @@ impl Module {
             if !is_dirty {
                 if let Some(ref k) = known {
                     if let Some(sched) = k.decoded() {
+                        let effective_cid = k.effective_chain_id();
                         if k.is_canonical(canonical_b58.as_deref()) {
-                            valid.push((id, sched, Some(addr), k.chain_id));
+                            valid.push((id, sched, Some(addr), effective_cid));
                         } else {
                             hidden.push(json!({
                                 "id": id,
-                                "chain_id": k.chain_id,
+                                "chain_id": effective_cid,
                                 "address": hex::encode(addr),
                                 "address_base58": b58_addr,
                                 "token_program": k.token_program,
@@ -4090,11 +4091,12 @@ impl Module {
                 match self.schedule(id) {
                     Ok(sched) => {
                         self.dirty_schedules.remove(&addr);
-                        let chain_id = known.as_ref().and_then(|k| k.chain_id).or_else(|| {
-                            self.client
-                                .as_ref()
-                                .and_then(|c| c.backend().schedule_chain_id(id))
-                        });
+                        let live_chain_id = self
+                            .client
+                            .as_ref()
+                            .and_then(|c| c.backend().schedule_chain_id(id));
+                        let chain_id = live_chain_id
+                            .or_else(|| known.as_ref().and_then(|k| k.effective_chain_id()));
                         if let Some(entry) = state.schedules.get_mut(&b58_addr) {
                             let prev_claimed = entry.decoded().map(|s| s.claimed);
                             if let Ok(encoded) = borsh::to_vec(&sched) {
@@ -4108,6 +4110,13 @@ impl Module {
                                     }
                                     state_dirty = true;
                                 }
+                            }
+                            if !entry.chain_id_checked
+                                || (chain_id.is_some() && entry.chain_id != chain_id)
+                            {
+                                entry.chain_id = chain_id;
+                                entry.chain_id_checked = true;
+                                state_dirty = true;
                             }
                         }
                         valid.push((id, sched, Some(addr), chain_id));
@@ -4128,7 +4137,7 @@ impl Module {
             if let Some(k) = known {
                 if let Some(sched) = k.decoded() {
                     if k.is_canonical(canonical_b58.as_deref()) {
-                        valid.push((id, sched, Some(addr), k.chain_id));
+                        valid.push((id, sched, Some(addr), k.effective_chain_id()));
                     }
                 }
             } else {
@@ -4235,7 +4244,7 @@ impl Module {
             if let (Some(ref mut sstate), Some(ref b58_addr)) = (&mut scan_state, &addr_b58) {
                 if let Some(known) = sstate.schedules.get_mut(b58_addr) {
                     if effective_chain_id.is_none() {
-                        effective_chain_id = known.chain_id;
+                        effective_chain_id = known.effective_chain_id();
                     } else if !known.chain_id_checked || known.chain_id != effective_chain_id {
                         known.chain_id = effective_chain_id;
                         known.chain_id_checked = true;
@@ -4330,7 +4339,8 @@ impl Module {
             let known = scan_state
                 .as_ref()
                 .and_then(|s| addr_b58.as_ref().and_then(|a| s.schedules.get(a)));
-            let effective_chain_id = (*chain_id).or_else(|| known.and_then(|k| k.chain_id));
+            let effective_chain_id =
+                (*chain_id).or_else(|| known.and_then(|k| k.effective_chain_id()));
             let claimed_seen_block = known.and_then(|k| k.claimed_seen_block);
             let token_name = self.token_name(&state.token, net.token_program);
             let mut row = wire::schedule_json_named(*id, state, now, token_name.as_deref());
@@ -5432,15 +5442,50 @@ impl Module {
     fn check_tx_on_chain(rpc_url: &str, hash: &str) -> vesting_sdk::lez::TxCheckOutcome {
         match vesting_sdk::lez::fetch_tx_status(rpc_url, hash) {
             Ok(None) => vesting_sdk::lez::TxCheckOutcome::NotInBlock,
-            Ok(Some(status)) => {
-                let tip = vesting_sdk::lez::fetch_last_block_id(rpc_url).unwrap_or(status.block);
-                vesting_sdk::lez::TxCheckOutcome::InBlock {
+            Ok(Some(status)) => match vesting_sdk::lez::fetch_last_block_id(rpc_url) {
+                Ok(tip) => vesting_sdk::lez::TxCheckOutcome::InBlock {
                     block: status.block,
                     tip,
                     reverted: status.reverted,
-                }
-            }
+                },
+                Err(_) => vesting_sdk::lez::TxCheckOutcome::TransientError,
+            },
             Err(_) => vesting_sdk::lez::TxCheckOutcome::TransientError,
+        }
+    }
+
+    fn check_tx_via_client(client: &RpcClient, hash: &str) -> vesting_sdk::lez::TxCheckOutcome {
+        let tx_res = match client.call("getTransaction", json!([hash])) {
+            Ok(val) => val,
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if msg.contains("not found") || msg.contains("unknown") {
+                    return vesting_sdk::lez::TxCheckOutcome::NotInBlock;
+                }
+                return vesting_sdk::lez::TxCheckOutcome::TransientError;
+            }
+        };
+        let Some((_raw_tx, block)) = vesting_sdk::lez::parse_get_transaction_result(&tx_res)
+            .ok()
+            .flatten()
+        else {
+            return if tx_res.is_null() {
+                vesting_sdk::lez::TxCheckOutcome::NotInBlock
+            } else {
+                vesting_sdk::lez::TxCheckOutcome::TransientError
+            };
+        };
+        let Some(tip) = client
+            .call("getLastBlockId", json!([]))
+            .ok()
+            .and_then(|v| v.as_u64())
+        else {
+            return vesting_sdk::lez::TxCheckOutcome::TransientError;
+        };
+        vesting_sdk::lez::TxCheckOutcome::InBlock {
+            block,
+            tip,
+            reverted: None,
         }
     }
 
@@ -6967,27 +7012,34 @@ impl Module {
                 return fail("transaction hash is required");
             }
             return answer(|| {
-                let net = match &self.network {
-                    Some(net) => net.clone(),
-                    None => self.effective_network()?,
-                };
-                let via = if let Some(ref g) = self.guard {
-                    g.url().to_string()
-                } else if !net.rpc.trim().is_empty() {
-                    self.rpc_url(&net.rpc).unwrap_or_else(|_| net.rpc.clone())
-                } else {
-                    String::new()
-                };
                 let depth = vesting_sdk::lez::TX_FINALITY_DEPTH;
-                if via.trim().is_empty() {
-                    return Ok(ok(json!({
-                        "state": "unknown",
-                        "tx_hash": hash,
-                        "finality_depth": depth,
-                        "final": false,
-                    })));
-                }
-                match Self::check_tx_on_chain(&via, hash) {
+                let outcome = if let Some(client) =
+                    self.scan_client.as_deref().or(self.chain_client.as_ref())
+                {
+                    Self::check_tx_via_client(client, hash)
+                } else {
+                    let net = match &self.network {
+                        Some(net) => net.clone(),
+                        None => self.effective_network()?,
+                    };
+                    let via = if let Some(ref g) = self.guard {
+                        g.url().to_string()
+                    } else if !net.rpc.trim().is_empty() {
+                        self.rpc_url(&net.rpc).unwrap_or_else(|_| net.rpc.clone())
+                    } else {
+                        String::new()
+                    };
+                    if via.trim().is_empty() {
+                        return Ok(ok(json!({
+                            "state": "unknown",
+                            "tx_hash": hash,
+                            "finality_depth": depth,
+                            "final": false,
+                        })));
+                    }
+                    Self::check_tx_on_chain(&via, hash)
+                };
+                match outcome {
                     vesting_sdk::lez::TxCheckOutcome::NotInBlock => Ok(ok(json!({
                         "state": "pending",
                         "tx_hash": hash,
@@ -7631,7 +7683,7 @@ impl Module {
                             schedule,
                             dep,
                             is_earlier,
-                            known.chain_id,
+                            known.effective_chain_id(),
                             known.claimed_seen_block,
                             state.tip,
                         ));
@@ -8647,6 +8699,7 @@ impl Module {
             let mut incoming = own.incoming;
             let mut known = own.known;
             let mut pending = own.pending;
+            let mut chain_id_backfill_pending = own.chain_id_backfill_pending;
             let mut skipped_non_canonical = own.skipped.clone();
             let mut error = own.error.clone();
             let mut others = Vec::new();
@@ -8696,6 +8749,7 @@ impl Module {
                         incoming += scan.incoming;
                         known += scan.known;
                         pending += scan.pending;
+                        chain_id_backfill_pending += scan.chain_id_backfill_pending;
                         skipped_non_canonical.extend(scan.skipped.iter().cloned());
                         others.push(json!({
                             "program": b58(&program),
@@ -8742,6 +8796,7 @@ impl Module {
                 "incoming": incoming,
                 "known": known,
                 "pending": pending,
+                "chain_id_backfill_pending": chain_id_backfill_pending,
                 "floor": own.floor,
                 "skipped_non_canonical": skipped_non_canonical,
                 "skipped_reason": skipped_reason,
@@ -9087,6 +9142,154 @@ impl Module {
         Ok(())
     }
 
+    /// Lazily backfill `chain_id` (and cached `nonce`) for older `ScanState` entries where
+    /// `chain_id_checked` is `false`.
+    /// - Entries that already carry cached `nonce` bytes are decoded locally with 0 RPCs.
+    /// - Remaining entries are read newest-first (by `known.block` descending) in JSON-RPC
+    ///   batches of `VIEW_BATCH_LEN`, strictly respecting `pace`, `deadline`, and `max_reads`
+    ///   so background backfill never blocks user clicks.
+    #[allow(clippy::too_many_arguments)]
+    fn backfill_chain_ids(
+        &mut self,
+        state: &mut discover::ScanState,
+        file: &str,
+        program: &AccountId,
+        client: &RpcClient,
+        pace: &mut discover::Pacer,
+        deadline: std::time::Instant,
+        reads_used: &mut usize,
+        max_reads: usize,
+        dirty: &mut bool,
+        changed: &mut bool,
+    ) -> Result<(), String> {
+        let mut updated = false;
+        let mut need_rpc: Vec<(u64, String, AccountId)> = Vec::new();
+        for (addr_b58, known) in state.schedules.iter_mut() {
+            if known.chain_id_checked {
+                continue;
+            }
+            if let Some(cid) = known.effective_chain_id() {
+                known.chain_id = Some(cid);
+                known.chain_id_checked = true;
+                *dirty = true;
+                *changed = true;
+                updated = true;
+                continue;
+            }
+            if known.nonce.is_some() {
+                known.chain_id_checked = true;
+                *dirty = true;
+                updated = true;
+                continue;
+            }
+            if let Some(acct) = discover::parse_b58(addr_b58) {
+                need_rpc.push((known.block, addr_b58.clone(), acct));
+            } else {
+                known.chain_id_checked = true;
+                *dirty = true;
+                updated = true;
+            }
+        }
+        // Newest schedules first (highest block descending, deterministic address tie-break).
+        need_rpc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut cursor = 0usize;
+        while cursor < need_rpc.len()
+            && *reads_used < max_reads
+            && std::time::Instant::now() < deadline
+        {
+            let batch_end = (cursor + discover::VIEW_BATCH_SIZE).min(need_rpc.len());
+            let batch_slice = &need_rpc[cursor..batch_end];
+            if batch_slice.len() > 1 && self.scan_batch_supported != Some(false) {
+                let ids: Vec<AccountId> = batch_slice.iter().map(|(_, _, id)| *id).collect();
+                pace.wait();
+                let batch_res = discover::try_read_states_batch(client, &ids, program);
+                pace.mark();
+                match batch_res {
+                    Ok(Some(views)) if views.len() == batch_slice.len() => {
+                        *reads_used = reads_used.saturating_add(1);
+                        self.scan_batch_supported = Some(true);
+                        for ((_, addr_b58, _), view) in batch_slice.iter().zip(views.into_iter()) {
+                            if let Some(known) = state.schedules.get_mut(addr_b58) {
+                                if let Some(chain_state) = view {
+                                    let cid = discover::chain_id_from_nonce(&chain_state.nonce);
+                                    known.nonce = Some(hex::encode(chain_state.nonce));
+                                    known.chain_id = cid;
+                                    if let Some(sched) = chain_state.schedule {
+                                        if let Ok(encoded) = borsh::to_vec(&sched) {
+                                            known.schedule = hex::encode(encoded);
+                                        }
+                                    }
+                                    if cid.is_some() {
+                                        *changed = true;
+                                    }
+                                }
+                                known.chain_id_checked = true;
+                                *dirty = true;
+                                updated = true;
+                            }
+                        }
+                        cursor = batch_end;
+                        continue;
+                    }
+                    Ok(None) | Ok(Some(_)) => {
+                        self.scan_batch_supported = Some(false);
+                    }
+                    Err(e) => {
+                        *reads_used = reads_used.saturating_add(1);
+                        if updated {
+                            state.save_to(&self.dir, file)?;
+                            *dirty = false;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if *reads_used >= max_reads || std::time::Instant::now() >= deadline {
+                break;
+            }
+            let (_, ref addr_b58, acct) = need_rpc[cursor];
+            *reads_used = reads_used.saturating_add(1);
+            pace.wait();
+            let view = discover::read_state(client, &acct, program);
+            pace.mark();
+            match view {
+                Ok(found) => {
+                    if let Some(known) = state.schedules.get_mut(addr_b58) {
+                        if let Some(chain_state) = found {
+                            let cid = discover::chain_id_from_nonce(&chain_state.nonce);
+                            known.nonce = Some(hex::encode(chain_state.nonce));
+                            known.chain_id = cid;
+                            if let Some(sched) = chain_state.schedule {
+                                if let Ok(encoded) = borsh::to_vec(&sched) {
+                                    known.schedule = hex::encode(encoded);
+                                }
+                            }
+                            if cid.is_some() {
+                                *changed = true;
+                            }
+                        }
+                        known.chain_id_checked = true;
+                        *dirty = true;
+                        updated = true;
+                    }
+                    cursor += 1;
+                }
+                Err(e) => {
+                    if updated {
+                        state.save_to(&self.dir, file)?;
+                        *dirty = false;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if updated {
+            state.save_to(&self.dir, file)?;
+            *dirty = false;
+        }
+        Ok(())
+    }
+
     /// Import known canonical schedules involving `mine` (beneficiary -> creator -> authority
     /// first), without re-syncing the wallet. Returns `(incoming, unimported_wallet, skipped)`.
     #[allow(clippy::too_many_arguments)]
@@ -9220,7 +9423,7 @@ impl Module {
                             if is_session_new {
                                 new_rows.push(json!({
                                     "id": local_id,
-                                    "chain_id": known.chain_id,
+                                    "chain_id": known.effective_chain_id(),
                                     "address": hex::encode(account),
                                     "address_base58": address,
                                     "creator": hex::encode(schedule.creator),
@@ -9250,7 +9453,7 @@ impl Module {
                         found.push(json!(address));
                         new_rows.push(json!({
                             "id": local_id,
-                            "chain_id": known.chain_id,
+                            "chain_id": known.effective_chain_id(),
                             "address": hex::encode(account),
                             "address_base58": address,
                             "creator": hex::encode(schedule.creator),
@@ -9272,6 +9475,21 @@ impl Module {
             match imported {
                 Ok(id) => {
                     *changed = true;
+                    let imported_cid = self
+                        .client
+                        .as_ref()
+                        .and_then(|c| c.backend().schedule_chain_id(id));
+                    let mut effective_cid = known.effective_chain_id();
+                    if let Some(entry) = state.schedules.get_mut(&address) {
+                        if !entry.chain_id_checked
+                            || (imported_cid.is_some() && entry.chain_id != imported_cid)
+                        {
+                            entry.chain_id = imported_cid.or(entry.chain_id);
+                            entry.chain_id_checked = true;
+                            *dirty = true;
+                        }
+                        effective_cid = entry.effective_chain_id();
+                    }
                     if state.imported.insert(address.clone()) {
                         *dirty = true;
                     }
@@ -9283,7 +9501,7 @@ impl Module {
                         if is_session_new {
                             new_rows.push(json!({
                                 "id": id,
-                                "chain_id": known.chain_id,
+                                "chain_id": effective_cid,
                                 "address": hex::encode(account),
                                 "address_base58": address,
                                 "creator": hex::encode(schedule.creator),
@@ -9686,9 +9904,48 @@ impl Module {
             unimported_wallet = unimp;
             skipped_non_canonical = skipped;
         }
+
+        // ── Phase 6: Lazy background backfill of `chain_id` for pre-0.11.1 cached schedules ──
+        // Runs only after live block scanning and wallet imports are caught up, newest-first,
+        // bounded by `deadline` / `max_reads`, and best-effort (never failing the scan itself).
+        let mut backfill_ok = true;
+        if error.is_none()
+            && state.pending.is_empty()
+            && state.blocks_done(tip)
+            && unimported_wallet == 0
+            && !out_of_budget(*reads_used)
+            && state.schedules.values().any(|k| !k.chain_id_checked)
+        {
+            if self
+                .backfill_chain_ids(
+                    &mut state,
+                    file,
+                    &program,
+                    client,
+                    pace,
+                    deadline,
+                    reads_used,
+                    max_reads,
+                    &mut dirty,
+                    &mut changed,
+                )
+                .is_err()
+            {
+                backfill_ok = false;
+            }
+        }
         if dirty {
             state.save_to(&self.dir, file)?;
         }
+        let unchecked_chain_ids = if backfill_ok {
+            state
+                .schedules
+                .values()
+                .filter(|k| !k.chain_id_checked)
+                .count()
+        } else {
+            0
+        };
         Ok(DeploymentScan {
             from_block,
             to_block: state.progress_block(),
@@ -9701,6 +9958,7 @@ impl Module {
             incoming,
             known: state.schedules.len(),
             pending: state.pending.len().saturating_add(unimported_wallet),
+            chain_id_backfill_pending: unchecked_chain_ids,
             skipped: skipped_non_canonical,
             error,
         })
@@ -9840,6 +10098,7 @@ struct DeploymentScan {
     incoming: usize,
     known: usize,
     pending: usize,
+    chain_id_backfill_pending: usize,
     skipped: Vec<Value>,
     error: Option<String>,
 }

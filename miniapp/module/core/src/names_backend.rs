@@ -1992,6 +1992,10 @@ impl Backend for NamesBackend {
     fn load(&self, id: ScheduleId) -> Result<Schedule, BackendError> {
         let address = self.address(id)?;
         let state = self.state_of(&address)?.ok_or(BackendError::NotFound(id))?;
+        let chain_id = crate::discover::chain_id_from_nonce(&state.nonce);
+        if let Ok(mut cache) = self.chain_id_cache.lock() {
+            cache.insert(id, chain_id);
+        }
         self.verify_asset(&state.asset).map_err(io)?;
         state
             .schedule

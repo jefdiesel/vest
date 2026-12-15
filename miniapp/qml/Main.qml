@@ -40,12 +40,19 @@ Item {
     onInfoChanged: {
         if (info && info.settings && Array.isArray(info.settings.added_tokens) && addedTokens.length === 0)
             addedTokens = Logic.filterAddedTokens(info.settings.added_tokens, info.network ? info.network.token_program : "")
+        maybeResumePendingFinality()
     }
     property real effectiveTime: 0             // `now`: the network's clock
     property real effectiveTimeAt: 0           // this computer's time when effectiveTime was read (countdowns)
     readonly property bool bridgeReady: typeof logos !== "undefined" && !!logos.callModule
     readonly property bool chainOpen: info !== null && info.connected === true
-    onChainOpenChanged: if (chainOpen) startScan()
+    onChainOpenChanged: {
+        if (chainOpen) {
+            startScan()
+            maybeResumePendingFinality()
+            kickPendingPoll()
+        }
+    }
 
     // ── Signer seam: Names Wallet (default) or a local LEZ wallet folder ───────────
     property string namesInstallState: "unknown" // "unknown" | "installed" | "not_installed"
@@ -73,7 +80,11 @@ Item {
     readonly property bool walletFolderLocked: walletFolderMode && !walletFolderOpen && info.wallet_locked === true
     // "" (read-only) | "names" | "wallet"
     readonly property string activeSigner: walletFolderOpen ? "wallet" : (namesState === "connected" && !walletFolderMode ? "names" : "")
-    onActiveSignerChanged: newFound = []
+    onActiveSignerChanged: {
+        newFound = []
+        maybeResumePendingFinality()
+        kickPendingPoll()
+    }
     readonly property bool hasSigner: activeSigner !== ""
     onHasSignerChanged: { newFound = []; invalidateReceiverDest(hasSigner) }
     function isWalletSigner() { return activeSigner === "wallet" }
@@ -91,6 +102,7 @@ Item {
     property var walletSendJob: null           // {token, job, pendingStart, kind, workingOn, resultAt, resultFor, scheduleId, startedAt, startSentAt, pollNote, pollFailures, idleHits, sentValues, onDone, onFailed, fallbackError}
     property var detachedWalletSends: []       // wallet-folder sends detached via "Stop waiting here"
     property var detachedNamesActions: []      // Names Wallet sends detached via "Stop waiting here"
+    property bool pendingActionPollInFlight: false
     property int walletSendTokenSeq: 0
     property bool walletSendResumeChecked: false
     property bool walletSendResumeInFlight: false
@@ -130,11 +142,17 @@ Item {
     onConnectedChanged: {
         if (connected) {
             startScan()
+            maybeResumePendingFinality()
+            kickPendingPoll()
         } else {
             if (!chainOpen) resetScan()
             if (namesState !== "connected" && !walletFolderMode && accountsSent) {
                 accountsSent = false
                 call("set_accounts", ["[]"], function() {})
+            }
+            if (chainOpen) {
+                maybeResumePendingFinality()
+                kickPendingPoll()
             }
         }
     }
@@ -290,6 +308,14 @@ Item {
 
     // ── Derived ─────────────────────────────────────────────────────────────────────
     readonly property bool canReadChain: chainOpen || hasSigner
+    readonly property real currentScanTip: (scan && scan.tip) ? Number(scan.tip) : ((scanSeen && scanSeen.tip) ? Number(scanSeen.tip) : 0)
+    readonly property bool pendingActionResultVisible: pendingAction !== null && !!pendingAction.tx
+        && resultTx === String(pendingAction.tx) && resultLine !== ""
+        && ((resultAt === "claim" && receiving && selected !== null && (resultFor === "" || String(selected.id) === resultFor))
+            || (resultAt === "transfer" && receiving && canWrite && selected !== null && selected.transferable && !Logic.isClosed(selected) && (resultFor === "" || String(selected.id) === resultFor))
+            || (resultAt === "create" && tab === "pay" && connected)
+            || (resultAt === "manage" && tab === "pay" && connected)
+            || (resultAt === "settings" && tab === "settings"))
     readonly property string pendingSendRefusalText: Logic.pendingSendRefusal({
         walletSendJob: root.walletSendJob,
         walletPrivateJob: root.walletPrivateJob,
@@ -304,7 +330,8 @@ Item {
         pendingAction: root.pendingAction,
         detachedSends: root.detachedWalletSends.concat(root.detachedNamesActions),
         claimRequest: root.claimRequest,
-        confirm: root.confirm
+        confirm: root.confirm,
+        scanTip: root.currentScanTip
     })
     readonly property var recipientSchedules: Logic.visibleRecipientSchedules(schedules, hasSigner, accountsLoaded, pendingClaimState)
     readonly property var claimableSchedules: Logic.visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pendingClaimState)
@@ -1576,6 +1603,8 @@ Item {
             if (!r.ok) { loading = false; if (r.missing) say(r.error, true); return }
             info = r
             fillSettings(r)
+            maybeResumePendingFinality()
+            kickPendingPoll()
             if (r.signer === "wallet") {
                 if (r.wallet_open && Array.isArray(r.wallet_accounts) && r.wallet_accounts.length > 0) {
                     applyWalletAccounts(r.wallet_accounts)
@@ -1597,6 +1626,10 @@ Item {
         if (chainOpen && !scanBusy) {
             scanProblem = ""
             discoverOnce()
+        }
+        if (chainOpen) {
+            kickPendingPoll()
+            if (detachedNamesActions.length > 0) pollDetachedSends()
         }
     }
 
@@ -1795,53 +1828,69 @@ Item {
 
     function startPendingPoll(info) {
         pendingPollTimer.stop()
+        pendingActionPollInFlight = false
         var nowMs = Date.now()
-        pendingAction = Object.assign({
+        var merged = Object.assign({
             tries: 0,
             includedBlock: 0,
             confirmations: 0,
             finalityDepth: Logic.TX_FINALITY_DEPTH,
             startedAt: nowMs,
             submittedAt: nowMs,
+            includedAt: 0,
+            lastAdvancedAt: nowMs,
             detached: false
         }, info)
-        if (!pendingAction.startedAt) pendingAction.startedAt = nowMs
-        if (!pendingAction.submittedAt) pendingAction.submittedAt = pendingAction.startedAt
+        if (!merged.startedAt) merged.startedAt = nowMs
+        if (!merged.submittedAt) merged.submittedAt = merged.startedAt
+        if (!merged.lastAdvancedAt) merged.lastAdvancedAt = merged.includedAt || merged.submittedAt
+        if (Number(merged.includedBlock) > 0 && !merged.includedAt) merged.includedAt = merged.submittedAt
+        pendingAction = merged
         failedAction = null
         if (pendingAction.tx) {
             savePendingNamesAction(pendingAction)
-            pollPendingAction()
+            kickPendingPoll()
         } else {
             pendingPollTimer.restart()
         }
     }
 
+    function kickPendingPoll() {
+        if (!pendingAction) { pendingPollTimer.stop(); return }
+        if (Logic.shouldPollPendingAction(pendingAction, chainOpen, pendingActionPollInFlight, hasSigner)) {
+            pendingPollTimer.stop()
+            pollPendingAction()
+        }
+    }
+
     function pollPendingAction() {
-        if (!pendingAction || !connected) { pendingPollTimer.stop(); return }
+        if (!pendingAction) { pendingPollTimer.stop(); return }
         if (pendingAction.tx) {
-            var paTx = pendingAction
-            var txHash = String(paTx.tx)
+            if (!chainOpen) { pendingPollTimer.stop(); return }
+            if (pendingActionPollInFlight) return
+            pendingActionPollInFlight = true
+            var txHash = String(pendingAction.tx)
             call("wallet_send_status", ["tx:" + txHash], function(r) {
+                pendingActionPollInFlight = false
                 if (!pendingAction || String(pendingAction.tx || "") !== txHash) return
-                var prevBlock = Number(pendingAction.includedBlock) || 0
-                var outcome = Logic.namesPendingTxOutcome(pendingAction, r)
-                if (outcome.action === "final") {
+                var step = Logic.applyPendingTxPoll(pendingAction, r, Date.now(), root.currentScanTip)
+                if (step.action === "final") {
                     var donePa = pendingAction
                     pendingAction = null
                     pendingPollTimer.stop()
                     clearPendingNamesRequest()
                     if (donePa.onFinal) {
-                        donePa.onFinal(outcome.block)
+                        donePa.onFinal(step.outcome.block)
                     } else {
+                        var matchedFinal = Logic.findScheduleMatch(schedules, donePa.scheduleId, donePa.scheduleAddress)
                         resultAt = donePa.at
-                        resultFor = donePa.scheduleId || ""
-                        var afterFinal = donePa.scheduleId ? findById(schedules, donePa.scheduleId) : null
-                        say(Logic.confirmedLine(donePa.kind, Logic.cancelRefund(afterFinal), donePa.tx), false, Logic.nextLine(donePa.kind, { isPrivate: !!donePa.isPrivate, allClaimed: donePa.kind === "claim" && Logic.isFullyClaimed(afterFinal) }), false, donePa.tx, true)
+                        resultFor = matchedFinal ? String(matchedFinal.id) : (donePa.scheduleId || "")
+                        say(Logic.confirmedLine(donePa.kind, Logic.cancelRefund(matchedFinal), donePa.tx), false, Logic.nextLine(donePa.kind, { isPrivate: !!donePa.isPrivate, allClaimed: donePa.kind === "claim" && Logic.isFullyClaimed(matchedFinal) }), false, donePa.tx, true)
                         readChain(true)
                     }
                     return
                 }
-                if (outcome.action === "reverted") {
+                if (step.action === "reverted") {
                     var revPa = pendingAction
                     pendingAction = null
                     pendingPollTimer.stop()
@@ -1852,42 +1901,24 @@ Item {
                     readChain(true)
                     return
                 }
-                if (outcome.action === "included") {
-                    pendingAction = Object.assign({}, pendingAction, {
-                        includedBlock: outcome.block,
-                        confirmations: outcome.confirmations,
-                        finalityDepth: outcome.finalityDepth
-                    })
-                    if (outcome.changed) {
-                        savePendingNamesAction(pendingAction)
-                        resultAt = pendingAction.at
-                        resultFor = pendingAction.scheduleId || ""
-                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
-                    }
-                    if (outcome.block !== prevBlock) readChain(true)
-                    if (connected) pendingPollTimer.restart()
-                    return
+                pendingAction = step.next
+                if (step.action === "included" && step.outcome.changed) {
+                    savePendingNamesAction(pendingAction)
+                    resultAt = pendingAction.at
+                    resultFor = pendingAction.scheduleId || ""
+                    say(step.statusLine, false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
+                } else if (step.action === "pending" && step.outcome.reorged) {
+                    savePendingNamesAction(pendingAction)
+                    resultAt = pendingAction.at
+                    resultFor = pendingAction.scheduleId || ""
+                    say(step.statusLine, false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
                 }
-                if (outcome.action === "pending") {
-                    if (outcome.reorged) {
-                        pendingAction = Object.assign({}, pendingAction, {
-                            includedBlock: 0,
-                            confirmations: 0,
-                            finalityDepth: outcome.finalityDepth
-                        })
-                        savePendingNamesAction(pendingAction)
-                        resultAt = pendingAction.at
-                        resultFor = pendingAction.scheduleId || ""
-                        say(Logic.namesPendingStatusLine(pendingAction), false, pendingAction.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, txHash, true)
-                        readChain(true)
-                    }
-                    if (connected) pendingPollTimer.restart()
-                    return
-                }
-                if (connected) pendingPollTimer.restart()
+                if (step.needsListRefresh) readChain(true)
+                if (chainOpen && step.keepPolling) pendingPollTimer.restart()
             }, 30000)
             return
         }
+        if (!connected) { pendingPollTimer.stop(); return }
         if (pendingAction.tries >= 36) { pendingPollTimer.stop(); return }
         pendingAction.tries += 1
         if (pendingAction.kind === "create" && pendingAction.scheduleAddress) {
@@ -1932,6 +1963,7 @@ Item {
         listLoadedOnce = false
         stopBalanceRetry()
         pendingPollTimer.stop()
+        pendingActionPollInFlight = false
         pendingAction = null
         detachedWalletSends = []
         detachedNamesActions = []
@@ -2079,8 +2111,18 @@ Item {
             scanFailures = 0
             scanFirstFailureAt = 0
             scanProblem = ""
+            var prevScanTip = scan && scan.tip ? Number(scan.tip) : 0
             scan = r
             if (r.tip) scanSeen = r
+            if (r.tip && Number(r.tip) !== prevScanTip) {
+                if (pendingAction !== null && pendingAction.tx) {
+                    if (resultTx === String(pendingAction.tx)) {
+                        resultLine = Logic.namesPendingStatusLine(pendingAction, Number(r.tip))
+                    }
+                    kickPendingPoll()
+                }
+                if (detachedNamesActions.length > 0) pollDetachedSends()
+            }
             skippedNonCanonical = r.skipped_non_canonical || []
             if (cGen === connGen && hasSigner && r["new"] && r["new"].length)
                 newFound = Logic.mergeNewFound(newFound, r["new"], schedules, {
@@ -2090,13 +2132,15 @@ Item {
                     listLoadedOnce: listLoadedOnce,
                     activeSignerAccounts: activeSignerAccounts
                 })
-            if (r.done) {
+            if (r.done && !(Number(r.chain_id_backfill_pending) > 0)) {
                 scanDone = true
                 if (pendingPollDueKind !== "") runNextBackgroundTurn()
             } else if (pendingPollDueKind !== "") {
+                if (r.done) scanDone = true
                 scanDeferred = true
                 runNextBackgroundTurn()
             } else {
+                if (r.done) scanDone = true
                 scanNextTimer.restart()
             }
         }, 120000)
@@ -2462,11 +2506,13 @@ Item {
         }
         if (pa.kind === "claim") {
             return function() {
+                var matched = Logic.findScheduleMatch(root.schedules, sid, pa.scheduleAddress)
+                var matchId = matched ? String(matched.id) : sid
                 root.failedAction = null
                 root.setupDone = null
                 root.resultAt = "claim"
-                root.resultFor = sid
-                if (sid !== "") root.applyImmediateClaimUpdate(sid, { amount: pa.amount || "", claimed_total: "" })
+                root.resultFor = matchId
+                if (matchId !== "") root.applyImmediateClaimUpdate(matchId, { amount: pa.amount || "", claimed_total: "" })
                 var claimText = pa.isPrivate
                     ? "Claimed " + (pa.amountDisplay || "") + " privately" + (tx ? " · transaction " + Logic.short(tx) : "") + "."
                     : "Claimed " + (pa.amountDisplay || "") + (tx ? " · transaction " + Logic.short(tx) : "") + "."
@@ -2632,6 +2678,14 @@ Item {
                                 return Object.assign({}, x, { includedBlock: outcome.block, confirmations: outcome.confirmations, finalityDepth: outcome.finalityDepth })
                             })
                             if (outcome.changed) readChain(true)
+                        } else if (outcome.action === "pending" && outcome.reorged) {
+                            detachedNamesActions = detachedNamesActions.map(function(x) {
+                                if (String(x.tx || "") !== txHash) return x
+                                var reset = Object.assign({}, x, { includedBlock: 0, confirmations: 0, includedAt: 0, finalityDepth: outcome.finalityDepth })
+                                savePendingNamesAction(reset)
+                                return reset
+                            })
+                            readChain(true)
                         }
                     }, 30000)
                 })(currentDetNames[n])
@@ -2644,6 +2698,35 @@ Item {
         repeat: true
         running: root.chainOpen && (root.detachedWalletSends.length > 0 || root.detachedNamesActions.length > 0)
         onTriggered: root.pollDetachedSends()
+    }
+
+    function maybeResumePendingFinality() {
+        var raw = info && info.settings && info.settings.pending_names_request ? String(info.settings.pending_names_request) : ""
+        if (raw === "") return
+        var pa = Logic.parseResumablePendingFinality(raw, pendingAction, detachedNamesActions)
+        if (!pa) return
+        lastSavedNamesRequest = raw
+        pa.onFinal = buildResumedFinalityHandler(pa)
+        if (pa.detached) {
+            detachedNamesActions = detachedNamesActions.filter(function(item) {
+                return String(item.tx || "") !== String(pa.tx || "")
+            }).concat([pa])
+            if (chainOpen) pollDetachedSends()
+            detachedPollTimer.restart()
+            return
+        }
+        if (hasSigner && (pa.kind === "claim" || pa.kind === "setup") && pa.scheduleId !== "") {
+            pickQuietly(function() { root.recipientId = pa.scheduleId })
+            if (!receiving) {
+                autoTabSwitching = true
+                tab = "claimable"
+                autoTabSwitching = false
+            }
+        }
+        resultAt = pa.at
+        resultFor = pa.scheduleId || ""
+        say(Logic.namesPendingStatusLine(pa, root.currentScanTip), false, pa.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, pa.tx, true)
+        startPendingPoll(pa)
     }
 
     function withdrawResumedNamesRequest() {
@@ -2677,28 +2760,8 @@ Item {
         if (!saved) { clearPendingNamesRequest(); return }
         lastSavedNamesRequest = raw
         if (saved.phase === "finality" && saved.tx !== "") {
-            var pa = Logic.pendingActionFromSaved(saved)
-            if (!pa) { clearPendingNamesRequest(); return }
-            pa.onFinal = buildResumedFinalityHandler(pa)
-            if (pa.detached) {
-                detachedNamesActions = detachedNamesActions.filter(function(item) {
-                    return String(item.tx || "") !== String(pa.tx || "")
-                }).concat([pa])
-                detachedPollTimer.restart()
-                return
-            }
-            if ((pa.kind === "claim" || pa.kind === "setup") && pa.scheduleId !== "") {
-                pickQuietly(function() { root.recipientId = pa.scheduleId })
-                if (!receiving) {
-                    autoTabSwitching = true
-                    tab = "claimable"
-                    autoTabSwitching = false
-                }
-            }
-            resultAt = pa.at
-            resultFor = pa.scheduleId || ""
-            say(Logic.namesPendingStatusLine(pa), false, pa.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).", false, pa.tx, true)
-            startPendingPoll(pa)
+            maybeResumePendingFinality()
+            kickPendingPoll()
             return
         }
         if (saved.kind === "claim" || saved.kind === "setup") {
@@ -3693,6 +3756,12 @@ Item {
                 var nextDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
                 var nextReorg = Number(next.reorgedFrom) || 0
                 if (j.pollNote || j.pollFailures || nextStep !== (j.stepLabel || "") || nextTx !== (j.txHash || "") || nextSigner !== (j.signer || "") || nextNonce !== j.nonce || nextSub !== (j.submittedAt || 0) || nextBlk !== prevBlk || nextConf !== (Number(j.confirmations) || 0) || nextReorg !== (Number(j.reorgedFrom) || 0)) {
+                    var nowWs = Date.now()
+                    var wsChanged = nextBlk !== prevBlk || nextConf !== (Number(j.confirmations) || 0)
+                    var nextIncAt = nextBlk > 0
+                        ? (prevBlk === nextBlk ? (Number(j.includedAt) || nowWs) : nowWs)
+                        : 0
+                    var nextAdvAt = wsChanged ? nowWs : (Number(j.lastAdvancedAt) || nextIncAt || nextSub || j.startedAt || 0)
                     walletSendJob = Object.assign({}, j, {
                         stepLabel: nextStep,
                         txHash: nextTx,
@@ -3700,6 +3769,8 @@ Item {
                         nonce: nextNonce,
                         submittedAt: nextSub,
                         includedBlock: nextBlk,
+                        includedAt: nextIncAt,
+                        lastAdvancedAt: nextAdvAt,
                         confirmations: nextConf,
                         finalityDepth: nextDepth,
                         reorgedFrom: nextReorg,
@@ -3891,9 +3962,17 @@ Item {
                 var nextPDepth = Number(next.finalityDepth) > 0 ? Number(next.finalityDepth) : Logic.TX_FINALITY_DEPTH
                 var nextPReorg = Number(next.reorgedFrom) || 0
                 if (j.pollNote || j.pollFailures || nextTx !== (j.txHash || "") || nextPBlk !== prevPBlk || nextPConf !== (Number(j.confirmations) || 0) || nextPReorg !== (Number(j.reorgedFrom) || 0)) {
+                    var nowWp = Date.now()
+                    var wpChanged = nextPBlk !== prevPBlk || nextPConf !== (Number(j.confirmations) || 0)
+                    var nextPIncAt = nextPBlk > 0
+                        ? (prevPBlk === nextPBlk ? (Number(j.includedAt) || nowWp) : nowWp)
+                        : 0
+                    var nextPAdvAt = wpChanged ? nowWp : (Number(j.lastAdvancedAt) || nextPIncAt || j.startedAt || 0)
                     walletPrivateJob = Object.assign({}, j, {
                         txHash: nextTx,
                         includedBlock: nextPBlk,
+                        includedAt: nextPIncAt,
+                        lastAdvancedAt: nextPAdvAt,
                         confirmations: nextPConf,
                         finalityDepth: nextPDepth,
                         reorgedFrom: nextPReorg,
@@ -4978,17 +5057,34 @@ Item {
                     objectName: "vest.walletProvingResumeLine"
                     text: root.walletPrivateJob !== null
                         ? (root.walletPrivateJob.txHash
-                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
+                            ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth, root.currentScanTip)
                             : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                         : ""
                     color: look.ink
                     font.weight: Font.Medium
                 }
-                Link {
-                    look: root.look
-                    visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash)
-                    text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
-                    onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                Flow {
+                    visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash) || (root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick))
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Link {
+                        look: root.look
+                        visible: !!(root.walletPrivateJob && root.walletPrivateJob.txHash)
+                        text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                        onPressed: root.copy(root.walletPrivateJob ? root.walletPrivateJob.txHash : "", "privTx:" + (root.walletPrivateJob ? root.walletPrivateJob.txHash : ""))
+                    }
+                    Link {
+                        objectName: "vest.walletProvingCardStopWaitingLink"
+                        look: root.look
+                        visible: root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                        text: "Stop waiting here"
+                        onPressed: root.detachCurrentSend(root.walletPrivateJob)
+                    }
+                }
+                Body {
+                    visible: root.walletPrivateJob !== null && Logic.canStopWaiting(root.walletPrivateJob, root.tick)
+                    text: Logic.STOP_WAITING_NOTE
+                    color: look.dim
                 }
             }
 
@@ -5000,6 +5096,47 @@ Item {
                 WalletSendStatus {
                     job: root.walletSendJob
                     lineObjectName: "vest.walletSendingLine"
+                }
+            }
+
+            // ── Active Names Wallet finality watch (shown after reopen, without signer, or away from its row) ──
+            Card {
+                objectName: "vest.namesPendingCard"
+                visible: root.pendingAction !== null && !!root.pendingAction.tx && !root.pendingActionResultVisible
+                Heading { text: root.pendingAction !== null ? Logic.walletSendHeading(root.pendingAction.kind) : "" }
+                Body {
+                    objectName: "vest.namesPendingCardLine"
+                    text: root.pendingAction !== null ? Logic.namesPendingStatusLine(root.pendingAction, root.currentScanTip) : ""
+                    color: look.ink
+                    font.weight: Font.Medium
+                }
+                Body {
+                    visible: !!(root.pendingAction && root.pendingAction.nextWaiting)
+                    text: root.pendingAction ? (root.pendingAction.nextWaiting || "") : ""
+                    color: look.dim
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Link {
+                        objectName: "vest.namesPendingCardCopyTx"
+                        look: root.look
+                        visible: !!(root.pendingAction && root.pendingAction.tx)
+                        text: Logic.copyLinkText("Copy transaction id", "Transaction id", root.copiedKey === "paTx:" + (root.pendingAction ? root.pendingAction.tx : ""))
+                        onPressed: root.copy(root.pendingAction ? root.pendingAction.tx : "", "paTx:" + (root.pendingAction ? root.pendingAction.tx : ""))
+                    }
+                    Link {
+                        objectName: "vest.namesPendingCardStopWaiting"
+                        look: root.look
+                        visible: root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
+                        text: "Stop waiting here"
+                        onPressed: root.detachPendingAction()
+                    }
+                }
+                Body {
+                    visible: root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
+                    text: Logic.STOP_WAITING_NOTE
+                    color: look.dim
                 }
             }
 
@@ -5959,7 +6096,7 @@ Item {
                         visible: root.walletPrivateJob !== null && root.confirm !== null && String(root.confirm.id) === root.walletPrivateJob.scheduleId
                         text: root.walletPrivateJob !== null
                             ? (root.walletPrivateJob.txHash
-                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth)
+                                ? Logic.walletSendingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote, "", root.walletPrivateJob.txHash, root.walletPrivateJob.includedBlock, root.walletPrivateJob.confirmations, root.walletPrivateJob.finalityDepth, root.currentScanTip)
                                 : Logic.walletProvingLine(root.walletPrivateJob.startedAt, root.tick, root.walletPrivateJob.pollNote))
                             : ""
                         color: look.ink
@@ -6038,6 +6175,7 @@ Item {
                             visible: claimSheet.sheetActions.showConfirmClaimButton
                             look: root.look; strong: true; changes: true; busy: root.busy
                             enabledNow: Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)
+                            enabled: Logic.confirmClaimButtonEnabled(root.confirm, root.walletSendJob, root.walletPrivateJob, root.claimRequest)
                             label: root.confirm && root.confirm.walletSigner
                                 ? (root.confirm.isPrivate ? "Claim privately" : "Claim")
                                 : (root.width < 480 && !(root.confirm && root.confirm.isPrivate) ? "Claim" : (root.confirm && root.confirm.isPrivate ? "Claim privately" : "Claim in Names Wallet"))
@@ -6167,7 +6305,8 @@ Item {
             TechDetails {
                 visible: root.receiving && root.selected !== null
                 look: root.look
-                summary: root.selected && root.selected.address ? "Schedule " + Logic.short(Logic.base58Of(root.selected.address)) : ""
+                summary: root.selected ? Logic.scheduleHeading(root.selected) : ""
+                FactRow { look: root.look; visible: root.selected !== null && Logic.scheduleNumber(root.selected) !== ""; key: "Schedule number"; value: root.selected ? String(Logic.scheduleNumber(root.selected)) : ""; monospace: true }
                 FactRow { look: root.look; key: "Schedule code"; value: root.selected && root.selected.address ? Logic.base58Of(root.selected.address) : ""; monospace: true }
                 FactRow { look: root.look; key: "Receives"; value: root.selected ? root.selected.beneficiary : ""; monospace: true }
                 FactRow { look: root.look; key: "Creator"; value: root.selected ? root.selected.creator : ""; monospace: true }
@@ -7245,7 +7384,7 @@ Item {
         property bool active: false
         property bool copiedTx: false
         readonly property bool seeFinished: Logic.showSeeInFinishedLink(root.resultAt, root.resultFor, root.resultBad, root.resultSent, root.tab, root.schedules, root.hasSigner, root.accountsLoaded, root.pendingClaimState)
-        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy
+        readonly property bool closable: Logic.resultKept(root.resultAt, root.resultBad, root.failedAction !== null, root.resultSent) && root.resultLine !== "" && !root.busy && !(root.pendingAction !== null && root.pendingAction.tx)
         readonly property bool canStopWaiting: rl.active && root.pendingAction !== null && Logic.canStopWaiting(root.pendingAction, root.tick)
         Connections {
             target: root
@@ -7259,7 +7398,9 @@ Item {
             textFormat: Text.PlainText
             visible: root.resultLine !== ""
             Layout.fillWidth: true
-            text: root.resultLine
+            text: (root.pendingAction !== null && root.pendingAction.tx && root.resultTx === String(root.pendingAction.tx))
+                ? Logic.namesPendingStatusLine(root.pendingAction, root.currentScanTip)
+                : root.resultLine
             color: root.resultBad ? root.look.alarm : root.look.ink
             font.family: root.look.sans
             font.pixelSize: root.look.px(16)
@@ -7615,7 +7756,7 @@ Item {
         spacing: 4
         Body {
             objectName: wss.lineObjectName
-            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash, wss.job.includedBlock, wss.job.confirmations, wss.job.finalityDepth) : ""
+            text: wss.job !== null ? Logic.walletSendingLine(wss.job.startedAt, root.tick, wss.job.pollNote, wss.job.stepLabel, wss.job.txHash, wss.job.includedBlock, wss.job.confirmations, wss.job.finalityDepth, root.currentScanTip) : ""
             color: root.look.ink
             font.weight: Font.Medium
         }

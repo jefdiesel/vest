@@ -2510,7 +2510,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     netBlock.includes('Logic.copyLinkText("Copy program", "Program", root.copiedKey === "earlier:" + earlierVest.modelData.program)'),
     netBlock.includes('Logic.copyLinkText("Copy token program", "Token program", root.copiedKey === "earlierToken:" + earlierVest.modelData.token_program)'),
     between("onTabChanged: {", "/// Re-open Names Wallet").includes('copiedKey = ""'),
-  ], [false, false, true, 19, 19, true, true, true]);
+  ], [false, false, true, 20, 20, true, true, true]);
 
   // Item 1: a send's result stays across a tab switch until another action or Close.
   check("vt2 item 1: claim, manage (cancel, permanent, milestone), create and transfer results are kept; a refusal before sending isn't", [
@@ -5797,7 +5797,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsB).map((x) => x.id),
     L.pruneNewFound(foundMixed, [], true, acctsA).map((x) => x.id),
     L.newLine(L.pruneNewFound(foundMixed, [SCHED_A, SCHED_B], true, acctsA), { [CREATOR_X]: "alice" }),
-    qml.includes("onActiveSignerChanged: newFound = []"),
+    qml.includes("onActiveSignerChanged:") && qml.slice(qml.indexOf("onActiveSignerChanged:"), qml.indexOf("readonly property bool hasSigner")).includes("newFound = []"),
     openBlock.includes("newFound = []"),
     closeBlock3.includes("newFound = []"),
     chooseNamesBlock.includes("newFound = []"),
@@ -6048,8 +6048,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.rowState(sched42, { pendingAction: paInc1 }),
     L.rowState(sched42, { pendingAction: paReorg }),
     pollBlock.includes('call("wallet_send_status", ["tx:" + txHash]'),
-    pollBlock.includes("Logic.namesPendingTxOutcome("),
-    pollBlock.includes("Logic.namesPendingStatusLine("),
+    pollBlock.includes("Logic.applyPendingTxPoll("),
+    qml.includes("Logic.namesPendingStatusLine("),
     qml.includes("if (pendingAction !== null && pendingAction.snapshot && !pendingAction.tx)"),
   ], [
     "Sent · transaction c6d0f1…3e3a · waiting for the network to include it (10+ minutes on this network). You can close this; Vest keeps checking.",
@@ -7634,9 +7634,9 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     true,
     true,
-    "Cancel schedule 536?",
+    "Cancel schedule 536 · 5xSHYZ…Fpfu?",
     "Added schedule 785 · 5xSHYZ…Fpfu.",
-    "New: schedule 785 from alice",
+    "New: schedule 785 · 5xSHYZ…Fpfu from alice",
     "",
     "Schedule 8yTJZA…Gqgv",
     "Schedule 8yTJZA…Gqgv · evenly · 1,000 LEZ",
@@ -7686,7 +7686,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     180000,
     false,
     true,
-    false,
+    true,
     false,
     true,
     false,
@@ -7722,6 +7722,233 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "That start date is in the past: the part already unlocked can be claimed at once.",
     "That start date is in the past: the part already unlocked can be claimed at once.",
     true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+}
+
+// ── Job Z: 0.11.1 live round fixes ──────────────────────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const actionQml = readFileSync(new URL("./qml/kit/Action.qml", import.meta.url), "utf8");
+
+  // Z1a: Restore at 1 of 6 -> tip advances -> reaches 6 -> final and unlocked.
+  // Z1b: Restore with Names Wallet NOT connected (hasSigner = false, chainOpen = true) -> still polls & advances.
+  // Z1c: Un-done block -> returns to "Sent · waiting…".
+  // Z1d: Live "k of 6" count follows scan tip (never "0 of 6" at depth 2; caps display at 5 of 6 until verified final).
+  // Z1e: "Stop waiting here" offered after 3 minutes for included-but-not-final AND stalled records.
+  const ADDR_Z = "ZoejwV1111111111111111111111111111111111EQVw";
+  const TX_Z = "7f6e5d0123456789abcdef0123456789abcdef0123456789abcdef012345abcd";
+  const T0 = 1700000000000;
+  const schedZ = L.fromModule({
+    id: 42,
+    chain_id: 791,
+    address: "aa".repeat(32),
+    address_base58: ADDR_Z,
+    creator: "11".repeat(32),
+    beneficiary: "22".repeat(32),
+    total: "100",
+    claimed: "100",
+    claimable: "0",
+    locked: "0",
+    kind: { type: "linear", start: 0, end: 10 },
+    mine: { beneficiary: true, creator: false, cancel_authority: false, milestone_authority: false },
+  });
+  const savedAt1Of6 = L.serializePendingNamesAction({
+    kind: "claim",
+    scheduleId: "42",
+    scheduleAddress: ADDR_Z,
+    at: "claim",
+    tx: TX_Z,
+    includedBlock: 17670,
+    confirmations: 1,
+    finalityDepth: 6,
+    startedAt: T0,
+    submittedAt: T0,
+    includedAt: T0 + 10000,
+    lastAdvancedAt: T0 + 10000,
+    amountDisplay: "100 LEZ",
+    allClaimed: true,
+    nextWaiting: "Vest keeps checking until the transaction is final (6 blocks).",
+  });
+
+  // Restore on startup (even BEFORE Names Wallet connects: hasSigner=false, chainOpen=true):
+  const restored = L.parseResumablePendingFinality(savedAt1Of6, null, []);
+  const pollsWithoutNames = L.shouldPollPendingAction(restored, true, false, false);
+  const blockedWhileChainClosed = L.shouldPollPendingAction(restored, false, false, false);
+  const noDuplicateWhenInFlight = L.shouldPollPendingAction(restored, true, true, true);
+  // While restored at 1 of 6, schedule is locked & stays in Claimable:
+  const lockedBeforeFinal = L.pendingSendRefusal({ pendingAction: restored }) !== "";
+  // Tip advances to 17673 (depth 3):
+  const step3 = L.applyPendingTxPoll(restored, { ok: true, state: "included", included_block: 17670, tip: 17673, confirmations: 3, finality_depth: 6, final: false }, T0 + 40000, 17673);
+  // Tip advances to 17676 (depth 6) -> final & unlocked!
+  const step6 = L.applyPendingTxPoll(step3.next, { ok: true, state: "final", included_block: 17670, tip: 17676, confirmations: 6, finality_depth: 6, final: true }, T0 + 70000, 17676);
+  const unlockedAfterFinal = L.pendingSendRefusal({ pendingAction: step6.next }) === "";
+  const statusAfterFinal = L.statusLine(schedZ, { pendingAction: step6.next });
+  const catAfterFinal = L.receiveCategory(schedZ, { pendingAction: step6.next });
+
+  // Un-done block (reorg): poll returns state "pending" -> back to "Sent · waiting…":
+  const stepReorg = L.applyPendingTxPoll(step3.next, { ok: true, state: "pending", included_block: null, confirmations: 0, finality_depth: 6, final: false }, T0 + 50000, 17673);
+
+  // Live "k of 6" follows scan tip: confirmations=0 from earlier poll while scan tip is 17672 (depth 2) -> shows "2 of 6":
+  const paAt0 = Object.assign({}, restored, { confirmations: 0 });
+  const liveConfAtDepth2 = L.effectiveConfirmations(17670, 0, 6, 17672);
+  const liveConfCappedBeforeFinal = L.effectiveConfirmations(17670, 1, 6, 17676);
+  const liveNamesLineAtDepth2 = L.namesPendingStatusLine(paAt0, 17672);
+  const liveWalletLineAtDepth2 = L.walletSendingLine(T0, T0 + 20000, "", "", TX_Z, 17670, 0, 6, 17672);
+  const liveRowStateAtDepth2 = L.rowState(schedZ, { pendingAction: paAt0, scanTip: 17672 });
+
+  // Stop waiting here after 3 minutes for included-but-not-final & stalled records:
+  const stopBefore3m = L.canStopWaiting(restored, T0 + 10000 + 179999);
+  const stopAt3mIncluded = L.canStopWaiting(restored, T0 + 10000 + 180000);
+  const stepTransient = L.applyPendingTxPoll(restored, { ok: true, state: "unknown", finality_depth: 6, final: false }, T0 + 200000, 17671);
+  const stopAfterStalled = L.canStopWaiting(stepTransient.next, T0 + 10000 + 180000);
+
+  const pollBlockZ = qml.slice(qml.indexOf("function pollPendingAction()"), qml.indexOf("Timer { id: pendingPollTimer"));
+  const chainOpenBlockZ = qml.slice(qml.indexOf("onChainOpenChanged:"), qml.indexOf("// ── Signer seam:"));
+  const discoverBlockZ = qml.slice(qml.indexOf("function discoverOnce()"), qml.indexOf("Timer {\n        id: scanTimer"));
+  check("Job Z #1: restored 1-of-6 claim keeps polling without Names Wallet, tracks scan tip, handles reorg, and offers Stop waiting after 3 min", [
+    restored !== null && restored.includedBlock === 17670 && restored.confirmations === 1,
+    pollsWithoutNames,
+    blockedWhileChainClosed,
+    noDuplicateWhenInFlight,
+    lockedBeforeFinal,
+    step3.action,
+    step3.next.confirmations,
+    step3.next.tries,
+    step3.statusLine,
+    step6.action,
+    step6.next,
+    step6.keepPolling,
+    unlockedAfterFinal,
+    statusAfterFinal,
+    catAfterFinal,
+    stepReorg.action,
+    stepReorg.outcome.reorged,
+    stepReorg.next.includedBlock,
+    stepReorg.statusLine.startsWith("Sent · transaction 7f6e5d…abcd · waiting"),
+    stepReorg.keepPolling,
+    liveConfAtDepth2,
+    liveConfCappedBeforeFinal,
+    liveNamesLineAtDepth2,
+    liveWalletLineAtDepth2.includes("2 of 6 blocks"),
+    liveRowStateAtDepth2,
+    stopBefore3m,
+    stopAt3mIncluded,
+    stepTransient.action,
+    stopAfterStalled,
+    // Main.qml wiring checks:
+    chainOpenBlockZ.includes("maybeResumePendingFinality()") && chainOpenBlockZ.includes("kickPendingPoll()"),
+    pollBlockZ.includes("if (!chainOpen)") && !pollBlockZ.slice(0, pollBlockZ.indexOf("if (pendingAction.tx)")).includes("!connected"),
+    discoverBlockZ.includes("kickPendingPoll()"),
+    qml.includes('objectName: "vest.namesPendingCard"'),
+  ], [
+    true,
+    true,
+    false,
+    false,
+    true,
+    "included",
+    3,
+    1,
+    "Included in block 17,670 (not final yet · 3 of 6 blocks) · transaction 7f6e5d…abcd.",
+    "final",
+    null,
+    false,
+    true,
+    "Fully claimed.",
+    "closed",
+    "pending",
+    true,
+    0,
+    true,
+    true,
+    2,
+    5,
+    "Included in block 17,670 (not final yet · 2 of 6 blocks) · transaction 7f6e5d…abcd.",
+    true,
+    "Included in block 17,670 (not final yet · 2 of 6 blocks)",
+    false,
+    true,
+    "unknown",
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
+
+  // Z2: Schedule numbers everywhere: Technical details, cancel sheet, New banner, and identical
+  // across wallet-folder, Names Wallet, and read-only (no signer) rows.
+  const ADDR_Z2 = "4Ld6dd1111111111111111111111111111111111LyKj";
+  const baseZ2 = {
+    chain_id: 791,
+    address: "bb".repeat(32),
+    address_base58: ADDR_Z2,
+    creator: HEXID,
+    beneficiary: "22".repeat(32),
+    total: "500",
+    total_display: "500 LEZ",
+    locked: "500",
+    locked_display: "500 LEZ",
+    claimed: "0",
+    claimable: "0",
+    kind: { type: "linear", start: NOW + DAY, end: NOW + 10 * DAY },
+    mine: { beneficiary: true, creator: true, cancel_authority: true },
+  };
+  const walletRowZ2 = L.fromModule({ ...baseZ2, id: 12 });
+  const namesRowZ2 = L.fromModule({ ...baseZ2, id: 88 });
+  const readOnlyRowZ2 = L.normalizeRowForSigner({ ...baseZ2, id: ADDR_Z2, read_only: true }, false);
+  const techBlockZ = qml.slice(qml.indexOf("TechDetails {"), qml.indexOf("// ── Pay out"));
+  check("Job Z #2: schedule number shown consistently in Technical details, cancel sheet, New banner, and across all signer modes", [
+    L.scheduleHeading(walletRowZ2),
+    L.scheduleHeading(namesRowZ2),
+    L.scheduleHeading(readOnlyRowZ2),
+    L.walletActionSheet("cancel", { schedule: walletRowZ2 }, NAMES).title,
+    L.confirmText("cancel", namesRowZ2, NAMES).startsWith("Cancel schedule 791 (4Ld6dd…LyKj)?"),
+    L.newLine([{ id: 88, chain_id: 791, address_base58: ADDR_Z2, creator: HEXID }], NAMES),
+    techBlockZ.includes("summary: root.selected ? Logic.scheduleHeading(root.selected) : \"\""),
+    techBlockZ.includes('key: "Schedule number"'),
+  ], [
+    "Schedule 791 · 4Ld6dd…LyKj",
+    "Schedule 791 · 4Ld6dd…LyKj",
+    "Schedule 791 · 4Ld6dd…LyKj",
+    "Cancel schedule 791 · 4Ld6dd…LyKj?",
+    true,
+    "New: schedule 791 · 4Ld6dd…LyKj from alice",
+    true,
+    true,
+  ]);
+
+  // Z3: Claim button disabled AND looks disabled while "Estimating the fee…".
+  const confirmEstimating = L.walletPublicConfirmBeforeFee(
+    { id: 1, token: "00".repeat(32), beneficiary: "22".repeat(32), claimable: "100", claimable_display: "100 LEZ", total: "100", claimed: "0" },
+    { claimable: "100", claimable_display: "100 LEZ" },
+    {}
+  );
+  const confirmReady = L.walletPublicConfirmAfterFee(
+    confirmEstimating,
+    { ok: true, summary: { claimable: "100", claimable_display: "100 LEZ", estimated_fee: "1000", estimated_fee_display: "1,000 LEZ", fee_simulated: true, fee_covered: true } },
+    0,
+    "22".repeat(32)
+  );
+  const confirmBtnBlock = qml.slice(qml.indexOf('objectName: "vest.confirmClaimButton"'), qml.indexOf('objectName: "vest.recheckPrivateClaimButton"'));
+  check("Job Z #3: Claim button looks disabled in exact lockstep with being disabled during 'Estimating the fee…'", [
+    confirmEstimating.feeText,
+    confirmEstimating.checkingFee,
+    L.confirmClaimButtonEnabled(confirmEstimating, null, null, null),
+    confirmReady.checkingFee,
+    L.confirmClaimButtonEnabled(confirmReady, null, null, null),
+    confirmBtnBlock.includes("enabledNow: Logic.confirmClaimButtonEnabled("),
+    confirmBtnBlock.includes("enabled: Logic.confirmClaimButtonEnabled("),
+    actionQml.includes("color: !action.live ? look.dim : (action.strong ? look.slate : look.ink)"),
+  ], [
+    "Estimating the fee…",
+    true,
+    false,
+    false,
     true,
     true,
     true,

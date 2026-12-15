@@ -1098,25 +1098,44 @@ function pendingClaimIncludedBlock(s, pending) {
     return 0
 }
 
+/// Compute the live confirmation count to display for an included-but-not-final transaction:
+/// uses the same chain tip the scan uses (`scanTip`) when it is ahead of the last poll's count,
+/// capped at `depth - 1` until `wallet_send_status("tx:<hash>")` re-verifies that the tx is still
+/// in that block at `>= depth` (so we never display "0 of 6" at depth 2 and never fake finality).
+export function effectiveConfirmations(includedBlock, confirmations, finalityDepth, scanTip) {
+    var blk = Number(includedBlock) || 0
+    var depth = Number(finalityDepth) > 0 ? Number(finalityDepth) : TX_FINALITY_DEPTH
+    var conf = Math.max(0, Number(confirmations) || 0)
+    if (blk <= 0) return conf
+    var tip = Number(scanTip) || 0
+    if (tip >= blk) {
+        var tipDepth = tip - blk
+        var capped = Math.min(Math.max(0, depth - 1), tipDepth)
+        if (capped > conf) conf = capped
+    }
+    return conf
+}
+
 function pendingClaimConfirmations(s, pending) {
     if (!s) return null
     var p = pending || null
+    var scanTip = p ? (Number(p.scanTip) || 0) : 0
     if (p) {
         var sendJob = p.walletSendJob || null
         if (sendJob && sendJob.kind === "claim" && (sendJob.job || sendJob.pendingStart)
             && scheduleMatchesPending(s, sendJob.scheduleId, sendJob.scheduleAddress) && Number(sendJob.includedBlock) > 0) {
             var sd = Number(sendJob.finalityDepth) > 0 ? Number(sendJob.finalityDepth) : TX_FINALITY_DEPTH
-            return { conf: Math.max(0, Number(sendJob.confirmations) || 0), depth: sd }
+            return { conf: effectiveConfirmations(sendJob.includedBlock, sendJob.confirmations, sd, scanTip), depth: sd }
         }
         var privJob = p.walletPrivateJob || null
         if (privJob && privJob.job && scheduleMatchesPending(s, privJob.scheduleId, privJob.scheduleAddress) && Number(privJob.includedBlock) > 0) {
             var pd = Number(privJob.finalityDepth) > 0 ? Number(privJob.finalityDepth) : TX_FINALITY_DEPTH
-            return { conf: Math.max(0, Number(privJob.confirmations) || 0), depth: pd }
+            return { conf: effectiveConfirmations(privJob.includedBlock, privJob.confirmations, pd, scanTip), depth: pd }
         }
         var act = p.pendingAction || null
         if (act && act.kind === "claim" && scheduleMatchesPending(s, act.scheduleId, act.scheduleAddress) && Number(act.includedBlock) > 0) {
             var ad = Number(act.finalityDepth) > 0 ? Number(act.finalityDepth) : TX_FINALITY_DEPTH
-            return { conf: Math.max(0, Number(act.confirmations) || 0), depth: ad }
+            return { conf: effectiveConfirmations(act.includedBlock, act.confirmations, ad, scanTip), depth: ad }
         }
         var detList = toList(p.detachedSends)
         for (var d = 0; d < detList.length; d++) {
@@ -1125,7 +1144,7 @@ function pendingClaimConfirmations(s, pending) {
             var dBlk = Number(dj.includedBlock || dj.included_block) || 0
             if (dBlk > 0 && scheduleMatchesPending(s, dj.scheduleId !== undefined ? dj.scheduleId : dj.schedule_id, dj.scheduleAddress || dj.schedule_address)) {
                 var dd = Number(dj.finalityDepth || dj.finality_depth) > 0 ? Number(dj.finalityDepth || dj.finality_depth) : TX_FINALITY_DEPTH
-                return { conf: Math.max(0, Number(dj.confirmations) || 0), depth: dd }
+                return { conf: effectiveConfirmations(dBlk, dj.confirmations, dd, scanTip), depth: dd }
             }
         }
     }
@@ -1134,7 +1153,7 @@ function pendingClaimConfirmations(s, pending) {
         var conf = s.claim_confirmations !== undefined && s.claim_confirmations !== null
             ? Math.max(0, Number(s.claim_confirmations) || 0)
             : Math.max(0, (Number(s.chain_tip) || 0) - (Number(s.claimed_block) || 0))
-        return { conf: conf, depth: depth }
+        return { conf: effectiveConfirmations(s.claimed_block, conf, depth, scanTip), depth: depth }
     }
     return null
 }
@@ -1500,13 +1519,13 @@ export function sentWaitingLine(v) {
 /// Live status line for a Names Wallet send waiting for 6-block finality:
 /// - Once seen in a block before 6-block finality: "Included in block <N> (not final yet · <c> of 6 blocks) · transaction <short>."
 /// - While not in any block (or after its block was un-done): same sent-waiting wording as wallet-folder mode.
-export function namesPendingStatusLine(pa) {
+export function namesPendingStatusLine(pa, scanTip) {
     var p = pa || {}
     var tx = String(p.tx || "").trim()
     var blk = Number(p.includedBlock) || 0
     if (tx !== "" && blk > 0) {
         var depth = Number(p.finalityDepth) > 0 ? Number(p.finalityDepth) : TX_FINALITY_DEPTH
-        var conf = Math.max(0, Number(p.confirmations) || 0)
+        var conf = effectiveConfirmations(blk, p.confirmations, depth, scanTip)
         return "Included in block " + grouped(blk)
             + " (not final yet · " + conf + " of " + depth + " blocks)"
             + " · transaction " + short(tx) + "."
@@ -3422,7 +3441,8 @@ export function newLine(found, names) {
     if (fresh.length) {
         var freshNum = fresh.length === 1 ? scheduleNumber(fresh[0]) : ""
         if (freshNum !== "" && freshNum !== undefined && freshNum !== null) {
-            parts.push("New: schedule " + freshNum + " from " + fromPeople(fresh, names))
+            var freshRef = scheduleRef(fresh[0]) || String(freshNum)
+            parts.push("New: schedule " + freshRef + " from " + fromPeople(fresh, names))
         } else {
             parts.push("New: " + fresh.length + " schedule" + (fresh.length === 1 ? "" : "s") + " from " + fromPeople(fresh, names))
         }
@@ -3430,7 +3450,8 @@ export function newLine(found, names) {
     if (older.length) {
         var olderNum = older.length === 1 ? scheduleNumber(older[0]) : ""
         if (olderNum !== "" && olderNum !== undefined && olderNum !== null) {
-            parts.push("Found earlier schedule " + olderNum + " from " + fromPeople(older, names))
+            var olderRef = scheduleRef(older[0]) || String(olderNum)
+            parts.push("Found earlier schedule " + olderRef + " from " + fromPeople(older, names))
         } else {
             parts.push("Found " + older.length + " earlier schedule" + (older.length === 1 ? "" : "s") + " from " + fromPeople(older, names))
         }
@@ -4369,13 +4390,13 @@ export function walletProvingLine(startedAt, nowMs, note) {
 ///   network). You can close this; Vest keeps checking."`
 /// - Before submission: per-step label (when given) or "Preparing and signing… (about 30 s)",
 ///   plus elapsed time and optional poll retry note.
-export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash, includedBlock, confirmations, finalityDepth) {
+export function walletSendingLine(startedAt, nowMs, note, stepLabel, txHash, includedBlock, confirmations, finalityDepth, scanTip) {
     var hash = clean(String(txHash || "")).trim()
     var extra = note ? clean(String(note)).trim() : ""
     var blk = Number(includedBlock) || 0
     if (hash !== "" && blk > 0) {
         var depth = Number(finalityDepth) > 0 ? Number(finalityDepth) : TX_FINALITY_DEPTH
-        var conf = Math.max(0, Number(confirmations) || 0)
+        var conf = effectiveConfirmations(blk, confirmations, depth, scanTip)
         var incBase = "Included in block " + grouped(blk)
             + " (not final yet · " + conf + " of " + depth + " blocks)"
             + " · transaction " + short(hash)
@@ -4659,11 +4680,7 @@ export function walletActionSheet(kind, opts, names) {
             grave: false
         }
     }
-    var schedNum = scheduleNumber(s)
-    var schedCode = scheduleCodeShort(s)
-    var schedTitleRef = (schedNum !== "" && schedNum !== undefined && schedNum !== null)
-        ? String(schedNum)
-        : (schedCode || "")
+    var schedTitleRef = scheduleRef(s)
     var schedTitleWord = schedTitleRef !== "" ? ("schedule " + schedTitleRef) : "this schedule"
     if (kind === "cancel") {
         return {
@@ -5987,6 +6004,9 @@ export function serializePendingNamesAction(pa) {
         confirmations: Number(pa.confirmations) || 0,
         finalityDepth: Number(pa.finalityDepth) > 0 ? Number(pa.finalityDepth) : TX_FINALITY_DEPTH,
         startedAt: Number(pa.startedAt) || 0,
+        submittedAt: Number(pa.submittedAt) || Number(pa.startedAt) || 0,
+        includedAt: Number(pa.includedAt) || 0,
+        lastAdvancedAt: Number(pa.lastAdvancedAt) || Number(pa.submittedAt) || Number(pa.startedAt) || 0,
         isPrivate: !!pa.isPrivate,
         detached: !!pa.detached,
         nextWaiting: String(pa.nextWaiting || "")
@@ -6040,6 +6060,9 @@ export function parsePendingNamesRequest(raw) {
         confirmations: Number(parsed.confirmations) || 0,
         finalityDepth: Number(parsed.finalityDepth) > 0 ? Number(parsed.finalityDepth) : TX_FINALITY_DEPTH,
         startedAt: Number(parsed.startedAt) || 0,
+        submittedAt: Number(parsed.submittedAt) || Number(parsed.startedAt) || 0,
+        includedAt: Number(parsed.includedAt) || 0,
+        lastAdvancedAt: Number(parsed.lastAdvancedAt) || Number(parsed.submittedAt) || Number(parsed.startedAt) || 0,
         isPrivate: !!parsed.isPrivate,
         detached: !!parsed.detached,
         nextWaiting: String(parsed.nextWaiting || ""),
@@ -6083,6 +6106,10 @@ export function pendingActionFromSaved(saved) {
         confirmations: Number(saved.confirmations) || 0,
         finalityDepth: Number(saved.finalityDepth) > 0 ? Number(saved.finalityDepth) : TX_FINALITY_DEPTH,
         startedAt: Number(saved.startedAt) || 0,
+        submittedAt: Number(saved.submittedAt) || Number(saved.startedAt) || 0,
+        includedAt: Number(saved.includedAt) || 0,
+        lastAdvancedAt: Number(saved.lastAdvancedAt) || Number(saved.submittedAt) || Number(saved.startedAt) || 0,
+        tries: 0,
         detached: !!saved.detached,
         nextWaiting: saved.nextWaiting || "Vest keeps checking until the transaction is final (6 blocks).",
         amount: saved.amount || "",
@@ -6732,17 +6759,131 @@ export function sortSchedulesStable(schedules, pending) {
 // ── Items A–C: Stop waiting after 3 min, refusal feedback where pressed, detached guard ──
 
 /// Whether `"Stop waiting here"` should be shown next to a waiting sent transaction:
-/// true once a transaction hash exists, it is NOT yet included in a block, is not already
-/// detached, and at least `STOP_WAITING_AFTER_MS` (3 minutes) have passed since submission.
+/// true once a transaction hash exists, is not already detached, and EITHER:
+/// - not yet included in a block and at least `STOP_WAITING_AFTER_MS` (3 minutes) have passed
+///   since submission, OR
+/// - included but not final yet and at least `STOP_WAITING_AFTER_MS` (3 minutes) have passed since
+///   inclusion/submission OR since the confirmation count last advanced (so a slow block or stalled
+///   finality poll never locks the app with no way out).
 export function canStopWaiting(state, nowMs) {
     if (!state || state.detached === true) return false
     var tx = clean(String(state.txHash || state.tx || "")).trim()
     if (tx === "") return false
-    if ((Number(state.includedBlock) || 0) > 0) return false
-    var since = Number(state.submittedAt) || Number(state.startedAt) || 0
     var now = Number(nowMs) || 0
-    if (since <= 0 || now <= 0) return false
-    return (now - since) >= STOP_WAITING_AFTER_MS
+    if (now <= 0) return false
+    var sinceSubmit = Number(state.submittedAt) || Number(state.startedAt) || 0
+    if ((Number(state.includedBlock) || 0) > 0) {
+        var sinceIncluded = Number(state.includedAt) || sinceSubmit
+        var sinceAdvanced = Number(state.lastAdvancedAt) || sinceIncluded
+        if (sinceIncluded > 0 && (now - sinceIncluded) >= STOP_WAITING_AFTER_MS) return true
+        if (sinceAdvanced > 0 && (now - sinceAdvanced) >= STOP_WAITING_AFTER_MS) return true
+        return false
+    }
+    if (sinceSubmit <= 0) return false
+    return (now - sinceSubmit) >= STOP_WAITING_AFTER_MS
+}
+
+/// Whether a persisted `pending_names_request` value is a sent-or-included finality record that
+/// must be restored and polled right away — independent of whether Names Wallet is connected.
+export function parseResumablePendingFinality(rawSaved, currentPendingAction, detachedNamesActions) {
+    var saved = parsePendingNamesRequest(rawSaved)
+    if (!saved || saved.phase !== "finality" || !saved.tx) return null
+    var tx = String(saved.tx).trim()
+    if (currentPendingAction && String(currentPendingAction.tx || "").trim() === tx) return null
+    var det = toList(detachedNamesActions)
+    for (var i = 0; i < det.length; i++) {
+        if (det[i] && String(det[i].tx || "").trim() === tx) return null
+    }
+    return pendingActionFromSaved(saved)
+}
+
+/// Whether `pollPendingAction` should issue a poll now:
+/// - Any record with a submitted `tx` hash needs ONLY `chainOpen` (never Names Wallet or any
+///   signer — reading the chain needs no signer!).
+/// - Legacy records without a `tx` hash still require `chainOpen && hasSigner`.
+export function shouldPollPendingAction(pa, chainOpen, pollInFlight, hasSigner) {
+    if (!pa || !chainOpen || pollInFlight) return false
+    if (pa.tx && String(pa.tx).trim() !== "") return true
+    return !!hasSigner
+}
+
+/// Apply one `wallet_send_status("tx:<hash>")` poll reply to a `pendingAction`, returning
+/// `{ action, next, outcome, statusLine, needsListRefresh, keepPolling }`.
+/// - On `"final"` / `"reverted"`: `next` is `null` (unlocked) and `keepPolling` is `false`.
+/// - On `"included"`: advances `includedBlock`/`confirmations`, updates `includedAt`/`lastAdvancedAt`
+///   when state changed, and keeps polling.
+/// - On `"pending"` with `reorged`: resets `includedBlock`/`confirmations` to 0 so the UI returns
+///   to `"Sent · waiting…"` and keeps polling.
+/// - On `"unknown"` (transient error): keeps current `includedBlock`/`confirmations`, increments
+///   `tries`, and keeps polling (without touching `lastAdvancedAt` so 3-min Stop waiting still trips).
+export function applyPendingTxPoll(pa, reply, nowMs, scanTip) {
+    var cur = pa || {}
+    var now = Number(nowMs) || 0
+    var outcome = namesPendingTxOutcome(cur, reply)
+    var tries = (Number(cur.tries) || 0) + 1
+    var prevBlock = Number(cur.includedBlock) || 0
+    if (outcome.action === "final" || outcome.action === "reverted") {
+        return {
+            action: outcome.action,
+            next: null,
+            outcome: outcome,
+            statusLine: "",
+            needsListRefresh: true,
+            keepPolling: false
+        }
+    }
+    if (outcome.action === "included") {
+        var nextIncludedAt = prevBlock > 0 && prevBlock === outcome.block
+            ? (Number(cur.includedAt) || now || Number(cur.submittedAt) || Number(cur.startedAt) || 0)
+            : (now || Number(cur.includedAt) || Number(cur.submittedAt) || Number(cur.startedAt) || 0)
+        var nextAdvancedAt = outcome.changed
+            ? (now || Number(cur.lastAdvancedAt) || nextIncludedAt)
+            : (Number(cur.lastAdvancedAt) || nextIncludedAt)
+        var nextInc = Object.assign({}, cur, {
+            tries: tries,
+            includedBlock: outcome.block,
+            confirmations: outcome.confirmations,
+            finalityDepth: outcome.finalityDepth,
+            includedAt: nextIncludedAt,
+            lastAdvancedAt: nextAdvancedAt
+        })
+        return {
+            action: "included",
+            next: nextInc,
+            outcome: outcome,
+            statusLine: namesPendingStatusLine(nextInc, scanTip),
+            needsListRefresh: outcome.block !== prevBlock,
+            keepPolling: true
+        }
+    }
+    if (outcome.action === "pending") {
+        var nextPend = outcome.reorged
+            ? Object.assign({}, cur, {
+                tries: tries,
+                includedBlock: 0,
+                confirmations: 0,
+                includedAt: 0,
+                finalityDepth: outcome.finalityDepth
+            })
+            : Object.assign({}, cur, { tries: tries })
+        return {
+            action: "pending",
+            next: nextPend,
+            outcome: outcome,
+            statusLine: namesPendingStatusLine(nextPend, scanTip),
+            needsListRefresh: outcome.reorged,
+            keepPolling: true
+        }
+    }
+    var nextUnk = Object.assign({}, cur, { tries: tries })
+    return {
+        action: "unknown",
+        next: nextUnk,
+        outcome: outcome,
+        statusLine: namesPendingStatusLine(nextUnk, scanTip),
+        needsListRefresh: false,
+        keepPolling: true
+    }
 }
 
 /// Plain refusal sentence shown right where an action was pressed while a send or proof is
