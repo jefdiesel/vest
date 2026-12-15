@@ -36,7 +36,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::{
     account::{AccountId, Actor},
     native_token,
-    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, SyncMessage},
+    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, StateReply, SyncMessage},
     Timestamp,
 };
 use vesting_core as core;
@@ -155,7 +155,7 @@ pub enum Internal {
     },
 }
 
-/// A clock read in flight; set and cleared inside one transaction.
+/// A synchronous external read in flight; set and cleared inside one transaction.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Pending {
     Create {
@@ -165,6 +165,14 @@ pub enum Pending {
     Op {
         caller: AccountId,
         op: Op,
+    },
+    /// A synchronous `token_core::Message::ReadState` check of `(to, T)` before a public token
+    /// claim mutates `claimed` or debits the escrow.
+    CheckTokenRecipient {
+        caller: AccountId,
+        to: AccountId,
+        t: Timestamp,
+        enforce_validity_window: bool,
     },
 }
 
@@ -330,6 +338,13 @@ pub fn handle(input: &ReceiveInput) -> Response {
     }
     if input.from_own_program() {
         return on_internal(input);
+    }
+    if let Some(from) = input.from {
+        if input.receiver.account_id != config_address(&input.receiver.program_account_id)
+            && !input.pre_state.is_empty()
+        {
+            return on_token_state_reply(input, from);
+        }
     }
     on_instruction(input)
 }
@@ -614,6 +629,7 @@ fn on_internal(input: &ReceiveInput) -> Response {
                 Op::Claim { to, to_private },
                 as_of,
                 &grants_over(input, to),
+                true,
             )
             .timestamp_window(as_of..)
         }
@@ -693,7 +709,72 @@ fn on_clock(input: &ReceiveInput) -> Response {
             op,
             now,
             &[],
+            false,
         ),
+        Pending::CheckTokenRecipient { .. } => {
+            panic!("vesting: a clock reply while waiting on a token state read")
+        }
+    }
+}
+
+fn on_token_state_reply(input: &ReceiveInput, from: Actor) -> Response {
+    let me = input.receiver.account_id;
+    let mut s = load(input);
+    let Pending::CheckTokenRecipient {
+        caller,
+        to,
+        t,
+        enforce_validity_window,
+    } = s
+        .pending
+        .take()
+        .expect("vesting: unexpected token state reply")
+    else {
+        panic!("vesting: unexpected token state reply");
+    };
+    let Asset::Token {
+        program,
+        definition,
+    } = s.asset
+    else {
+        panic!("vesting: recipient check on non-token schedule");
+    };
+    assert_eq!(
+        from,
+        Actor::new(to, program),
+        "vesting: unexpected sender for token state reply"
+    );
+    let reply: StateReply = borsh::from_slice(&input.message).expect("vesting: token state reply");
+    let state = s.schedule.take().expect("vesting: schedule not created");
+    let (next, amount, e) = core::claim(&state, id(&caller), t, false).unwrap_or_else(|e| fail(&e));
+    let holding = match token_core::TokenState::decode(&reply.state) {
+        Some(token_core::TokenState::Holding(h)) => h,
+        None => panic!("vesting: recipient has no token holding; initialize it first"),
+        Some(token_core::TokenState::Definition(_)) => {
+            panic!("vesting: recipient is a token definition")
+        }
+    };
+    assert_eq!(
+        holding.definition_id, definition,
+        "vesting: recipient holds another token"
+    );
+    assert!(
+        holding.balance.checked_add(amount).is_some(),
+        "vesting: recipient token balance overflow"
+    );
+
+    let creator = AccountId::new(next.creator);
+    let seed = schedule_seed(&creator, &s.nonce);
+    let mut sends = vec![SyncMessage::new(
+        Actor::new(me, program),
+        &token_core::Message::Transfer { to, amount },
+    )
+    .with_pda_seeds([seed])];
+    let response = finalize_op(me, s, next, e, seed, creator, &mut sends);
+    if enforce_validity_window {
+        response.timestamp_window(t..)
+    } else {
+        response
     }
 }
 
@@ -710,6 +791,7 @@ fn grants_over(input: &ReceiveInput, account: AccountId) -> Vec<Actor> {
 
 /// Runs one core operation at time `t` and makes its payments. `lent`: grants this delivery holds
 /// over the claim's destination (a private token claim's alias authorizes its new holding).
+#[allow(clippy::too_many_arguments)]
 fn run_op(
     me: AccountId,
     own_program: AccountId,
@@ -718,6 +800,7 @@ fn run_op(
     op: Op,
     t: Timestamp,
     lent: &[Actor],
+    enforce_validity_window: bool,
 ) -> Response {
     let state = s.schedule.take().expect("vesting: schedule not created");
     let creator = AccountId::new(state.creator);
@@ -733,26 +816,40 @@ fn run_op(
                     program,
                     definition,
                 } => {
-                    sends.push(SyncMessage::new(
+                    let assert_cfg = SyncMessage::new(
                         Actor::new(config_address(&own_program), own_program),
                         &Internal::AssertTokenProgram { program },
-                    ));
-                    if to_private {
-                        // The alias's holding (a no-op when it exists): the transaction authorizes
-                        // the private account, the definition answers through the alias.
-                        let holding = Actor::new(to, program);
-                        sends.push(
-                            SyncMessage::new(
-                                holding,
-                                &token_core::Message::InitializeHolding { definition },
-                            )
-                            .with_grants(lent.iter().copied().filter(|g| *g == holding)),
-                        );
-                        let draw = s.per_claim.min(s.float);
-                        if draw > 0 {
-                            s.float -= draw;
-                            sends.push(native_token::custody_transfer(me, seed, to, draw));
-                        }
+                    );
+                    if !to_private {
+                        // V-06: verify `(to, T)` holds `definition` synchronously before advancing
+                        // `claimed` or debiting escrow. `AssertTokenProgram` runs first so a
+                        // non-canonical token program is rejected before `ReadState` is sent.
+                        s.schedule = Some(state);
+                        s.pending = Some(Pending::CheckTokenRecipient {
+                            caller,
+                            to,
+                            t,
+                            enforce_validity_window,
+                        });
+                        return save(&s)
+                            .send(assert_cfg)
+                            .send_sync(Actor::new(to, program), &token_core::Message::ReadState);
+                    }
+                    sends.push(assert_cfg);
+                    // The alias's holding (a no-op when it exists): the transaction authorizes
+                    // the private account, the definition answers through the alias.
+                    let holding = Actor::new(to, program);
+                    sends.push(
+                        SyncMessage::new(
+                            holding,
+                            &token_core::Message::InitializeHolding { definition },
+                        )
+                        .with_grants(lent.iter().copied().filter(|g| *g == holding)),
+                    );
+                    let draw = s.per_claim.min(s.float);
+                    if draw > 0 {
+                        s.float -= draw;
+                        sends.push(native_token::custody_transfer(me, seed, to, draw));
                     }
                     sends.push(
                         SyncMessage::new(
@@ -792,6 +889,18 @@ fn run_op(
                 .unwrap_or_else(|e| fail(&e))
         }
     };
+    finalize_op(me, s, next, e, seed, creator, &mut sends)
+}
+
+fn finalize_op(
+    me: AccountId,
+    mut s: ScheduleState,
+    next: core::Schedule,
+    e: core::Event,
+    seed: PdaSeed,
+    creator: AccountId,
+    sends: &mut Vec<SyncMessage>,
+) -> Response {
     // Once nothing more can ever be claimed, the unused float goes back to the creator.
     let claimable_ever = next
         .cancelled
@@ -804,7 +913,7 @@ fn run_op(
     }
     s.schedule = Some(next);
     let mut r = save(&s).event(event(me, e));
-    for m in sends {
+    for m in sends.drain(..) {
         r = r.send(m);
     }
     r

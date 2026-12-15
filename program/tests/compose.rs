@@ -154,12 +154,37 @@ fn chained_create_from_other_program_with_lent_payer_grants_succeeds_and_benefic
             })
             .unwrap(),
         });
-        let claim_exec = handle(&ReceiveInput {
+        let claim_check = handle(&ReceiveInput {
             receiver: Actor::new(s, V),
             from: Some(Actor::new(bene, V)),
             grants: BTreeSet::new(),
             pre_state: ActorState::from(created_state),
             message: claim_root.sync_messages[0].message.clone(),
+        });
+        assert_eq!(claim_check.sync_messages.len(), 2);
+        assert_eq!(
+            claim_check.sync_messages[0].to,
+            Actor::new(config_address(&V), V)
+        );
+        assert_eq!(
+            claim_check.sync_messages[1].to,
+            Actor::new(bene, TOKEN_PROG)
+        );
+        let pending_check_state = claim_check.post_state.unwrap().into_inner();
+        let holding_bytes = token_core::TokenState::Holding(token_core::TokenHolding {
+            definition_id: TOKEN_DEF,
+            balance: 0,
+        })
+        .encode();
+        let claim_exec = handle(&ReceiveInput {
+            receiver: Actor::new(s, V),
+            from: Some(Actor::new(bene, TOKEN_PROG)),
+            grants: BTreeSet::new(),
+            pre_state: ActorState::from(pending_check_state),
+            message: borsh::to_vec(&lee_core::program::StateReply {
+                state: ActorState::from(holding_bytes),
+            })
+            .unwrap(),
         });
         let after = ScheduleState::try_from_slice(&claim_exec.post_state.unwrap().into_inner())
             .unwrap()

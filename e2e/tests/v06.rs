@@ -21,7 +21,7 @@ use lee_core::{
     program::Publication,
 };
 use sequencer_service_rpc::SequencerClient;
-use token_core::{Internal as TokenInternal, Message as TokenMessage, TokenState};
+use token_core::{Message as TokenMessage, TokenState};
 use vesting_core::ScheduleKind;
 use vesting_program::{
     clock, config_address, schedule_address, Asset, Instruction, NewSchedule, ScheduleState,
@@ -873,8 +873,8 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
         let sim_reason =
             simulate_revert_reason(&mut wallet, accounts.clone(), msg.clone(), &catalog).await;
         assert!(
-            sim_reason.is_none(),
-            "Case 1b: simulate_public_transaction skips publish(); got {sim_reason:?}"
+            sim_reason.is_some(),
+            "Case 1b: synchronous ReadState to omitted (pub_empty, T) now fails in simulation too"
         );
         let pubs_before = list_clear_publications(&wallet).await.len();
         let out = send_and_confirm(
@@ -940,8 +940,8 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
         let sim_reason =
             simulate_revert_reason(&mut wallet, accounts.clone(), msg.clone(), &catalog).await;
         assert!(
-            sim_reason.is_none(),
-            "Case 1c: simulate_public_transaction skips publish(); got {sim_reason:?}"
+            sim_reason.is_some(),
+            "Case 1c: synchronous ReadState to omitted (pub_other_tok, T) now fails in simulation too"
         );
         let pubs_before = list_clear_publications(&wallet).await.len();
         let out = send_and_confirm(
@@ -1232,6 +1232,8 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
     }
 
     // Case 2b: Token ClaimAsOf omitting (priv_empty, T) — bound private dest, NO holding.
+    // With the V-06 fix, Vest sends synchronous `ReadState` to `(priv_empty, T)` before mutating
+    // `claimed` or debiting escrow, so omitting `(priv_empty, T)` now REVERTS cleanly.
     {
         let st_before = schedule_state(&wallet, s_token_1, vesting_prog)
             .await
@@ -1253,6 +1255,12 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
             as_of,
         })
         .unwrap();
+        let sim_reason =
+            simulate_revert_reason(&mut wallet, accounts.clone(), msg.clone(), &catalog).await;
+        assert!(
+            sim_reason.is_some(),
+            "Case 2b: synchronous ReadState to omitted (priv_empty, T) must fail in simulation"
+        );
         let pubs_before = list_clear_publications(&wallet).await.len();
         let out = send_and_confirm(
             &mut wallet,
@@ -1261,39 +1269,34 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
             &catalog,
             AsyncDelivery::default(),
             bene,
-            false,
+            true,
             0,
         )
         .await;
         assert!(
-            !out.reverted,
-            "Case 2b SUCCEEDS because priv_empty is bound"
+            out.reverted,
+            "Case 2b must REVERT on chain because synchronous ReadState requires (priv_empty, T)"
         );
         assert!(out.fee_paid > 0);
+        assert_eq!(out.nonce_after, out.nonce_before + 1);
         let st = schedule_state(&wallet, s_token_1, vesting_prog)
             .await
             .schedule
             .unwrap();
-        assert_eq!(st.claimed, expected_payout);
+        assert_eq!(st.claimed, 0, "Case 2b schedule.claimed unchanged");
         assert_eq!(
             token_holding_balance(&wallet, s_token_1, token_prog, def_vest).await,
-            total - expected_payout
+            total,
+            "Case 2b escrow unchanged"
         );
-        let pubs_after = list_clear_publications(&wallet).await;
-        assert_eq!(pubs_after.len(), pubs_before + 1);
-        let (pos, body) = pubs_after.last().unwrap();
-        assert_eq!(body.to, Actor::new(priv_empty, token_prog));
         assert_eq!(
-            borsh::from_slice::<TokenInternal>(&body.message).unwrap(),
-            TokenInternal::IncreaseBalance {
-                definition: def_vest,
-                amount: expected_payout,
-            }
+            list_clear_publications(&wallet).await.len(),
+            pubs_before,
+            "Case 2b published nothing"
         );
         println!(
             "CASE 2b [token ClaimAsOf -> bound private priv_empty (no holding), omitted recipient]: \
-             APPLIED in block {} tx {} | claimed={} escrow={} published_pos={pos} \
-             IncreaseBalance(D1, {expected_payout}) fee={}",
+             REVERTED in block {} tx {} | sim_revert={sim_reason:?} | claimed={} escrow={} pubs_delta=0 fee={}",
             out.block,
             out.hash,
             st.claimed,
@@ -1303,8 +1306,8 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
     }
 
     // Case 2c: Token ClaimAsOf omitting (priv_other_tok, T) — bound private dest HOLDING D2!
-    // Demonstrates PERMANENT LOSS: claim succeeds, escrow is debited, IncreaseBalance(D1) is
-    // published to priv_other_tok's mailbox, and receiving it fails because priv_other_tok holds D2.
+    // With the V-06 fix, synchronous `ReadState` to `(priv_other_tok, T)` fails before `claimed`
+    // changes or escrow is debited: the tx REVERTS with claimed=0, escrow=total, and 0 publications.
     {
         let st_before = schedule_state(&wallet, s_token_2, vesting_prog)
             .await
@@ -1326,6 +1329,12 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
             as_of,
         })
         .unwrap();
+        let sim_reason =
+            simulate_revert_reason(&mut wallet, accounts.clone(), msg.clone(), &catalog).await;
+        assert!(
+            sim_reason.is_some(),
+            "Case 2c: synchronous ReadState to omitted (priv_other_tok, T) must fail in simulation"
+        );
         let pubs_before = list_clear_publications(&wallet).await.len();
         let out = send_and_confirm(
             &mut wallet,
@@ -1334,73 +1343,34 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
             &catalog,
             AsyncDelivery::default(),
             bene,
-            false,
+            true,
             0,
         )
         .await;
         assert!(
-            !out.reverted,
-            "Case 2c SUCCEEDS because priv_other_tok is bound"
+            out.reverted,
+            "Case 2c must REVERT on chain (V-06 case 2 closed)"
         );
         assert!(out.fee_paid > 0);
+        assert_eq!(out.nonce_after, out.nonce_before + 1);
         let st = schedule_state(&wallet, s_token_2, vesting_prog)
             .await
             .schedule
             .unwrap();
-        assert_eq!(
-            st.claimed, expected_payout,
-            "Case 2c schedule CONSUMED claimed tokens"
-        );
+        assert_eq!(st.claimed, 0, "Case 2c schedule.claimed unchanged");
         assert_eq!(
             token_holding_balance(&wallet, s_token_2, token_prog, def_vest).await,
-            total - expected_payout,
-            "Case 2c escrow DEBITED"
+            total,
+            "Case 2c escrow unchanged"
         );
-        let pubs_after = list_clear_publications(&wallet).await;
-        assert_eq!(pubs_after.len(), pubs_before + 1);
-        let (pos, body) = pubs_after.last().unwrap().clone();
-        assert_eq!(body.to, Actor::new(priv_other_tok, token_prog));
         assert_eq!(
-            borsh::from_slice::<TokenInternal>(&body.message).unwrap(),
-            TokenInternal::IncreaseBalance {
-                definition: def_vest,
-                amount: expected_payout,
-            }
-        );
-
-        // Now try to receive that published IncreaseBalance(D1) on priv_other_tok (which holds D2).
-        let pending = wallet
-            .owned_pending_messages()
-            .await
-            .expect("owned_pending_messages for priv_other_tok");
-        let stranded = pending
-            .into_iter()
-            .find(|m| m.position == pos)
-            .expect("stranded D1 credit in priv_other_tok mailbox");
-        wallet.set_dry_run(false);
-        wallet.set_allow_revert(false);
-        let recv_err = match wallet
-            .receive_pending_message_with(
-                stranded,
-                vec![],
-                &catalog,
-                None,
-                AsyncDelivery::default(),
-            )
-            .await
-        {
-            Ok(_) => panic!("priv_other_tok MUST NOT be able to apply D1 credit onto D2 holding"),
-            Err(err) => err,
-        };
-        let err_str = recv_err.to_string();
-        assert!(
-            err_str.contains("recipient holds another token"),
-            "unexpected error trying to claim stranded credit: {err_str}"
+            list_clear_publications(&wallet).await.len(),
+            pubs_before,
+            "Case 2c published nothing"
         );
         println!(
             "CASE 2c [token ClaimAsOf -> bound private priv_other_tok (holds D2), omitted recipient]: \
-             APPLIED in block {} tx {} | claimed={} escrow={} published_pos={pos} \
-             IncreaseBalance(D1, {expected_payout}) fee={} | receive_pending_message FAILED: {err_str}",
+             REVERTED in block {} tx {} | sim_revert={sim_reason:?} | claimed={} escrow={} pubs_delta=0 fee={}",
             out.block,
             out.hash,
             st.claimed,
