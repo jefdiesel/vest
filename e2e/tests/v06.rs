@@ -397,11 +397,27 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
         .await
         .expect("start standalone sequencer");
 
-    // 3. Deploy Vest and the vendored 0.4 Token Program.
+    // 3. Deploy Vest and the 0.4 Token Program (optional `TOKEN_ELF` env var overrides the
+    //    built-in vendored `TOKEN_GUEST_ELF`).
     let (vesting_prog, vesting_elf) =
         deploy_program(&mut wallet, vesting_methods::VESTING_GUEST_ELF, creator).await;
-    let (token_prog, token_elf) =
-        deploy_program(&mut wallet, vesting_methods::TOKEN_GUEST_ELF, creator).await;
+    let token_elf_bytes: Vec<u8> = match std::env::var("TOKEN_ELF") {
+        Ok(path) if !path.is_empty() => {
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("failed to read TOKEN_ELF={path}: {e}"));
+            println!("TOKEN_ELF override: {path} ({} bytes)", bytes.len());
+            bytes
+        }
+        _ => vesting_methods::TOKEN_GUEST_ELF.to_vec(),
+    };
+    let (token_prog, token_elf) = deploy_program(&mut wallet, &token_elf_bytes, creator).await;
+    let token_image_hex: String = token_elf
+        .id()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    println!("deployed token program {token_prog} image_id={token_image_hex}");
     let clock_id = clock::clock_account_id();
     let clock_prog = ProgramLoader(&wallet)
         .program(clock_id)
@@ -1375,6 +1391,95 @@ async fn v06_undeclared_recipient_actor_on_real_executor() {
             out.hash,
             st.claimed,
             token_holding_balance(&wallet, s_token_2, token_prog, def_vest).await,
+            out.fee_paid
+        );
+    }
+
+    // =========================================================================
+    // GROUP 3 (Positive control): Ordinary public token ClaimAsOf with declared
+    //          recipient holding D1 — verifies ReadState -> StateReply -> Transfer
+    //          succeeds end-to-end against the deployed token ELF.
+    // =========================================================================
+    {
+        let init_bene = send_and_confirm(
+            &mut wallet,
+            vec![sign(bene, token_prog), nosign(def_vest, token_prog)],
+            borsh::to_vec(&TokenMessage::InitializeHolding {
+                definition: def_vest,
+            })
+            .unwrap(),
+            &catalog,
+            AsyncDelivery::default(),
+            bene,
+            false,
+            0,
+        )
+        .await;
+        assert!(!init_bene.reverted, "InitializeHolding D1 on bene");
+        assert_eq!(
+            token_holding_balance(&wallet, bene, token_prog, def_vest).await,
+            0
+        );
+
+        let st_before = schedule_state(&wallet, s_token_1, vesting_prog)
+            .await
+            .schedule
+            .unwrap();
+        let expected_payout = st_before.claimable_at(as_of);
+        assert!(expected_payout > 0, "Case 3 must have claimable amount");
+        let accounts = vec![
+            sign(bene, vesting_prog),
+            nosign(s_token_1, vesting_prog),
+            nosign(s_token_1, token_prog),
+            nosign(cfg_addr, vesting_prog),
+            nosign(bene, token_prog),
+        ];
+        let msg = borsh::to_vec(&Instruction::ClaimAsOf {
+            schedule: s_token_1,
+            to: bene,
+            to_private: false,
+            as_of,
+        })
+        .unwrap();
+        let out = send_and_confirm(
+            &mut wallet,
+            accounts,
+            msg,
+            &catalog,
+            AsyncDelivery::default(),
+            bene,
+            false,
+            0,
+        )
+        .await;
+        assert!(
+            !out.reverted,
+            "Case 3 ordinary public token claim must succeed"
+        );
+        assert!(out.fee_paid > 0);
+        let st = schedule_state(&wallet, s_token_1, vesting_prog)
+            .await
+            .schedule
+            .unwrap();
+        assert_eq!(st.claimed, expected_payout, "Case 3 claimed updated");
+        assert_eq!(
+            token_holding_balance(&wallet, s_token_1, token_prog, def_vest).await,
+            total - expected_payout,
+            "Case 3 escrow debited"
+        );
+        assert_eq!(
+            token_holding_balance(&wallet, bene, token_prog, def_vest).await,
+            expected_payout,
+            "Case 3 recipient credited"
+        );
+        println!(
+            "CASE 3 [CONTROL: token ClaimAsOf -> public bene (holds D1), DECLARED recipient]: \
+             APPLIED in block {} tx {} | claimed={} escrow={} dest_D1={} fee={}",
+            out.block,
+            out.hash,
+            st.claimed,
+            token_holding_balance(&wallet, s_token_1, token_prog, def_vest).await,
+            token_holding_balance(&wallet, bene, token_prog, def_vest).await,
             out.fee_paid
         );
     }
