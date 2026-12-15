@@ -83,7 +83,7 @@ and V-02 needs an answer from the chain side before the same.
 | V-03 | low | A grant over `(X, V)` is full authority for every instruction; the integration guide tells users to hand it to another program without saying so | `program/src/lib.rs:337-342`; `docs/INTEGRATING.md:14-21` | yes (by design); fix is docs | documented in `docs/INTEGRATING.md` |
 | V-04 | low | Fee float: drain bound confirmed as documented, but the float is stuck for good when the beneficiary never makes the last claim, and the `to_private` event flag proves nothing | `program/src/lib.rs:740-756, 795-804` | yes | documented; open, needs a program version |
 | V-05 | low | No sink checks: a claim to the schedule's own account, a beneficiary nobody can sign for, and stray deposits are locked for good | `program/src/lib.rs:727-765`; `core/src/ops.rs:70-106, 314-342` | yes | fixed in SDK/CLI (`sdk/src/lez.rs`, `sdk/src/client.rs`, `cli/src/main.rs`); program side open, needs a program version |
-| V-06 | low | Payouts are debited at once and credited by an async message: "atomic" holds only for a transaction that declares the recipient (suspected, not demonstrated) | `program/src/lib.rs:731, 757-763, 813-822`; `vendor/lez-programs-token/program/src/transfer.rs:17-32` | yes | open, needs a sequencer test |
+| V-06 | low | Payouts are debited at once and credited by an async message: a hand-built claim that leaves the recipient out loses the claim when it goes to a private account holding another token (demonstrated) | `program/src/lib.rs:731, 757-763, 813-822`; `vendor/lez-programs-token/program/src/transfer.rs:17-32` | yes | demonstrated in `e2e/tests/v06.rs`; program fix in progress |
 | V-07 | low | SDK: a queued public claim destination can survive a failed fee check and steer a later claim | `sdk/src/client.rs:139-151, 268-305`; `sdk/src/lez.rs:2727-2729, 3547-3557` | no (SDK) | fixed in `sdk/src/lez.rs`, `sdk/src/client.rs` |
 | V-08 | low | CLI `create`: no confirmation, no check on times (seconds given as milliseconds vest at once), and a name's address comes from the same unauthenticated RPC | `cli/src/main.rs:53-80, 127-137, 927-970` | no (CLI) | fixed in `cli/src/main.rs`, `cli/src/args.rs`, `cli/src/render.rs` |
 | V-09 | low | CLI `wallet`: a missing wallet is created implicitly, with an empty password unless a variable is set, and its recovery phrase is thrown away | `sdk/src/lez.rs:3385-3396` | no (CLI/SDK) | fixed in `sdk/src/lez.rs` |
@@ -259,7 +259,7 @@ All self-inflicted or creator-inflicted, none lets a third party gain.
 derived address; warn when an irrevocable schedule names a beneficiary the wallet cannot verify. A
 program check (`to != S`, beneficiary not zero) needs a redeploy.
 
-### V-06 (low; suspected, not demonstrated): payouts credit asynchronously
+### V-06 (low; demonstrated on a sequencer): payouts credit asynchronously
 
 **What.** The native program and the token program debit the sender in the handler and credit the
 recipient with an async message (`LEZ:…/core/src/native_token.rs:68-70`,
@@ -276,20 +276,28 @@ cancel, `:2786-2796` the private account for a private claim (the wallet promote
 witnessed accounts by default, `LEZ:lez/wallet/src/lib.rs:127-135`). For those, a destination with no
 holding or another token reverts everything, and R1/R2 hold.
 
-A hand-built transaction that leaves the recipient undeclared ends in one of two ways, and I could
-not settle which without knowing the recovery-binding rules:
-1. the transaction fails (unbound destination): nothing is lost; or
-2. the credit is published. Then the schedule has consumed the claim while the tokens wait. A token
-   credit to an account that holds another token can never be applied (one token per account,
-   `transfer.rs:37-53`), so the claimed amount is gone.
+**Settled on a sequencer (2026-12-15).** `e2e/tests/v06.rs` sends hand-built transactions that leave
+the recipient out, on an in-process LEZ v0.4.1 sequencer:
+- To public accounts, every case reverts on chain and only the fee is paid: native and token
+  `ClaimAsOf` to an account with no holding, token `ClaimAsOf` to an account holding another token,
+  and native and token `Cancel` to the creator. A public account has no recovery binding, so the
+  credit can't be published (`UnboundAsyncDestination`).
+- To a private account with a recovery binding, the claim goes through and the credit is published
+  to that account's mailbox. A native credit, or a token credit to an account with no holding yet,
+  can be received later. A token credit to a private account that already holds another token can
+  never be received ("recipient holds another token"): the claimed amount is lost.
 
-Who can do this to someone else: only a separate cancel authority, to the creator's refund (the
-creator's holding of the token still exists, so the refund would be claimable later, not lost). A
-claimant can only harm themselves. A creator could leave a native schedule's funding credit pending,
-so that a schedule shows a total its escrow does not hold yet.
+Who can do this: only the beneficiary, to themselves, since only the beneficiary picks where a claim
+goes. Vest's SDK, CLI and app never build such a claim: they declare the recipient, refuse private
+destinations on public claims, and set up the holding on private claims. Read from the executor code
+but not run in the test: a `Create` that leaves out the new schedule's address reverts the same way
+(it is a public address), and a cancel refund can only be published when the creator is itself a
+bound private account, and then it stays receivable.
 
-**What would settle it.** On a standalone sequencer: send a `ClaimAsOf` whose transaction omits
-`(to, T)`, once with an unbound destination and once with a bound one that holds another token.
+**Fix.** Before `claimed` changes, the program reads the recipient's holding (token program
+`ReadState`) and refuses unless it holds the schedule's token. It is being built on branch `v06-fix`
+and needs a new program version. The deployed program (`Ag79c…`, tag `program-ag79c-657e2f3`) still
+has this case.
 
 **Fix.** Docs: state the assumption next to the R1/R2 claims in `docs/REQUIREMENTS-MAP.md` and
 `docs/INTEGRATING.md` ("declare the destination's escrow actor"). A program-side fix (read the
@@ -421,9 +429,9 @@ names and from searching the test files for `float`, `per_claim`, `as_of` and `M
 from reading every test body. Not found:
 
 1. A claim or cancel transaction that leaves the recipient actor undeclared (V-06), on a real
-   executor.
+   executor. *(Added since: `e2e/tests/v06.rs`, 2026-12-15.)*
 2. A public token claim to an account holding another token, on a real executor, asserting that
-   `claimed` is unchanged afterwards.
+   `claimed` is unchanged afterwards. *(Added since: `e2e/tests/v06.rs`, case 1d.)*
 3. `ClaimAsOf` with `as_of` above the block timestamp refused by the chain (the program tests cannot
    see validity windows); `ClaimAsOf` at exactly the block timestamp accepted.
 4. `ClaimAsOf` with an `as_of` lower than `last_time` after a cancel, and a second claim at the same
@@ -548,8 +556,11 @@ Token program
 
 Reliability claims
 - **R1, atomic claim.** A core error panics and the whole transaction reverts; the core functions
-  borrow and return new state. Holds for transactions built by the SDK; see V-06 for the limit.
-- **R2, atomic cancel.** Same.
+  borrow and return new state. Holds for every claim to a public account, hand-built or not, and for
+  every claim Vest's SDK builds. A hand-built claim that leaves out a private recipient holding
+  another token loses the claim (V-06; program fix in progress).
+- **R2, atomic cancel.** Holds for every cancel to a public creator, hand-built or not (V-06
+  sequencer test).
 - **R3, independent schedules.** Each schedule's state and escrow live under its own address; the
   config is read-only after initialization. Holds.
 
@@ -576,7 +587,8 @@ SDK and CLI
   the repository's documents.
 - LEZ itself was read only where Vest depends on it. The privacy circuit, the recovery-binding
   rules, the mailbox, the loader, the fee market and the consensus layer below LEZ were not
-  reviewed. V-02 and V-06 depend on parts not read to the end and are marked accordingly.
+  reviewed. V-02 depends on parts not read to the end and is marked accordingly; V-06 has since been settled
+  by a sequencer test.
 - The ATA program's code is not in the tree (only its message types). Its behaviour is assumed from
   those and from the docs.
 - The Basecamp module and UI, the web viewer, the Names Wallet path and the QML helper are out of
@@ -598,7 +610,7 @@ SDK and CLI
 | V-03 | documented in `docs/INTEGRATING.md` | Rewrote `docs/INTEGRATING.md` and `sdk/src/compose.rs`: shows the safe pattern first (launchpad uses its own dedicated allocator account `A` directly, never asks end-users to sign `(user, V)` under another program's root), states plainly that a grant over `(X, V)` grants full Vest authority as `X` (`ClaimAsOf`, `Cancel`, `TransferBeneficiary`, `MakeIrrevocable`, `SignalMilestone`) plus full balance spending on `(X, native)` / `(X, T)`, and recommends deploying `L` immutable. |
 | V-04 | documented; open, needs a program version | Documented stuck-float behaviour after cancel / abandoned final claim and non-authoritative `to_private` event flag in `docs/THREAT-MODEL.md`, `docs/USER-GUIDE.md` ("Known limits"), and `docs/EVENTS.md`; added program-level float conservation and stuck-float tests in `program/tests/events.rs`. A creator-callable float withdrawal after cancel requires a future program version. |
 | V-05 | fixed in SDK/CLI (`sdk/src/lez.rs`, `sdk/src/client.rs`, `cli/src/main.rs`); program side open, needs a program version | SDK and CLI refuse zero beneficiary, beneficiary equal to the schedule's own account or Vest/config/token/ATA/system program accounts, and claims whose destination is the schedule's own account or zero, and warn on irrevocable schedules (`cli/src/render.rs`); documented in `docs/THREAT-MODEL.md` and `docs/USER-GUIDE.md` ("Known limits"). Enforcing `to != S` and `beneficiary != 0` on chain requires a future program version. |
-| V-06 | open, needs a sequencer test | Documented the recipient-actor declaration assumption next to R1/R2 in `docs/REQUIREMENTS-MAP.md` and in `docs/INTEGRATING.md`, and added an ignored test (`v06_claim_without_declared_recipient_actor_needs_sequencer_executor`) in `program/tests/events.rs` explaining why settling it requires a live LEZ v0.4.1 sequencer / `lee` executor. |
+| V-06 | demonstrated; program fix in progress (branch `v06-fix`) | `e2e/tests/v06.rs` runs the hand-built cases on an in-process LEZ v0.4.1 sequencer: public destinations revert; a token claim to a bound private account holding another token loses the claim. The fix reads the recipient's holding before the claim. |
 | V-07 | fixed in `sdk/src/lez.rs`, `sdk/src/client.rs` | `EstimateFeeGuard` (`Drop` guard in `LezBackend::estimate_fee`) restores `dry_run` and clears `public_claim_target`, `claim_target`, `claim_as_of`, `caller`, `dry_report`, and `dry_estimate` on every exit path; `pre_claim_summary` and `Client::claim_to` also clear queued targets. Covered by tests in `sdk/src/client.rs` (`failed_estimate_does_not_steer_later_claim_destination`) and `sdk/src/lez.rs` (`estimate_fee_error_resets_dry_run_and_clears_queued_targets`). |
 | V-08 | fixed in `cli/src/main.rs`, `cli/src/args.rs`, `cli/src/render.rs` | CLI `create` (and `create-batch`) prints a full-address UTC summary with vested-now amount before sending; refuses with a plain message and `--yes-really` override when any time is before year 2001 as ms (looks like Unix seconds), when `end <= now`, or when >90% is vested at creation; prints `"<name> resolves to <address>"` for LNS names and requires interactive `y/N` in a terminal or `--yes` non-interactively; public `claim` prints its destination before sending. Covered by tests in `cli/src/main.rs` and `cli/tests/lifecycle.rs`. |
 | V-09 | fixed in `sdk/src/lez.rs` | `wallet_cli` never creates a wallet implicitly; when missing, it refuses and prints the explicit `vesting --network <url> --wallet <dir> wallet init` command. `wallet init` requires a password (empty allowed only with `--allow-empty-password`) and prints the recovery phrase once with a clear warning to write it down. Covered by tests in `sdk/src/lez.rs`. |

@@ -172,7 +172,9 @@ debit the escrow in the handler and credit the recipient via an async message. A
 destination's escrow actor (`(to, native)` or `(to, T)` for claims; `(creator, native)` /
 `(creator, T)` for cancels and float refunds) in the transaction so LEZ executes the credit
 atomically inside the same transaction (and reverts the whole transaction if the destination
-holding is missing or holds another token). Vest's SDK always declares these actors.
+holding is missing or holds another token). Vest's SDK always declares these actors. Leaving one
+out is safe for a public destination (the transaction reverts), but a token claim to a private
+account that holds another token then loses the claim (V-06, `e2e/tests/v06.rs`).
 
 ---
 

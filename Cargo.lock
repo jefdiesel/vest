@@ -10120,13 +10120,20 @@ dependencies = [
  "common",
  "hex",
  "kameo",
+ "lee",
  "lee_core",
+ "risc0-binfmt",
  "sequencer_service",
+ "sequencer_service_rpc",
  "sequencer_storage_actor",
  "serde_json",
+ "token_core",
  "tokio",
+ "url",
  "vesting-core",
+ "vesting-methods",
  "vesting-program",
+ "wallet",
 ]
 
 [[package]]
