@@ -25,5 +25,8 @@
 
 ## Known limits
 
+- **Installing over an earlier Vest:** install the app package (`vesting_ui`) first, then the module (`vesting`). Basecamp 0.4.2 can refuse the module with "Basecamp is still checking who signed it." for several minutes after it starts; try again, nothing is changed by a refused install.
+- **The number in "Schedule 785 · B75Xxo…Xkte" is the creator's own counter**, stored in the schedule. It is the same in every wallet, but two creators can both have a schedule 5, and schedules made through Names Wallet have no number. The short code is the schedule's identifier.
+- **Read-only view:** a claim that becomes final after you disconnect shows on its row ("fully claimed") but without the "Claimed … · transaction …" line.
 - The known limits of 0.11.0 that are not listed above as fixed still apply (see `CHANGES-0.11.0.md`).
 - Open from the security review, need a program version: a fee float cannot be topped up and can stay locked if the last claim is never made; no on-chain guard against a claim to an account that cannot sign. Open, needs an answer from LEZ: bounds on a block's timestamp.
