@@ -20,7 +20,7 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | Earlier Vest (read, claim, cancel only) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on its token program `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` (VESTTEST) |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
-Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.0` / module `0.10.0` unreleased in this tree; last published release `0.10.6` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
+Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.1` / module `0.10.1` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
 
 ### Who you trust
 
@@ -36,7 +36,7 @@ Programs and keys a user trusts today on `lez-testnet`:
 
 ### Basecamp mini-app (loads from git with no other app)
 
-You can load Vest in Basecamp directly from this git repository without installing any other app (`vesting_ui` `0.11.0` / `vesting` `0.10.0` is unreleased on this branch and built from source; the last published release with downloadable `.lgx` assets is `0.10.6`):
+You can load Vest in Basecamp directly from this git repository without installing any other app (the current release with downloadable `.lgx` packages is `vest-0.11.1`: `vesting_ui` `0.11.1` / `vesting` `0.10.1`; install `vesting_ui` first, then `vesting`):
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git && cd vest
@@ -341,8 +341,8 @@ endpoint does not serve `getEvents` and a standalone sequencer serves none. Deta
 
 ## Mini-app and viewer
 
-- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.0`, unreleased) and the
-  `vesting_ui` app (`0.11.0`, unreleased; last published release `0.10.6`). Without a wallet
+- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.1`) and the
+  `vesting_ui` app (`0.11.1`). Without a wallet
   installed, Vest opens on a working read-only view of schedules from the chain and offers a signer
   picker in the top banner and **Settings → Signing**:
   - **Names Wallet (default when installed, via the Names Wallet SDK)**: keeps keys in its own app

@@ -1,6 +1,6 @@
 # Vest mini-app for Basecamp
 
-The unreleased packages in this tree are `vesting_ui` 0.11.0 and `vesting` 0.10.0 (LEZ v0.4.1, the official testnet; last published release is `0.10.6`). Linux `.lgx` packages are to be rebuilt once from the final release tree.
+The packages in this tree are `vesting_ui` 0.11.1 and `vesting` 0.10.1 (LEZ v0.4.1, the official testnet), published as release `vest-0.11.1` with macOS and Linux `.lgx` packages.
 
 Two Basecamp packages:
 
