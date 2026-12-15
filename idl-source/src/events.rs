@@ -1,7 +1,7 @@
 //! SPEL v0.8.1 event module for Vest (`--events events`).
 //!
 //! SPEL derives one event entry per public struct in this module with selector
-//! `sha256("vesting::<StructName>")[..8]`. Each of the six schedule event structs has the exact
+//! `sha256("vesting::<StructName>")[..8]`. Each of the eight schedule event structs has the exact
 //! same Borsh layout as `vesting_program::VestingEvent { schedule, event }`, and
 //! [`ConfigInitialized`] has the exact same Borsh layout as
 //! `vesting_program::ConfigInitializedEvent { config, token_program }`.
@@ -70,6 +70,22 @@ pub struct ConfigInitialized {
     pub token_program: AccountId,
 }
 
+/// Emitted when native LEZ is added to a sponsored token schedule's fee float
+/// (`selector = sha256("vesting::FloatToppedUp")[..8]`).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FloatToppedUp {
+    pub schedule: AccountId,
+    pub event: Event,
+}
+
+/// Emitted when the creator withdraws the remaining fee float
+/// (`selector = sha256("vesting::FloatWithdrawn")[..8]`).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FloatWithdrawn {
+    pub schedule: AccountId,
+    pub event: Event,
+}
+
 impl VestEvent for Created {
     const NAME: &'static str = "Created";
 }
@@ -96,4 +112,12 @@ impl VestEvent for MadeIrrevocable {
 
 impl VestEvent for ConfigInitialized {
     const NAME: &'static str = "ConfigInitialized";
+}
+
+impl VestEvent for FloatToppedUp {
+    const NAME: &'static str = "FloatToppedUp";
+}
+
+impl VestEvent for FloatWithdrawn {
+    const NAME: &'static str = "FloatWithdrawn";
 }

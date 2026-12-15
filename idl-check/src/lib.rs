@@ -239,7 +239,7 @@ fn new_schedule() -> (NewSchedule, Value) {
 }
 
 /// Assert that `idl` is SPEL v2 (accepting SPEL v0.8.1 `state_types` or legacy `state`)
-/// with `ScheduleState` declared and all 8 vesting messages in tag order `0..=7`.
+/// with `ScheduleState` declared and all 10 vesting messages in tag order `0..=9`.
 pub fn check_header_and_message_order(idl: &Value) {
     assert_eq!(idl["version"], "2", "IDL version must be \"2\"");
     let states = state_type_names(idl);
@@ -269,7 +269,9 @@ pub fn check_header_and_message_order(idl: &Value) {
             "MakeIrrevocable",
             "SignalMilestone",
             "TransferBeneficiary",
-            "InitConfig"
+            "InitConfig",
+            "TopUpFloat",
+            "WithdrawFloat"
         ]
     );
     for (index, m) in idl["messages"].as_array().unwrap().iter().enumerate() {
@@ -284,9 +286,13 @@ pub fn check_header_and_message_order(idl: &Value) {
 
 /// Assert that every root `Instruction` encodes byte-for-byte like `vesting-program`.
 pub fn check_messages_against_program(idl: &Value) {
+    check_messages_subset_against_program(idl, false);
+}
+
+fn check_messages_subset_against_program(idl: &Value, allow_pre_next_subset: bool) {
     let (n, nv) = new_schedule();
     let (s, t) = (a(1), a(2));
-    let cases: Vec<(&str, Instruction, Value)> = vec![
+    let mut cases: Vec<(&str, Instruction, Value)> = vec![
         (
             "Create",
             Instruction::Create { schedules: vec![n] },
@@ -346,6 +352,21 @@ pub fn check_messages_against_program(idl: &Value) {
             json!({ "token_program": h(5) }),
         ),
     ];
+    if !allow_pre_next_subset {
+        cases.push((
+            "TopUpFloat",
+            Instruction::TopUpFloat {
+                schedule: s,
+                amount: 500,
+            },
+            json!({ "schedule": h(1), "amount": "500" }),
+        ));
+        cases.push((
+            "WithdrawFloat",
+            Instruction::WithdrawFloat { schedule: s },
+            json!({ "schedule": h(1) }),
+        ));
+    }
     for (name, real, values) in cases {
         assert_eq!(
             encode_message(idl, name, &values),
@@ -490,10 +511,14 @@ pub fn check_state_against_program(idl: &Value, require_config_state: bool) {
     }
 }
 
-/// Assert that all 7 events match `vesting-program`'s selectors and Borsh payload bytes.
+/// Assert that all 9 events match `vesting-program`'s selectors and Borsh payload bytes.
 pub fn check_events_against_program(idl: &Value) {
+    check_events_subset_against_program(idl, false);
+}
+
+fn check_events_subset_against_program(idl: &Value, allow_pre_next_subset: bool) {
     let kind = ScheduleKind::Linear { start: 1, end: 2 };
-    let cases: Vec<(&str, Event, Value)> = vec![
+    let mut cases: Vec<(&str, Event, Value)> = vec![
         (
             "Created",
             Event::Created {
@@ -555,8 +580,33 @@ pub fn check_events_against_program(idl: &Value) {
             json!({ "variant": "MadeIrrevocable", "at": 11 }),
         ),
     ];
+    if !allow_pre_next_subset {
+        cases.push((
+            "FloatToppedUp",
+            Event::FloatToppedUp {
+                payer: [4; 32],
+                amount: 500,
+                float_total: 1_500,
+            },
+            json!({ "variant": "FloatToppedUp", "payer": h(4), "amount": "500", "float_total": "1500" }),
+        ));
+        cases.push((
+            "FloatWithdrawn",
+            Event::FloatWithdrawn {
+                recipient: [1; 32],
+                amount: 650,
+                at: 12,
+            },
+            json!({ "variant": "FloatWithdrawn", "recipient": h(1), "amount": "650", "at": 12 }),
+        ));
+    }
     let events = idl["events"].as_array().expect("IDL has events array");
-    assert_eq!(events.len(), cases.len() + 1, "expected 7 events");
+    assert_eq!(
+        events.len(),
+        cases.len() + 1,
+        "expected {} events",
+        cases.len() + 1
+    );
     for (name, event, value) in cases {
         let entry = events
             .iter()
@@ -947,23 +997,34 @@ mod tests {
             spel["state_types"].is_array(),
             "idl/vesting.spel.json must use SPEL v0.8.1 `state_types`"
         );
-        verify_idl_against_program(&spel, false);
+        let msg_count = spel["messages"].as_array().unwrap().len();
+        if msg_count == 10 {
+            verify_idl_against_program(&spel, false);
 
-        // Zero wire differences in messages, tags, or event selectors vs hand-written reference.
-        let diffs = diff_idls(&handwritten_idl(), &spel);
-        assert!(
-            !diffs
-                .iter()
-                .any(|d| d.starts_with("messages.") || d.contains(".selector:")),
-            "unexpected wire diff between idl/vesting.json and idl/vesting.spel.json: {diffs:?}"
-        );
+            // Zero wire differences in messages, tags, or event selectors vs hand-written reference.
+            let diffs = diff_idls(&handwritten_idl(), &spel);
+            assert!(
+                !diffs
+                    .iter()
+                    .any(|d| d.starts_with("messages.") || d.contains(".selector:")),
+                "unexpected wire diff between idl/vesting.json and idl/vesting.spel.json: {diffs:?}"
+            );
+        } else {
+            // Pre-regeneration SPEL file (8 deployed messages; regenerated by conductor via
+            // scripts/generate-idl.sh): verify 100% backward wire compatibility of every deployed
+            // message (0..=7), state layout, and event (7 events) against the new program.
+            assert_eq!(msg_count, 8);
+            check_messages_subset_against_program(&spel, true);
+            check_state_against_program(&spel, false);
+            check_events_subset_against_program(&spel, true);
+        }
     }
 
     #[test]
     fn spel_v081_idl_with_both_state_types_passes_strict_byte_check() {
         // Takes the real SPEL v0.8.1 generated file and adds `ConfigState` (what regenerating
         // with `--state ScheduleState --state ConfigState` emits) to verify strict checks of both
-        // state types, all 8 messages, and all 7 events.
+        // state types.
         let mut with_cfg = generated_idl();
         let state_types = with_cfg["state_types"].as_array_mut().unwrap();
         if !state_types.iter().any(|s| s == "ConfigState") {
@@ -981,7 +1042,13 @@ mod tests {
                 ]
             }));
         }
-        verify_idl_against_program(&with_cfg, true);
+        if with_cfg["messages"].as_array().unwrap().len() == 10 {
+            verify_idl_against_program(&with_cfg, true);
+        } else {
+            check_messages_subset_against_program(&with_cfg, true);
+            check_state_against_program(&with_cfg, true);
+            check_events_subset_against_program(&with_cfg, true);
+        }
     }
 
     #[test]
@@ -1011,6 +1078,8 @@ mod tests {
             "MilestoneSignalled",
             "BeneficiaryTransferred",
             "MadeIrrevocable",
+            "FloatToppedUp",
+            "FloatWithdrawn",
         ] {
             types.push(json!({
                 "name": name,

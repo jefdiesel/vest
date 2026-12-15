@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vesting_core::{Event, Schedule, Timestamp};
+use vesting_core::{AccountId, Amount, Event, Schedule, Timestamp};
 
 pub use vesting_sdk::{Backend, BackendError, ScheduleId};
 
@@ -20,12 +20,17 @@ struct StateFile {
     schedules: BTreeMap<ScheduleId, String>,
     /// hex(borsh(Event)), in submission order
     events: Vec<String>,
+    /// Optional local fee-float mirror for token schedules: id -> (float, per_claim)
+    #[serde(default)]
+    floats: BTreeMap<ScheduleId, (u128, u128)>,
 }
 
 pub struct JsonFileBackend {
     path: PathBuf,
     now: Timestamp,
     state: StateFile,
+    dry_run: bool,
+    sponsor: Option<(u128, u128)>,
 }
 
 impl JsonFileBackend {
@@ -46,7 +51,17 @@ impl JsonFileBackend {
             path: path.to_path_buf(),
             now,
             state,
+            dry_run: false,
+            sponsor: None,
         })
+    }
+
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        self.dry_run = dry_run;
+    }
+
+    pub fn set_sponsor(&mut self, deposit: u128, per_claim: u128) {
+        self.sponsor = Some((deposit, per_claim));
     }
 
     fn flush(&self) -> Result<(), BackendError> {
@@ -73,9 +88,15 @@ impl Backend for JsonFileBackend {
     }
 
     fn store(&mut self, id: ScheduleId, schedule: &Schedule) -> Result<(), BackendError> {
+        let is_new = !self.state.schedules.contains_key(&id);
         let bytes =
             borsh::to_vec(schedule).map_err(|error| BackendError::Decode(error.to_string()))?;
         self.state.schedules.insert(id, hex::encode(bytes));
+        if is_new && schedule.token != [0u8; 32] {
+            if let Some((deposit, per_claim)) = self.sponsor {
+                self.state.floats.insert(id, (deposit, per_claim));
+            }
+        }
         self.flush()
     }
 
@@ -102,5 +123,62 @@ impl Backend for JsonFileBackend {
             borsh::to_vec(event).map_err(|error| BackendError::Decode(error.to_string()))?;
         self.state.events.push(hex::encode(bytes));
         self.flush()
+    }
+
+    fn top_up_float(
+        &mut self,
+        id: ScheduleId,
+        payer: AccountId,
+        amount: Amount,
+    ) -> Result<Amount, BackendError> {
+        let schedule = self.load(id)?;
+        if schedule.token == [0u8; 32] {
+            return Err(BackendError::Io(
+                vesting_core::VestingError::NoFloatSponsor.to_string(),
+            ));
+        }
+        let (current_float, per_claim) = self.state.floats.get(&id).copied().unwrap_or((0, 0));
+        let (new_float, event) =
+            vesting_core::top_up_float(&schedule, payer, current_float, per_claim, amount)
+                .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+        if self.dry_run {
+            return Err(BackendError::DryRun(format!(
+                "action: applies (local ledger)\nfloat-top-up schedule {id}: +{amount} LEZ -> float {new_float} LEZ"
+            )));
+        }
+        self.state.floats.insert(id, (new_float, per_claim));
+        let bytes =
+            borsh::to_vec(&event).map_err(|error| BackendError::Decode(error.to_string()))?;
+        self.state.events.push(hex::encode(bytes));
+        self.flush()?;
+        Ok(new_float)
+    }
+
+    fn withdraw_float(
+        &mut self,
+        id: ScheduleId,
+        caller: AccountId,
+    ) -> Result<Amount, BackendError> {
+        let schedule = self.load(id)?;
+        if schedule.token == [0u8; 32] {
+            return Err(BackendError::Io(
+                vesting_core::VestingError::NoFloatToWithdraw.to_string(),
+            ));
+        }
+        let (current_float, per_claim) = self.state.floats.get(&id).copied().unwrap_or((0, 0));
+        let (amount, event) =
+            vesting_core::withdraw_float(&schedule, caller, current_float, self.now)
+                .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+        if self.dry_run {
+            return Err(BackendError::DryRun(format!(
+                "action: applies (local ledger)\nfloat-withdraw schedule {id}: {amount} LEZ -> creator (float becomes 0)"
+            )));
+        }
+        self.state.floats.insert(id, (0, per_claim));
+        let bytes =
+            borsh::to_vec(&event).map_err(|error| BackendError::Decode(error.to_string()))?;
+        self.state.events.push(hex::encode(bytes));
+        self.flush()?;
+        Ok(amount)
     }
 }

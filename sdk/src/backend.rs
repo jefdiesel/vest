@@ -243,4 +243,29 @@ pub trait Backend {
             "creating a fixed token account requires the LEZ backend".into(),
         ))
     }
+
+    /// Add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`),
+    /// funded by `payer`. Returns the new float balance.
+    fn top_up_float(
+        &mut self,
+        _id: ScheduleId,
+        _payer: AccountId,
+        _amount: Amount,
+    ) -> Result<Amount, BackendError> {
+        Err(BackendError::Io(
+            "topping up a fee float requires a backend that tracks fee floats".into(),
+        ))
+    }
+
+    /// Withdraw the whole remaining fee float of schedule `id` to its creator (`caller` must be
+    /// the creator). Returns the withdrawn native LEZ amount.
+    fn withdraw_float(
+        &mut self,
+        _id: ScheduleId,
+        _caller: AccountId,
+    ) -> Result<Amount, BackendError> {
+        Err(BackendError::Io(
+            "withdrawing a fee float requires a backend that tracks fee floats".into(),
+        ))
+    }
 }

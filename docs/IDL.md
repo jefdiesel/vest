@@ -75,6 +75,8 @@ The root message is the borsh enum `Instruction`, sent to the caller's own actor
 | 5 | `SignalMilestone { schedule, index: u32 }` | milestone authority | `(S, V)` | yes |
 | 6 | `TransferBeneficiary { schedule, new_beneficiary }` | beneficiary (transferable schedules) | `(S, V)` | yes |
 | 7 | `InitConfig { token_program: AccountId }` | program header key `V` (`(V, V)` only, write-once) | `(C, V)` | no |
+| 8 | `TopUpFloat { schedule, amount: u128 }` *(program version next)* | anyone (payer signs) | `(X, native)`, `(S, V)`, `(S, native)` | no |
+| 9 | `WithdrawFloat { schedule }` *(program version next)* | creator | `(S, V)`, `(S, native)`, `(creator, native)` | yes, 1 ms (fixed) |
 
 Notes:
 - **Create** sends, per schedule, the seeded `Create` to `(S, V)` (which admits the new account `S`
@@ -89,9 +91,18 @@ Notes:
   beneficiary caller), not from native LEZ received inside the claim itself; the sponsor draw tops
   up the alias after the claim rather than self-funding a zero-balance first claim.
 - When nothing more can ever be claimed (claimed = total, or = vested at cancellation), the unused
-  float goes back to the creator in the same transaction.
+  float goes back to the creator in the same transaction. In program version next: anyone may also
+  add native LEZ to a sponsored schedule's float (`per_claim > 0`) via `TopUpFloat`, and the creator
+  may withdraw the entire remaining float via `WithdrawFloat` once the schedule is cancelled, fully
+  claimed, or more than `FLOAT_WITHDRAW_GRACE_MS` (30 days = 2,592,000,000 ms) past `end` (without
+  touching the vesting escrow).
 - **Cancel** refunds `total − vested_at_cancel` to the creator; what vested stays claimable.
 - **MakeIrrevocable (V-10)** accepts either `cancel_authority` **or** `creator` (`core/src/ops.rs:256`). When a separate `cancel_authority` was nominated, the creator can still end that authority's right to cancel (giving up its own potential refund).
+- **Sink guards (V-05, program version next):** `Create`, `TransferBeneficiary`, `Claim`, and
+  `ClaimAsOf` refuse a beneficiary or claim destination equal to the zero address, the schedule's
+  own account `S` (covering `(S, V)`, `(S, native)`, and `(S, T)`), or the program's config PDA `C`
+  (error codes `31` and `32`). General "unsignable" account detection is not possible on chain
+  because arbitrary 32-byte account ids carry no signability metadata.
 
 ## State
 
@@ -149,6 +160,13 @@ codes of `core/src/error.rs`:
 | 23 | `VersionMismatch` | Unsupported state version. |
 | 24 | `NonCanonicalTokenProgram` | Token program is not the canonical one pinned in `(C, V)` (or `(C, V)` is uninitialized). |
 | 25 | `InvalidTokenDefinition` | Token schedule requires a non-zero token definition address. |
+| 26 | `ZeroFloatAmount` | Fee float top-up amount must be greater than zero. |
+| 27 | `NoFloatSponsor` | Schedule was not created with a fee float (`per_claim == 0`) and cannot be topped up. |
+| 28 | `NotCreator` | Only the schedule's creator may withdraw the fee float. |
+| 29 | `NoFloatToWithdraw` | Schedule has no remaining fee float to withdraw. |
+| 30 | `FloatNotWithdrawable` | Float is withdrawable only once cancelled, fully claimed, or more than 30 days past `end`. |
+| 31 | `SinkBeneficiary` | Beneficiary cannot be zero, the schedule's own account `S`, or the config PDA `C`. |
+| 32 | `SinkDestination` | Claim destination cannot be zero, the schedule's own account `S`, or the config PDA `C`. |
 | 1000 | SDK `Backend` error | Backend/chain failure (client only). |
 | 1001 | SDK `TargetNotPrivate` | Private claim target is not a private account of the wallet (client only). |
 | 1002 | SDK `NonCanonicalTokenProgram` | Token schedule or operation uses a non-canonical token program (client only). |

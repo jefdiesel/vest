@@ -234,6 +234,23 @@ pub enum Command {
         as_account: Option<AccountArg>,
     },
 
+    /// Add native LEZ to a sponsored token schedule's fee float (anyone may pay; requires per_claim > 0).
+    FloatTopUp {
+        schedule: u64,
+        amount: u128,
+        /// Paying account (defaults to the schedule's creator).
+        #[arg(long, alias = "as-account")]
+        payer: Option<AccountArg>,
+    },
+
+    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than 30 days past end.
+    FloatWithdraw {
+        schedule: u64,
+        /// Acting account (defaults to the schedule's creator).
+        #[arg(long)]
+        as_account: Option<AccountArg>,
+    },
+
     /// Show the full state of one schedule.
     Show { schedule: u64 },
 

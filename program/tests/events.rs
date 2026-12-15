@@ -1464,6 +1464,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         MilestoneSignalled,
         BeneficiaryTransferred,
         MadeIrrevocable,
+        FloatToppedUp,
+        FloatWithdrawn,
     }
 
     let classify = |ev: &Event| -> EventKind {
@@ -1479,6 +1481,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
             Event::MilestoneSignalled { .. } => EventKind::MilestoneSignalled,
             Event::BeneficiaryTransferred { .. } => EventKind::BeneficiaryTransferred,
             Event::MadeIrrevocable { .. } => EventKind::MadeIrrevocable,
+            Event::FloatToppedUp { .. } => EventKind::FloatToppedUp,
+            Event::FloatWithdrawn { .. } => EventKind::FloatWithdrawn,
         }
     };
 
@@ -1594,6 +1598,59 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
     );
     seen.insert(classify(&one_event(&xfer_resp, s3)));
 
+    // 4. FloatToppedUp + FloatWithdrawn on a sponsored token schedule
+    let sponsored_nonce = [0x62; 32];
+    let s4 = schedule_address(&V, &CREATOR, &sponsored_nonce);
+    let sponsored_params = NewSchedule {
+        nonce: sponsored_nonce,
+        beneficiary: BENE,
+        asset: Asset::Token {
+            program: token_program,
+            definition: AccountId::new([0xCC; 32]),
+        },
+        total: 10_000,
+        kind: ScheduleKind::Linear {
+            start: 1_000,
+            end: 11_000,
+        },
+        cancelable: Some(true),
+        transferable: Some(false),
+        cancel_authority: None,
+        milestone_authority: None,
+        sponsor: Some(vesting_program::Sponsor {
+            deposit: 500,
+            per_claim: 100,
+        }),
+    };
+    let r_sp = deliver(
+        s4,
+        Some(Actor::new(CREATOR, V)),
+        true,
+        &[],
+        borsh::to_vec(&Internal::Create(sponsored_params)).unwrap(),
+    );
+    let pending_sp = state_of(&r_sp, &[]);
+    let reply_sp = deliver(
+        s4,
+        Some(clock::clock_actor()),
+        false,
+        &pending_sp,
+        borsh::to_vec(&clock::Reply::Timestamp(1_000)).unwrap(),
+    );
+    let st4 = state_of(&reply_sp, &pending_sp);
+    let top_up_resp = deliver(
+        s4,
+        Some(Actor::new(BENE2, V)),
+        false,
+        &st4,
+        borsh::to_vec(&Internal::TopUpFloat { amount: 250 }).unwrap(),
+    );
+    seen.insert(classify(&one_event(&top_up_resp, s4)));
+    let st4 = state_of(&top_up_resp, &st4);
+    let (st4, _) = at_clock(s4, &st4, CREATOR, Op::Cancel, 6_000);
+    let (_, withdraw_resp) = at_clock(s4, &st4, CREATOR, Op::WithdrawFloat, 6_100);
+    seen.insert(classify(&one_event(&withdraw_resp, s4)));
+
     let expected = std::collections::BTreeSet::from([
         EventKind::ConfigInitialized,
         EventKind::Created,
@@ -1603,6 +1660,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         EventKind::MilestoneSignalled,
         EventKind::BeneficiaryTransferred,
         EventKind::MadeIrrevocable,
+        EventKind::FloatToppedUp,
+        EventKind::FloatWithdrawn,
     ]);
     assert_eq!(
         seen,
@@ -1878,10 +1937,10 @@ fn v15_fee_float_conservation_and_stuck_float_after_cancel_with_unclaimed_vested
     assert_eq!(final_state.float + draw1 + refund_to_creator, deposit);
 }
 
-/// V-15 #7: documents the deployed program's V-05 behaviour when `to == S` (no on-chain sink
-/// check): `claimed` advances and the payout transfer is addressed back to `S` itself. SDK and
-/// CLI guard against this off-chain until a future program version enforces `to != S`.
+/// V-15 #7 / V-05 (fixed in program version next): claiming to `to == S` (the schedule's own
+/// account) is now refused on chain with `vesting error 32` (`SinkDestination`).
 #[test]
+#[should_panic(expected = "vesting error 32")]
 fn v15_program_level_claim_to_schedule_own_account_documents_v05() {
     let (s, state, _) = create(
         ScheduleKind::Linear {
@@ -1891,7 +1950,7 @@ fn v15_program_level_claim_to_schedule_own_account_documents_v05() {
         10_000,
         false,
     );
-    let r = deliver(
+    let _ = deliver(
         s,
         Some(Actor::new(BENE, V)),
         false,
@@ -1903,18 +1962,6 @@ fn v15_program_level_claim_to_schedule_own_account_documents_v05() {
         })
         .unwrap(),
     );
-    let post = ScheduleState::try_from_slice(&state_of(&r, &state))
-        .unwrap()
-        .schedule
-        .unwrap();
-    assert_eq!(post.claimed, 5_000);
-    let native_token::Message::Transfer { to, amount } =
-        borsh::from_slice(&r.sync_messages[0].message).unwrap()
-    else {
-        panic!("expected native transfer");
-    };
-    assert_eq!(to, s);
-    assert_eq!(amount, 5_000);
 }
 
 /// V-15 #8: documents V-10 at program level — the creator can call `MakeIrrevocable` even when a

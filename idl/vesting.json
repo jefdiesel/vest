@@ -126,6 +126,32 @@
           "type": "account_id"
         }
       ]
+    },
+    {
+      "name": "TopUpFloat",
+      "tag": 8,
+      "docs": "Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (requires per_claim > 0 and amount > 0). No clock read.",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "WithdrawFloat",
+      "tag": 9,
+      "docs": "Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than 30 days past `end`. Reads the clock at 1 ms.",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        }
+      ]
     }
   ],
   "state": {
@@ -179,6 +205,20 @@
       "selector": "f0002943e0d4f65e",
       "type": {
         "defined": "ConfigInitializedEvent"
+      }
+    },
+    {
+      "name": "FloatToppedUp",
+      "selector": "ace921d650f07cfe",
+      "type": {
+        "defined": "VestingEvent"
+      }
+    },
+    {
+      "name": "FloatWithdrawn",
+      "selector": "935719c82b800577",
+      "type": {
+        "defined": "VestingEvent"
       }
     }
   ],
@@ -376,6 +416,10 @@
               "type": "account_id"
             }
           ]
+        },
+        {
+          "name": "WithdrawFloat",
+          "fields": []
         }
       ]
     },
@@ -677,6 +721,40 @@
         {
           "name": "MadeIrrevocable",
           "fields": [
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        },
+        {
+          "name": "FloatToppedUp",
+          "fields": [
+            {
+              "name": "payer",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "float_total",
+              "type": "u128"
+            }
+          ]
+        },
+        {
+          "name": "FloatWithdrawn",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
             {
               "name": "at",
               "type": "u64"

@@ -48,4 +48,17 @@ pub enum Event {
         /// Effective time of the change.
         at: Timestamp,
     },
+    /// Native LEZ added to a sponsored token schedule's fee float.
+    FloatToppedUp {
+        payer: AccountId,
+        amount: Amount,
+        float_total: Amount,
+    },
+    /// Remaining fee float withdrawn by the schedule's creator.
+    FloatWithdrawn {
+        recipient: AccountId,
+        amount: Amount,
+        /// Effective time of the withdrawal.
+        at: Timestamp,
+    },
 }

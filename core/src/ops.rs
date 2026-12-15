@@ -11,8 +11,36 @@ use crate::types::{
     MAX_TRANCHES, STATE_VERSION,
 };
 
+/// Refuse known sink beneficiary addresses (V-05): zero address, the schedule's own account, or
+/// the program's config PDA. General "unsignable" account detection is intentionally not attempted
+/// on chain because an arbitrary 32-byte account id carries no signability metadata.
+pub fn check_sink_beneficiary(
+    beneficiary: AccountId,
+    schedule: Option<AccountId>,
+    config: Option<AccountId>,
+) -> Result<(), VestingError> {
+    if beneficiary == [0u8; 32] || schedule == Some(beneficiary) || config == Some(beneficiary) {
+        return Err(VestingError::SinkBeneficiary);
+    }
+    Ok(())
+}
+
+/// Refuse known sink claim destinations (V-05): zero address, the schedule's own account (which
+/// covers state, native escrow/float, and token holding), or the program's config PDA.
+pub fn check_sink_destination(
+    destination: AccountId,
+    schedule: Option<AccountId>,
+    config: Option<AccountId>,
+) -> Result<(), VestingError> {
+    if destination == [0u8; 32] || schedule == Some(destination) || config == Some(destination) {
+        return Err(VestingError::SinkDestination);
+    }
+    Ok(())
+}
+
 /// Validate every creation rule. Returns the packed signalled bitmap length.
 fn validate(params: &CreateParams) -> Result<usize, VestingError> {
+    check_sink_beneficiary(params.beneficiary, None, None)?;
     if params.total == 0 {
         return Err(VestingError::ZeroTotal);
     }
@@ -327,6 +355,7 @@ pub fn transfer_beneficiary(
     if new_beneficiary == state.beneficiary {
         return Err(VestingError::SameBeneficiary);
     }
+    check_sink_beneficiary(new_beneficiary, None, None)?;
     let old = state.beneficiary;
 
     let t = state.effective_time(t);
@@ -339,4 +368,70 @@ pub fn transfer_beneficiary(
         at: t,
     };
     Ok((next, event))
+}
+
+/// Whether the creator may withdraw any remaining fee float at time `t`.
+pub fn can_withdraw_float(state: &Schedule, t: Timestamp) -> bool {
+    state.can_withdraw_float(t)
+}
+
+/// Validate a fee-float top-up (V-04): any payer may add a positive native LEZ amount to a
+/// schedule that was created with a fee float (`per_claim > 0`), using checked addition.
+/// Does not mutate [`Schedule`].
+pub fn top_up_float(
+    state: &Schedule,
+    payer: AccountId,
+    current_float: Amount,
+    per_claim: Amount,
+    amount: Amount,
+) -> Result<(Amount, Event), VestingError> {
+    check_version(state)?;
+    if amount == 0 {
+        return Err(VestingError::ZeroFloatAmount);
+    }
+    if per_claim == 0 {
+        return Err(VestingError::NoFloatSponsor);
+    }
+    let new_float = current_float
+        .checked_add(amount)
+        .ok_or(VestingError::ArithmeticOverflow)?;
+    Ok((
+        new_float,
+        Event::FloatToppedUp {
+            payer,
+            amount,
+            float_total: new_float,
+        },
+    ))
+}
+
+/// Validate a creator-initiated withdrawal of the remaining fee float (V-04).
+/// Allowed once the schedule is cancelled, fully claimed, or more than
+/// [`crate::FLOAT_WITHDRAW_GRACE_MS`] (30 days) past its `end` time.
+/// Does not mutate [`Schedule`] and never touches the vesting escrow.
+pub fn withdraw_float(
+    state: &Schedule,
+    caller: AccountId,
+    current_float: Amount,
+    t: Timestamp,
+) -> Result<(Amount, Event), VestingError> {
+    check_version(state)?;
+    if caller != state.creator {
+        return Err(VestingError::NotCreator);
+    }
+    if current_float == 0 {
+        return Err(VestingError::NoFloatToWithdraw);
+    }
+    let t = state.effective_time(t);
+    if !state.can_withdraw_float(t) {
+        return Err(VestingError::FloatNotWithdrawable);
+    }
+    Ok((
+        current_float,
+        Event::FloatWithdrawn {
+            recipient: state.creator,
+            amount: current_float,
+            at: t,
+        },
+    ))
 }

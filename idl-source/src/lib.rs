@@ -104,6 +104,11 @@ pub enum Instruction {
     /// Program header key `(V, V)` only, write-once: initialize the config PDA `(C, V)` with the
     /// canonical token program id.
     InitConfig { token_program: AccountId },
+    /// Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`).
+    TopUpFloat { schedule: AccountId, amount: u128 },
+    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than
+    /// 30 days past `end`. Reads the clock at 1 ms.
+    WithdrawFloat { schedule: AccountId },
 }
 
 /// Operations forwarded from a caller's actor to the schedule actor.
@@ -114,6 +119,7 @@ pub enum Op {
     MakeIrrevocable,
     SignalMilestone { index: u32 },
     TransferBeneficiary { new_beneficiary: AccountId },
+    WithdrawFloat,
 }
 
 /// A clock read in flight; set and cleared inside one transaction.
@@ -215,6 +221,16 @@ pub enum Event {
         at: u64,
     },
     MadeIrrevocable {
+        at: u64,
+    },
+    FloatToppedUp {
+        payer: AccountId,
+        amount: u128,
+        float_total: u128,
+    },
+    FloatWithdrawn {
+        recipient: AccountId,
+        amount: u128,
         at: u64,
     },
 }
@@ -372,6 +388,22 @@ mod tests {
                     token_program: a(5),
                 },
             ),
+            (
+                "TopUpFloat",
+                Instruction::TopUpFloat {
+                    schedule: s,
+                    amount: 500,
+                },
+                vesting_program::Instruction::TopUpFloat {
+                    schedule: s,
+                    amount: 500,
+                },
+            ),
+            (
+                "WithdrawFloat",
+                Instruction::WithdrawFloat { schedule: s },
+                vesting_program::Instruction::WithdrawFloat { schedule: s },
+            ),
         ];
 
         for (tag, (name, mirror, real)) in cases.into_iter().enumerate() {
@@ -528,6 +560,7 @@ mod tests {
                     new_beneficiary: a(8),
                 },
             ),
+            (Op::WithdrawFloat, vesting_program::Op::WithdrawFloat),
         ];
         for (m, r) in op_cases {
             assert_eq!(borsh::to_vec(&m).unwrap(), borsh::to_vec(&r).unwrap());
@@ -761,6 +794,60 @@ mod tests {
         assert_eq!(
             &sha2::Sha256::digest(b"vesting::ConfigInitialized")[..8],
             vesting_program::config_initialized_selector()
+        );
+
+        let mirror_top_up = Event::FloatToppedUp {
+            payer: a(4),
+            amount: 500,
+            float_total: 1_500,
+        };
+        let real_top_up = vesting_core::Event::FloatToppedUp {
+            payer: [4; 32],
+            amount: 500,
+            float_total: 1_500,
+        };
+        assert_eq!(
+            borsh::to_vec(&events::FloatToppedUp {
+                schedule: sched,
+                event: mirror_top_up,
+            })
+            .unwrap(),
+            borsh::to_vec(&vesting_program::VestingEvent {
+                schedule: sched,
+                event: real_top_up.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            &sha2::Sha256::digest(b"vesting::FloatToppedUp")[..8],
+            vesting_program::selector(&real_top_up)
+        );
+
+        let mirror_withdraw = Event::FloatWithdrawn {
+            recipient: a(1),
+            amount: 650,
+            at: 12,
+        };
+        let real_withdraw = vesting_core::Event::FloatWithdrawn {
+            recipient: [1; 32],
+            amount: 650,
+            at: 12,
+        };
+        assert_eq!(
+            borsh::to_vec(&events::FloatWithdrawn {
+                schedule: sched,
+                event: mirror_withdraw,
+            })
+            .unwrap(),
+            borsh::to_vec(&vesting_program::VestingEvent {
+                schedule: sched,
+                event: real_withdraw.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            &sha2::Sha256::digest(b"vesting::FloatWithdrawn")[..8],
+            vesting_program::selector(&real_withdraw)
         );
     }
 }

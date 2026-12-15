@@ -494,6 +494,16 @@ fn borsh_roundtrips_state_and_events() {
             at: 8,
         },
         Event::MadeIrrevocable { at: 9 },
+        Event::FloatToppedUp {
+            payer: C,
+            amount: 500,
+            float_total: 1_500,
+        },
+        Event::FloatWithdrawn {
+            recipient: A,
+            amount: 650,
+            at: 10,
+        },
     ];
     for event in events {
         let bytes = borsh::to_vec(&event).unwrap();
@@ -563,6 +573,13 @@ fn error_codes_are_stable_and_messages_are_actionable() {
         },
         VestingError::NonCanonicalTokenProgram,
         VestingError::InvalidTokenDefinition,
+        VestingError::ZeroFloatAmount,
+        VestingError::NoFloatSponsor,
+        VestingError::NotCreator,
+        VestingError::NoFloatToWithdraw,
+        VestingError::FloatNotWithdrawable,
+        VestingError::SinkBeneficiary,
+        VestingError::SinkDestination,
     ];
     let mut codes: Vec<u32> = errors.iter().map(|e| e.code()).collect();
     codes.sort_unstable();
@@ -599,4 +616,216 @@ fn next_unlock_waits_for_claimable_to_grow_not_t_plus_one() {
     let cliff = cliff_linear(10, 0, 3_000, 10_000);
     assert_eq!(next_unlock(&cliff, 2_000), Some(3_000));
     assert_eq!(next_unlock(&cliff, 3_000), Some(4_000));
+}
+
+#[test]
+fn float_top_up_rules_and_refusals() {
+    let state = linear(1_000, 1_000, 11_000);
+    // Anyone (even stranger D) may top up when per_claim > 0 and amount > 0.
+    let (new_float, ev) = top_up_float(&state, D, 200, 100, 500).unwrap();
+    assert_eq!(new_float, 700);
+    assert_eq!(
+        ev,
+        Event::FloatToppedUp {
+            payer: D,
+            amount: 500,
+            float_total: 700,
+        }
+    );
+
+    // Zero amount is refused (code 26).
+    assert_eq!(
+        top_up_float(&state, D, 200, 100, 0).unwrap_err(),
+        VestingError::ZeroFloatAmount
+    );
+    assert_eq!(top_up_float(&state, D, 200, 100, 0).unwrap_err().code(), 26);
+
+    // Schedule without a float (per_claim == 0) is refused (code 27).
+    assert_eq!(
+        top_up_float(&state, D, 0, 0, 500).unwrap_err(),
+        VestingError::NoFloatSponsor
+    );
+    assert_eq!(top_up_float(&state, D, 0, 0, 500).unwrap_err().code(), 27);
+
+    // Overflow is refused (code 22).
+    assert_eq!(
+        top_up_float(&state, D, u128::MAX - 5, 100, 6).unwrap_err(),
+        VestingError::ArithmeticOverflow
+    );
+
+    // Wrong version is refused (code 23).
+    let mut bad = state.clone();
+    bad.version = 99;
+    assert_eq!(top_up_float(&bad, D, 0, 100, 10).unwrap_err().code(), 23);
+}
+
+#[test]
+fn float_withdraw_rules_eligibility_and_refusals() {
+    assert_eq!(FLOAT_WITHDRAW_GRACE_MS, 30 * 24 * 60 * 60 * 1_000);
+
+    let state = linear(1_000, 1_000, 11_000);
+    let exact_30d = 11_000 + FLOAT_WITHDRAW_GRACE_MS;
+
+    // Non-creator (beneficiary, stranger) refused (code 28).
+    assert_eq!(
+        withdraw_float(&state, B, 500, exact_30d + 1).unwrap_err(),
+        VestingError::NotCreator
+    );
+    assert_eq!(
+        withdraw_float(&state, D, 500, exact_30d + 1)
+            .unwrap_err()
+            .code(),
+        28
+    );
+
+    // Zero float refused (code 29).
+    assert_eq!(
+        withdraw_float(&state, A, 0, exact_30d + 1).unwrap_err(),
+        VestingError::NoFloatToWithdraw
+    );
+
+    // Before end and at exact 30-day boundary refused (code 30).
+    assert!(!can_withdraw_float(&state, 5_000));
+    assert!(!can_withdraw_float(&state, 11_000));
+    assert!(!can_withdraw_float(&state, exact_30d));
+    assert_eq!(
+        withdraw_float(&state, A, 500, exact_30d).unwrap_err(),
+        VestingError::FloatNotWithdrawable
+    );
+
+    // Strictly more than 30 days past end succeeds.
+    assert!(can_withdraw_float(&state, exact_30d + 1));
+    let (amt, ev) = withdraw_float(&state, A, 500, exact_30d + 1).unwrap();
+    assert_eq!(amt, 500);
+    assert_eq!(
+        ev,
+        Event::FloatWithdrawn {
+            recipient: A,
+            amount: 500,
+            at: exact_30d + 1,
+        }
+    );
+
+    // CliffLinear obeys the exact same 30-day rule past `end`.
+    let cliff = cliff_linear(1_000, 1_000, 5_000, 11_000);
+    assert!(!can_withdraw_float(&cliff, exact_30d));
+    assert!(can_withdraw_float(&cliff, exact_30d + 1));
+
+    // Overflow-safe when end == u64::MAX.
+    let far = linear(1_000, 0, u64::MAX);
+    assert!(!can_withdraw_float(&far, u64::MAX));
+
+    // Cancelled schedule allows immediate withdrawal even with unclaimed vested tokens.
+    let (cancelled, _, _) = cancel(&state, A, 6_000).unwrap();
+    assert!(can_withdraw_float(&cancelled, 6_000));
+    let (amt, ev) = withdraw_float(&cancelled, A, 500, 6_000).unwrap();
+    assert_eq!(amt, 500);
+    assert_eq!(
+        ev,
+        Event::FloatWithdrawn {
+            recipient: A,
+            amount: 500,
+            at: 6_000,
+        }
+    );
+
+    // Separate cancel_authority cannot withdraw float — only creator A can.
+    let custom = create(
+        CreateParams {
+            cancel_authority: Some(C),
+            ..CreateParams::linear(A, B, TOKEN, 1_000, 1_000, 11_000)
+        },
+        1_000,
+    )
+    .unwrap()
+    .0;
+    let (cancelled_by_c, _, _) = cancel(&custom, C, 6_000).unwrap();
+    assert_eq!(
+        withdraw_float(&cancelled_by_c, C, 500, 6_000).unwrap_err(),
+        VestingError::NotCreator
+    );
+    assert_eq!(
+        withdraw_float(&cancelled_by_c, A, 500, 6_000).unwrap().0,
+        500
+    );
+
+    // Fully claimed schedule allows immediate withdrawal.
+    let (claimed, _, _) = claim(&state, B, 11_000, false).unwrap();
+    assert!(can_withdraw_float(&claimed, 11_000));
+    assert_eq!(withdraw_float(&claimed, A, 500, 11_000).unwrap().0, 500);
+
+    // Milestone schedule has no end time: not withdrawable by elapsed time, only by cancel or full claim.
+    let ms = milestone(vec![400, 600]);
+    assert!(!can_withdraw_float(&ms, u64::MAX));
+    assert_eq!(
+        withdraw_float(&ms, A, 500, u64::MAX).unwrap_err(),
+        VestingError::FloatNotWithdrawable
+    );
+    let (ms_cancelled, _, _) = cancel(&ms, A, 100).unwrap();
+    assert!(can_withdraw_float(&ms_cancelled, 100));
+    let (ms_sig1, _, _) = signal_milestone(&ms, A, 0, 100).unwrap();
+    let (ms_sig2, _, _) = signal_milestone(&ms_sig1, A, 1, 200).unwrap();
+    let (ms_claimed, _, _) = claim(&ms_sig2, B, 200, false).unwrap();
+    assert!(can_withdraw_float(&ms_claimed, 200));
+}
+
+#[test]
+fn sink_beneficiary_and_destination_guards() {
+    let zero = [0u8; 32];
+    let sched = [0x11; 32];
+    let cfg = [0xC0; 32];
+
+    // Core create rejects zero beneficiary.
+    let bad = CreateParams::linear(A, zero, TOKEN, 1_000, 100, 200);
+    assert_eq!(create(bad, 50).unwrap_err(), VestingError::SinkBeneficiary);
+    assert_eq!(
+        create(CreateParams::linear(A, zero, TOKEN, 1_000, 100, 200), 50)
+            .unwrap_err()
+            .code(),
+        31
+    );
+
+    // Core transfer_beneficiary rejects zero new_beneficiary.
+    let (transferable, _) = create(
+        CreateParams {
+            transferable: Some(true),
+            ..CreateParams::linear(A, B, TOKEN, 1_000, 100, 200)
+        },
+        50,
+    )
+    .unwrap();
+    assert_eq!(
+        transfer_beneficiary(&transferable, B, zero, 60).unwrap_err(),
+        VestingError::SinkBeneficiary
+    );
+
+    // Helper checks for beneficiary and destination.
+    assert_eq!(
+        check_sink_beneficiary(zero, Some(sched), Some(cfg)),
+        Err(VestingError::SinkBeneficiary)
+    );
+    assert_eq!(
+        check_sink_beneficiary(sched, Some(sched), Some(cfg)),
+        Err(VestingError::SinkBeneficiary)
+    );
+    assert_eq!(
+        check_sink_beneficiary(cfg, Some(sched), Some(cfg)),
+        Err(VestingError::SinkBeneficiary)
+    );
+    assert_eq!(check_sink_beneficiary(B, Some(sched), Some(cfg)), Ok(()));
+
+    assert_eq!(
+        check_sink_destination(zero, Some(sched), Some(cfg)),
+        Err(VestingError::SinkDestination)
+    );
+    assert_eq!(
+        check_sink_destination(sched, Some(sched), Some(cfg)),
+        Err(VestingError::SinkDestination)
+    );
+    assert_eq!(
+        check_sink_destination(cfg, Some(sched), Some(cfg)),
+        Err(VestingError::SinkDestination)
+    );
+    assert_eq!(check_sink_destination(B, Some(sched), Some(cfg)), Ok(()));
+    assert_eq!(VestingError::SinkDestination.code(), 32);
 }

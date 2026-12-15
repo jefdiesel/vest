@@ -44,6 +44,7 @@ use vesting_core as core;
 /// The clock's interface: LEZ v0.4.1 `clock_core` (its id comes from the system program name
 /// "clock", no longer the rc3 built-in program name, so it is not vendored any more).
 pub use clock_core as clock;
+pub use vesting_core::FLOAT_WITHDRAW_GRACE_MS;
 
 /// What a schedule escrows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -119,6 +120,16 @@ pub enum Instruction {
     InitConfig {
         token_program: AccountId,
     },
+    /// Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`).
+    TopUpFloat {
+        schedule: AccountId,
+        amount: u128,
+    },
+    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than
+    /// `FLOAT_WITHDRAW_GRACE_MS` (30 days) past `end`. Reads the clock at 1 ms.
+    WithdrawFloat {
+        schedule: AccountId,
+    },
 }
 
 /// Operations forwarded from a caller's actor to the schedule actor.
@@ -129,6 +140,7 @@ pub enum Op {
     MakeIrrevocable,
     SignalMilestone { index: u32 },
     TransferBeneficiary { new_beneficiary: AccountId },
+    WithdrawFloat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -152,6 +164,10 @@ pub enum Internal {
     /// Read-only assertion sent to `(C, V)` verifying that `program` is the canonical token program.
     AssertTokenProgram {
         program: AccountId,
+    },
+    /// Add `amount` native LEZ to the schedule's fee float (paired with native transfer from caller).
+    TopUpFloat {
+        amount: u128,
     },
 }
 
@@ -275,6 +291,8 @@ pub fn selector(e: &core::Event) -> [u8; 8] {
         core::Event::MilestoneSignalled { .. } => "vesting::MilestoneSignalled",
         core::Event::BeneficiaryTransferred { .. } => "vesting::BeneficiaryTransferred",
         core::Event::MadeIrrevocable { .. } => "vesting::MadeIrrevocable",
+        core::Event::FloatToppedUp { .. } => "vesting::FloatToppedUp",
+        core::Event::FloatWithdrawn { .. } => "vesting::FloatWithdrawn",
     };
     let mut out = [0u8; 8];
     out.copy_from_slice(&sha256(&[name.as_bytes()])[..8]);
@@ -294,6 +312,16 @@ fn id(a: &AccountId) -> core::AccountId {
 
 fn fail(e: &core::VestingError) -> ! {
     panic!("vesting error {}: {e}", e.code())
+}
+
+fn assert_not_sink_beneficiary(beneficiary: AccountId, schedule: AccountId, config: AccountId) {
+    core::check_sink_beneficiary(id(&beneficiary), Some(id(&schedule)), Some(id(&config)))
+        .unwrap_or_else(|e| fail(&e));
+}
+
+fn assert_not_sink_destination(destination: AccountId, schedule: AccountId, config: AccountId) {
+    core::check_sink_destination(id(&destination), Some(id(&schedule)), Some(id(&config)))
+        .unwrap_or_else(|e| fail(&e));
 }
 
 fn assert_valid_token_program(program: AccountId, token_program: AccountId) {
@@ -371,16 +399,15 @@ fn on_instruction(input: &ReceiveInput) -> Response {
                     }
                 }
             }
+            let cfg = config_address(&program);
             let mut r = Response::keep_state();
             if let Some(t) = token_program {
-                r = r.send(to(
-                    config_address(&program),
-                    &Internal::AssertTokenProgram { program: t },
-                ));
+                r = r.send(to(cfg, &Internal::AssertTokenProgram { program: t }));
             }
             for n in schedules {
                 let seed = schedule_seed(&me, &n.nonce);
                 let s = AccountId::for_public_pda(&program, &seed);
+                assert_not_sink_beneficiary(n.beneficiary, s, cfg);
                 let (asset, total, sponsor) = (n.asset, n.total, n.sponsor);
                 // The seeded message admits S and writes the schedule before anything credits it.
                 r = r.send(to(s, &Internal::Create(n)).with_pda_seeds([seed]));
@@ -448,6 +475,7 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             granularity,
         } => {
             assert!(!to_private, "vesting: private claims must use ClaimAsOf");
+            assert_not_sink_destination(dest, schedule, config_address(&program));
             at_clock(
                 schedule,
                 Op::Claim {
@@ -462,17 +490,20 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             to: dest,
             to_private,
             as_of,
-        } => Response::keep_state().send(
-            to(
-                schedule,
-                &Internal::ClaimAsOf {
-                    to: dest,
-                    to_private,
-                    as_of,
-                },
+        } => {
+            assert_not_sink_destination(dest, schedule, config_address(&program));
+            Response::keep_state().send(
+                to(
+                    schedule,
+                    &Internal::ClaimAsOf {
+                        to: dest,
+                        to_private,
+                        as_of,
+                    },
+                )
+                .with_grants(grants_over(input, dest)),
             )
-            .with_grants(grants_over(input, dest)),
-        ),
+        }
         Instruction::Cancel { schedule } => at_clock(schedule, Op::Cancel, FIXED_GRANULARITY),
         Instruction::MakeIrrevocable { schedule } => {
             at_clock(schedule, Op::MakeIrrevocable, FIXED_GRANULARITY)
@@ -483,11 +514,14 @@ fn on_instruction(input: &ReceiveInput) -> Response {
         Instruction::TransferBeneficiary {
             schedule,
             new_beneficiary,
-        } => at_clock(
-            schedule,
-            Op::TransferBeneficiary { new_beneficiary },
-            FIXED_GRANULARITY,
-        ),
+        } => {
+            assert_not_sink_beneficiary(new_beneficiary, schedule, config_address(&program));
+            at_clock(
+                schedule,
+                Op::TransferBeneficiary { new_beneficiary },
+                FIXED_GRANULARITY,
+            )
+        }
         Instruction::InitConfig { token_program } => {
             assert_eq!(
                 me, program,
@@ -498,6 +532,33 @@ fn on_instruction(input: &ReceiveInput) -> Response {
             let cfg = AccountId::for_public_pda(&program, &seed);
             Response::keep_state()
                 .send(to(cfg, &Internal::InitConfig { token_program }).with_pda_seeds([seed]))
+        }
+        Instruction::TopUpFloat { schedule, amount } => {
+            if amount == 0 {
+                fail(&core::VestingError::ZeroFloatAmount);
+            }
+            assert_ne!(
+                schedule,
+                config_address(&program),
+                "vesting: config account is not a schedule"
+            );
+            // Validate and record the top-up at (S, V) first (depth-first); if that panics,
+            // the native transfer never runs. If the native transfer panics, everything reverts.
+            Response::keep_state()
+                .send(to(schedule, &Internal::TopUpFloat { amount }))
+                .send(
+                    SyncMessage::new(
+                        Actor::native_balance(me),
+                        &native_token::Message::Transfer {
+                            to: schedule,
+                            amount,
+                        },
+                    )
+                    .with_lent_grant(input),
+                )
+        }
+        Instruction::WithdrawFloat { schedule } => {
+            at_clock(schedule, Op::WithdrawFloat, FIXED_GRANULARITY)
         }
     }
 }
@@ -557,17 +618,15 @@ fn on_internal(input: &ReceiveInput) -> Response {
     match borsh::from_slice::<Internal>(&input.message).expect("vesting: internal message") {
         Internal::Create(params) => {
             let program = input.receiver.program_account_id;
-            assert_ne!(
-                me,
-                config_address(&program),
-                "vesting: config account is not a schedule"
-            );
+            let cfg = config_address(&program);
+            assert_ne!(me, cfg, "vesting: config account is not a schedule");
             assert!(input.pre_state.is_empty(), "vesting: schedule {me} exists");
             assert_eq!(
                 me,
                 schedule_address(&program, &caller, &params.nonce),
                 "vesting: address does not match creator and nonce"
             );
+            assert_not_sink_beneficiary(params.beneficiary, me, cfg);
             if let Asset::Token { definition, .. } = params.asset {
                 if definition == AccountId::default() {
                     fail(&core::VestingError::InvalidTokenDefinition);
@@ -650,6 +709,19 @@ fn on_internal(input: &ReceiveInput) -> Response {
             }
             Response::keep_state()
         }
+        Internal::TopUpFloat { amount } => {
+            let mut s = load(input);
+            assert!(s.pending.is_none(), "vesting: a clock read is pending");
+            let state = s.schedule.as_ref().expect("vesting: schedule not created");
+            if !matches!(s.asset, Asset::Token { .. }) {
+                fail(&core::VestingError::NoFloatSponsor);
+            }
+            let (new_float, e) =
+                core::top_up_float(state, id(&caller), s.float, s.per_claim, amount)
+                    .unwrap_or_else(|e| fail(&e));
+            s.float = new_float;
+            save(&s).event(event(me, e))
+        }
     }
 }
 
@@ -725,6 +797,8 @@ fn run_op(
     let mut sends: Vec<SyncMessage> = Vec::new();
     let (next, e) = match op {
         Op::Claim { to, to_private } => {
+            let cfg = config_address(&own_program);
+            assert_not_sink_destination(to, me, cfg);
             let (next, amount, e) =
                 core::claim(&state, id(&caller), t, to_private).unwrap_or_else(|e| fail(&e));
             match s.asset {
@@ -734,7 +808,7 @@ fn run_op(
                     definition,
                 } => {
                     sends.push(SyncMessage::new(
-                        Actor::new(config_address(&own_program), own_program),
+                        Actor::new(cfg, own_program),
                         &Internal::AssertTokenProgram { program },
                     ));
                     if to_private {
@@ -788,8 +862,19 @@ fn run_op(
             (next, e)
         }
         Op::TransferBeneficiary { new_beneficiary } => {
+            assert_not_sink_beneficiary(new_beneficiary, me, config_address(&own_program));
             core::transfer_beneficiary(&state, id(&caller), id(&new_beneficiary), t)
                 .unwrap_or_else(|e| fail(&e))
+        }
+        Op::WithdrawFloat => {
+            if !matches!(s.asset, Asset::Token { .. }) {
+                fail(&core::VestingError::NoFloatToWithdraw);
+            }
+            let (amount, e) =
+                core::withdraw_float(&state, id(&caller), s.float, t).unwrap_or_else(|e| fail(&e));
+            s.float = 0;
+            sends.push(native_token::custody_transfer(me, seed, creator, amount));
+            (state, e)
         }
     };
     // Once nothing more can ever be claimed, the unused float goes back to the creator.

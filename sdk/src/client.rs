@@ -484,6 +484,45 @@ impl<B: Backend> Client<B> {
         self.record(id, &next, event.clone())?;
         Ok((next, event))
     }
+
+    /// Add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`),
+    /// signed and funded by `payer`. Returns the new float balance.
+    pub fn top_up_float(
+        &mut self,
+        id: ScheduleId,
+        payer: AccountId,
+        amount: Amount,
+    ) -> Result<Amount, SdkError> {
+        if amount == 0 {
+            return Err(SdkError::Core(vesting_core::VestingError::ZeroFloatAmount));
+        }
+        self.backend
+            .top_up_float(id, payer, amount)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
+
+    /// Withdraw the whole remaining fee float of schedule `id` to its creator (`caller` must be
+    /// the creator, and the schedule must be cancelled, fully claimed, or more than 30 days past
+    /// its end time). Returns the withdrawn native LEZ amount.
+    pub fn withdraw_float(
+        &mut self,
+        id: ScheduleId,
+        caller: AccountId,
+    ) -> Result<Amount, SdkError> {
+        let state = self.schedule(id)?;
+        let now = self.try_now()?;
+        if caller != state.creator {
+            return Err(SdkError::Core(vesting_core::VestingError::NotCreator));
+        }
+        if !vesting_core::can_withdraw_float(&state, now) {
+            return Err(SdkError::Core(
+                vesting_core::VestingError::FloatNotWithdrawable,
+            ));
+        }
+        self.backend
+            .withdraw_float(id, caller)
+            .map_err(|error| SdkError::Backend(error.to_string()))
+    }
 }
 
 #[cfg(test)]

@@ -69,6 +69,13 @@ pub enum VestingError {
     },
     NonCanonicalTokenProgram,
     InvalidTokenDefinition,
+    ZeroFloatAmount,
+    NoFloatSponsor,
+    NotCreator,
+    NoFloatToWithdraw,
+    FloatNotWithdrawable,
+    SinkBeneficiary,
+    SinkDestination,
 }
 
 impl VestingError {
@@ -100,6 +107,13 @@ impl VestingError {
             VestingError::VersionMismatch { .. } => 23,
             VestingError::NonCanonicalTokenProgram => 24,
             VestingError::InvalidTokenDefinition => 25,
+            VestingError::ZeroFloatAmount => 26,
+            VestingError::NoFloatSponsor => 27,
+            VestingError::NotCreator => 28,
+            VestingError::NoFloatToWithdraw => 29,
+            VestingError::FloatNotWithdrawable => 30,
+            VestingError::SinkBeneficiary => 31,
+            VestingError::SinkDestination => 32,
         }
     }
 
@@ -206,6 +220,31 @@ impl VestingError {
             }
             VestingError::InvalidTokenDefinition => {
                 "Invalid token definition: a token schedule needs a non-zero token definition address."
+                    .into()
+            }
+            VestingError::ZeroFloatAmount => {
+                "The fee float top-up amount must be greater than zero.".into()
+            }
+            VestingError::NoFloatSponsor => {
+                "This schedule was not created with a fee float (per_claim is 0) and cannot be topped up."
+                    .into()
+            }
+            VestingError::NotCreator => {
+                "Only the schedule's creator may withdraw the fee float.".into()
+            }
+            VestingError::NoFloatToWithdraw => {
+                "This schedule has no remaining fee float to withdraw.".into()
+            }
+            VestingError::FloatNotWithdrawable => {
+                "The fee float cannot be withdrawn yet: the schedule must be cancelled, fully claimed, or more than 30 days past its end time."
+                    .into()
+            }
+            VestingError::SinkBeneficiary => {
+                "Invalid beneficiary: cannot be the zero address, the schedule's own account, or the vesting config account."
+                    .into()
+            }
+            VestingError::SinkDestination => {
+                "Invalid claim destination: cannot be the zero address, the schedule's own account, or the vesting config account."
                     .into()
             }
         }

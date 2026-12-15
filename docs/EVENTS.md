@@ -131,6 +131,33 @@ Total size: 1 + 32 + 32 + 8 = **73 bytes**.
 
 Total size: 1 + 8 = **9 bytes**.
 
+### 6 — `FloatToppedUp` *(program version next)*
+
+Emitted from `(S, V)` when anyone tops up a sponsored token schedule's native LEZ fee float via
+`Instruction::TopUpFloat`. `TopUpFloat` does not read the clock (like `ConfigInitialized`) and does
+not mutate `Schedule.last_time`, so this variant carries no `at` field.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `payer` | `AccountId` | Account that funded the native LEZ top-up. |
+| `amount` | `Amount` | Native LEZ added to the fee float (`> 0`). |
+| `float_total` | `Amount` | Running fee float balance on the schedule after the top-up. |
+
+Total size: 1 + 32 + 16 + 16 = **65 bytes**.
+
+### 7 — `FloatWithdrawn` *(program version next)*
+
+Emitted from `(S, V)` when the schedule's creator withdraws the remaining native LEZ fee float via
+`Instruction::WithdrawFloat` (after cancellation, full claim, or more than 30 days past `end`).
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `recipient` | `AccountId` | Schedule creator who received the remaining fee float. |
+| `amount` | `Amount` | Native LEZ returned to the creator (whole remaining float; `float` becomes `0`). |
+| `at` | `Timestamp` | Effective time of the withdrawal (`max(now, last_time)`). |
+
+Total size: 1 + 32 + 16 + 8 = **57 bytes**.
+
 ### Program config event — `ConfigInitialized`
 
 Emitted once from `(C, V)` when `Instruction::InitConfig` initializes the write-once canonical token

@@ -925,6 +925,10 @@ fn execute_with(
     } else {
         let mut backend =
             JsonFileBackend::open(&cli.state, cli.now).map_err(|error| error.to_string())?;
+        backend.set_dry_run(cli.dry_run);
+        if cli.sponsor_deposit > 0 || cli.sponsor_per_claim > 0 {
+            backend.set_sponsor(cli.sponsor_deposit, cli.sponsor_per_claim);
+        }
         let now = backend.now();
         run(&mut backend, cli, now, ctx)
     }
@@ -1589,6 +1593,54 @@ fn run<B: Backend>(
                 schedule,
                 ctx.display(&next.beneficiary)
             )])
+        }
+
+        Command::FloatTopUp {
+            schedule,
+            amount,
+            payer,
+        } => {
+            let state = load(backend, *schedule)?;
+            let payer = match payer {
+                Some(account) => ctx.resolve_public_role(account, "--payer")?,
+                None => state.creator,
+            };
+            match backend.top_up_float(*schedule, payer, *amount) {
+                Ok(new_float) => Ok(vec![
+                    format!(
+                        "topped up fee float on schedule {} by {} LEZ",
+                        schedule, amount
+                    ),
+                    format!("payer: {}", ctx.display(&payer)),
+                    format!("float total: {} LEZ", new_float),
+                ]),
+                Err(vesting_sdk::BackendError::DryRun(report)) => Ok(dry_run_lines(report)),
+                Err(error) => Err(format_backend_error(&error)),
+            }
+        }
+
+        Command::FloatWithdraw {
+            schedule,
+            as_account,
+        } => {
+            let state = load(backend, *schedule)?;
+            let caller = match as_account {
+                Some(account) => ctx.resolve_public_role(account, "--as-account")?,
+                None => state.creator,
+            };
+            match backend.withdraw_float(*schedule, caller) {
+                Ok(withdrawn) => Ok(vec![
+                    format!(
+                        "withdrew {} LEZ fee float from schedule {} to creator {}",
+                        withdrawn,
+                        schedule,
+                        ctx.display(&state.creator)
+                    ),
+                    "float remaining: 0 LEZ".to_string(),
+                ]),
+                Err(vesting_sdk::BackendError::DryRun(report)) => Ok(dry_run_lines(report)),
+                Err(error) => Err(format_backend_error(&error)),
+            }
         }
 
         Command::Import { .. }
@@ -3362,5 +3414,179 @@ mod tests {
         ]);
         let err = execute(&bad_prog).unwrap_err();
         assert!(err.contains("program's own accounts"), "{err}");
+    }
+
+    #[test]
+    fn cli_float_top_up_and_float_withdraw_with_dry_run_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let names_path = dir.path().join("names.json");
+        let creator = names::base58(&[0x11u8; 32]);
+        let bene = names::base58(&[0x22u8; 32]);
+        let payer = names::base58(&[0x33u8; 32]);
+        let token = names::base58(&[0x44u8; 32]);
+        let now_ms: u64 = 1_797_206_400_000;
+        let now_str = now_ms.to_string();
+        let start = now_ms.to_string();
+        let end_ms = now_ms + 86_400_000;
+        let end = end_ms.to_string();
+
+        // Create a sponsored token schedule (deposit 1000, per_claim 300).
+        let create_cmd = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "--sponsor-deposit",
+            "1000",
+            "--sponsor-per-claim",
+            "300",
+            "create",
+            "--creator",
+            &creator,
+            "--beneficiary",
+            &bene,
+            "--token",
+            &token,
+            "--total",
+            "10000",
+            "--kind",
+            "linear",
+            "--start",
+            &start,
+            "--end",
+            &end,
+            "--yes",
+        ]);
+        let out = execute(&create_cmd).unwrap();
+        assert!(out[0].contains("created schedule 0"), "{out:?}");
+
+        // Dry run of float-top-up reports dry run and does not mutate float.
+        let dry_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "--dry-run",
+            "float-top-up",
+            "0",
+            "500",
+            "--payer",
+            &payer,
+        ]);
+        let out = execute(&dry_top_up).unwrap();
+        assert!(out[0].contains("dry run"), "{out:?}");
+        assert!(out[1].contains("float 1500"), "{out:?}");
+
+        // Real float-top-up by third-party payer increases float from 1000 -> 1500.
+        let real_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "float-top-up",
+            "0",
+            "500",
+            "--payer",
+            &payer,
+        ]);
+        let out = execute(&real_top_up).unwrap();
+        assert!(out[0].contains("topped up fee float"), "{out:?}");
+        assert!(out[2].contains("1500 LEZ"), "{out:?}");
+
+        // Zero amount top-up is refused (code 26).
+        let zero_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "float-top-up",
+            "0",
+            "0",
+        ]);
+        let err = execute(&zero_top_up).unwrap_err();
+        assert!(err.contains("vesting error 26"), "{err}");
+
+        // Withdraw before cancel / 30d past end is refused (code 30).
+        let early_withdraw = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &end_ms.to_string(),
+            "float-withdraw",
+            "0",
+        ]);
+        let err = execute(&early_withdraw).unwrap_err();
+        assert!(err.contains("vesting error 30"), "{err}");
+
+        // Withdraw by non-creator is refused (code 28).
+        let after_grace = (end_ms + vesting_core::FLOAT_WITHDRAW_GRACE_MS + 1).to_string();
+        let non_creator_withdraw = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &after_grace,
+            "float-withdraw",
+            "0",
+            "--as-account",
+            &bene,
+        ]);
+        let err = execute(&non_creator_withdraw).unwrap_err();
+        assert!(err.contains("vesting error 28"), "{err}");
+
+        // Dry run of float-withdraw after 30d grace reports dry run and leaves float intact.
+        let dry_withdraw = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &after_grace,
+            "--dry-run",
+            "float-withdraw",
+            "0",
+        ]);
+        let out = execute(&dry_withdraw).unwrap();
+        assert!(out[0].contains("dry run"), "{out:?}");
+        assert!(out[1].contains("1500 LEZ"), "{out:?}");
+
+        // Real float-withdraw succeeds and zeroes float.
+        let real_withdraw = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &after_grace,
+            "float-withdraw",
+            "0",
+        ]);
+        let out = execute(&real_withdraw).unwrap();
+        assert!(out[0].contains("withdrew 1500 LEZ"), "{out:?}");
+        assert!(out[1].contains("0 LEZ"), "{out:?}");
+
+        // Second float-withdraw is refused (code 29).
+        let err = execute(&real_withdraw).unwrap_err();
+        assert!(err.contains("vesting error 29"), "{err}");
     }
 }

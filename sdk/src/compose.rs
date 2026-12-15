@@ -131,6 +131,176 @@ pub struct CreateAddresses {
 
 /// Borsh tag of `vesting_program::Instruction::Create`.
 pub const CREATE_INSTRUCTION_TAG: u8 = 0;
+/// Borsh tag of `vesting_program::Instruction::TopUpFloat`.
+pub const TOP_UP_FLOAT_INSTRUCTION_TAG: u8 = 8;
+/// Borsh tag of `vesting_program::Instruction::WithdrawFloat`.
+pub const WITHDRAW_FLOAT_INSTRUCTION_TAG: u8 = 9;
+
+/// Complete, ready-to-wire `Instruction::TopUpFloat` or `Instruction::WithdrawFloat` payload and
+/// deduplicated actor list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloatCallPlan {
+    /// Target actor `(caller, vesting_program)` that receives `message`.
+    pub target: ActorEntry,
+    /// Exact Borsh-encoded instruction bytes.
+    pub message: Vec<u8>,
+    /// Deduplicated ordered list of `(account, program)` actors the transaction must declare.
+    pub accounts: Vec<ActorEntry>,
+    /// Deployed program ids that must be present in the transaction's `ProgramCatalog`.
+    pub programs: Vec<AccountId>,
+}
+
+/// Encode `Instruction::TopUpFloat { schedule, amount }` as exact Borsh bytes matching
+/// `vesting_program::Instruction::TopUpFloat`. Refuses `amount == 0`.
+pub fn encode_top_up_float_message(
+    schedule: AccountId,
+    amount: Amount,
+) -> Result<Vec<u8>, SdkError> {
+    if amount == 0 {
+        return Err(SdkError::Core(vesting_core::VestingError::ZeroFloatAmount));
+    }
+    #[derive(BorshSerialize)]
+    struct WireTopUpFloat {
+        tag: u8,
+        schedule: AccountId,
+        amount: Amount,
+    }
+    borsh::to_vec(&WireTopUpFloat {
+        tag: TOP_UP_FLOAT_INSTRUCTION_TAG,
+        schedule,
+        amount,
+    })
+    .map_err(|e| SdkError::Backend(format!("borsh encode failed: {e}")))
+}
+
+/// Encode `Instruction::WithdrawFloat { schedule }` as exact Borsh bytes matching
+/// `vesting_program::Instruction::WithdrawFloat`.
+pub fn encode_withdraw_float_message(schedule: AccountId) -> Result<Vec<u8>, SdkError> {
+    #[derive(BorshSerialize)]
+    struct WireWithdrawFloat {
+        tag: u8,
+        schedule: AccountId,
+    }
+    borsh::to_vec(&WireWithdrawFloat {
+        tag: WITHDRAW_FLOAT_INSTRUCTION_TAG,
+        schedule,
+    })
+    .map_err(|e| SdkError::Backend(format!("borsh encode failed: {e}")))
+}
+
+/// Build a [`FloatCallPlan`] for `Instruction::TopUpFloat` given explicit chain addresses.
+pub fn build_top_up_float_plan_with_addresses(
+    addrs: CreateAddresses,
+    payer: AccountId,
+    schedule: AccountId,
+    amount: Amount,
+) -> Result<FloatCallPlan, SdkError> {
+    if schedule == addrs.config_account {
+        return Err(SdkError::Backend("config account is not a schedule".into()));
+    }
+    let message = encode_top_up_float_message(schedule, amount)?;
+    let target = ActorEntry {
+        account: payer,
+        program: addrs.vesting_program,
+        signs: true,
+        role: "payer vesting actor (X, V)",
+    };
+    let mut accounts = vec![target.clone()];
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: payer,
+            program: addrs.native_token_program,
+            signs: true,
+            role: "payer native LEZ balance (X, native)",
+        },
+    );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: schedule,
+            program: addrs.vesting_program,
+            signs: false,
+            role: "schedule state PDA (S, V)",
+        },
+    );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: schedule,
+            program: addrs.native_token_program,
+            signs: false,
+            role: "schedule native fee float (S, native)",
+        },
+    );
+    Ok(FloatCallPlan {
+        target,
+        message,
+        accounts,
+        programs: vec![addrs.vesting_program],
+    })
+}
+
+/// Build a [`FloatCallPlan`] for `Instruction::WithdrawFloat` given explicit chain addresses.
+pub fn build_withdraw_float_plan_with_addresses(
+    addrs: CreateAddresses,
+    creator: AccountId,
+    schedule: AccountId,
+) -> Result<FloatCallPlan, SdkError> {
+    if schedule == addrs.config_account {
+        return Err(SdkError::Backend("config account is not a schedule".into()));
+    }
+    let message = encode_withdraw_float_message(schedule)?;
+    let target = ActorEntry {
+        account: creator,
+        program: addrs.vesting_program,
+        signs: true,
+        role: "creator vesting actor (creator, V)",
+    };
+    let mut accounts = vec![target.clone()];
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: schedule,
+            program: addrs.vesting_program,
+            signs: false,
+            role: "schedule state PDA (S, V)",
+        },
+    );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: schedule,
+            program: addrs.native_token_program,
+            signs: false,
+            role: "schedule native fee float (S, native)",
+        },
+    );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: creator,
+            program: addrs.native_token_program,
+            signs: false,
+            role: "creator native LEZ balance (creator, native)",
+        },
+    );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: addrs.clock_account,
+            program: addrs.clock_program,
+            signs: false,
+            role: "LEZ clock actor",
+        },
+    );
+    Ok(FloatCallPlan {
+        target,
+        message,
+        accounts,
+        programs: vec![addrs.vesting_program],
+    })
+}
 
 /// Validate a batch of composed schedules against Vest's on-chain and cycle-cap rules before
 /// encoding or submitting anything.
@@ -423,6 +593,43 @@ pub fn build_create_plan(
         clock_program: vesting_program::clock::clock_account_id().into_value(),
     };
     build_create_plan_with_addresses(addrs, creator, schedules, schedule_addresses)
+}
+
+/// Build a [`FloatCallPlan`] for `Instruction::TopUpFloat` on LEZ v0.4.1.
+#[cfg(feature = "lez")]
+pub fn build_top_up_float_plan(
+    vesting_program: AccountId,
+    payer: AccountId,
+    schedule: AccountId,
+    amount: Amount,
+) -> Result<FloatCallPlan, SdkError> {
+    let v = lee_core::account::AccountId::new(vesting_program);
+    let addrs = CreateAddresses {
+        vesting_program,
+        config_account: vesting_program::config_address(&v).into_value(),
+        native_token_program: lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value(),
+        clock_account: vesting_program::clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+        clock_program: vesting_program::clock::clock_account_id().into_value(),
+    };
+    build_top_up_float_plan_with_addresses(addrs, payer, schedule, amount)
+}
+
+/// Build a [`FloatCallPlan`] for `Instruction::WithdrawFloat` on LEZ v0.4.1.
+#[cfg(feature = "lez")]
+pub fn build_withdraw_float_plan(
+    vesting_program: AccountId,
+    creator: AccountId,
+    schedule: AccountId,
+) -> Result<FloatCallPlan, SdkError> {
+    let v = lee_core::account::AccountId::new(vesting_program);
+    let addrs = CreateAddresses {
+        vesting_program,
+        config_account: vesting_program::config_address(&v).into_value(),
+        native_token_program: lee_core::native_token::NATIVE_TOKEN_PROGRAM_ID.into_value(),
+        clock_account: vesting_program::clock::CLOCK_PROGRAM_ACCOUNT_ID.into_value(),
+        clock_program: vesting_program::clock::clock_account_id().into_value(),
+    };
+    build_withdraw_float_plan_with_addresses(addrs, creator, schedule)
 }
 
 /// Convert [`ComposeSchedule`] to `vesting_program::NewSchedule` (available with feature `lez`).
@@ -737,5 +944,99 @@ mod tests {
         assert_eq!(msg.to, Actor::new(LeeId::new(creator), LeeId::new(v)));
         assert_eq!(msg.message, plan.message);
         assert_eq!(msg.grants, full_grants);
+    }
+
+    #[test]
+    fn float_call_plan_builders_encode_and_declare_expected_actors() {
+        let v = [0xAA; 32];
+        let c = [0xC0; 32];
+        let native = [0x00; 32];
+        let clock_acct = [0xEE; 32];
+        let clock_prog = [0xEF; 32];
+        let payer = [0x04; 32];
+        let creator = [0x01; 32];
+        let schedule = [0x11; 32];
+        let addrs = CreateAddresses {
+            vesting_program: v,
+            config_account: c,
+            native_token_program: native,
+            clock_account: clock_acct,
+            clock_program: clock_prog,
+        };
+
+        // Zero amount top-up is refused.
+        assert!(matches!(
+            build_top_up_float_plan_with_addresses(addrs, payer, schedule, 0),
+            Err(SdkError::Core(vesting_core::VestingError::ZeroFloatAmount))
+        ));
+        // Config account as schedule is refused.
+        assert!(build_top_up_float_plan_with_addresses(addrs, payer, c, 500).is_err());
+        assert!(build_withdraw_float_plan_with_addresses(addrs, creator, c).is_err());
+
+        let top_up = build_top_up_float_plan_with_addresses(addrs, payer, schedule, 500).unwrap();
+        assert_eq!(top_up.message[0], TOP_UP_FLOAT_INSTRUCTION_TAG);
+        assert_eq!(top_up.message.len(), 1 + 32 + 16);
+        assert_eq!(top_up.programs, vec![v]);
+        assert_eq!(top_up.accounts.len(), 4);
+        assert!(top_up.accounts[0].account == payer && top_up.accounts[0].signs);
+        assert!(
+            top_up.accounts[1].account == payer
+                && top_up.accounts[1].program == native
+                && top_up.accounts[1].signs
+        );
+        assert!(top_up.accounts[2].account == schedule && !top_up.accounts[2].signs);
+        assert!(
+            top_up.accounts[3].account == schedule
+                && top_up.accounts[3].program == native
+                && !top_up.accounts[3].signs
+        );
+
+        let withdraw = build_withdraw_float_plan_with_addresses(addrs, creator, schedule).unwrap();
+        assert_eq!(withdraw.message[0], WITHDRAW_FLOAT_INSTRUCTION_TAG);
+        assert_eq!(withdraw.message.len(), 1 + 32);
+        assert_eq!(withdraw.programs, vec![v]);
+        assert_eq!(withdraw.accounts.len(), 5);
+        assert!(withdraw.accounts[0].account == creator && withdraw.accounts[0].signs);
+        assert!(withdraw.accounts[1].account == schedule && !withdraw.accounts[1].signs);
+        assert!(
+            withdraw.accounts[2].account == schedule
+                && withdraw.accounts[2].program == native
+                && !withdraw.accounts[2].signs
+        );
+        assert!(
+            withdraw.accounts[3].account == creator
+                && withdraw.accounts[3].program == native
+                && !withdraw.accounts[3].signs
+        );
+        assert!(withdraw.accounts[4].account == clock_acct && !withdraw.accounts[4].signs);
+    }
+
+    #[cfg(feature = "lez")]
+    #[test]
+    fn lez_float_builders_match_vesting_program_borsh_bytes() {
+        use lee_core::account::AccountId as LeeId;
+        let v = [0xAA; 32];
+        let payer = [0x04; 32];
+        let creator = [0x01; 32];
+        let schedule = [0x11; 32];
+
+        let top_up = build_top_up_float_plan(v, payer, schedule, 750).unwrap();
+        assert_eq!(
+            top_up.message,
+            borsh::to_vec(&vesting_program::Instruction::TopUpFloat {
+                schedule: LeeId::new(schedule),
+                amount: 750,
+            })
+            .unwrap()
+        );
+
+        let withdraw = build_withdraw_float_plan(v, creator, schedule).unwrap();
+        assert_eq!(
+            withdraw.message,
+            borsh::to_vec(&vesting_program::Instruction::WithdrawFloat {
+                schedule: LeeId::new(schedule),
+            })
+            .unwrap()
+        );
     }
 }

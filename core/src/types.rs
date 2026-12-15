@@ -30,6 +30,10 @@ pub const MAX_BATCH: usize = 120;
 /// Current borsh layout version of [`Schedule`].
 pub const STATE_VERSION: u8 = 1;
 
+/// Grace period after a time-based schedule's `end` (30 days in milliseconds) after which the
+/// creator may withdraw any remaining fee float even if the beneficiary has not finished claiming.
+pub const FLOAT_WITHDRAW_GRACE_MS: Timestamp = 30 * 24 * 60 * 60 * 1_000;
+
 /// The three schedule kinds listed in RFP Functionality 1.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleKind {
@@ -164,6 +168,22 @@ impl Schedule {
     /// Amount currently claimable at time `t`.
     pub fn claimable_at(&self, t: Timestamp) -> Amount {
         self.vested_at(t).saturating_sub(self.claimed)
+    }
+
+    /// Whether the creator is eligible to withdraw any remaining fee float at time `t`:
+    /// after cancellation, after full claim, or once more than [`FLOAT_WITHDRAW_GRACE_MS`]
+    /// (30 days) has elapsed past a time-based schedule's `end`.
+    pub fn can_withdraw_float(&self, t: Timestamp) -> bool {
+        if self.cancelled.is_some() || self.claimed >= self.total {
+            return true;
+        }
+        let t = self.effective_time(t);
+        match &self.kind {
+            ScheduleKind::Linear { end, .. } | ScheduleKind::CliffLinear { end, .. } => {
+                t.saturating_sub(*end) > FLOAT_WITHDRAW_GRACE_MS
+            }
+            ScheduleKind::Milestone { .. } => false,
+        }
     }
 
     /// Smallest time at or after `t` at which something becomes claimable, or

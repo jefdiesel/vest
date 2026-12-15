@@ -3088,6 +3088,9 @@ mod backend_impl {
                     }
                 }
                 Event::Created { .. } => unreachable!("created schedules go through send_create"),
+                Event::FloatToppedUp { .. } | Event::FloatWithdrawn { .. } => {
+                    unreachable!("float operations go through top_up_float / withdraw_float")
+                }
             };
             // A claim that empties the schedule returns the unused float to the creator.
             if matches!(event, Event::Claimed { .. }) && chain.float > 0 {
@@ -3541,6 +3544,108 @@ mod backend_impl {
             let wallet = self.wallet()?;
             self.balances_with_wallet(&wallet, AccountId::new(account), token_program)
         }
+
+        /// Add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`),
+        /// funded and signed by `payer`. Respects `self.dry_run` (returning `BackendError::DryRun`
+        /// with the annotated simulation report without sending). Returns the new float balance.
+        pub fn top_up_float(
+            &mut self,
+            id: ScheduleId,
+            payer: [u8; 32],
+            amount: u128,
+        ) -> Result<u128, BackendError> {
+            let address = self.address_of(id)?;
+            let mut wallet = self.wallet()?;
+            let payer_id = AccountId::new(payer);
+            Self::ensure_public_role(&wallet, payer_id, "payer")?;
+            let chain = self
+                .chain_state(&wallet, address)?
+                .ok_or(BackendError::NotFound(id))?;
+            if !matches!(chain.asset, Asset::Token { .. }) {
+                return Err(BackendError::Io(
+                    vesting_core::VestingError::NoFloatSponsor.to_string(),
+                ));
+            }
+            let schedule = chain
+                .schedule
+                .ok_or_else(|| BackendError::Decode("schedule is being created".into()))?;
+            let (new_float, _) =
+                vesting_core::top_up_float(&schedule, payer, chain.float, chain.per_claim, amount)
+                    .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+            let mut accounts = vec![
+                Self::identity(&wallet, payer_id).select_program_actor_state(self.program),
+                Self::identity(&wallet, payer_id)
+                    .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(address, self.program),
+                Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID),
+            ];
+            dedup_mentions(&mut accounts);
+            let message = borsh::to_vec(&Instruction::TopUpFloat {
+                schedule: address,
+                amount,
+            })
+            .expect("borsh");
+            let programs = vec![self.program];
+            self.runtime_send_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                None,
+                i128::try_from(amount).ok().map(|v| -v),
+            )?;
+            Ok(new_float)
+        }
+
+        /// Withdraw the whole remaining fee float of schedule `id` to its creator (`caller` must
+        /// be `schedule.creator`, and the schedule must be cancelled, fully claimed, or more than
+        /// 30 days past `end`). Respects `self.dry_run` (returning `BackendError::DryRun` without
+        /// sending). Returns the withdrawn native LEZ amount.
+        pub fn withdraw_float(
+            &mut self,
+            id: ScheduleId,
+            caller: [u8; 32],
+        ) -> Result<u128, BackendError> {
+            let address = self.address_of(id)?;
+            let now = self.try_now()?;
+            let mut wallet = self.wallet()?;
+            let caller_id = AccountId::new(caller);
+            Self::ensure_public_role(&wallet, caller_id, "caller")?;
+            let chain = self
+                .chain_state(&wallet, address)?
+                .ok_or(BackendError::NotFound(id))?;
+            if !matches!(chain.asset, Asset::Token { .. }) {
+                return Err(BackendError::Io(
+                    vesting_core::VestingError::NoFloatToWithdraw.to_string(),
+                ));
+            }
+            let schedule = chain
+                .schedule
+                .ok_or_else(|| BackendError::Decode("schedule is being created".into()))?;
+            let (amount, _) = vesting_core::withdraw_float(&schedule, caller, chain.float, now)
+                .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+            let creator_id = AccountId::new(schedule.creator);
+            let mut accounts = vec![
+                Self::identity(&wallet, caller_id).select_program_actor_state(self.program),
+                Self::nosign(address, self.program),
+                Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(creator_id, NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id()),
+            ];
+            dedup_mentions(&mut accounts);
+            let message =
+                borsh::to_vec(&Instruction::WithdrawFloat { schedule: address }).expect("borsh");
+            let programs = vec![self.program];
+            self.runtime_send_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                None,
+                i128::try_from(amount).ok(),
+            )?;
+            Ok(amount)
+        }
     }
 
     fn prompt_new_wallet_password() -> Result<String, String> {
@@ -3942,6 +4047,23 @@ mod backend_impl {
             fee_payer: [u8; 32],
         ) -> Result<[u8; 32], BackendError> {
             LezBackend::create_token_account(self, owner, definition, fee_payer)
+        }
+
+        fn top_up_float(
+            &mut self,
+            id: ScheduleId,
+            payer: [u8; 32],
+            amount: u128,
+        ) -> Result<u128, BackendError> {
+            LezBackend::top_up_float(self, id, payer, amount)
+        }
+
+        fn withdraw_float(
+            &mut self,
+            id: ScheduleId,
+            caller: [u8; 32],
+        ) -> Result<u128, BackendError> {
+            LezBackend::withdraw_float(self, id, caller)
         }
     }
 
