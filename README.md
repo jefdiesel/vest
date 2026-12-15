@@ -44,7 +44,7 @@ git clone https://github.com/jefdiesel/vest.git && cd vest
 (cd miniapp && nix build .#lgx-portable)
 ```
 
-In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.0.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.0.lgx`** (the app).
+In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.1.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.1.lgx`** (the app).
 
 Vest opens straight into a working read-only view of schedules from the chain, with no wallet required. To sign transactions (creating, claiming publicly or privately, cancelling, making permanent, unlocking a milestone, or transferring), pick either signer from the top banner or **Settings → Signing**:
 
@@ -53,7 +53,7 @@ Vest opens straight into a working read-only view of schedules from the chain, w
 
 **Security trade-off:** Names Wallet keeps your keys in its own separate app and shows its own independent approval screen before signing. A LEZ wallet folder is opened directly by Vest's `vesting` core module, with confirmation shown inside Vest itself; do not use the same wallet folder in another app or CLI at the same time.
 
-Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); upcoming 0.11.0 (unreleased) notes: [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
+Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); release notes: [`CHANGES-0.11.1.md`](CHANGES-0.11.1.md), [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
 
 ### Where tokens come from and go to
 
