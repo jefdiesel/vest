@@ -30,8 +30,8 @@ This guide follows the app. The same steps are on Vest's first screen, and one c
 
 ### Loading Vest from the git repository (no other app needed)
 
-Vest `0.11.1` (`vesting` `0.10.1`) is published as release `vest-0.11.1` with downloadable `.lgx` packages
-(install `vesting_ui` first, then `vesting`); it can also be built from source as below:
+Vest `0.11.1` is published as release `vest-0.11.1` with downloadable `.lgx` packages, and the module `vesting` `0.10.2`
+as release `vest-module-0.10.2` (install `vesting_ui` first, then `vesting`); it can also be built from source as below:
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git

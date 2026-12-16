@@ -36,7 +36,7 @@ Programs and keys a user trusts today on `lez-testnet`:
 
 ### Basecamp mini-app (loads from git with no other app)
 
-You can load Vest in Basecamp directly from this git repository without installing any other app (the current release with downloadable `.lgx` packages is `vest-0.11.1`: `vesting_ui` `0.11.1` / `vesting` `0.10.1`; install `vesting_ui` first, then `vesting`):
+You can load Vest in Basecamp directly from this git repository without installing any other app (the current releases with downloadable `.lgx` packages are `vest-0.11.1` for the app, `vesting_ui` `0.11.1`, and `vest-module-0.10.2` for the module, `vesting` `0.10.2`; install `vesting_ui` first, then `vesting`):
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git && cd vest
@@ -44,7 +44,7 @@ git clone https://github.com/jefdiesel/vest.git && cd vest
 (cd miniapp && nix build .#lgx-portable)
 ```
 
-In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.1.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.1.lgx`** (the app).
+In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.2.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.1.lgx`** (the app).
 
 Vest opens straight into a working read-only view of schedules from the chain, with no wallet required. To sign transactions (creating, claiming publicly or privately, cancelling, making permanent, unlocking a milestone, or transferring), pick either signer from the top banner or **Settings → Signing**:
 
@@ -84,6 +84,7 @@ $V cancel 0
 
 - [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — **current program `Ag79c…` / `FWX7CE…`**, full CLI live round (blocks 17180–17284): create (linear, cliff+linear, milestone; native & Names token), public claim & cliff refusal, real-proof private token claim, cancel, signal, make irrevocable, transfer, separate authorities, 59-native real batch & chain/CLI batch limits, concurrent claims in one block, `show-tx` finality, and post-0.9.0 costs.
 - [`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) — **current program `Ag79c…`**, live `indexer_service` `getEvents` read-back: 269/269 events in 89 transactions across all seven event kinds (32/32 listed 2026-12-13 transactions matched, 0 missing, 0 mismatched).
+- [`docs/screenshots/`](docs/screenshots/README.md) — **current program `Ag79c…`**, Vest 0.11.1 in Basecamp 0.4.2 with Names Wallet 0.24.0 as signer: 29 screenshots of the recipient and creator views, create, cancel, milestone signal, public and real-proof private claims (pre-claim summary, privacy disclosure, Names Wallet fee sheets) and a token schedule end to end, with transaction ids.
 - [`docs/live/basecamp-wallet-folder-20261213.md`](docs/live/basecamp-wallet-folder-20261213.md) — **current program `Ag79c…`**, Vest 0.11.0 / module 0.10.0 in Basecamp 0.4.1 with a LEZ wallet folder and no Names Wallet installed: read-only start, password unlock, linear create, public claim (with fee check and 0-LEZ shortfall refusal), real-proof private claim (with disclosure and fee check), cancel, and background sends.
 - [`docs/live/testnet-041-20261206.md`](docs/live/testnet-041-20261206.md) — *(earlier program `H4BEP7…`)* every CLI operation live on the official testnet (native and token, public and real-proof private claims, refusals, dry-run costs, batch sizes).
 - [`docs/live/events-041-20261207.md`](docs/live/events-041-20261207.md) — *(earlier program `H4BEP7…`)* all 25 testnet transactions read back as events from LEZ v0.4.1's `indexer_service` (`getEvents`), 0 missing, 0 mismatched.
@@ -341,7 +342,7 @@ endpoint does not serve `getEvents` and a standalone sequencer serves none. Deta
 
 ## Mini-app and viewer
 
-- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.1`) and the
+- `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.2`) and the
   `vesting_ui` app (`0.11.1`). Without a wallet
   installed, Vest opens on a working read-only view of schedules from the chain and offers a signer
   picker in the top banner and **Settings → Signing**:
