@@ -26,4 +26,4 @@
 ## Known limits
 
 - The known limits of 0.11.0 that are not listed above as fixed still apply (see `CHANGES-0.11.0.md`).
-- Open from the security review, need a program version: a fee float cannot be topped up and can stay locked if the last claim is never made; no on-chain guard against a claim to an account that cannot sign. Open, needs an answer from LEZ: bounds on a block's timestamp.
+- Open from the security review, need a program version: a fee float cannot be topped up and can stay locked if the last claim is never made; no on-chain guard against a claim to an account that cannot sign. (V-02 block timestamp trust is closed as accepted: Vest trusts the chain's block time, like any program on LEZ; not a Vest defect; no question is open with the LEZ team.)

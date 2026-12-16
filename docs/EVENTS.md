@@ -133,14 +133,15 @@ Total size: 1 + 8 = **9 bytes**.
 
 ### 6 — `FloatToppedUp` *(program version next)*
 
-Emitted from `(S, V)` when anyone tops up a sponsored token schedule's native LEZ fee float via
-`Instruction::TopUpFloat`. `TopUpFloat` does not read the clock (like `ConfigInitialized`) and does
-not mutate `Schedule.last_time`, so this variant carries no `at` field.
+Emitted from `(S, V)` when anyone tops up an active sponsored token schedule's native LEZ fee float
+via `Instruction::TopUpFloat` (`amount >= per_claim`). `TopUpFloat` reads the clock at 1 ms to
+refuse schedules whose float is already withdrawable, without mutating `Schedule.last_time`, and
+this variant carries no `at` field. Selector: `ace921d650f07cfe`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `payer` | `AccountId` | Account that funded the native LEZ top-up. |
-| `amount` | `Amount` | Native LEZ added to the fee float (`> 0`). |
+| `amount` | `Amount` | Native LEZ added to the fee float (`>= per_claim`). |
 | `float_total` | `Amount` | Running fee float balance on the schedule after the top-up. |
 
 Total size: 1 + 32 + 16 + 16 = **65 bytes**.
@@ -148,13 +149,45 @@ Total size: 1 + 32 + 16 + 16 = **65 bytes**.
 ### 7 — `FloatWithdrawn` *(program version next)*
 
 Emitted from `(S, V)` when the schedule's creator withdraws the remaining native LEZ fee float via
-`Instruction::WithdrawFloat` (after cancellation, full claim, or more than 30 days past `end`).
+`Instruction::WithdrawFloat` (once fully claimed, cancelled with everything vested claimed, more
+than 365 days past `end` for time-based schedules or `CancelRecord.at` if cancelled with unclaimed
+vested tokens, or — for uncancelled milestone schedules — more than 365 days after
+`Schedule.last_time`). Selector: `935719c82b800577`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `recipient` | `AccountId` | Schedule creator who received the remaining fee float. |
 | `amount` | `Amount` | Native LEZ returned to the creator (whole remaining float; `float` becomes `0`). |
 | `at` | `Timestamp` | Effective time of the withdrawal (`max(now, last_time)`). |
+
+Total size: 1 + 32 + 16 + 8 = **57 bytes**.
+
+### 8 — `FloatDrawn` *(program version next)*
+
+Emitted from `(S, V)` alongside `Claimed` whenever a private token claim (`to_private: true`) draws
+a non-zero fee sponsorship `min(per_claim, float)` from the schedule's native LEZ float (P-09).
+Selector: `4e0342583ed00ce2`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `recipient` | `AccountId` | Destination address (one-time alias) credited with the native LEZ draw. |
+| `amount` | `Amount` | Native LEZ drawn from the float (`> 0`, at most `per_claim`). |
+| `float_remaining` | `Amount` | Remaining fee float balance on the schedule immediately after the draw (before any automatic end-of-schedule refund). |
+| `at` | `Timestamp` | Effective time of the claim. |
+
+Total size: 1 + 32 + 16 + 16 + 8 = **73 bytes**.
+
+### 9 — `FloatRefunded` *(program version next)*
+
+Emitted from `(S, V)` alongside `Claimed` or `Cancelled` whenever nothing more can ever be claimed
+(`claimed >= claimable_ever`) and the remaining fee float is automatically returned to the creator
+in the same transaction (P-09). Selector: `74ca136cae293329`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `recipient` | `AccountId` | Schedule creator who received the automatic float refund. |
+| `amount` | `Amount` | Native LEZ automatically returned to the creator (`float` becomes `0`). |
+| `at` | `Timestamp` | Effective time of the operation that triggered the refund. |
 
 Total size: 1 + 32 + 16 + 8 = **57 bytes**.
 

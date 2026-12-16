@@ -1087,6 +1087,30 @@ fn confirm_create(
     )
 }
 
+fn confirm_float_top_up(
+    used_lns_name: bool,
+    yes: bool,
+    interactive: bool,
+    prompt: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if interactive {
+        return prompt();
+    }
+    if used_lns_name {
+        return Err(
+            "refusing to top up fee float with an LNS name non-interactively without --yes; verify the resolved address, payer, and creator withdrawal terms above and re-run with --yes"
+                .into(),
+        );
+    }
+    Err(
+        "refusing to top up fee float non-interactively without --yes; review the summary above (including who pays and who can withdraw the float and when) and re-run with --yes"
+            .into(),
+    )
+}
+
 fn confirm_disclosure(
     disclosure: &str,
     interactive: bool,
@@ -1202,7 +1226,7 @@ fn run<B: Backend>(
             for item in items {
                 params.push(item.into_params_with(&mut |text| ctx.resolve_text(text))?);
             }
-            vesting_sdk::check_token_batch_limit(&params).map_err(|e| e.message())?;
+            vesting_sdk::check_batch_limits(&params).map_err(|e| e.message())?;
             for item in &params {
                 vesting_sdk::lez::check_sink_beneficiary(
                     item.beneficiary,
@@ -1599,12 +1623,41 @@ fn run<B: Backend>(
             schedule,
             amount,
             payer,
+            yes,
         } => {
             let state = load(backend, *schedule)?;
-            let payer = match payer {
-                Some(account) => ctx.resolve_public_role(account, "--payer")?,
-                None => state.creator,
-            };
+            let payer = ctx.resolve_public_role(payer, "--payer")?;
+            if *amount == 0 {
+                return Err(core_error(VestingError::ZeroFloatAmount));
+            }
+            if state.token == [0u8; 32] {
+                return Err(core_error(VestingError::NoFloatSponsor));
+            }
+            if state.cancelled.is_some() {
+                return Err(core_error(VestingError::FloatTopUpCancelled));
+            }
+            if state.claimed >= state.total {
+                return Err(core_error(VestingError::FloatTopUpFullyClaimed));
+            }
+            if vesting_core::can_withdraw_float(&state, now) {
+                return Err(core_error(VestingError::FloatTopUpAlreadyWithdrawable));
+            }
+            println!(
+                "{}",
+                render::float_top_up_summary(*schedule, &state, &payer, *amount, |id| {
+                    ctx.display_full(id)
+                })
+            );
+            if !cli.dry_run
+                && !confirm_float_top_up(
+                    ctx.has_resolved_names(),
+                    *yes,
+                    stdin_is_interactive(),
+                    confirm_prompt,
+                )?
+            {
+                return Ok(vec!["cancelled: no fee float top-up was sent".to_string()]);
+            }
             match backend.top_up_float(*schedule, payer, *amount) {
                 Ok(new_float) => Ok(vec![
                     format!(
@@ -1613,6 +1666,11 @@ fn run<B: Backend>(
                     ),
                     format!("payer: {}", ctx.display(&payer)),
                     format!("float total: {} LEZ", new_float),
+                    format!(
+                        "unused float returns to creator {} ({})",
+                        ctx.display_full(&state.creator),
+                        render::float_withdraw_when(&state)
+                    ),
                 ]),
                 Err(vesting_sdk::BackendError::DryRun(report)) => Ok(dry_run_lines(report)),
                 Err(error) => Err(format_backend_error(&error)),
@@ -3464,7 +3522,51 @@ mod tests {
         let out = execute(&create_cmd).unwrap();
         assert!(out[0].contains("created schedule 0"), "{out:?}");
 
-        // Dry run of float-top-up reports dry run and does not mutate float.
+        // P-03: omitting --payer is rejected by CLI argument parser (never defaults silently to creator).
+        let missing_payer = Cli::try_parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "float-top-up",
+            "0",
+            "500",
+            "--yes",
+        ]);
+        assert!(
+            missing_payer.is_err(),
+            "float-top-up must require --payer explicitly"
+        );
+
+        // P-03: non-interactive float-top-up without --yes is refused after printing summary.
+        let no_yes = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "float-top-up",
+            "0",
+            "500",
+            "--payer",
+            &payer,
+        ]);
+        let err = execute(&no_yes).unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+
+        // Summary text names the payer, non-refundability, creator, and withdrawal timing.
+        let loaded = JsonFileBackend::open(&state, Some(now_ms))
+            .unwrap()
+            .load(0)
+            .unwrap();
+        let summary = render::float_top_up_summary(0, &loaded, &[0x33u8; 32], 500, names::base58);
+        assert!(summary.contains(&payer), "{summary}");
+        assert!(summary.contains(&creator), "{summary}");
+        assert!(summary.contains("Not refundable to the payer"), "{summary}");
+        assert!(summary.contains("365 days after end"), "{summary}");
+
+        // Dry run of float-top-up succeeds without --yes and does not mutate float.
         let dry_top_up = Cli::parse_from([
             "vesting",
             "--state",
@@ -3484,7 +3586,7 @@ mod tests {
         assert!(out[0].contains("dry run"), "{out:?}");
         assert!(out[1].contains("float 1500"), "{out:?}");
 
-        // Real float-top-up by third-party payer increases float from 1000 -> 1500.
+        // Real float-top-up by third-party payer with --yes increases float from 1000 -> 1500.
         let real_top_up = Cli::parse_from([
             "vesting",
             "--state",
@@ -3498,10 +3600,12 @@ mod tests {
             "500",
             "--payer",
             &payer,
+            "--yes",
         ]);
         let out = execute(&real_top_up).unwrap();
         assert!(out[0].contains("topped up fee float"), "{out:?}");
         assert!(out[2].contains("1500 LEZ"), "{out:?}");
+        assert!(out[3].contains(&creator), "{out:?}");
 
         // Zero amount top-up is refused (code 26).
         let zero_top_up = Cli::parse_from([
@@ -3515,11 +3619,85 @@ mod tests {
             "float-top-up",
             "0",
             "0",
+            "--payer",
+            &payer,
+            "--yes",
         ]);
         let err = execute(&zero_top_up).unwrap_err();
-        assert!(err.contains("vesting error 26"), "{err}");
+        assert!(err.contains("code 26"), "{err}");
 
-        // Withdraw before cancel / 30d past end is refused (code 30).
+        // P-02: dust top-up below per_claim (300) is refused (code 33).
+        let dust_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "float-top-up",
+            "0",
+            "100",
+            "--payer",
+            &payer,
+            "--yes",
+        ]);
+        let err = execute(&dust_top_up).unwrap_err();
+        assert!(err.contains("vesting error 33"), "{err}");
+
+        // Owner's P-01 rule: 30 days + 1 ms past end is NOT withdrawable yet (30-day rule removed);
+        // top-up succeeds at end + 30d + 1 and exact end + 365d, and refuses at end + 365d + 1 (code 36).
+        let after_30d = (end_ms + 30 * 24 * 60 * 60 * 1_000 + 1).to_string();
+        let early_withdraw_30d = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &after_30d,
+            "float-withdraw",
+            "0",
+        ]);
+        let err = execute(&early_withdraw_30d).unwrap_err();
+        assert!(err.contains("vesting error 30"), "{err}");
+
+        // P-03 + P-01: top-up past 365-day delay (float already withdrawable) is refused before building (code 36).
+        let exact_delay = (end_ms + vesting_core::FLOAT_WITHDRAW_DELAY_MS).to_string();
+        let at_delay_withdraw = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &exact_delay,
+            "float-withdraw",
+            "0",
+        ]);
+        let err = execute(&at_delay_withdraw).unwrap_err();
+        assert!(err.contains("vesting error 30"), "{err}");
+
+        let after_delay = (end_ms + vesting_core::FLOAT_WITHDRAW_DELAY_MS + 1).to_string();
+        let past_delay_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &after_delay,
+            "float-top-up",
+            "0",
+            "500",
+            "--payer",
+            &payer,
+            "--yes",
+        ]);
+        let err = execute(&past_delay_top_up).unwrap_err();
+        assert!(err.contains("code 36"), "{err}");
+
+        // Withdraw before 365d past end is refused (code 30).
         let early_withdraw = Cli::parse_from([
             "vesting",
             "--state",
@@ -3535,7 +3713,6 @@ mod tests {
         assert!(err.contains("vesting error 30"), "{err}");
 
         // Withdraw by non-creator is refused (code 28).
-        let after_grace = (end_ms + vesting_core::FLOAT_WITHDRAW_GRACE_MS + 1).to_string();
         let non_creator_withdraw = Cli::parse_from([
             "vesting",
             "--state",
@@ -3543,7 +3720,7 @@ mod tests {
             "--names",
             names_path.to_str().unwrap(),
             "--now",
-            &after_grace,
+            &after_delay,
             "float-withdraw",
             "0",
             "--as-account",
@@ -3552,7 +3729,7 @@ mod tests {
         let err = execute(&non_creator_withdraw).unwrap_err();
         assert!(err.contains("vesting error 28"), "{err}");
 
-        // Dry run of float-withdraw after 30d grace reports dry run and leaves float intact.
+        // Dry run of float-withdraw after 365d delay reports dry run and leaves float intact.
         let dry_withdraw = Cli::parse_from([
             "vesting",
             "--state",
@@ -3560,7 +3737,7 @@ mod tests {
             "--names",
             names_path.to_str().unwrap(),
             "--now",
-            &after_grace,
+            &after_delay,
             "--dry-run",
             "float-withdraw",
             "0",
@@ -3577,7 +3754,7 @@ mod tests {
             "--names",
             names_path.to_str().unwrap(),
             "--now",
-            &after_grace,
+            &after_delay,
             "float-withdraw",
             "0",
         ]);
@@ -3588,5 +3765,36 @@ mod tests {
         // Second float-withdraw is refused (code 29).
         let err = execute(&real_withdraw).unwrap_err();
         assert!(err.contains("vesting error 29"), "{err}");
+
+        // P-03: top-up on a cancelled schedule is refused (code 34).
+        let cancel_cmd = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "cancel",
+            "0",
+        ]);
+        execute(&cancel_cmd).unwrap();
+        let cancelled_top_up = Cli::parse_from([
+            "vesting",
+            "--state",
+            state.to_str().unwrap(),
+            "--names",
+            names_path.to_str().unwrap(),
+            "--now",
+            &now_str,
+            "float-top-up",
+            "0",
+            "500",
+            "--payer",
+            &payer,
+            "--yes",
+        ]);
+        let err = execute(&cancelled_top_up).unwrap_err();
+        assert!(err.contains("code 34"), "{err}");
     }
 }

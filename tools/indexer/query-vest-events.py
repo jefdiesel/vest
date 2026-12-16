@@ -72,8 +72,18 @@ def parse_args(argv=None):
 URL = "http://127.0.0.1:8779"
 TXS = list(DEFAULT_TX_LISTS)
 VEST = default_program_id()
-VARIANTS = ["Created", "Claimed", "Cancelled", "MilestoneSignalled",
-            "BeneficiaryTransferred", "MadeIrrevocable"]
+VARIANTS = [
+    "Created",
+    "Claimed",
+    "Cancelled",
+    "MilestoneSignalled",
+    "BeneficiaryTransferred",
+    "MadeIrrevocable",
+    "FloatToppedUp",
+    "FloatWithdrawn",
+    "FloatDrawn",
+    "FloatRefunded",
+]
 CONFIG_INITIALIZED = "ConfigInitialized"
 ALL_EVENTS = VARIANTS + [CONFIG_INITIALIZED]
 SELECTORS = {hashlib.sha256(f"vesting::{v}".encode()).hexdigest()[:16]: v for v in ALL_EVENTS}
@@ -138,16 +148,29 @@ def decode(data, selector=None):
         else:
             n = r.u32(); out["schedule_kind"] = dict(type="Milestone", tranches=[r.u128() for _ in range(n)])
         out.update(cancelable=bool(r.u8()), transferable=bool(r.u8()),
-                   cancel_authority=r.acc(), milestone_authority=r.acc())
+                   cancel_authority=r.acc(), milestone_authority=r.acc(), at=ts(r.u64()))
     elif kind == "Claimed":
-        out.update(amount=r.u128(), to_private=bool(r.u8()), claimed_total=r.u128())
+        out.update(amount=r.u128(), to_private=bool(r.u8()), claimed_total=r.u128(), at=ts(r.u64()))
     elif kind == "Cancelled":
-        out.update(vested_at_cancel=r.u128(), refund=r.u128())
+        out.update(vested_at_cancel=r.u128(), refund=r.u128(), at=ts(r.u64()))
     elif kind == "MilestoneSignalled":
-        out.update(index=r.u16(), amount=r.u128())
+        out.update(index=r.u16(), amount=r.u128(), at=ts(r.u64()))
     elif kind == "BeneficiaryTransferred":
-        out.update(old=r.acc(), new=r.acc())
-    out["at"] = ts(r.u64())
+        out.update(old=r.acc(), new=r.acc(), at=ts(r.u64()))
+    elif kind == "MadeIrrevocable":
+        out["at"] = ts(r.u64())
+    elif kind == "FloatToppedUp":
+        out.update(payer=r.acc(), amount=r.u128(), float_total=r.u128())
+    elif kind == "FloatWithdrawn":
+        out.update(recipient=r.acc(), amount=r.u128(), at=ts(r.u64()))
+    elif kind == "FloatDrawn":
+        out.update(recipient=r.acc(), amount=r.u128(), float_remaining=r.u128(), at=ts(r.u64()))
+    elif kind == "FloatRefunded":
+        out.update(recipient=r.acc(), amount=r.u128(), at=ts(r.u64()))
+    else:
+        # Unknown future variant: skip the remaining tail instead of misreading `at`.
+        out["unknown_bytes"] = len(data) - r.i
+        r.i = len(data)
     if r.i != len(data): out["trailing_bytes"] = len(data) - r.i
     return out
 

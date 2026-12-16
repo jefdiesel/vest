@@ -18,6 +18,8 @@ pub enum SdkError {
     },
     /// A batch containing token schedules exceeds [`crate::MAX_TOKEN_BATCH`].
     TokenBatchTooLarge { count: usize, max: usize },
+    /// A batch of schedules exceeds the client-side native ceiling [`crate::MAX_NATIVE_BATCH`].
+    NativeBatchTooLarge { count: usize, max: usize },
 }
 
 impl SdkError {
@@ -29,6 +31,7 @@ impl SdkError {
             SdkError::TargetNotPrivate { .. } => 1001,
             SdkError::NonCanonicalTokenProgram { .. } => 1002,
             SdkError::TokenBatchTooLarge { .. } => 1003,
+            SdkError::NativeBatchTooLarge { .. } => 1004,
         }
     }
 
@@ -52,6 +55,7 @@ impl SdkError {
                 ),
             },
             SdkError::TokenBatchTooLarge { .. } => crate::MAX_TOKEN_BATCH_MSG.to_string(),
+            SdkError::NativeBatchTooLarge { .. } => crate::MAX_NATIVE_BATCH_MSG.to_string(),
         }
     }
 }

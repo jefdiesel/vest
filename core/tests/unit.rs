@@ -440,13 +440,13 @@ fn batch_reports_the_first_bad_index() {
     assert_eq!(states.len(), 2);
     assert_eq!(events.len(), 2);
     assert!(states.iter().all(|s| s.last_time == 7));
-    assert_eq!(MAX_BATCH, 120);
+    assert_eq!(MAX_BATCH, 140);
     let at_limit = vec![good.clone(); MAX_BATCH];
-    assert_eq!(create_batch(at_limit, 0).unwrap().0.len(), 120);
+    assert_eq!(create_batch(at_limit, 0).unwrap().0.len(), 140);
     let too_many = vec![good; MAX_BATCH + 1];
     let err = create_batch(too_many, 0).unwrap_err();
     assert_eq!(err.code(), 7);
-    assert!(err.message().contains("120"));
+    assert!(err.message().contains("140"));
 }
 
 #[test]
@@ -503,6 +503,17 @@ fn borsh_roundtrips_state_and_events() {
             recipient: A,
             amount: 650,
             at: 10,
+        },
+        Event::FloatDrawn {
+            recipient: B,
+            amount: 300,
+            float_remaining: 700,
+            at: 11,
+        },
+        Event::FloatRefunded {
+            recipient: A,
+            amount: 400,
+            at: 12,
         },
     ];
     for event in events {
@@ -580,6 +591,13 @@ fn error_codes_are_stable_and_messages_are_actionable() {
         VestingError::FloatNotWithdrawable,
         VestingError::SinkBeneficiary,
         VestingError::SinkDestination,
+        VestingError::FloatTopUpBelowPerClaim {
+            amount: 1,
+            per_claim: 100,
+        },
+        VestingError::FloatTopUpCancelled,
+        VestingError::FloatTopUpFullyClaimed,
+        VestingError::FloatTopUpAlreadyWithdrawable,
     ];
     let mut codes: Vec<u32> = errors.iter().map(|e| e.code()).collect();
     codes.sort_unstable();
@@ -621,8 +639,8 @@ fn next_unlock_waits_for_claimable_to_grow_not_t_plus_one() {
 #[test]
 fn float_top_up_rules_and_refusals() {
     let state = linear(1_000, 1_000, 11_000);
-    // Anyone (even stranger D) may top up when per_claim > 0 and amount > 0.
-    let (new_float, ev) = top_up_float(&state, D, 200, 100, 500).unwrap();
+    // Anyone (even stranger D) may top up when per_claim > 0, amount >= per_claim, and active.
+    let (new_float, ev) = top_up_float(&state, D, 200, 100, 500, 5_000).unwrap();
     assert_eq!(new_float, 700);
     assert_eq!(
         ev,
@@ -632,47 +650,139 @@ fn float_top_up_rules_and_refusals() {
             float_total: 700,
         }
     );
+    // Exact boundary amount == per_claim succeeds.
+    assert_eq!(top_up_float(&state, D, 0, 100, 100, 5_000).unwrap().0, 100);
 
     // Zero amount is refused (code 26).
     assert_eq!(
-        top_up_float(&state, D, 200, 100, 0).unwrap_err(),
+        top_up_float(&state, D, 200, 100, 0, 5_000).unwrap_err(),
         VestingError::ZeroFloatAmount
     );
-    assert_eq!(top_up_float(&state, D, 200, 100, 0).unwrap_err().code(), 26);
+    assert_eq!(
+        top_up_float(&state, D, 200, 100, 0, 5_000)
+            .unwrap_err()
+            .code(),
+        26
+    );
 
     // Schedule without a float (per_claim == 0) is refused (code 27).
     assert_eq!(
-        top_up_float(&state, D, 0, 0, 500).unwrap_err(),
+        top_up_float(&state, D, 0, 0, 500, 5_000).unwrap_err(),
         VestingError::NoFloatSponsor
     );
-    assert_eq!(top_up_float(&state, D, 0, 0, 500).unwrap_err().code(), 27);
+    assert_eq!(
+        top_up_float(&state, D, 0, 0, 500, 5_000)
+            .unwrap_err()
+            .code(),
+        27
+    );
+
+    // Dust top-up below per_claim is refused (P-02, code 33).
+    assert_eq!(
+        top_up_float(&state, D, 0, 100, 1, 5_000).unwrap_err(),
+        VestingError::FloatTopUpBelowPerClaim {
+            amount: 1,
+            per_claim: 100,
+        }
+    );
+    assert_eq!(
+        top_up_float(&state, D, 0, 100, 99, 5_000)
+            .unwrap_err()
+            .code(),
+        33
+    );
+
+    // Cancelled schedule is refused (P-03, code 34).
+    let (cancelled, _, _) = cancel(&state, A, 6_000).unwrap();
+    assert_eq!(
+        top_up_float(&cancelled, D, 200, 100, 500, 6_100).unwrap_err(),
+        VestingError::FloatTopUpCancelled
+    );
+    assert_eq!(
+        top_up_float(&cancelled, D, 200, 100, 500, 6_100)
+            .unwrap_err()
+            .code(),
+        34
+    );
+
+    // Fully claimed schedule is refused (P-03, code 35).
+    let (claimed, _, _) = claim(&state, B, 11_000, false).unwrap();
+    assert_eq!(
+        top_up_float(&claimed, D, 0, 100, 500, 11_100).unwrap_err(),
+        VestingError::FloatTopUpFullyClaimed
+    );
+    assert_eq!(
+        top_up_float(&claimed, D, 0, 100, 500, 11_100)
+            .unwrap_err()
+            .code(),
+        35
+    );
+
+    // Schedule whose float is already withdrawable (> 365d past end) is refused (P-01 + P-03, code 36).
+    let exact_30d = 11_000 + 30 * 24 * 60 * 60 * 1_000;
+    let exact_365d_end = 11_000 + FLOAT_WITHDRAW_DELAY_MS;
+    assert!(top_up_float(&state, D, 200, 100, 500, exact_30d + 1).is_ok());
+    assert!(top_up_float(&state, D, 200, 100, 500, exact_365d_end).is_ok());
+    assert_eq!(
+        top_up_float(&state, D, 200, 100, 500, exact_365d_end + 1).unwrap_err(),
+        VestingError::FloatTopUpAlreadyWithdrawable
+    );
+    assert_eq!(
+        top_up_float(&state, D, 200, 100, 500, exact_365d_end + 1)
+            .unwrap_err()
+            .code(),
+        36
+    );
+
+    // CliffLinear obeys the exact same 365-day rule past `end` for TopUpFloat.
+    let cliff = cliff_linear(1_000, 1_000, 5_000, 11_000);
+    assert!(top_up_float(&cliff, D, 200, 100, 500, exact_365d_end).is_ok());
+    assert_eq!(
+        top_up_float(&cliff, D, 200, 100, 500, exact_365d_end + 1).unwrap_err(),
+        VestingError::FloatTopUpAlreadyWithdrawable
+    );
+
+    // Milestone schedule past 365 days of inactivity is also refused (P-03 + P-09, code 36).
+    let ms = milestone(vec![400, 600]);
+    let exact_365d_ms = ms.last_time + FLOAT_WITHDRAW_DELAY_MS;
+    assert!(top_up_float(&ms, D, 200, 100, 500, exact_365d_ms).is_ok());
+    assert_eq!(
+        top_up_float(&ms, D, 200, 100, 500, exact_365d_ms + 1).unwrap_err(),
+        VestingError::FloatTopUpAlreadyWithdrawable
+    );
 
     // Overflow is refused (code 22).
     assert_eq!(
-        top_up_float(&state, D, u128::MAX - 5, 100, 6).unwrap_err(),
+        top_up_float(&state, D, u128::MAX - 100, 100, 101, 5_000).unwrap_err(),
         VestingError::ArithmeticOverflow
     );
 
     // Wrong version is refused (code 23).
     let mut bad = state.clone();
     bad.version = 99;
-    assert_eq!(top_up_float(&bad, D, 0, 100, 10).unwrap_err().code(), 23);
+    assert_eq!(
+        top_up_float(&bad, D, 0, 100, 100, 5_000)
+            .unwrap_err()
+            .code(),
+        23
+    );
 }
 
 #[test]
 fn float_withdraw_rules_eligibility_and_refusals() {
-    assert_eq!(FLOAT_WITHDRAW_GRACE_MS, 30 * 24 * 60 * 60 * 1_000);
+    assert_eq!(FLOAT_WITHDRAW_DELAY_MS, 365 * 24 * 60 * 60 * 1_000);
 
     let state = linear(1_000, 1_000, 11_000);
-    let exact_30d = 11_000 + FLOAT_WITHDRAW_GRACE_MS;
+    let exact_30d = 11_000 + 30 * 24 * 60 * 60 * 1_000;
+    let exact_365d = 11_000 + FLOAT_WITHDRAW_DELAY_MS;
 
     // Non-creator (beneficiary, stranger) refused (code 28).
     assert_eq!(
-        withdraw_float(&state, B, 500, exact_30d + 1).unwrap_err(),
+        withdraw_float(&state, B, 500, exact_365d + 1).unwrap_err(),
         VestingError::NotCreator
     );
     assert_eq!(
-        withdraw_float(&state, D, 500, exact_30d + 1)
+        withdraw_float(&state, D, 500, exact_365d + 1)
             .unwrap_err()
             .code(),
         28
@@ -680,56 +790,98 @@ fn float_withdraw_rules_eligibility_and_refusals() {
 
     // Zero float refused (code 29).
     assert_eq!(
-        withdraw_float(&state, A, 0, exact_30d + 1).unwrap_err(),
+        withdraw_float(&state, A, 0, exact_365d + 1).unwrap_err(),
         VestingError::NoFloatToWithdraw
     );
 
-    // Before end and at exact 30-day boundary refused (code 30).
+    // Bullet 3 (Linear): before end, at 30d + 1ms, and at exact 365-day boundary refused (code 30).
     assert!(!can_withdraw_float(&state, 5_000));
     assert!(!can_withdraw_float(&state, 11_000));
-    assert!(!can_withdraw_float(&state, exact_30d));
+    assert!(!can_withdraw_float(&state, exact_30d + 1));
+    assert!(!can_withdraw_float(&state, exact_365d));
     assert_eq!(
-        withdraw_float(&state, A, 500, exact_30d).unwrap_err(),
+        withdraw_float(&state, A, 500, exact_365d).unwrap_err(),
         VestingError::FloatNotWithdrawable
     );
 
-    // Strictly more than 30 days past end succeeds.
-    assert!(can_withdraw_float(&state, exact_30d + 1));
-    let (amt, ev) = withdraw_float(&state, A, 500, exact_30d + 1).unwrap();
+    // Strictly more than 365 days past end succeeds, whatever is unclaimed.
+    assert!(can_withdraw_float(&state, exact_365d + 1));
+    let (amt, ev) = withdraw_float(&state, A, 500, exact_365d + 1).unwrap();
     assert_eq!(amt, 500);
     assert_eq!(
         ev,
         Event::FloatWithdrawn {
             recipient: A,
             amount: 500,
-            at: exact_30d + 1,
+            at: exact_365d + 1,
         }
     );
 
-    // CliffLinear obeys the exact same 30-day rule past `end`.
+    // Bullet 3 (CliffLinear): obeys the exact same 365-day rule past `end`.
     let cliff = cliff_linear(1_000, 1_000, 5_000, 11_000);
-    assert!(!can_withdraw_float(&cliff, exact_30d));
-    assert!(can_withdraw_float(&cliff, exact_30d + 1));
+    assert!(!can_withdraw_float(&cliff, exact_30d + 1));
+    assert!(!can_withdraw_float(&cliff, exact_365d));
+    assert!(can_withdraw_float(&cliff, exact_365d + 1));
 
     // Overflow-safe when end == u64::MAX.
     let far = linear(1_000, 0, u64::MAX);
     assert!(!can_withdraw_float(&far, u64::MAX));
 
-    // Cancelled schedule allows immediate withdrawal even with unclaimed vested tokens.
+    // Bullet 1 (fully claimed): just before (claimed < total) refused; at claimed == total allowed.
+    let (part_claimed, _, _) = claim(&state, B, 10_990, false).unwrap();
+    assert!(part_claimed.claimed < part_claimed.total);
+    assert!(!can_withdraw_float(&part_claimed, 11_000));
+    assert!(!can_withdraw_float(&part_claimed, exact_365d));
+    let (claimed, _, _) = claim(&part_claimed, B, 11_000, false).unwrap();
+    assert_eq!(claimed.claimed, claimed.total);
+    assert!(can_withdraw_float(&claimed, 11_000));
+    assert_eq!(withdraw_float(&claimed, A, 500, 11_000).unwrap().0, 500);
+
+    // Bullet 2 & Bullet 4 (cancelled with unclaimed vested tokens vs claimed):
+    // Cancelled at t = 6_000 -> 500 vested, 0 claimed -> REFUSED immediately and up to cancel.at + 365d.
     let (cancelled, _, _) = cancel(&state, A, 6_000).unwrap();
-    assert!(can_withdraw_float(&cancelled, 6_000));
-    let (amt, ev) = withdraw_float(&cancelled, A, 500, 6_000).unwrap();
+    let exact_cancel_365d = 6_000 + FLOAT_WITHDRAW_DELAY_MS;
+    assert!(!can_withdraw_float(&cancelled, 6_000));
+    assert!(!can_withdraw_float(
+        &cancelled,
+        6_000 + 30 * 24 * 60 * 60 * 1_000 + 1
+    ));
+    assert!(!can_withdraw_float(&cancelled, exact_cancel_365d));
+    assert_eq!(
+        withdraw_float(&cancelled, A, 500, exact_cancel_365d).unwrap_err(),
+        VestingError::FloatNotWithdrawable
+    );
+    // Strictly > 365 days after cancel.at (even though < end + 365d) -> ALLOWED!
+    assert!(exact_cancel_365d + 1 < exact_365d);
+    assert!(can_withdraw_float(&cancelled, exact_cancel_365d + 1));
+    let (amt, ev) = withdraw_float(&cancelled, A, 500, exact_cancel_365d + 1).unwrap();
     assert_eq!(amt, 500);
     assert_eq!(
         ev,
         Event::FloatWithdrawn {
             recipient: A,
             amount: 500,
-            at: 6_000,
+            at: exact_cancel_365d + 1,
         }
     );
 
-    // Separate cancel_authority cannot withdraw float — only creator A can.
+    // Bullet 2: once beneficiary claims everything vested at cancellation, immediately ALLOWED!
+    let (cancelled_claimed, _, _) = claim(&cancelled, B, 6_100, false).unwrap();
+    assert!(can_withdraw_float(&cancelled_claimed, 6_100));
+    assert_eq!(
+        withdraw_float(&cancelled_claimed, A, 500, 6_100).unwrap().0,
+        500
+    );
+
+    // Bullet 2: cancelled before start (vested_at_cancel == 0 == claimed) -> immediately ALLOWED!
+    let (cancelled_zero, _, _) = cancel(&state, A, 1_000).unwrap();
+    assert!(can_withdraw_float(&cancelled_zero, 1_000));
+    assert_eq!(
+        withdraw_float(&cancelled_zero, A, 500, 1_000).unwrap().0,
+        500
+    );
+
+    // Separate cancel_authority cannot withdraw float — only creator A can (once eligible).
     let custom = create(
         CreateParams {
             cancel_authority: Some(C),
@@ -741,32 +893,71 @@ fn float_withdraw_rules_eligibility_and_refusals() {
     .0;
     let (cancelled_by_c, _, _) = cancel(&custom, C, 6_000).unwrap();
     assert_eq!(
-        withdraw_float(&cancelled_by_c, C, 500, 6_000).unwrap_err(),
+        withdraw_float(&cancelled_by_c, C, 500, exact_cancel_365d + 1).unwrap_err(),
         VestingError::NotCreator
     );
     assert_eq!(
-        withdraw_float(&cancelled_by_c, A, 500, 6_000).unwrap().0,
+        withdraw_float(&cancelled_by_c, A, 500, exact_cancel_365d).unwrap_err(),
+        VestingError::FloatNotWithdrawable
+    );
+    assert_eq!(
+        withdraw_float(&cancelled_by_c, A, 500, exact_cancel_365d + 1)
+            .unwrap()
+            .0,
         500
     );
 
-    // Fully claimed schedule allows immediate withdrawal.
-    let (claimed, _, _) = claim(&state, B, 11_000, false).unwrap();
-    assert!(can_withdraw_float(&claimed, 11_000));
-    assert_eq!(withdraw_float(&claimed, A, 500, 11_000).unwrap().0, 500);
-
-    // Milestone schedule has no end time: not withdrawable by elapsed time, only by cancel or full claim.
+    // Bullet 5 (Milestone schedules): fully claimed, cancelled with everything vested claimed,
+    // cancelled with unclaimed vested after > 365d from cancel.at, or uncancelled after > 365d
+    // from last_time.
     let ms = milestone(vec![400, 600]);
-    assert!(!can_withdraw_float(&ms, u64::MAX));
+    let exact_ms_365d = ms.last_time + FLOAT_WITHDRAW_DELAY_MS;
+    assert!(!can_withdraw_float(&ms, exact_ms_365d));
     assert_eq!(
-        withdraw_float(&ms, A, 500, u64::MAX).unwrap_err(),
+        withdraw_float(&ms, A, 500, exact_ms_365d).unwrap_err(),
         VestingError::FloatNotWithdrawable
     );
-    let (ms_cancelled, _, _) = cancel(&ms, A, 100).unwrap();
-    assert!(can_withdraw_float(&ms_cancelled, 100));
-    let (ms_sig1, _, _) = signal_milestone(&ms, A, 0, 100).unwrap();
-    let (ms_sig2, _, _) = signal_milestone(&ms_sig1, A, 1, 200).unwrap();
-    let (ms_claimed, _, _) = claim(&ms_sig2, B, 200, false).unwrap();
-    assert!(can_withdraw_float(&ms_claimed, 200));
+    assert!(can_withdraw_float(&ms, exact_ms_365d + 1));
+    assert_eq!(
+        withdraw_float(&ms, A, 500, exact_ms_365d + 1).unwrap().0,
+        500
+    );
+    // Signalling a tranche advances `last_time`, resetting the 365-day inactivity window.
+    let (ms_sig1, _, _) = signal_milestone(&ms, A, 0, 1_000).unwrap();
+    assert!(!can_withdraw_float(&ms_sig1, exact_ms_365d + 1));
+    assert!(!can_withdraw_float(
+        &ms_sig1,
+        1_000 + FLOAT_WITHDRAW_DELAY_MS
+    ));
+    assert!(can_withdraw_float(
+        &ms_sig1,
+        1_000 + FLOAT_WITHDRAW_DELAY_MS + 1
+    ));
+    // Overflow-safe when last_time == u64::MAX.
+    let mut far_ms = ms.clone();
+    far_ms.last_time = u64::MAX;
+    assert!(!can_withdraw_float(&far_ms, u64::MAX));
+    // Milestone cancelled with 0 vested (nothing signalled): immediately withdrawable.
+    let (ms_cancelled_zero, _, _) = cancel(&ms, A, 100).unwrap();
+    assert!(can_withdraw_float(&ms_cancelled_zero, 100));
+    // Milestone cancelled with signalled-but-unclaimed tranche 0: refused until > 365d after cancel.at!
+    let (ms_cancelled_unclaimed, _, _) = cancel(&ms_sig1, A, 2_000).unwrap();
+    assert!(!can_withdraw_float(&ms_cancelled_unclaimed, 2_000));
+    assert!(!can_withdraw_float(
+        &ms_cancelled_unclaimed,
+        2_000 + FLOAT_WITHDRAW_DELAY_MS
+    ));
+    assert!(can_withdraw_float(
+        &ms_cancelled_unclaimed,
+        2_000 + FLOAT_WITHDRAW_DELAY_MS + 1
+    ));
+    // Once that cancelled milestone's vested tranche is claimed: immediately withdrawable.
+    let (ms_cancelled_claimed, _, _) = claim(&ms_cancelled_unclaimed, B, 2_100, false).unwrap();
+    assert!(can_withdraw_float(&ms_cancelled_claimed, 2_100));
+    // Milestone fully claimed: immediately withdrawable.
+    let (ms_sig2, _, _) = signal_milestone(&ms_sig1, A, 1, 2_000).unwrap();
+    let (ms_claimed, _, _) = claim(&ms_sig2, B, 2_000, false).unwrap();
+    assert!(can_withdraw_float(&ms_claimed, 2_000));
 }
 
 #[test]

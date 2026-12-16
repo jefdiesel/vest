@@ -44,9 +44,9 @@
 use std::collections::BTreeSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use vesting_core::{AccountId, Amount, ScheduleKind, MAX_BATCH};
+use vesting_core::{AccountId, Amount, ScheduleKind};
 
-use crate::{SdkError, MAX_TOKEN_BATCH};
+use crate::{SdkError, MAX_NATIVE_BATCH, MAX_TOKEN_BATCH};
 
 /// Asset escrowed by a composed schedule. Mirrors `vesting_program::Asset` byte-for-byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -233,6 +233,15 @@ pub fn build_top_up_float_plan_with_addresses(
             role: "schedule native fee float (S, native)",
         },
     );
+    push_unique_actor(
+        &mut accounts,
+        ActorEntry {
+            account: addrs.clock_account,
+            program: addrs.clock_program,
+            signs: false,
+            role: "LEZ clock actor",
+        },
+    );
     Ok(FloatCallPlan {
         target,
         message,
@@ -307,7 +316,8 @@ pub fn build_withdraw_float_plan_with_addresses(
 ///
 /// Checks:
 /// - non-empty batch;
-/// - native ceiling `MAX_BATCH` (120) and token ceiling `MAX_TOKEN_BATCH` (60);
+/// - client-side native ceiling `MAX_NATIVE_BATCH` (120) and token ceiling `MAX_TOKEN_BATCH` (60)
+///   (the on-chain bound `vesting_core::MAX_BATCH` stays 140);
 /// - non-zero token definition id;
 /// - single token program across the batch (no mixing token programs);
 /// - no `sponsor` on native schedules;
@@ -316,11 +326,6 @@ pub fn validate_create_batch(schedules: &[ComposeSchedule]) -> Result<(), SdkErr
     if schedules.is_empty() {
         return Err(SdkError::Backend("vesting create batch is empty".into()));
     }
-    if schedules.len() > MAX_BATCH {
-        return Err(SdkError::Core(vesting_core::VestingError::BatchTooLarge {
-            len: schedules.len(),
-        }));
-    }
     let has_token = schedules
         .iter()
         .any(|s| matches!(s.asset, ComposeAsset::Token { .. }));
@@ -328,6 +333,12 @@ pub fn validate_create_batch(schedules: &[ComposeSchedule]) -> Result<(), SdkErr
         return Err(SdkError::TokenBatchTooLarge {
             count: schedules.len(),
             max: MAX_TOKEN_BATCH,
+        });
+    }
+    if schedules.len() > MAX_NATIVE_BATCH {
+        return Err(SdkError::NativeBatchTooLarge {
+            count: schedules.len(),
+            max: MAX_NATIVE_BATCH,
         });
     }
 
@@ -883,7 +894,7 @@ mod tests {
             Err(SdkError::TokenBatchTooLarge { count: 61, max: 60 })
         ));
 
-        let too_many_native: Vec<ComposeSchedule> = (0..=MAX_BATCH)
+        let too_many_native: Vec<ComposeSchedule> = (0..=MAX_NATIVE_BATCH)
             .map(|i| ComposeSchedule {
                 nonce: derive_batch_nonce(b"nat", i as u64),
                 ..sample_native(0, 2, 100)
@@ -891,9 +902,10 @@ mod tests {
             .collect();
         assert!(matches!(
             encode_create_message(&too_many_native),
-            Err(SdkError::Core(vesting_core::VestingError::BatchTooLarge {
-                len: 121
-            }))
+            Err(SdkError::NativeBatchTooLarge {
+                count: 121,
+                max: 120
+            })
         ));
     }
 
@@ -977,7 +989,7 @@ mod tests {
         assert_eq!(top_up.message[0], TOP_UP_FLOAT_INSTRUCTION_TAG);
         assert_eq!(top_up.message.len(), 1 + 32 + 16);
         assert_eq!(top_up.programs, vec![v]);
-        assert_eq!(top_up.accounts.len(), 4);
+        assert_eq!(top_up.accounts.len(), 5);
         assert!(top_up.accounts[0].account == payer && top_up.accounts[0].signs);
         assert!(
             top_up.accounts[1].account == payer
@@ -990,6 +1002,7 @@ mod tests {
                 && top_up.accounts[3].program == native
                 && !top_up.accounts[3].signs
         );
+        assert!(top_up.accounts[4].account == clock_acct && !top_up.accounts[4].signs);
 
         let withdraw = build_withdraw_float_plan_with_addresses(addrs, creator, schedule).unwrap();
         assert_eq!(withdraw.message[0], WITHDRAW_FLOAT_INSTRUCTION_TAG);
@@ -1009,6 +1022,27 @@ mod tests {
                 && !withdraw.accounts[3].signs
         );
         assert!(withdraw.accounts[4].account == clock_acct && !withdraw.accounts[4].signs);
+
+        // Both float builders declare every account credited by their transfer.
+        let top_up_declared: Vec<_> = top_up
+            .accounts
+            .iter()
+            .map(|a| (a.account, a.program))
+            .collect();
+        let top_up_credits = crate::lez::credits_for_top_up_float(schedule, 500, native);
+        assert!(
+            crate::lez::check_declared_transfer_credits(&top_up_declared, &top_up_credits).is_ok()
+        );
+        let withdraw_declared: Vec<_> = withdraw
+            .accounts
+            .iter()
+            .map(|a| (a.account, a.program))
+            .collect();
+        let withdraw_credits = crate::lez::credits_for_withdraw_float(creator, 500, native);
+        assert!(
+            crate::lez::check_declared_transfer_credits(&withdraw_declared, &withdraw_credits)
+                .is_ok()
+        );
     }
 
     #[cfg(feature = "lez")]

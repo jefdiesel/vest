@@ -1,10 +1,11 @@
 //! SPEL v0.8.1 event module for Vest (`--events events`).
 //!
 //! SPEL derives one event entry per public struct in this module with selector
-//! `sha256("vesting::<StructName>")[..8]`. Each of the eight schedule event structs has the exact
+//! `sha256("vesting::<StructName>")[..8]`. Each of the ten schedule event structs has the exact
 //! same Borsh layout as `vesting_program::VestingEvent { schedule, event }`, and
 //! [`ConfigInitialized`] has the exact same Borsh layout as
-//! `vesting_program::ConfigInitializedEvent { config, token_program }`.
+//! `vesting_program::ConfigInitializedEvent { config, token_program }` (eleven events total,
+//! appended after the original seven with nothing renumbered).
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::account::AccountId;
@@ -86,6 +87,22 @@ pub struct FloatWithdrawn {
     pub event: Event,
 }
 
+/// Emitted alongside `Claimed` when a private token claim draws native LEZ from the fee float
+/// (`selector = sha256("vesting::FloatDrawn")[..8]`).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FloatDrawn {
+    pub schedule: AccountId,
+    pub event: Event,
+}
+
+/// Emitted alongside `Claimed` or `Cancelled` when the remaining fee float is automatically
+/// refunded to the creator (`selector = sha256("vesting::FloatRefunded")[..8]`).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FloatRefunded {
+    pub schedule: AccountId,
+    pub event: Event,
+}
+
 impl VestEvent for Created {
     const NAME: &'static str = "Created";
 }
@@ -120,4 +137,12 @@ impl VestEvent for FloatToppedUp {
 
 impl VestEvent for FloatWithdrawn {
     const NAME: &'static str = "FloatWithdrawn";
+}
+
+impl VestEvent for FloatDrawn {
+    const NAME: &'static str = "FloatDrawn";
+}
+
+impl VestEvent for FloatRefunded {
+    const NAME: &'static str = "FloatRefunded";
 }

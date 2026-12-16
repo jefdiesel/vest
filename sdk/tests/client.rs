@@ -557,7 +557,8 @@ fn token_batch_over_60_is_refused_statically_while_60_and_native_61_succeed() {
     let sixty_tokens: Vec<CreateParams> = (0..60).map(|_| token_row()).collect();
     assert_eq!(client.create_batch(sixty_tokens).unwrap().len(), 60);
 
-    // 61 native schedules: allowed (native limit remains MAX_BATCH = 120).
+    // 61 native schedules: allowed (client-side native limit is MAX_NATIVE_BATCH = 120;
+    // on-chain core::MAX_BATCH = 140).
     let sixty_one_native: Vec<CreateParams> = (0..61)
         .map(|_| CreateParams {
             token: [0; 32],
@@ -565,6 +566,69 @@ fn token_batch_over_60_is_refused_statically_while_60_and_native_61_succeed() {
         })
         .collect();
     assert_eq!(client.create_batch(sixty_one_native).unwrap().len(), 61);
+
+    // 121 native schedules: refused statically by SDK (code 1004) even though core::MAX_BATCH is 140.
+    let too_many_native: Vec<CreateParams> = (0..121)
+        .map(|_| CreateParams {
+            token: [0; 32],
+            ..linear_params(1_000, 0, 1_000)
+        })
+        .collect();
+    let err = client.create_batch(too_many_native).unwrap_err();
+    assert_eq!(err.code(), 1004);
+    assert!(err.message().contains("120"), "{err}");
+}
+
+#[test]
+fn client_top_up_float_refuses_cancelled_fully_claimed_native_and_past_delay_before_backend() {
+    let mut client = Client::new(MemoryBackend::new(500));
+    let (tok_id, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+    let (nat_id, _, _) = client
+        .create(CreateParams::linear(A, B, [0; 32], 1_000, 0, 1_000))
+        .unwrap();
+
+    // Zero amount -> code 26.
+    assert_eq!(client.top_up_float(tok_id, C, 0).unwrap_err().code(), 26);
+    // Native schedule -> code 27.
+    assert_eq!(client.top_up_float(nat_id, C, 500).unwrap_err().code(), 27);
+
+    // At 30d + 1 ms and at exact 365d past end: NOT yet withdrawable (30-day rule removed;
+    // Client passes core check and reaches MemoryBackend, which does not implement float storage).
+    client.backend_mut().now = 1_000 + 30 * 24 * 60 * 60 * 1_000 + 1;
+    assert_eq!(
+        client.top_up_float(tok_id, C, 500).unwrap_err().code(),
+        1000
+    );
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 30);
+
+    client.backend_mut().now = 1_000 + FLOAT_WITHDRAW_DELAY_MS;
+    assert_eq!(
+        client.top_up_float(tok_id, C, 500).unwrap_err().code(),
+        1000
+    );
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 30);
+
+    // Past 365-day delay -> top-up refused with code 36; withdraw passes core check (reaches backend 1000).
+    client.backend_mut().now = 1_000 + FLOAT_WITHDRAW_DELAY_MS + 1;
+    assert_eq!(client.top_up_float(tok_id, C, 500).unwrap_err().code(), 36);
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 1000);
+
+    // Cancelled with unclaimed vested tokens -> top-up refused (code 34); withdraw refused until > 365d after cancel.at.
+    client.backend_mut().now = 500;
+    client.cancel(tok_id, A).unwrap();
+    assert_eq!(client.top_up_float(tok_id, C, 500).unwrap_err().code(), 34);
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 30);
+    client.backend_mut().now = 500 + FLOAT_WITHDRAW_DELAY_MS;
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 30);
+    client.backend_mut().now = 500 + FLOAT_WITHDRAW_DELAY_MS + 1;
+    assert_eq!(client.withdraw_float(tok_id, A).unwrap_err().code(), 1000);
+
+    // Fully claimed -> top-up refused (code 35); withdraw passes core check.
+    let (full_id, _, _) = client.create(linear_params(1_000, 0, 1_000)).unwrap();
+    client.backend_mut().now = 1_000;
+    client.claim_public(full_id, B).unwrap();
+    assert_eq!(client.top_up_float(full_id, C, 500).unwrap_err().code(), 35);
+    assert_eq!(client.withdraw_float(full_id, A).unwrap_err().code(), 1000);
 }
 
 #[test]

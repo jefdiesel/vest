@@ -234,16 +234,22 @@ pub enum Command {
         as_account: Option<AccountArg>,
     },
 
-    /// Add native LEZ to a sponsored token schedule's fee float (anyone may pay; requires per_claim > 0).
+    /// Add native LEZ (>= per_claim) to an active sponsored token schedule's fee float.
     FloatTopUp {
         schedule: u64,
         amount: u128,
-        /// Paying account (defaults to the schedule's creator).
+        /// Paying public account (required; never defaults silently to the creator).
         #[arg(long, alias = "as-account")]
-        payer: Option<AccountArg>,
+        payer: AccountArg,
+        /// Skip the confirmation prompt (required when not in a terminal).
+        #[arg(long)]
+        yes: bool,
     },
 
-    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than 30 days past end.
+    /// Creator: withdraw the remaining fee float when tokens are left unclaimed for more than 365
+    /// days after end (or after cancellation; or, for a milestone schedule, 365 days with no state
+    /// change). The float goes back to the creator automatically with the last claim (a later
+    /// float-withdraw gets code 29).
     FloatWithdraw {
         schedule: u64,
         /// Acting account (defaults to the schedule's creator).

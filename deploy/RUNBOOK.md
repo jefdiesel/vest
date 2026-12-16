@@ -126,8 +126,6 @@ The current `lez-testnet` deployment (`Ag79c…`) is deliberately updatable so f
    (and `deploy/expected-image-ids.txt` entry), the immutability confirmation transactions/block
    heights for Vest, the canonical token program, and the ATA program in `networks/<network>.json`
    and the deployment table in `README.md` / `docs/IDL.md`.
-6. **Settle chain timestamp bounds (V-02):** confirm with the LEZ team what bounds consensus
-   enforces on block header timestamps relative to parent blocks and wall time.
 
 ## If something stops
 

@@ -599,6 +599,25 @@ fn check_events_subset_against_program(idl: &Value, allow_pre_next_subset: bool)
             },
             json!({ "variant": "FloatWithdrawn", "recipient": h(1), "amount": "650", "at": 12 }),
         ));
+        cases.push((
+            "FloatDrawn",
+            Event::FloatDrawn {
+                recipient: [2; 32],
+                amount: 300,
+                float_remaining: 700,
+                at: 13,
+            },
+            json!({ "variant": "FloatDrawn", "recipient": h(2), "amount": "300", "float_remaining": "700", "at": 13 }),
+        ));
+        cases.push((
+            "FloatRefunded",
+            Event::FloatRefunded {
+                recipient: [1; 32],
+                amount: 400,
+                at: 14,
+            },
+            json!({ "variant": "FloatRefunded", "recipient": h(1), "amount": "400", "at": 14 }),
+        ));
     }
     let events = idl["events"].as_array().expect("IDL has events array");
     assert_eq!(
@@ -1080,6 +1099,8 @@ mod tests {
             "MadeIrrevocable",
             "FloatToppedUp",
             "FloatWithdrawn",
+            "FloatDrawn",
+            "FloatRefunded",
         ] {
             types.push(json!({
                 "name": name,

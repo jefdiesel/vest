@@ -375,15 +375,17 @@ pub fn can_withdraw_float(state: &Schedule, t: Timestamp) -> bool {
     state.can_withdraw_float(t)
 }
 
-/// Validate a fee-float top-up (V-04): any payer may add a positive native LEZ amount to a
-/// schedule that was created with a fee float (`per_claim > 0`), using checked addition.
-/// Does not mutate [`Schedule`].
+/// Validate a fee-float top-up (V-04, P-02, P-03): any payer may add native LEZ (`amount >=
+/// per_claim`) to an active sponsored token schedule (`per_claim > 0`), using checked addition.
+/// Refuses cancelled schedules, fully claimed schedules, and schedules whose float is already
+/// withdrawable by the creator at time `t`. Does not mutate [`Schedule`] (including `last_time`).
 pub fn top_up_float(
     state: &Schedule,
     payer: AccountId,
     current_float: Amount,
     per_claim: Amount,
     amount: Amount,
+    t: Timestamp,
 ) -> Result<(Amount, Event), VestingError> {
     check_version(state)?;
     if amount == 0 {
@@ -391,6 +393,19 @@ pub fn top_up_float(
     }
     if per_claim == 0 {
         return Err(VestingError::NoFloatSponsor);
+    }
+    if amount < per_claim {
+        return Err(VestingError::FloatTopUpBelowPerClaim { amount, per_claim });
+    }
+    if state.cancelled.is_some() {
+        return Err(VestingError::FloatTopUpCancelled);
+    }
+    if state.claimed >= state.total {
+        return Err(VestingError::FloatTopUpFullyClaimed);
+    }
+    let t = state.effective_time(t);
+    if state.can_withdraw_float(t) {
+        return Err(VestingError::FloatTopUpAlreadyWithdrawable);
     }
     let new_float = current_float
         .checked_add(amount)
@@ -405,10 +420,12 @@ pub fn top_up_float(
     ))
 }
 
-/// Validate a creator-initiated withdrawal of the remaining fee float (V-04).
-/// Allowed once the schedule is cancelled, fully claimed, or more than
-/// [`crate::FLOAT_WITHDRAW_GRACE_MS`] (30 days) past its `end` time.
-/// Does not mutate [`Schedule`] and never touches the vesting escrow.
+/// Validate a creator-initiated withdrawal of the remaining fee float (V-04, P-01, P-09).
+/// Allowed once nothing is left to claim (fully claimed, or cancelled with everything vested at
+/// cancellation claimed), or strictly more than [`crate::FLOAT_WITHDRAW_DELAY_MS`] (365 days)
+/// after `end` (time-based schedules), `CancelRecord.at` (cancelled with unclaimed vested tokens),
+/// or `Schedule.last_time` (uncancelled milestone schedules). Does not mutate [`Schedule`] and
+/// never touches the vesting escrow.
 pub fn withdraw_float(
     state: &Schedule,
     caller: AccountId,

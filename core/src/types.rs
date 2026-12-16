@@ -17,22 +17,26 @@ pub type TokenId = [u8; 32];
 /// signalled bitmap in the state stays small.
 pub const MAX_TRANCHES: usize = 32;
 
-/// The most schedules one create transaction may carry. Measured on the official LEZ v0.4.1
-/// testnet (`Ag79c…`, 2026-12-13, `docs/COSTS.md`): the binding limit is the 10,000,000-cycle
-/// execution cap of a public transaction, not its size (129 native schedules simulate in
-/// 9,939,042 cycles and 39,146 bytes; 130 exceed the cap). 120 leaves a margin under 129 for
-/// heavier kinds. Token schedules cost about twice as much (the exact token batch ceiling is
-/// measured in the live round); the LEZ backend simulates every batch and refuses a reverting
-/// one before sending anything. Larger batches need a gas limit above the wallet's 2,000,000
-/// default (`--gas-limit 10000000`).
-pub const MAX_BATCH: usize = 120;
+/// On-chain upper bound on the number of schedules one create transaction may carry, matching the
+/// deployed LEZ v0.4.1 image (`657e2f3`, `Ag79c…`).
+///
+/// The binding chain limit is the 10,000,000-cycle execution cap of a public transaction (measured
+/// 2026-12-14 in `docs/COSTS.md`: 129 native / 63 token schedules apply; 130 / 64 revert).
+/// Keeping `MAX_BATCH = 140` on chain avoids shrinking what already works on chain; the SDK and
+/// CLI enforce the tighter client-side safe limits (`MAX_NATIVE_BATCH = 120`, `MAX_TOKEN_BATCH =
+/// 60`) before simulating. Larger batches need `--gas-limit 10000000`.
+pub const MAX_BATCH: usize = 140;
 
 /// Current borsh layout version of [`Schedule`].
 pub const STATE_VERSION: u8 = 1;
 
-/// Grace period after a time-based schedule's `end` (30 days in milliseconds) after which the
-/// creator may withdraw any remaining fee float even if the beneficiary has not finished claiming.
-pub const FLOAT_WITHDRAW_GRACE_MS: Timestamp = 30 * 24 * 60 * 60 * 1_000;
+/// Waiting period (365 days in milliseconds) after which the creator may withdraw any remaining
+/// fee float even if vested tokens remain unclaimed (owner's P-01 rule):
+/// - for uncancelled time-based schedules (`Linear`, `CliffLinear`), measured from `end`;
+/// - for cancelled schedules with unclaimed vested tokens, measured from `CancelRecord.at`;
+/// - for uncancelled `Milestone` schedules (which have no `end`), measured from `Schedule.last_time`
+///   (the last state change recorded on the schedule).
+pub const FLOAT_WITHDRAW_DELAY_MS: Timestamp = 365 * 24 * 60 * 60 * 1_000;
 
 /// The three schedule kinds listed in RFP Functionality 1.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -170,19 +174,36 @@ impl Schedule {
         self.vested_at(t).saturating_sub(self.claimed)
     }
 
-    /// Whether the creator is eligible to withdraw any remaining fee float at time `t`:
-    /// after cancellation, after full claim, or once more than [`FLOAT_WITHDRAW_GRACE_MS`]
-    /// (30 days) has elapsed past a time-based schedule's `end`.
+    /// Whether the creator is eligible to withdraw any remaining fee float at time `t`
+    /// (owner's P-01 rule):
+    /// - allowed when fully claimed (`claimed >= total`);
+    /// - allowed when cancelled and everything vested at cancellation has been claimed
+    ///   (`claimed >= cancel.vested_at_cancel`);
+    /// - cancelled with unclaimed vested tokens: refused until strictly more than
+    ///   [`FLOAT_WITHDRAW_DELAY_MS`] (365 days) after `cancel.at`;
+    /// - uncancelled time-based schedules (`Linear`, `CliffLinear`): allowed strictly more than
+    ///   [`FLOAT_WITHDRAW_DELAY_MS`] (365 days) past `end`, whatever is unclaimed;
+    /// - uncancelled `Milestone` schedules (no `end`): allowed strictly more than
+    ///   [`FLOAT_WITHDRAW_DELAY_MS`] (365 days) after `last_time` (the last state change recorded
+    ///   on the schedule).
     pub fn can_withdraw_float(&self, t: Timestamp) -> bool {
-        if self.cancelled.is_some() || self.claimed >= self.total {
+        if self.claimed >= self.total {
             return true;
         }
         let t = self.effective_time(t);
+        if let Some(cancel) = &self.cancelled {
+            if self.claimed >= cancel.vested_at_cancel {
+                return true;
+            }
+            return t.saturating_sub(cancel.at) > FLOAT_WITHDRAW_DELAY_MS;
+        }
         match &self.kind {
             ScheduleKind::Linear { end, .. } | ScheduleKind::CliffLinear { end, .. } => {
-                t.saturating_sub(*end) > FLOAT_WITHDRAW_GRACE_MS
+                t.saturating_sub(*end) > FLOAT_WITHDRAW_DELAY_MS
             }
-            ScheduleKind::Milestone { .. } => false,
+            ScheduleKind::Milestone { .. } => {
+                t.saturating_sub(self.last_time) > FLOAT_WITHDRAW_DELAY_MS
+            }
         }
     }
 

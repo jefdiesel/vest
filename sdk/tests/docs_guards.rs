@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use vesting_core::MAX_BATCH;
 use vesting_sdk::{
-    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_TOKEN_BATCH, MEASURED_NATIVE_BATCH_CHAIN_MAX,
+    LEZ_PUBLIC_TX_CYCLE_CAP, MAX_NATIVE_BATCH, MAX_TOKEN_BATCH, MEASURED_NATIVE_BATCH_CHAIN_MAX,
     MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE, MEASURED_NATIVE_MAX_BATCH_FEE,
     MEASURED_NATIVE_MAX_BATCH_RESERVE, MEASURED_TOKEN_BATCH_CHAIN_MAX,
     MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE,
@@ -28,23 +28,25 @@ fn format_commas(n: u64) -> String {
     out
 }
 
-/// RFP Functionality 5: `MAX_BATCH` (and `MAX_TOKEN_BATCH`) must stay within the LEZ v0.4.1
-/// `LEZ_PUBLIC_TX_CYCLE_CAP` (10,000,000 cycles) using the 2026-12-14 measured per-schedule costs,
-/// and `docs/COSTS.md` must name the exact same single-source-of-truth constants and numbers
-/// (129 native / 63 token on chain, 130 / 64 revert, 120 / 60 CLI limits, 74,151,920 fee and
-/// 80,291,640 reserve for 120 native, real batch of 59 native sent).
+/// RFP Functionality 5: client-side `MAX_NATIVE_BATCH` (120) and `MAX_TOKEN_BATCH` (60) must stay
+/// within the LEZ v0.4.1 `LEZ_PUBLIC_TX_CYCLE_CAP` (10,000,000 cycles) using the 2026-12-14
+/// measured per-schedule costs, while the on-chain `MAX_BATCH` stays 140 (matching deployed
+/// `657e2f3` so the upgrade does not shrink what works on chain), and `docs/COSTS.md` must name
+/// the exact same single-source-of-truth constants and numbers.
 #[test]
 fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
     assert_eq!(LEZ_PUBLIC_TX_CYCLE_CAP, 10_000_000);
     assert_eq!(MEASURED_NATIVE_BATCH_CHAIN_MAX, 129);
     assert_eq!(MEASURED_TOKEN_BATCH_CHAIN_MAX, 63);
-    assert_eq!(MAX_BATCH, 120);
+    assert_eq!(MAX_BATCH, 140);
+    assert_eq!(MAX_NATIVE_BATCH, 120);
     assert_eq!(MAX_TOKEN_BATCH, 60);
     assert_eq!(MEASURED_NATIVE_MAX_BATCH_FEE, 74_151_920);
     assert_eq!(MEASURED_NATIVE_MAX_BATCH_RESERVE, 80_291_640);
     assert!(MEASURED_NATIVE_MAX_BATCH_RESERVE > MEASURED_NATIVE_MAX_BATCH_FEE);
 
-    // Native batch bound: 129 apply on LEZ v0.4.1, 130 revert; CLI cap is MAX_BATCH = 120.
+    // Native batch bound: 129 apply on LEZ v0.4.1, 130 revert; client cap is MAX_NATIVE_BATCH = 120;
+    // on-chain core bound is MAX_BATCH = 140 (>= chain max so the program never shrinks what works).
     let measured_native_max =
         (LEZ_PUBLIC_TX_CYCLE_CAP / MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE) as usize;
     assert_eq!(
@@ -52,12 +54,17 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
         "MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE must correspond to the {MEASURED_NATIVE_BATCH_CHAIN_MAX}-schedule cap measured on LEZ v0.4.1"
     );
     assert!(
-        MAX_BATCH <= measured_native_max,
-        "MAX_BATCH ({MAX_BATCH}) exceeds measured native cap ({measured_native_max})"
+        MAX_NATIVE_BATCH <= measured_native_max,
+        "MAX_NATIVE_BATCH ({MAX_NATIVE_BATCH}) exceeds measured native cap ({measured_native_max})"
     );
     assert!(
-        (MAX_BATCH as u64) * MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE <= LEZ_PUBLIC_TX_CYCLE_CAP,
-        "MAX_BATCH exceeds LEZ_PUBLIC_TX_CYCLE_CAP"
+        MAX_BATCH >= measured_native_max,
+        "on-chain MAX_BATCH ({MAX_BATCH}) must not be below measured chain cap ({measured_native_max})"
+    );
+    assert!(
+        (MAX_NATIVE_BATCH as u64) * MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE
+            <= LEZ_PUBLIC_TX_CYCLE_CAP,
+        "MAX_NATIVE_BATCH exceeds LEZ_PUBLIC_TX_CYCLE_CAP"
     );
     assert!(
         ((MEASURED_NATIVE_BATCH_CHAIN_MAX as u64) + 1) * MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE
@@ -111,6 +118,7 @@ fn f5_max_batch_fits_under_cycle_cap_and_matches_costs_doc() {
             MEASURED_TOKEN_BATCH_CHAIN_MAX.to_string(),
         ),
         ("MAX_BATCH", MAX_BATCH.to_string()),
+        ("MAX_NATIVE_BATCH", MAX_NATIVE_BATCH.to_string()),
         ("MAX_TOKEN_BATCH", MAX_TOKEN_BATCH.to_string()),
         (
             "MEASURED_NATIVE_MAX_BATCH_FEE",

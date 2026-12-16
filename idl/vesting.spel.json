@@ -125,6 +125,32 @@
           "type": "account_id"
         }
       ]
+    },
+    {
+      "name": "TopUpFloat",
+      "tag": 8,
+      "docs": "Anyone: add `amount` native LEZ (`>= per_claim`) to an active sponsored token schedule's\nfee float (`per_claim > 0`). Reads the clock at 1 ms.",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "WithdrawFloat",
+      "tag": 9,
+      "docs": "Creator: withdraw the whole remaining fee float when tokens are left unclaimed for more\nthan 365 days past `end` (or `cancel.at` if cancelled with unclaimed vested tokens; or, for\nuncancelled milestones, more than 365 days after `last_time` with no state change). The\nfloat already returns to the creator automatically with the last claim (a later\n`WithdrawFloat` gets code 29). Reads the clock at 1 ms.",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        }
+      ]
     }
   ],
   "state_types": [
@@ -179,6 +205,34 @@
       "selector": "f0002943e0d4f65e",
       "type": {
         "defined": "ConfigInitialized"
+      }
+    },
+    {
+      "name": "FloatToppedUp",
+      "selector": "ace921d650f07cfe",
+      "type": {
+        "defined": "FloatToppedUp"
+      }
+    },
+    {
+      "name": "FloatWithdrawn",
+      "selector": "935719c82b800577",
+      "type": {
+        "defined": "FloatWithdrawn"
+      }
+    },
+    {
+      "name": "FloatDrawn",
+      "selector": "4e0342583ed00ce2",
+      "type": {
+        "defined": "FloatDrawn"
+      }
+    },
+    {
+      "name": "FloatRefunded",
+      "selector": "74ca136cae293329",
+      "type": {
+        "defined": "FloatRefunded"
       }
     }
   ],
@@ -446,6 +500,142 @@
               "type": "u64"
             }
           ]
+        },
+        {
+          "name": "FloatToppedUp",
+          "fields": [
+            {
+              "name": "payer",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "float_total",
+              "type": "u128"
+            }
+          ]
+        },
+        {
+          "name": "FloatWithdrawn",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        },
+        {
+          "name": "FloatDrawn",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "float_remaining",
+              "type": "u128"
+            },
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        },
+        {
+          "name": "FloatRefunded",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FloatDrawn",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "event",
+          "type": {
+            "defined": "Event"
+          }
+        }
+      ]
+    },
+    {
+      "name": "FloatRefunded",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "event",
+          "type": {
+            "defined": "Event"
+          }
+        }
+      ]
+    },
+    {
+      "name": "FloatToppedUp",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "event",
+          "type": {
+            "defined": "Event"
+          }
+        }
+      ]
+    },
+    {
+      "name": "FloatWithdrawn",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "schedule",
+          "type": "account_id"
+        },
+        {
+          "name": "event",
+          "type": {
+            "defined": "Event"
+          }
         }
       ]
     },
@@ -588,6 +778,18 @@
             {
               "name": "new_beneficiary",
               "type": "account_id"
+            }
+          ]
+        },
+        {
+          "name": "WithdrawFloat"
+        },
+        {
+          "name": "TopUpFloat",
+          "fields": [
+            {
+              "name": "amount",
+              "type": "u128"
             }
           ]
         }

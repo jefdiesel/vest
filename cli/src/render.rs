@@ -3,9 +3,10 @@
 use chrono::{DateTime, Utc};
 use vesting_core::{
     next_unlock, AccountId, Schedule, ScheduleKind, Timestamp, VestingError, WaitingFor,
+    FLOAT_WITHDRAW_DELAY_MS,
 };
 
-pub use vesting_sdk::words::{fee_lines, privacy_disclosure};
+pub use vesting_sdk::words::{fee_lines, float_top_up_notice, privacy_disclosure};
 
 /// A UTC timestamp such as `2027-01-01 00:00 UTC`.
 pub fn utc(milliseconds: Timestamp) -> String {
@@ -193,6 +194,53 @@ pub fn create_summary(
         );
     }
     lines.join("\n")
+}
+
+/// Plain-language description of when unused fee float returns to the creator: automatically with
+/// the last claim, or via `float-withdraw` if tokens are left unclaimed for more than 365 days.
+pub fn float_withdraw_when(state: &Schedule) -> String {
+    if let Some(cancel) = &state.cancelled {
+        let after = cancel.at.saturating_add(FLOAT_WITHDRAW_DELAY_MS);
+        return format!(
+            "automatically with the last claim, or via float-withdraw if tokens are left unclaimed for more than 365 days after cancellation (after {})",
+            utc(after)
+        );
+    }
+    match &state.kind {
+        ScheduleKind::Linear { end, .. } | ScheduleKind::CliffLinear { end, .. } => {
+            let after = end.saturating_add(FLOAT_WITHDRAW_DELAY_MS);
+            format!(
+                "automatically with the last claim, or via float-withdraw if tokens are left unclaimed for more than 365 days after end (after {}) or after cancellation",
+                utc(after)
+            )
+        }
+        ScheduleKind::Milestone { .. } => {
+            let after = state.last_time.saturating_add(FLOAT_WITHDRAW_DELAY_MS);
+            format!(
+                "automatically with the last claim, or via float-withdraw if tokens are left unclaimed for more than 365 days with no schedule state change (currently after {}) or after cancellation",
+                utc(after)
+            )
+        }
+    }
+}
+
+/// Summary printed before `float-top-up` sends (P-03): shows the paying account, top-up amount,
+/// non-refundability to the payer, who can withdraw any remaining float (`creator`), and when.
+pub fn float_top_up_summary(
+    schedule_id: u64,
+    state: &Schedule,
+    payer: &AccountId,
+    amount: u128,
+    display_full: impl Fn(&AccountId) -> String,
+) -> String {
+    let payer_text = display_full(payer);
+    let creator_text = display_full(&state.creator);
+    let when = float_withdraw_when(state);
+    format!(
+        "Float top-up summary (schedule {}):\n{}",
+        schedule_id,
+        float_top_up_notice(amount, &payer_text, &creator_text, &when)
+    )
 }
 
 pub fn error(error: &VestingError) -> String {

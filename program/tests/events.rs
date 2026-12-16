@@ -1466,6 +1466,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         MadeIrrevocable,
         FloatToppedUp,
         FloatWithdrawn,
+        FloatDrawn,
+        FloatRefunded,
     }
 
     let classify = |ev: &Event| -> EventKind {
@@ -1483,6 +1485,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
             Event::MadeIrrevocable { .. } => EventKind::MadeIrrevocable,
             Event::FloatToppedUp { .. } => EventKind::FloatToppedUp,
             Event::FloatWithdrawn { .. } => EventKind::FloatWithdrawn,
+            Event::FloatDrawn { .. } => EventKind::FloatDrawn,
+            Event::FloatRefunded { .. } => EventKind::FloatRefunded,
         }
     };
 
@@ -1627,7 +1631,7 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         Some(Actor::new(CREATOR, V)),
         true,
         &[],
-        borsh::to_vec(&Internal::Create(sponsored_params)).unwrap(),
+        borsh::to_vec(&Internal::Create(sponsored_params.clone())).unwrap(),
     );
     let pending_sp = state_of(&r_sp, &[]);
     let reply_sp = deliver(
@@ -1638,18 +1642,68 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         borsh::to_vec(&clock::Reply::Timestamp(1_000)).unwrap(),
     );
     let st4 = state_of(&reply_sp, &pending_sp);
-    let top_up_resp = deliver(
+    let (st4, top_up_resp) = at_clock(s4, &st4, BENE2, Op::TopUpFloat { amount: 250 }, 2_000);
+    seen.insert(classify(&one_event(&top_up_resp, s4)));
+    // Partial private claim draws from float -> emits Claimed + FloatDrawn.
+    let draw_resp = deliver(
         s4,
-        Some(Actor::new(BENE2, V)),
+        Some(Actor::new(BENE, V)),
         false,
         &st4,
-        borsh::to_vec(&Internal::TopUpFloat { amount: 250 }).unwrap(),
+        borsh::to_vec(&Internal::ClaimAsOf {
+            to: BENE,
+            to_private: true,
+            as_of: 3_000,
+        })
+        .unwrap(),
     );
-    seen.insert(classify(&one_event(&top_up_resp, s4)));
-    let st4 = state_of(&top_up_resp, &st4);
+    assert_eq!(draw_resp.events.len(), 2);
+    for raw_ev in &draw_resp.events {
+        let decoded = VestingEvent::try_from_slice(&raw_ev.data).expect("vesting event");
+        assert_eq!(decoded.schedule, s4);
+        assert_eq!(raw_ev.selector, selector(&decoded.event));
+        seen.insert(classify(&decoded.event));
+    }
+    let st4 = state_of(&draw_resp, &st4);
     let (st4, _) = at_clock(s4, &st4, CREATOR, Op::Cancel, 6_000);
-    let (_, withdraw_resp) = at_clock(s4, &st4, CREATOR, Op::WithdrawFloat, 6_100);
+    let (_, withdraw_resp) = at_clock(
+        s4,
+        &st4,
+        CREATOR,
+        Op::WithdrawFloat,
+        6_000 + vesting_program::FLOAT_WITHDRAW_DELAY_MS + 1,
+    );
     seen.insert(classify(&one_event(&withdraw_resp, s4)));
+
+    // 5. FloatRefunded via auto-refund on zero-vested cancel.
+    let nonce5 = [0x46; 32];
+    let s5 = schedule_address(&V, &CREATOR, &nonce5);
+    let mut sponsored5 = sponsored_params;
+    sponsored5.nonce = nonce5;
+    let r_sp5 = deliver(
+        s5,
+        Some(Actor::new(CREATOR, V)),
+        true,
+        &[],
+        borsh::to_vec(&Internal::Create(sponsored5)).unwrap(),
+    );
+    let pending_sp5 = state_of(&r_sp5, &[]);
+    let reply_sp5 = deliver(
+        s5,
+        Some(clock::clock_actor()),
+        false,
+        &pending_sp5,
+        borsh::to_vec(&clock::Reply::Timestamp(500)).unwrap(),
+    );
+    let st5 = state_of(&reply_sp5, &pending_sp5);
+    let (_, refund_resp) = at_clock(s5, &st5, CREATOR, Op::Cancel, 500);
+    assert_eq!(refund_resp.events.len(), 2);
+    for raw_ev in &refund_resp.events {
+        let decoded = VestingEvent::try_from_slice(&raw_ev.data).expect("vesting event");
+        assert_eq!(decoded.schedule, s5);
+        assert_eq!(raw_ev.selector, selector(&decoded.event));
+        seen.insert(classify(&decoded.event));
+    }
 
     let expected = std::collections::BTreeSet::from([
         EventKind::ConfigInitialized,
@@ -1662,6 +1716,8 @@ fn f6_every_transition_emits_its_response_event_covering_all_event_kinds() {
         EventKind::MadeIrrevocable,
         EventKind::FloatToppedUp,
         EventKind::FloatWithdrawn,
+        EventKind::FloatDrawn,
+        EventKind::FloatRefunded,
     ]);
     assert_eq!(
         seen,

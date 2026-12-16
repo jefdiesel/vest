@@ -30,13 +30,22 @@ pub const MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE: u64 = 158_189;
 /// 63 apply (9,965,887 cycles); 64 revert with `Execution exceeded its cycle budget`.
 pub const MEASURED_TOKEN_BATCH_CHAIN_MAX: usize = 63;
 
-/// Measured fee at head (native LEZ) for a batch at the CLI native limit (`MAX_BATCH = 120`)
+/// Measured fee at head (native LEZ) for a batch at the CLI native limit (`MAX_NATIVE_BATCH = 120`)
 /// on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
 pub const MEASURED_NATIVE_MAX_BATCH_FEE: u64 = 74_151_920;
 
 /// Measured fee reserve (native LEZ) that the paying account must hold for a batch at the CLI
-/// native limit (`MAX_BATCH = 120`) on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
+/// native limit (`MAX_NATIVE_BATCH = 120`) on LEZ v0.4.1 (`Ag79c…`, 2026-12-14, `docs/COSTS.md`).
 pub const MEASURED_NATIVE_MAX_BATCH_RESERVE: u64 = 80_291_640;
+
+/// Client-side safe limit on native schedules per create batch (margin under the 129-schedule
+/// chain cycle cap; the on-chain program bound `vesting_core::MAX_BATCH` stays 140 to match the
+/// deployed `657e2f3` image).
+pub const MAX_NATIVE_BATCH: usize = 120;
+
+/// Plain-language refusal when a native batch exceeds [`MAX_NATIVE_BATCH`].
+pub const MAX_NATIVE_BATCH_MSG: &str =
+    "A native batch carries at most 120 schedules (the chain fits 129; the on-chain bound is 140). Split the batch.";
 
 /// The most token schedules one create batch may carry. Measured maximum on LEZ v0.4.1
 /// (2026-12-14, `docs/COSTS.md`) is 63 under the 10,000,000-cycle execution cap; 60 leaves
@@ -47,8 +56,8 @@ pub const MAX_TOKEN_BATCH: usize = 60;
 pub const MAX_TOKEN_BATCH_MSG: &str =
     "A token batch carries at most 60 schedules (the chain fits 63). Split the batch.";
 
-/// Static check for token batches next to `core::MAX_BATCH`: refuses any batch containing at
-/// least one non-native token schedule with more than [`MAX_TOKEN_BATCH`] schedules.
+/// Static check for token batches: refuses any batch containing at least one non-native token
+/// schedule with more than [`MAX_TOKEN_BATCH`] schedules.
 pub fn check_token_batch_limit(params: &[CreateParams]) -> Result<(), SdkError> {
     if params.len() > MAX_TOKEN_BATCH && params.iter().any(|p| p.token != [0u8; 32]) {
         return Err(SdkError::TokenBatchTooLarge {
@@ -57,6 +66,26 @@ pub fn check_token_batch_limit(params: &[CreateParams]) -> Result<(), SdkError> 
         });
     }
     Ok(())
+}
+
+/// Static check for native batches: refuses any batch with more than [`MAX_NATIVE_BATCH`] (120)
+/// schedules before simulating (leaving margin under the 129-schedule chain cycle cap while
+/// keeping `vesting_core::MAX_BATCH = 140` on chain).
+pub fn check_native_batch_limit(params: &[CreateParams]) -> Result<(), SdkError> {
+    if params.len() > MAX_NATIVE_BATCH {
+        return Err(SdkError::NativeBatchTooLarge {
+            count: params.len(),
+            max: MAX_NATIVE_BATCH,
+        });
+    }
+    Ok(())
+}
+
+/// Static check for both client-side batch limits (`MAX_TOKEN_BATCH = 60`,
+/// `MAX_NATIVE_BATCH = 120`).
+pub fn check_batch_limits(params: &[CreateParams]) -> Result<(), SdkError> {
+    check_token_batch_limit(params)?;
+    check_native_batch_limit(params)
 }
 
 /// Account kinds, modelled locally until LEZ exposes them in a shared crate.
@@ -225,7 +254,7 @@ impl<B: Backend> Client<B> {
         &mut self,
         params: Vec<CreateParams>,
     ) -> Result<Vec<(ScheduleId, Schedule, Event)>, SdkError> {
-        check_token_batch_limit(&params)?;
+        check_batch_limits(&params)?;
         for item in &params {
             crate::lez::check_sink_beneficiary(item.beneficiary, None, &[])
                 .map_err(|error| SdkError::Backend(error.to_string()))?;
@@ -485,8 +514,11 @@ impl<B: Backend> Client<B> {
         Ok((next, event))
     }
 
-    /// Add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`),
-    /// signed and funded by `payer`. Returns the new float balance.
+    /// Add `amount` native LEZ (`>= per_claim`) to an active sponsored token schedule's fee float
+    /// (`per_claim > 0`), signed and funded by `payer`. Refuses before building if the schedule is
+    /// native, cancelled, fully claimed, or already float-withdrawable by the creator (P-03).
+    /// Top-ups are non-refundable to `payer`; any remaining float belongs to `schedule.creator`.
+    /// Returns the new float balance.
     pub fn top_up_float(
         &mut self,
         id: ScheduleId,
@@ -496,14 +528,36 @@ impl<B: Backend> Client<B> {
         if amount == 0 {
             return Err(SdkError::Core(vesting_core::VestingError::ZeroFloatAmount));
         }
+        let state = self.schedule(id)?;
+        let now = self.try_now()?;
+        if state.token == [0u8; 32] {
+            return Err(SdkError::Core(vesting_core::VestingError::NoFloatSponsor));
+        }
+        if state.cancelled.is_some() {
+            return Err(SdkError::Core(
+                vesting_core::VestingError::FloatTopUpCancelled,
+            ));
+        }
+        if state.claimed >= state.total {
+            return Err(SdkError::Core(
+                vesting_core::VestingError::FloatTopUpFullyClaimed,
+            ));
+        }
+        if vesting_core::can_withdraw_float(&state, now) {
+            return Err(SdkError::Core(
+                vesting_core::VestingError::FloatTopUpAlreadyWithdrawable,
+            ));
+        }
         self.backend
             .top_up_float(id, payer, amount)
             .map_err(|error| SdkError::Backend(error.to_string()))
     }
 
     /// Withdraw the whole remaining fee float of schedule `id` to its creator (`caller` must be
-    /// the creator, and the schedule must be cancelled, fully claimed, or more than 30 days past
-    /// its end time). Returns the withdrawn native LEZ amount.
+    /// the creator). The float goes back to the creator automatically with the last claim (a later
+    /// `WithdrawFloat` gets code 29); this call exists for tokens left unclaimed for more than 365
+    /// days past `end` or `cancel.at` (or, for an uncancelled milestone schedule, 365 days with no
+    /// change). Returns the withdrawn native LEZ amount.
     pub fn withdraw_float(
         &mut self,
         id: ScheduleId,

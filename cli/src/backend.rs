@@ -138,9 +138,15 @@ impl Backend for JsonFileBackend {
             ));
         }
         let (current_float, per_claim) = self.state.floats.get(&id).copied().unwrap_or((0, 0));
-        let (new_float, event) =
-            vesting_core::top_up_float(&schedule, payer, current_float, per_claim, amount)
-                .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+        let (new_float, event) = vesting_core::top_up_float(
+            &schedule,
+            payer,
+            current_float,
+            per_claim,
+            amount,
+            self.now,
+        )
+        .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
         if self.dry_run {
             return Err(BackendError::DryRun(format!(
                 "action: applies (local ledger)\nfloat-top-up schedule {id}: +{amount} LEZ -> float {new_float} LEZ"

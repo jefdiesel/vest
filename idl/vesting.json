@@ -130,7 +130,7 @@
     {
       "name": "TopUpFloat",
       "tag": 8,
-      "docs": "Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (requires per_claim > 0 and amount > 0). No clock read.",
+      "docs": "Anyone: add `amount` native LEZ (>= per_claim) to an active sponsored token schedule's fee float (requires per_claim > 0; refuses cancelled, fully claimed, or already-withdrawable schedules). Reads the clock at 1 ms.",
       "fields": [
         {
           "name": "schedule",
@@ -145,7 +145,7 @@
     {
       "name": "WithdrawFloat",
       "tag": 9,
-      "docs": "Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than 30 days past `end`. Reads the clock at 1 ms.",
+      "docs": "Creator: withdraw the whole remaining fee float when tokens are left unclaimed for more than 365 days past `end` (or `cancel.at` if cancelled with unclaimed vested tokens; or, for uncancelled milestones, more than 365 days after `last_time` with no state change). The float already returns to the creator automatically with the last claim (a later `WithdrawFloat` gets code 29). Reads the clock at 1 ms.",
       "fields": [
         {
           "name": "schedule",
@@ -217,6 +217,20 @@
     {
       "name": "FloatWithdrawn",
       "selector": "935719c82b800577",
+      "type": {
+        "defined": "VestingEvent"
+      }
+    },
+    {
+      "name": "FloatDrawn",
+      "selector": "4e0342583ed00ce2",
+      "type": {
+        "defined": "VestingEvent"
+      }
+    },
+    {
+      "name": "FloatRefunded",
+      "selector": "74ca136cae293329",
       "type": {
         "defined": "VestingEvent"
       }
@@ -420,6 +434,15 @@
         {
           "name": "WithdrawFloat",
           "fields": []
+        },
+        {
+          "name": "TopUpFloat",
+          "fields": [
+            {
+              "name": "amount",
+              "type": "u128"
+            }
+          ]
         }
       ]
     },
@@ -746,6 +769,44 @@
         },
         {
           "name": "FloatWithdrawn",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        },
+        {
+          "name": "FloatDrawn",
+          "fields": [
+            {
+              "name": "recipient",
+              "type": "account_id"
+            },
+            {
+              "name": "amount",
+              "type": "u128"
+            },
+            {
+              "name": "float_remaining",
+              "type": "u128"
+            },
+            {
+              "name": "at",
+              "type": "u64"
+            }
+          ]
+        },
+        {
+          "name": "FloatRefunded",
           "fields": [
             {
               "name": "recipient",

@@ -1,12 +1,14 @@
-//! Backward-compatibility golden fixtures captured from the deployed program encoder
-//! BEFORE the PROGRAM-1 changes (`TopUpFloat`, `WithdrawFloat`, on-chain sink guards).
+//! Synthetic backward-compatibility golden fixtures written by this tree (and cross-checked
+//! field-by-field against the deployed `657e2f3` struct definitions).
 //!
-//! These byte constants were verified against the pre-change `vesting-program` / `vesting-core`
-//! encoder first, and then exercised under the new program to prove:
-//! 1. An old-format `ScheduleState` decodes unchanged and can be claimed, cancelled, topped up,
-//!    and have its float withdrawn under the new code.
-//! 2. An old-format `ConfigState` decodes unchanged.
-//! 3. All 8 pre-existing `Instruction` variants (`0..=7`) encode to the exact same bytes as before.
+//! Real live-chain account byte fixtures captured from testnet are checked separately by
+//! `program/tests/compat_live.rs` (`program/tests/fixtures/live/*.hex`).
+//!
+//! These synthetic fixtures exercise:
+//! 1. An old-format `ScheduleState` decoding unchanged and running claim, top-up, cancel,
+//!    and float withdrawal under the new code.
+//! 2. An old-format `ConfigState` decoding unchanged.
+//! 3. All 8 pre-existing `Instruction` variants (`0..=7`) encoding to the exact same bytes.
 
 use borsh::BorshDeserialize;
 use lee_core::{
@@ -18,7 +20,7 @@ use vesting_core::{Event, ScheduleKind};
 use vesting_program::{
     clock, config_address, handle, schedule_address, selector, Asset, ConfigState, Instruction,
     Internal, NewSchedule, Op, ScheduleState, Sponsor, VestingEvent, CONFIG_STATE_TAG,
-    CONFIG_VERSION, FLOAT_WITHDRAW_GRACE_MS,
+    CONFIG_VERSION, FLOAT_WITHDRAW_DELAY_MS,
 };
 
 const V: AccountId = AccountId::new([0xAA; 32]);
@@ -342,13 +344,22 @@ fn at_clock(
     (state_of(&reply, &pending), reply)
 }
 
+fn events_of(r: &Response, schedule: AccountId) -> Vec<Event> {
+    r.events
+        .iter()
+        .map(|e| {
+            let decoded = VestingEvent::try_from_slice(&e.data).expect("vesting event");
+            assert_eq!(decoded.schedule, schedule);
+            assert_eq!(e.selector, selector(&decoded.event));
+            decoded.event
+        })
+        .collect()
+}
+
 fn one_event(r: &Response, schedule: AccountId) -> Event {
-    assert_eq!(r.events.len(), 1);
-    let e = &r.events[0];
-    let decoded = VestingEvent::try_from_slice(&e.data).expect("vesting event");
-    assert_eq!(decoded.schedule, schedule);
-    assert_eq!(e.selector, selector(&decoded.event));
-    decoded.event
+    let evs = events_of(r, schedule);
+    assert_eq!(evs.len(), 1);
+    evs.into_iter().next().unwrap()
 }
 
 /// Starts from the exact pre-PROGRAM-1 `ScheduleState` bytes and exercises:
@@ -380,8 +391,10 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
         })
         .unwrap(),
     );
+    let claim1_events = events_of(&r_claim1, s);
+    assert_eq!(claim1_events.len(), 2);
     assert!(matches!(
-        one_event(&r_claim1, s),
+        claim1_events[0],
         Event::Claimed {
             amount: 3_000,
             to_private: true,
@@ -389,6 +402,15 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
             at: 4_000,
         }
     ));
+    assert_eq!(
+        claim1_events[1],
+        Event::FloatDrawn {
+            recipient: *BENE.value(),
+            amount: 300,
+            float_remaining: 700,
+            at: 4_000,
+        }
+    );
     let state = state_of(&r_claim1, &old_bytes);
     assert_eq!(ScheduleState::try_from_slice(&state).unwrap().float, 700);
 
@@ -413,12 +435,20 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
         top_up_root.sync_messages[1].to,
         Actor::native_balance(BENE2)
     );
-    let r_top_up = deliver(
+    let r_top_up_pending = deliver(
         s,
         Some(Actor::new(BENE2, V)),
         false,
         &state,
         top_up_root.sync_messages[0].message.clone(),
+    );
+    let pending_state = state_of(&r_top_up_pending, &state);
+    let r_top_up = deliver(
+        s,
+        Some(clock::clock_actor()),
+        false,
+        &pending_state,
+        borsh::to_vec(&clock::Reply::Timestamp(5_000)).unwrap(),
     );
     assert_eq!(
         one_event(&r_top_up, s),
@@ -428,7 +458,7 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
             float_total: 1_200,
         }
     );
-    let state = state_of(&r_top_up, &state);
+    let state = state_of(&r_top_up, &pending_state);
     assert_eq!(ScheduleState::try_from_slice(&state).unwrap().float, 1_200);
 
     // 4. Cancel at t = 6_000: 5_000 vested, 3_000 claimed -> 2_000 remains claimable -> float stays 1_200.
@@ -443,14 +473,23 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
     );
     assert_eq!(ScheduleState::try_from_slice(&state).unwrap().float, 1_200);
 
-    // 5. Creator withdraws the remaining 1_200 float after cancel; escrow untouched.
-    let (state, r_withdraw) = at_clock(s, &state, CREATOR, Op::WithdrawFloat, 6_100);
+    // 5. Owner's P-01 rule: cancelled with 2_000 unclaimed vested tokens -> creator CANNOT
+    //    withdraw immediately or at exact 365 days after cancel.at (6_000 + FLOAT_WITHDRAW_DELAY_MS),
+    //    and CAN withdraw at 6_000 + FLOAT_WITHDRAW_DELAY_MS + 1; escrow untouched.
+    let cancel_365d = 6_000 + FLOAT_WITHDRAW_DELAY_MS;
+    for early in [6_100, 6_000 + 30 * 24 * 60 * 60 * 1_000 + 1, cancel_365d] {
+        let too_early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            at_clock(s, &state, CREATOR, Op::WithdrawFloat, early)
+        }));
+        assert!(too_early.is_err(), "expected refusal at t={early}");
+    }
+    let (state, r_withdraw) = at_clock(s, &state, CREATOR, Op::WithdrawFloat, cancel_365d + 1);
     assert_eq!(
         one_event(&r_withdraw, s),
         Event::FloatWithdrawn {
             recipient: *CREATOR.value(),
             amount: 1_200,
-            at: 6_100,
+            at: cancel_365d + 1,
         }
     );
     assert_eq!(r_withdraw.sync_messages.len(), 1);
@@ -475,7 +514,7 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
         borsh::to_vec(&Internal::ClaimAsOf {
             to: BENE,
             to_private: true,
-            as_of: 6_200,
+            as_of: cancel_365d + 2,
         })
         .unwrap(),
     );
@@ -497,25 +536,28 @@ fn old_format_schedule_decodes_and_can_be_claimed_topped_up_cancelled_and_withdr
 }
 
 #[test]
-fn old_format_schedule_float_withdrawable_after_30_days_past_end() {
+fn old_format_schedule_float_withdrawable_after_365_days_past_end() {
     let s = schedule_address(&V, &CREATOR, &NONCE);
     let old_bytes = decode_hex(OLD_SPONSORED_TOKEN_SCHEDULE_STATE_HEX);
-    let exact_30d = 11_000 + FLOAT_WITHDRAW_GRACE_MS;
+    let exact_30d = 11_000 + 30 * 24 * 60 * 60 * 1_000;
+    let exact_365d = 11_000 + FLOAT_WITHDRAW_DELAY_MS;
 
-    // At exact 30 days past end: refused (code 30).
-    let too_early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        at_clock(s, &old_bytes, CREATOR, Op::WithdrawFloat, exact_30d)
-    }));
-    assert!(too_early.is_err());
+    // At 30d + 1ms and at exact 365 days past end: refused (code 30).
+    for early in [exact_30d + 1, exact_365d] {
+        let too_early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            at_clock(s, &old_bytes, CREATOR, Op::WithdrawFloat, early)
+        }));
+        assert!(too_early.is_err(), "expected refusal at t={early}");
+    }
 
-    // At 30 days + 1 ms past end: succeeds, returning all 1_000 float to CREATOR.
-    let (state, r_withdraw) = at_clock(s, &old_bytes, CREATOR, Op::WithdrawFloat, exact_30d + 1);
+    // At 365 days + 1 ms past end: succeeds, returning all 1_000 float to CREATOR.
+    let (state, r_withdraw) = at_clock(s, &old_bytes, CREATOR, Op::WithdrawFloat, exact_365d + 1);
     assert_eq!(
         one_event(&r_withdraw, s),
         Event::FloatWithdrawn {
             recipient: *CREATOR.value(),
             amount: 1_000,
-            at: exact_30d + 1,
+            at: exact_365d + 1,
         }
     );
     assert_eq!(ScheduleState::try_from_slice(&state).unwrap().float, 0);
@@ -528,7 +570,7 @@ fn old_format_schedule_float_withdrawable_after_30_days_past_end() {
         borsh::to_vec(&Internal::ClaimAsOf {
             to: BENE,
             to_private: false,
-            as_of: exact_30d + 1,
+            as_of: exact_365d + 1,
         })
         .unwrap(),
     );

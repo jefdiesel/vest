@@ -215,7 +215,11 @@ schedules after showing Vest's confirmation sheet.
      this if you want to fund a LEZ float that pays part or all of the beneficiary's private claim
      fees. Enter the **Float deposit** and **Paid per private claim** amounts in LEZ; Vest shows
      the measured testnet private token claim cost (~5,967,500 LEZ) as a hint. Any unused LEZ in
-     the float returns to you when the schedule finishes.
+     the float goes back to you automatically with the last claim (or on a cancel when nothing has
+     vested). In program version next, `float-withdraw` (`WithdrawFloat`) exists for the one case
+     the automatic refund cannot cover: tokens left unclaimed for more than 365 days after `end`
+     (or after cancellation; or, for a milestone schedule, 365 days with no state change; see
+     *Known limits* below).
    - **You can cancel it later**: until you make it permanent, you can stop it. What hasn't
      unlocked comes back to you; what has stays theirs. Making it permanent can't be undone.
    - **They can hand it to someone else**: the person receiving can pass the rest of the schedule
@@ -304,10 +308,14 @@ Exactly which programs and keys you trust today on `lez-testnet`:
 
 ## Known limits
 
-- **Chain clock trust (V-02).** Vest trusts the chain's block timestamps for vesting time. A wrongly stamped or manipulated block could unlock a time-based schedule early (if stamped forward) or let a `Cancel` take back tokens that had already vested since the last operation (if stamped backward). What bounds the chain puts on block timestamps relative to parent blocks or wall time is an open question for LEZ.
+- **Chain clock trust (V-02).** Vest trusts the chain's block time, like any program on LEZ; not a Vest defect; no question is open with the LEZ team. A wrongly stamped or manipulated block could unlock a time-based schedule early (if stamped forward) or let a `Cancel` take back tokens that had already vested since the last operation (if stamped backward).
 - **Shared wallet folders (CLI or LEZ wallet folder).** A public token claim goes to an account in the same wallet that already holds the token. If the payer and the beneficiary are accounts of the same wallet folder, that can be the payer's account — the destination is always printed before sending. Give the beneficiary its own token account first (`vesting token-account <definition> --owner <beneficiary> --create` or `vesting token-init`) to keep them apart.
 - **Claims right after a cliff.** The chain's clock runs behind the wall clock (by up to about a block), so a claim made within about a minute after a cliff can still be refused; try again a minute later.
-- **Moving claim fees and fixed / stuck fee floats (V-04).** Fees are paid by the claimer at the price on the day of the claim, and the network's price per step moves over time. A fee float set at creation is a fixed LEZ amount, cannot be topped up, and returns to the creator only once nothing more can be claimed; if a schedule is cancelled with vested tokens left unclaimed or the beneficiary never makes the final claim, the unused float stays locked in the schedule on the deployed program.
+- **Moving claim fees and fee floats (V-04, P-01, P-02).** Fees are paid by the claimer at the price on the day of the claim, and the network's price per step moves over time. On the currently deployed program (`657e2f3`), a fee float set at creation cannot be topped up and returns to the creator only once nothing more can be claimed (so a cancelled schedule with unclaimed vested tokens or an abandoned final claim leaves the unused float locked). **In program version next (not deployed yet):**
+  - Anyone can top up an active sponsored schedule's float (`TopUpFloat`, minimum `per_claim`, non-refundable to the payer; any remainder belongs to the creator).
+  - The float goes back to the creator **automatically with the last claim** (and immediately on a cancel when nothing has vested), so separate withdrawals "after full claim" or "after cancel once the vested part is claimed" never happen (a later `float-withdraw` / `WithdrawFloat` returns code `29`, no float left). `float-withdraw` (`WithdrawFloat`) exists for the one case the automatic refund cannot cover: tokens left unclaimed for **more than 365 days** after `end` (for linear / cliff-linear schedules), more than 365 days after the recorded cancellation time (for a cancelled schedule with unclaimed vested tokens), or more than 365 days with no schedule state change (for an uncancelled milestone schedule).
+  - **Protection for beneficiaries (P-01):** a creator cannot remove the fee float right after cancelling a schedule while vested tokens are still unclaimed — the beneficiary keeps fee sponsorship for a full year after `end` (or after cancellation / last milestone state change). After that 365-day window, the creator can reclaim the unused float; any unclaimed vested tokens remain claimable forever, though the beneficiary would pay their own claim fee (or claim publicly) once the float is withdrawn. Because program version next loads in place at the same program id, this rule applies uniformly to existing and new sponsored token schedules.
+  - **In-flight private claims (P-02):** a creator's `WithdrawFloat` or a `TopUpFloat` that lands between proving a private claim and block inclusion (when `float < per_claim`) can cause that in-flight private claim to fail once because the float draw changes; no funds move and the beneficiary simply retries with a fresh proof.
 - **Unsignable beneficiaries, claim sinks, and stray deposits (V-05).** Vest's SDK and CLI refuse zero addresses, the schedule's own account, and Vest's program/config accounts as beneficiaries or claim destinations. Naming an irrevocable beneficiary nobody holds a key for, or sending extra tokens directly to a schedule account outside `Create`, locks those funds permanently on the deployed program.
 
 ## When something goes wrong

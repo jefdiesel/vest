@@ -79,12 +79,13 @@ Single source of truth guarded by `sdk/tests/docs_guards.rs` (`f5_max_batch_fits
 | `LEZ_PUBLIC_TX_CYCLE_CAP` | `vesting-sdk` (`sdk/src/client.rs`) | 10,000,000 | Public transaction execution cap (cycles) on LEZ v0.4.1 |
 | `MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE` | `vesting-sdk` (`sdk/src/client.rs`) | 77,040 | `ceil(9,938,125 / 129)` cycles per native schedule (`10,000,000 / 77,040 = 129`) |
 | `MEASURED_NATIVE_BATCH_CHAIN_MAX` | `vesting-sdk` (`sdk/src/client.rs`) | 129 | Native schedules that apply on chain in one transaction (130 revert) |
-| `MAX_BATCH` | `vesting-core` (`core/src/types.rs`) | 120 | CLI/code ceiling for native batches (margin under 129; refused before simulating, code 7) |
+| `MAX_BATCH` | `vesting-core` (`core/src/types.rs`) | 140 | On-chain upper bound (matches deployed `657e2f3`; batches over 140 revert on chain with code 7) |
+| `MAX_NATIVE_BATCH` | `vesting-sdk` (`sdk/src/client.rs`) | 120 | SDK/CLI client-side safe ceiling for native batches (margin under 129; refused before simulating, code 1004) |
 | `MEASURED_NATIVE_MAX_BATCH_FEE` | `vesting-sdk` (`sdk/src/client.rs`) | 74,151,920 | Measured fee at head (LEZ) for a batch of 120 native schedules |
 | `MEASURED_NATIVE_MAX_BATCH_RESERVE` | `vesting-sdk` (`sdk/src/client.rs`) | 80,291,640 | Fee reserve (LEZ) the paying account must hold for a batch of 120 native schedules |
 | `MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE` | `vesting-sdk` (`sdk/src/client.rs`) | 158,189 | `ceil(9,965,887 / 63)` cycles per token schedule (`10,000,000 / 158,189 = 63`) |
 | `MEASURED_TOKEN_BATCH_CHAIN_MAX` | `vesting-sdk` (`sdk/src/client.rs`) | 63 | Token schedules that apply on chain in one transaction (64 revert) |
-| `MAX_TOKEN_BATCH` | `vesting-sdk` (`sdk/src/client.rs`) | 60 | CLI/code ceiling for token batches (margin under 63; refused before simulating, code 7) |
+| `MAX_TOKEN_BATCH` | `vesting-sdk` (`sdk/src/client.rs`) | 60 | SDK/CLI client-side safe ceiling for token batches (margin under 63; refused before simulating, code 1003) |
 
 Measured 2026-12-14 on `https://testnet.lez.logos.co`, program `Ag79c…`, with `--gas-limit 10000000`:
 
@@ -95,42 +96,20 @@ Measured 2026-12-14 on `https://testnet.lez.logos.co`, program `Ag79c…`, with 
 | 59 | native | 4,546,098 | 18,216 | 36,514,512 | sent, block 17247 (reserve 45,606,712) |
 | 74 | native | 5,699,894 | 22,701 | 45,780,760 | dry run applies; reserve 57,180,552 |
 | 120 | native | 9,232,535 | 36,455 | 74,151,920 | dry run applies (the CLI's limit); reserve 80,291,640 |
-| 121 | native | 9,308,684 | 36,754 | 74,763,504 | dry run applies with the client check lifted; the CLI refuses it before simulating (code 7) |
-| 129 | native | 9,938,125 | 39,146 | 79,818,168 | dry run applies with the client check lifted (the chain's limit) |
-| 130 | native | over 10M cap | 39,445 | *(80,315,560 charged on revert)* | REVERTS (`Execution exceeded its cycle budget`) |
+| 121 | native | 9,308,684 | 36,754 | 74,763,504 | dry run applies with the client check lifted; the CLI/SDK refuses it before simulating (code 1004; on-chain bound is 140, code 7) |
+| 129 | native | 9,938,125 *(new program: 9,950,161)* | 39,146 | 79,818,168 | dry run applies with the client check lifted (real ceiling; 49,839 cycles to spare on program version next, native build, [rehearsal](live/upgrade-rehearsal-20261215.md)) |
+| 130 | native | over 10M cap | 39,445 | *(80,315,560 charged on revert)* | REVERTS on both old and new program (`Execution exceeded its cycle budget`) |
 | 60 | token | 9,470,457 | 22,485 | 75,943,536 | dry run applies (the CLI's limit) |
-| 61 | token | 9,638,300 | 22,848 | 77,289,184 | dry run applies with the client check lifted; the CLI refuses it before simulating (code 7) |
+| 61 | token | 9,638,300 | 22,848 | 77,289,184 | dry run applies with the client check lifted; the CLI/SDK refuses it before simulating (code 1003) |
 | 63 | token | 9,965,887 | 23,574 | 79,915,688 | dry run applies with the client check lifted (the chain's limit) |
 | 64 | token | over 10M cap | 23,937 | *(80,191,496 charged on revert)* | REVERTS (`Execution exceeded its cycle budget`) |
 
-- **Chain limits vs CLI limits vs deployed image bound (V-14):** On the chain, **129 native** and
-  **63 token** schedules apply in one transaction; **130 native** and **64 token** revert
-  (`Execution exceeded its cycle budget`, and a reverted public transaction still pays its fee).
-  The deployed `Ag79c…` guest image (built at commit `657e2f3`) enforces **`MAX_BATCH = 140`** in
-  `vesting-core` (so hand-built batches of 121–140 pass the program's length check and are bounded
-  instead by the chain's 10,000,000-cycle cap at 129 native / 63 token; rebuilding from the current
-  tree where `MAX_BATCH = 120` produces a different image id). **120 native** (`MAX_BATCH`) and
-  **60 token** (`MAX_TOKEN_BATCH`) are the current tree / SDK / CLI limits — refused before
-  simulating (exit code 7) to leave margin for heavier schedule kinds (cliff, milestone).
-- **Native batch cost & real send:** A batch of **120 native** schedules costs **74,151,920 LEZ**
-  at head and requires **80,291,640 LEZ** held on the paying account for the fee reserve. In the
-  2026-12-14 run, a real batch of **59 native** schedules was sent (`9a970e30…`, block 17247,
-  36,514,512 LEZ charged, reserve 45,606,712).
-- **Token batch limit: 63 schedules** (measured on `Ag79c…` with the Names token on `FWX7CE…`,
-  `--gas-limit 10000000`): 63 token schedules apply (9,965,887 cycles, 23,574 bytes, fee
-  79,915,688); 64 revert (`Execution exceeded its cycle budget`). One token create is 189,164
-  cycles (linear), 189,509 (cliff) or 191,554 (3 milestones), about twice a native one, because
-  each schedule also calls the token program to move its tokens into escrow. `MAX_TOKEN_BATCH = 60`
-  leaves margin under 63, and the wallet's simulation refuses any batch over the cap before anything
-  is sent or paid.
-- **What sets these limits:** LEZ runs a public transaction for at most `LEZ_PUBLIC_TX_CYCLE_CAP`
-  (10,000,000) cycles. Each schedule in a batch costs `MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE`
-  (77,040) cycles for native or `MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE` (158,189) cycles for
-  token, so the cycle cap is reached long before the transaction's size matters (39 KB at 129
-  native schedules).
-- **Gas limit:** The wallet declares at most 2,000,000 gas by default; larger batches need
-  `--gas-limit 10000000`. A batch of 120 native schedules needs 80,291,640 LEZ held on the paying
-  account (fee 74,151,920 LEZ at head).
+- **Supported batch limits (stated once, V-14, P-07):**
+  - **Client limit (SDK / CLI):** **120 native** (`MAX_NATIVE_BATCH`, code `1004`) / **60 token** (`MAX_TOKEN_BATCH`, code `1003`), refused before simulating to leave margin for heavier schedule kinds (cliff, milestone).
+  - **On-chain bound (`vesting_core::MAX_BATCH`):** **140** (refused on chain with `vesting error 7` above 140), matching deployed `657e2f3` so the upgrade does not shrink batches that already fit on chain.
+  - **Real ceiling at today's 10,000,000-cycle gas cap (`LEZ_PUBLIC_TX_CYCLE_CAP`):** **129 native** (**9,938,125** cycles on the old `657e2f3` program; **9,950,161** cycles on program version next in the 2026-12-15 rehearsal on a native build — re-check on the pinned reproducible ELF; **130 reverts on both**) and **63 token** (**9,965,887** cycles on `657e2f3`; **64 reverts**). A reverted public transaction still pays its fee.
+- **What sets the ceiling:** LEZ caps one public transaction at `LEZ_PUBLIC_TX_CYCLE_CAP` (10,000,000) cycles. Marginal cost is `MEASURED_NATIVE_BATCH_CYCLES_PER_SCHEDULE` (77,040) cycles per native schedule and `MEASURED_TOKEN_BATCH_CYCLES_PER_SCHEDULE` (158,189) cycles per token schedule (token schedules also invoke the canonical token program `FWX7CE…`), so the cycle cap is reached long before wire size matters (39 KB at 129 native schedules).
+- **Gas limit and reserve:** The wallet defaults to 2,000,000 gas; larger batches need `--gas-limit 10000000`. A batch of 120 native schedules costs **74,151,920 LEZ** at head and requires **80,291,640 LEZ** held on the paying account for the fee reserve. In the 2026-12-14 run, a real batch of **59 native** schedules was sent (`9a970e30…`, block 17247, 36,514,512 LEZ charged, reserve 45,606,712).
 
 ## Earlier deployment reference (2026-12-06, program `H4BEP7…`, pre-0.9.0)
 

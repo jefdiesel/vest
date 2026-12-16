@@ -93,16 +93,16 @@ in `reference/launchpad-caller/tests/vesting_compose.rs` and
 
 ### Smallest change that would allow PDA-funded creates (future upgrade)
 
-Append two instructions to `Instruction` (preserving existing tags `0..=7` and `ScheduleState`
+Append two instructions to `Instruction` (preserving existing tags `0..=9` and `ScheduleState`
 compatibility) for a push-funded single-transaction flow:
 
-1. **`Instruction::OpenEscrow { schedules }`** (tag `8`, authorized on `(P, V)` via `seed_P`):
+1. **`Instruction::OpenEscrow { schedules }`** (tag `10`, authorized on `(P, V)` via `seed_P`):
    checks `(C, V)` for tokens, creates each `(S, V)` in `Pending::Funding`, and initializes
    `(S, T)` with `S`'s PDA seed — **without** pulling funds from `(P, T)` or `(P, native)`.
 2. In the **same transaction**, caller program `L` pushes the funds directly from `(P, T)` to
    `(S, T)` (or `(P, native)` to `(S, native)`) using `.with_pda_seeds([seed_P])` — which succeeds
    because the message is addressed directly to `(P, T)` / `(P, native)`.
-3. **`Instruction::FinalizeFunded { nonces }`** (tag `9`, authorized on `(P, V)` via `seed_P`):
+3. **`Instruction::FinalizeFunded { nonces }`** (tag `11`, authorized on `(P, V)` via `seed_P`):
    `(S, V)` verifies its own escrow balance via `token_core::Message::ReadState` (already
    supported by `vendor/lez-programs-token/program/src/read_state.rs`) or native balance check
    (`balance >= total`, and float `>= sponsor.deposit`), reads the clock, commits `Schedule`, and
@@ -208,12 +208,97 @@ in [`docs/COSTS.md`](COSTS.md)):
 | Single schedule create (milestone, 3 tranches) | 93,355 cycles · 910 B · 754,120 LEZ | 191,554 cycles |
 | Marginal cost per schedule in a batch | 77,047 cycles | 158,189 cycles |
 | Measured chain maximum under 10,000,000-cycle cap | 129 schedules (9,939,042 cycles, ~79.8M LEZ) | 63 schedules (9,965,887 cycles, ~79.9M LEZ) |
-| **SDK / CLI safe batch limit** | **`MAX_BATCH = 120`** *(deployed `657e2f3` image allows up to 140 in core; chain cycle cap stops at 129)* | **`MAX_TOKEN_BATCH = 60`** *(chain cycle cap stops at 63)* |
+| **SDK / CLI safe batch limit** | **`MAX_NATIVE_BATCH = 120`** *(on-chain `vesting_core::MAX_BATCH = 140`, matching deployed `657e2f3`; chain cycle cap stops at 129)* | **`MAX_TOKEN_BATCH = 60`** *(chain cycle cap stops at 63)* |
 
 The binding limit is LEZ's `10,000,000`-cycle public transaction execution cap, not wire size.
 A reverted public transaction still pays its fee, so split larger investor lists into chunks of at
 most **120** (native) or **60** (token) schedules — or slightly smaller if your own wrapper
 program `L` adds cycles in the same transaction.
+
+---
+
+## Fee-float management instructions *(program version next, P-10)*
+
+Program version next appends two instructions (tags `8` and `9`) for managing the optional native
+LEZ fee float on sponsored token schedules (`per_claim > 0`). Both read the LEZ clock at 1 ms and
+preserve all existing instruction tags `0..=7`. SDK builders live in `sdk/src/compose.rs`
+(`encode_top_up_float_message`, `encode_withdraw_float_message`, `build_top_up_float_plan*`,
+`build_withdraw_float_plan*`).
+
+### `Instruction::TopUpFloat { schedule: AccountId, amount: u128 }` (tag `8`)
+
+Adds `amount` native LEZ from any paying public account `X` into an active sponsored token
+schedule's fee float `(S, native)`. Does not mutate `Schedule` (including `last_time`) and never
+touches `(S, T)` or `(C, V)`. **Top-ups are non-refundable to the payer**; any unused remainder
+belongs to `schedule.creator`, who can withdraw it once eligible (and anything added can be drawn
+by the beneficiary via `to_private` claims just like the initial deposit).
+
+| Actor `(account, program)` | Signs? | Role |
+|---|---|---|
+| `(X, V)` | **Yes** | Target payer actor receiving `Instruction::TopUpFloat` |
+| `(X, native)` | **Yes** | Payer's native LEZ balance (debited by `amount`, plus tx gas) |
+| `(S, V)` | No | Schedule state PDA (`float += amount`, emits `FloatToppedUp`) |
+| `(S, native)` | No | Schedule native fee float (must be declared so the async credit applies atomically; omitting it reverts the whole transaction) |
+| `(CLOCK_ACCOUNT, clock)` | No | LEZ system clock actor (`ReadTimestamp`, 1 ms) |
+
+`ProgramCatalog`: `[V]`.
+
+**When `TopUpFloat` refuses (reverts atomically):**
+- `(X, V)` not authorized, or `(X, native)` grant missing / insufficient native LEZ;
+- `schedule == C` (config PDA is not a schedule) or `S` is not an initialized schedule, or a clock read is pending;
+- `amount == 0` (`ZeroFloatAmount`, code `26`);
+- native schedule or token schedule created without a fee float (`per_claim == 0`) (`NoFloatSponsor`, code `27`);
+- `amount < per_claim` — dust top-ups are refused (`FloatTopUpBelowPerClaim`, code `33`);
+- schedule is cancelled (`FloatTopUpCancelled`, code `34`);
+- schedule is fully claimed (`FloatTopUpFullyClaimed`, code `35`);
+- schedule's float is already withdrawable by the creator (> 365 days past `end` for uncancelled time-based schedules, or > 365 days since `last_time` for uncancelled milestone schedules) (`FloatTopUpAlreadyWithdrawable`, code `36`);
+- `float + amount` overflows `u128` (`ArithmeticOverflow`, code `22`).
+
+### `Instruction::WithdrawFloat { schedule: AccountId }` (tag `9`)
+
+Lets the schedule's stored `creator` withdraw the **entire** remaining native LEZ float from
+`(S, native)` to `(creator, native)`, setting `float = 0` and emitting `FloatWithdrawn`. Never
+touches `(S, T)` token escrow or `Schedule` (including `last_time`). A launchpad that creates
+schedules from its own signing allocator account `A` is `schedule.creator` and can call
+`WithdrawFloat` directly from `A`.
+
+**When `WithdrawFloat` is actually used:** the float already goes back to `creator`
+**automatically in the final claim's own transaction** (emitting `FloatRefunded`, and immediately on
+`Cancel` when nothing has vested). Because of that automatic refund, "withdraw after full claim"
+and "withdraw after cancel once the vested part is claimed" never occur as separate withdrawals — a
+`WithdrawFloat` sent afterwards always receives `NoFloatToWithdraw` (code `29`). `WithdrawFloat`
+(`vesting float-withdraw`) exists for the one case the automatic refund cannot cover: tokens left
+unclaimed for more than 365 days after `end` (or after cancellation; or, for an uncancelled
+milestone schedule, 365 days with no state change).
+
+| Actor `(account, program)` | Signs? | Role |
+|---|---|---|
+| `(creator, V)` | **Yes** | Target creator actor receiving `Instruction::WithdrawFloat` |
+| `(S, V)` | No | Schedule state PDA (`float = 0`, emits `FloatWithdrawn`) |
+| `(S, native)` | No | Schedule native fee float (debited by whole `float` via PDA seed) |
+| `(creator, native)` | No | Creator's native LEZ balance (must be declared so the credit applies atomically) |
+| `(CLOCK_ACCOUNT, clock)` | No | LEZ system clock actor (`ReadTimestamp`, 1 ms) |
+
+`ProgramCatalog`: `[V]`.
+
+**When `WithdrawFloat` refuses (reverts atomically):**
+- `(creator, V)` not authorized;
+- `schedule == C` or `S` is not an initialized schedule, or a clock read is pending;
+- caller is not `schedule.creator` — even a separate `cancel_authority` is refused (`NotCreator`, code `28`);
+- native schedule or `float == 0` — including after the final claim or zero-vested cancel has already refunded the float automatically (`NoFloatToWithdraw`, code `29`);
+- schedule is not yet eligible (`FloatNotWithdrawable`, code `30`). On chain, the eligibility check (`FLOAT_WITHDRAW_DELAY_MS = 365 days = 31,536,000,000 ms`, owner's P-01 rule) accepts a schedule only when:
+  - uncancelled `Linear` / `CliffLinear` with `effective_time(now) - end > 365 days`, whatever is unclaimed; OR
+  - cancelled with unclaimed vested tokens and `effective_time(now) - cancel.at > 365 days`; OR
+  - uncancelled `Milestone` with `effective_time(now) - last_time > 365 days` (no state change for 365 days).
+  *(The on-chain predicate also returns true when `claimed >= total` or cancelled with `claimed >= cancel.vested_at_cancel`, but the automatic refund on the final claim already zeroes `float`, so a later `WithdrawFloat` in those states hits code `29`.)*
+
+**Note for integrators on P-01 / P-02:** under the owner's P-01 rule, `WithdrawFloat` never strips
+fee sponsorship right after cancellation while vested tokens remain unclaimed; the float returns
+automatically with the last claim, or via `WithdrawFloat` only once more than 365 days have passed
+after `end` / `cancel.at` / milestone `last_time` with tokens still unclaimed. Both `WithdrawFloat`
+(once eligible) and a `TopUpFloat` (when `float < per_claim`) can cause an in-flight private claim
+proof to fail once (`CrossMessageMismatch`); no funds move and the beneficiary retries with a fresh
+proof.
 
 ---
 

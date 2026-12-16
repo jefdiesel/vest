@@ -76,6 +76,13 @@ pub enum VestingError {
     FloatNotWithdrawable,
     SinkBeneficiary,
     SinkDestination,
+    FloatTopUpBelowPerClaim {
+        amount: u128,
+        per_claim: u128,
+    },
+    FloatTopUpCancelled,
+    FloatTopUpFullyClaimed,
+    FloatTopUpAlreadyWithdrawable,
 }
 
 impl VestingError {
@@ -114,6 +121,10 @@ impl VestingError {
             VestingError::FloatNotWithdrawable => 30,
             VestingError::SinkBeneficiary => 31,
             VestingError::SinkDestination => 32,
+            VestingError::FloatTopUpBelowPerClaim { .. } => 33,
+            VestingError::FloatTopUpCancelled => 34,
+            VestingError::FloatTopUpFullyClaimed => 35,
+            VestingError::FloatTopUpAlreadyWithdrawable => 36,
         }
     }
 
@@ -236,7 +247,7 @@ impl VestingError {
                 "This schedule has no remaining fee float to withdraw.".into()
             }
             VestingError::FloatNotWithdrawable => {
-                "The fee float cannot be withdrawn yet: the schedule must be cancelled, fully claimed, or more than 30 days past its end time."
+                "The fee float cannot be withdrawn yet: the schedule must be fully claimed, cancelled with everything vested claimed, more than 365 days past its end time (or cancellation time if cancelled with unclaimed vested tokens), or (for milestones) more than 365 days since its last state change."
                     .into()
             }
             VestingError::SinkBeneficiary => {
@@ -245,6 +256,21 @@ impl VestingError {
             }
             VestingError::SinkDestination => {
                 "Invalid claim destination: cannot be the zero address, the schedule's own account, or the vesting config account."
+                    .into()
+            }
+            VestingError::FloatTopUpBelowPerClaim { amount, per_claim } => format!(
+                "The fee float top-up amount ({}) is below per_claim ({}); top up at least {}.",
+                amount, per_claim, per_claim
+            ),
+            VestingError::FloatTopUpCancelled => {
+                "Cannot top up the fee float on a cancelled schedule.".into()
+            }
+            VestingError::FloatTopUpFullyClaimed => {
+                "Cannot top up the fee float on a fully claimed schedule (nothing remains to claim)."
+                    .into()
+            }
+            VestingError::FloatTopUpAlreadyWithdrawable => {
+                "Cannot top up the fee float: the schedule's float is already withdrawable by the creator."
                     .into()
             }
         }

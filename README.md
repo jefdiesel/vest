@@ -31,7 +31,7 @@ Programs and keys a user trusts today on `lez-testnet`:
 - **Vest program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`) & its deployer header key** (and earlier Vest `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` & its deployer header key): updatable on testnet.
 - **Canonical token program (`FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7QmnVkAjAbaK2Y`) & its header key** (and `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` for earlier Vest): holds every token escrow; verify immutability on chain before mainnet.
 - **ATA program (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`) & its header key**: holds tokens claimed to fixed receive accounts; verify immutability on chain before mainnet.
-- **LEZ system clock program & block producers (sequencers)**: chain-governed clock and block timestamps used for vesting.
+- **LEZ system clock program & block producers (sequencers)**: Vest trusts the chain's block time, like any program on LEZ; not a Vest defect; no question is open with the LEZ team.
 - **RPC endpoint (`https://testnet.lez.logos.co`) & LNS registry (`7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`)**: unauthenticated RPC reads for views and name resolution.
 
 ### Basecamp mini-app (loads from git with no other app)

@@ -18,7 +18,17 @@ kit.VEST = PROGRAM
 sel = lambda v: hashlib.sha256(f"vesting::{v}".encode()).hexdigest()[:16]
 CONFIG_SEL = sel("ConfigInitialized")
 # data length = 32 (schedule) + the EVENTS.md size of the core event
-SIZES = {"Claimed": 42, "Cancelled": 41, "MilestoneSignalled": 27, "BeneficiaryTransferred": 73, "MadeIrrevocable": 9}
+SIZES = {
+    "Claimed": 42,
+    "Cancelled": 41,
+    "MilestoneSignalled": 27,
+    "BeneficiaryTransferred": 73,
+    "MadeIrrevocable": 9,
+    "FloatToppedUp": 65,
+    "FloatWithdrawn": 57,
+    "FloatDrawn": 73,
+    "FloatRefunded": 57,
+}
 log = open(OUT + ".log", "w")
 def P(*a):
     s = " ".join(str(x) for x in a); print(s); log.write(s + "\n")

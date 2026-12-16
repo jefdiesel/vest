@@ -58,6 +58,24 @@ pub fn privacy_disclosure(
     )
 }
 
+/// Plain-words notice for a fee-float top-up (P-03): names who pays, states that the top-up is
+/// non-refundable to the payer, and states that unused float goes back to the creator
+/// automatically with the last claim (or via `float-withdraw` after 365 days unclaimed).
+pub fn float_top_up_notice(
+    amount: impl Display,
+    payer: &str,
+    creator: &str,
+    when_withdrawable: &str,
+) -> String {
+    format!(
+        "Float top-up notice:\n\
+         - Paying account: {} (amount: {} LEZ)\n\
+         - Not refundable to the payer: any unused float belongs to the schedule's creator ({}).\n\
+         - Return to creator: any remaining float goes back to {} {}.",
+        payer, amount, creator, creator, when_withdrawable
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

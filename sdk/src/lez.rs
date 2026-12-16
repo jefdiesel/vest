@@ -219,6 +219,330 @@ where
     Ok(())
 }
 
+fn is_action_applies_line(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("action:")
+        .is_some_and(|rest| rest.trim() == "applies")
+}
+
+/// One `(account, program)` actor that a transaction's transfer will credit on chain.
+///
+/// On LEZ v0.4.1 the executor reverts the whole transaction if any account credited by a native
+/// LEZ or token transfer is not declared in the transaction's account list, even when the guest
+/// program ran to completion (so the wallet's local simulation alone would answer `action: applies`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditedActor {
+    /// Account id credited by the transfer (public account, or blinded private alias).
+    pub account: [u8; 32],
+    /// Asset program whose actor `(account, program)` is credited (`NATIVE_TOKEN_PROGRAM_ID`
+    /// for native LEZ, or the canonical token program for a fungible token).
+    pub program: [u8; 32],
+    /// Plain-language description of the transfer.
+    pub reason: &'static str,
+}
+
+/// Asset descriptor for computing the actors a Vest instruction's transfers will credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditedAsset {
+    Native {
+        native_program: [u8; 32],
+    },
+    Token {
+        token_program: [u8; 32],
+        native_program: [u8; 32],
+    },
+}
+
+/// Credited actors for `Instruction::Create`: native escrow, token escrow, and optional sponsor
+/// fee float deposit for each schedule in the batch.
+pub fn credits_for_create(
+    schedules: &[([u8; 32], CreditedAsset, u128, u128)],
+) -> Vec<CreditedActor> {
+    let mut out = Vec::new();
+    for &(schedule, asset, total, sponsor_deposit) in schedules {
+        match asset {
+            CreditedAsset::Native { native_program } => {
+                if total > 0 {
+                    out.push(CreditedActor {
+                        account: schedule,
+                        program: native_program,
+                        reason: "native escrow deposit to schedule's native account",
+                    });
+                }
+            }
+            CreditedAsset::Token {
+                token_program,
+                native_program,
+            } => {
+                if total > 0 {
+                    out.push(CreditedActor {
+                        account: schedule,
+                        program: token_program,
+                        reason: "token escrow deposit to schedule's token holding",
+                    });
+                }
+                if sponsor_deposit > 0 {
+                    out.push(CreditedActor {
+                        account: schedule,
+                        program: native_program,
+                        reason: "fee float deposit to schedule's native account",
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Credited actors for `Instruction::Claim` / `Instruction::ClaimAsOf`: claim payout, optional
+/// private-claim native LEZ fee reimbursement (`per_claim.min(float)`), and optional automatic
+/// fee-float refund to `creator` when the claim empties the schedule.
+#[allow(clippy::too_many_arguments)]
+pub fn credits_for_claim(
+    asset: CreditedAsset,
+    destination: [u8; 32],
+    to_private: bool,
+    claim_amount: u128,
+    creator: [u8; 32],
+    float: u128,
+    per_claim: u128,
+    will_empty_schedule: bool,
+) -> Vec<CreditedActor> {
+    let mut out = Vec::new();
+    match asset {
+        CreditedAsset::Native { native_program } => {
+            if claim_amount > 0 {
+                out.push(CreditedActor {
+                    account: destination,
+                    program: native_program,
+                    reason: "native claim payout to destination's native account",
+                });
+            }
+        }
+        CreditedAsset::Token {
+            token_program,
+            native_program,
+        } => {
+            if claim_amount > 0 {
+                out.push(CreditedActor {
+                    account: destination,
+                    program: token_program,
+                    reason: "token claim payout to destination's token holding",
+                });
+            }
+            let draw = if to_private { per_claim.min(float) } else { 0 };
+            if draw > 0 {
+                out.push(CreditedActor {
+                    account: destination,
+                    program: native_program,
+                    reason: "private claim fee reimbursement to destination's native account",
+                });
+            }
+            let remaining_float = float.saturating_sub(draw);
+            if will_empty_schedule && remaining_float > 0 {
+                out.push(CreditedActor {
+                    account: creator,
+                    program: native_program,
+                    reason: "automatic fee float refund to creator's native account",
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Credited actors for `Instruction::Cancel`: unvested refund to `creator` and optional automatic
+/// fee-float refund to `creator` when nothing remains claimable.
+pub fn credits_for_cancel(
+    asset: CreditedAsset,
+    creator: [u8; 32],
+    refund_amount: u128,
+    float: u128,
+    will_empty_schedule: bool,
+) -> Vec<CreditedActor> {
+    let mut out = Vec::new();
+    match asset {
+        CreditedAsset::Native { native_program } => {
+            if refund_amount > 0 {
+                out.push(CreditedActor {
+                    account: creator,
+                    program: native_program,
+                    reason: "cancel refund to creator's native account",
+                });
+            }
+        }
+        CreditedAsset::Token {
+            token_program,
+            native_program,
+        } => {
+            if refund_amount > 0 {
+                out.push(CreditedActor {
+                    account: creator,
+                    program: token_program,
+                    reason: "cancel refund to creator's token holding",
+                });
+            }
+            if will_empty_schedule && float > 0 {
+                out.push(CreditedActor {
+                    account: creator,
+                    program: native_program,
+                    reason: "automatic fee float refund to creator's native account",
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Credited actors for `Instruction::TopUpFloat`: native LEZ transfer into `(schedule, native)`.
+pub fn credits_for_top_up_float(
+    schedule: [u8; 32],
+    amount: u128,
+    native_program: [u8; 32],
+) -> Vec<CreditedActor> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    vec![CreditedActor {
+        account: schedule,
+        program: native_program,
+        reason: "fee float top-up to schedule's native account",
+    }]
+}
+
+/// Credited actors for `Instruction::WithdrawFloat`: native LEZ withdrawal to `(creator, native)`.
+pub fn credits_for_withdraw_float(
+    creator: [u8; 32],
+    float: u128,
+    native_program: [u8; 32],
+) -> Vec<CreditedActor> {
+    if float == 0 {
+        return Vec::new();
+    }
+    vec![CreditedActor {
+        account: creator,
+        program: native_program,
+        reason: "fee float withdrawal to creator's native account",
+    }]
+}
+
+/// Credited actors for a direct native LEZ transfer to `(to, native)`.
+pub fn credits_for_native_transfer(
+    to: [u8; 32],
+    amount: u128,
+    native_program: [u8; 32],
+) -> Vec<CreditedActor> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    vec![CreditedActor {
+        account: to,
+        program: native_program,
+        reason: "native LEZ transfer to recipient's native account",
+    }]
+}
+
+/// Credited actors for `token_core::Message::NewDefinition`: initial supply to `(holder, token)`.
+pub fn credits_for_token_new(
+    holder: [u8; 32],
+    supply: u128,
+    token_program: [u8; 32],
+) -> Vec<CreditedActor> {
+    if supply == 0 {
+        return Vec::new();
+    }
+    vec![CreditedActor {
+        account: holder,
+        program: token_program,
+        reason: "initial token supply to holder's token account",
+    }]
+}
+
+/// Reproduce the LEZ v0.4.1 executor's rule that every `(account, program)` actor credited by a
+/// transfer must be declared in the transaction's account list. Returns `None` when every credit
+/// is declared, or `Some(plain_message)` naming every missing account and program.
+pub fn missing_declared_transfer_credits(
+    declared: &[([u8; 32], [u8; 32])],
+    credits: &[CreditedActor],
+) -> Option<String> {
+    let missing: Vec<&CreditedActor> = credits
+        .iter()
+        .filter(|c| !declared.contains(&(c.account, c.program)))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let detail = missing
+        .iter()
+        .map(|c| {
+            format!(
+                "{} (account {}, program {})",
+                c.reason,
+                hex::encode(c.account),
+                hex::encode(c.program)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!(
+        "transfer credits undeclared account(s): {detail}; the chain executor reverts any transaction that does not declare every credited account"
+    ))
+}
+
+/// Pre-send check: refuse any transaction whose transfers credit an `(account, program)` actor
+/// missing from `declared` before signing or submitting (nothing is sent on `Err`).
+pub fn check_declared_transfer_credits(
+    declared: &[([u8; 32], [u8; 32])],
+    credits: &[CreditedActor],
+) -> Result<(), crate::BackendError> {
+    if let Some(reason) = missing_declared_transfer_credits(declared, credits) {
+        return Err(crate::BackendError::Io(format!(
+            "refusing to send: {reason} (nothing was submitted)"
+        )));
+    }
+    Ok(())
+}
+
+/// Rewrite a wallet dry-run report when the declared-credit check fails so `--dry-run` never
+/// reports `action: applies` for a transaction the LEZ executor would revert.
+pub fn rewrite_dry_run_report_with_credit_refusal(raw_report: &str, reason: &str) -> String {
+    let mut out = Vec::new();
+    let mut replaced_action = false;
+    for line in raw_report.lines() {
+        let trimmed = line.trim();
+        if is_action_applies_line(trimmed) {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            out.push(format!("{indent}action: refused ({reason})"));
+            replaced_action = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !replaced_action && !raw_report.contains("REVERTS") && !raw_report.contains("refused") {
+        out.push(format!("action: refused ({reason})"));
+    }
+    out.push(format!("credit check: REFUSED: {reason}"));
+    out.join("\n")
+}
+
+/// Apply the declared-credit check to a wallet dry-run report: returns `(report, Some(reason))`
+/// with `action: applies` replaced by `action: refused (...)` when any credited actor is missing,
+/// or `(raw_report, None)` when all credited actors are declared.
+pub fn annotate_dry_run_credit_check(
+    raw_report: &str,
+    declared: &[([u8; 32], [u8; 32])],
+    credits: &[CreditedActor],
+) -> (String, Option<String>) {
+    match missing_declared_transfer_credits(declared, credits) {
+        Some(reason) => (
+            rewrite_dry_run_report_with_credit_refusal(raw_report, &reason),
+            Some(reason),
+        ),
+        None => (raw_report.to_string(), None),
+    }
+}
+
 /// Annotate a wallet dry-run report with the SDK's fee-reserve check so `--dry-run` never reports
 /// `action: applies` for a transaction the sequencer would refuse for the fee reserve.
 pub fn annotate_dry_run_report(raw_report: &str, estimate: &crate::FeeEstimate) -> String {
@@ -233,7 +557,7 @@ pub fn annotate_dry_run_report(raw_report: &str, estimate: &crate::FeeEstimate) 
         let mut out = Vec::new();
         for line in raw_report.lines() {
             let trimmed = line.trim();
-            if trimmed == "action: applies" {
+            if is_action_applies_line(trimmed) {
                 let indent_len = line.len() - line.trim_start().len();
                 let indent = &line[..indent_len];
                 out.push(format!(
@@ -1111,10 +1435,36 @@ mod backend_impl {
         pub fee_charged: Option<u128>,
     }
 
-    /// A send's outcome: included on chain, or (dry run) the wallet's simulation report.
+    /// A send's outcome: included on chain, or (dry run) the wallet's simulation report plus any
+    /// SDK declared-credit refusal (reproducing the LEZ executor's rule on undeclared transfer
+    /// destinations).
     enum Sent {
         Applied(LastTx),
-        DryRun(Box<DryRunReport>),
+        DryRun(Box<DryRunReport>, Option<String>),
+    }
+
+    fn declared_actors_from_mentions(accounts: &[AccountMention]) -> Vec<([u8; 32], [u8; 32])> {
+        let mut out = Vec::with_capacity(accounts.len());
+        for m in accounts {
+            let acct = m.identity.account_id();
+            let prog = m.program_account_id.into_value();
+            out.push((acct.into_value(), prog));
+            for opening in &m.address_openings {
+                out.push((acct.blinded(opening).into_value(), prog));
+            }
+        }
+        out
+    }
+
+    fn credited_asset(asset: Asset) -> super::CreditedAsset {
+        let native_program = NATIVE_TOKEN_PROGRAM_ID.into_value();
+        match asset {
+            Asset::Native => super::CreditedAsset::Native { native_program },
+            Asset::Token { program, .. } => super::CreditedAsset::Token {
+                token_program: program.into_value(),
+                native_program,
+            },
+        }
     }
 
     pub struct LezBackend {
@@ -1565,6 +1915,7 @@ mod backend_impl {
                 vec![self.program],
                 payer.map(AccountId::new),
                 Some(0),
+                &[],
             )?;
             Ok(cfg.into_value())
         }
@@ -2238,8 +2589,14 @@ mod backend_impl {
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
             expected_non_fee_delta: Option<i128>,
+            credits: &[super::CreditedActor],
         ) -> Result<Sent, BackendError> {
             self.verify_zone()?;
+            let declared = declared_actors_from_mentions(&accounts);
+            let credit_refusal = super::missing_declared_transfer_credits(&declared, credits);
+            if !self.dry_run {
+                super::check_declared_transfer_credits(&declared, credits)?;
+            }
             wallet.set_dry_run(self.dry_run);
             wallet.set_allow_revert(false);
             let signer = accounts
@@ -2277,7 +2634,9 @@ mod backend_impl {
                 )
                 .await;
             let hash = match sent {
-                Err(ExecutionFailureKind::DryRun(report)) => return Ok(Sent::DryRun(report)),
+                Err(ExecutionFailureKind::DryRun(report)) => {
+                    return Ok(Sent::DryRun(report, credit_refusal))
+                }
                 Err(error) => return Err(BackendError::Io(error.to_string())),
                 Ok((hash, _)) => hash,
             };
@@ -2468,7 +2827,8 @@ mod backend_impl {
 
         /// Simulate a transaction through an already-opened wallet (`dry_run = true`,
         /// `allow_revert = false`) without ever submitting it, returning the wallet's
-        /// [`DryRunReport`].
+        /// [`DryRunReport`]. Refuses before simulating if any credited transfer destination is not
+        /// declared in `accounts`.
         async fn simulate_tx_with_wallet(
             &self,
             wallet: &mut WalletCore<SequencerClient>,
@@ -2476,8 +2836,11 @@ mod backend_impl {
             message: Vec<u8>,
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
+            credits: &[super::CreditedActor],
         ) -> Result<Box<DryRunReport>, BackendError> {
             self.verify_zone()?;
+            let declared = declared_actors_from_mentions(&accounts);
+            super::check_declared_transfer_credits(&declared, credits)?;
             wallet.set_dry_run(true);
             wallet.set_allow_revert(false);
             let catalog = self.catalog(wallet, &programs).await?;
@@ -2503,13 +2866,22 @@ mod backend_impl {
             }
         }
 
-        /// Build the accounts, serialized instruction, and program list for a Create transaction
-        /// using an already-opened wallet handle.
+        /// Build the accounts, serialized instruction, program list, and expected transfer credits
+        /// for a Create transaction using an already-opened wallet handle.
+        #[allow(clippy::type_complexity)]
         fn build_create_tx_with_wallet(
             &self,
             wallet: &WalletCore<SequencerClient>,
             items: &[(ScheduleId, Schedule)],
-        ) -> Result<(Vec<AccountMention>, Vec<u8>, Vec<AccountId>), BackendError> {
+        ) -> Result<
+            (
+                Vec<AccountMention>,
+                Vec<u8>,
+                Vec<AccountId>,
+                Vec<super::CreditedActor>,
+            ),
+            BackendError,
+        > {
             let creator = AccountId::new(
                 items
                     .first()
@@ -2519,6 +2891,7 @@ mod backend_impl {
             );
             Self::ensure_public_role(wallet, creator, "creator")?;
             let mut schedules = Vec::new();
+            let mut credit_specs = Vec::with_capacity(items.len());
             let mut accounts =
                 vec![Self::identity(wallet, creator).select_program_actor_state(self.program)];
             let mut seen_escrows = Vec::new();
@@ -2586,6 +2959,12 @@ mod backend_impl {
                 if n.sponsor.is_some() {
                     accounts.push(Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID));
                 }
+                credit_specs.push((
+                    address.into_value(),
+                    credited_asset(n.asset),
+                    n.total,
+                    n.sponsor.map_or(0, |sp| sp.deposit),
+                ));
                 schedules.push(n);
             }
             if let Some(program) = batch_token_program {
@@ -2607,8 +2986,9 @@ mod backend_impl {
             // A native and a sponsored token schedule both mention the creator's native LEZ (two
             // definitions of one token program its holding): the wallet refuses a repeated actor.
             dedup_mentions(&mut accounts);
+            let credits = super::credits_for_create(&credit_specs);
             let message = borsh::to_vec(&Instruction::Create { schedules }).expect("borsh");
-            Ok((accounts, message, programs))
+            Ok((accounts, message, programs, credits))
         }
 
         /// Roll back any in-memory `self.map.next` increments for schedule ids that were never
@@ -2709,7 +3089,7 @@ mod backend_impl {
                 }
                 let wallet = wallet_slot.as_mut().expect("wallet initialized above");
                 if preflight_batch && !self.dry_run {
-                    let (sim_accounts, sim_message, sim_programs) =
+                    let (sim_accounts, sim_message, sim_programs, sim_credits) =
                         self.build_create_tx_with_wallet(wallet, items)?;
                     let report = self.runtime.block_on(self.simulate_tx_with_wallet(
                         wallet,
@@ -2717,6 +3097,7 @@ mod backend_impl {
                         sim_message,
                         sim_programs,
                         None,
+                        &sim_credits,
                     ))?;
                     let revert_reason = match report.as_ref() {
                         DryRunReport::Public { revert_reason, .. } => revert_reason.as_deref(),
@@ -2726,7 +3107,7 @@ mod backend_impl {
                     let estimate = self.fee_estimate_with_wallet(wallet, &report)?;
                     super::check_fee_reserve(&estimate)?;
                 }
-                let (accounts, message, programs) =
+                let (accounts, message, programs, credits) =
                     self.build_create_tx_with_wallet(wallet, items)?;
                 let mut native_spent: u128 = 0;
                 let mut overflow = false;
@@ -2753,6 +3134,7 @@ mod backend_impl {
                     programs,
                     None,
                     non_fee_delta,
+                    &credits,
                 )?;
                 Ok(())
             })();
@@ -2814,6 +3196,7 @@ mod backend_impl {
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
             expected_non_fee_delta: Option<i128>,
+            credits: &[super::CreditedActor],
         ) -> Result<(), BackendError> {
             let mut wallet = self.wallet()?;
             self.runtime_send_with_wallet(
@@ -2823,9 +3206,11 @@ mod backend_impl {
                 programs,
                 fee_payer,
                 expected_non_fee_delta,
+                credits,
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn runtime_send_with_wallet(
             &mut self,
             wallet: &mut WalletCore<SequencerClient>,
@@ -2834,6 +3219,7 @@ mod backend_impl {
             programs: Vec<AccountId>,
             fee_payer: Option<AccountId>,
             expected_non_fee_delta: Option<i128>,
+            credits: &[super::CreditedActor],
         ) -> Result<(), BackendError> {
             let sent = self.runtime.block_on(self.send_with_wallet(
                 wallet,
@@ -2842,6 +3228,7 @@ mod backend_impl {
                 programs,
                 fee_payer,
                 expected_non_fee_delta,
+                credits,
             ))?;
             match sent {
                 Sent::Applied(last) => {
@@ -2854,13 +3241,23 @@ mod backend_impl {
                 }
                 // A dry run is not a write: return `BackendError::DryRun` so the CLI prints it
                 // as a normal report (exit 0) instead of under "backend I/O error: dry run:".
-                // Compare the payer's balance with the fee reserve so `--dry-run` never says
-                // `action: applies` when the sequencer would refuse the transaction for its reserve.
-                Sent::DryRun(report) => {
-                    let estimate = self.fee_estimate_with_wallet(wallet, &report).ok();
+                // Check both declared transfer credits (reproducing the LEZ executor's rule) and
+                // the payer's balance against the fee reserve so `--dry-run` never says
+                // `action: applies` when the chain would refuse or revert the transaction.
+                Sent::DryRun(report, credit_refusal) => {
+                    let mut estimate = self.fee_estimate_with_wallet(wallet, &report).ok();
+                    let mut raw = report.to_string();
+                    if let Some(ref reason) = credit_refusal {
+                        if let Some(est) = estimate.as_mut() {
+                            if est.revert_reason.is_none() {
+                                est.revert_reason = Some(reason.clone());
+                            }
+                        }
+                        raw = super::rewrite_dry_run_report_with_credit_refusal(&raw, reason);
+                    }
                     let text = match &estimate {
-                        Some(est) => super::annotate_dry_run_report(&report.to_string(), est),
-                        None => report.to_string(),
+                        Some(est) => super::annotate_dry_run_report(&raw, est),
+                        None => raw,
                     };
                     self.dry_estimate = estimate;
                     self.dry_report = Some(report);
@@ -3088,7 +3485,10 @@ mod backend_impl {
                     }
                 }
                 Event::Created { .. } => unreachable!("created schedules go through send_create"),
-                Event::FloatToppedUp { .. } | Event::FloatWithdrawn { .. } => {
+                Event::FloatToppedUp { .. }
+                | Event::FloatWithdrawn { .. }
+                | Event::FloatDrawn { .. }
+                | Event::FloatRefunded { .. } => {
                     unreachable!("float operations go through top_up_float / withdraw_float")
                 }
             };
@@ -3103,6 +3503,37 @@ mod backend_impl {
                 );
             }
             dedup_mentions(&mut accounts);
+            let claimable_ever = state
+                .cancelled
+                .as_ref()
+                .map_or(state.total, |c| c.vested_at_cancel);
+            let will_empty_schedule = state.claimed >= claimable_ever;
+            let credits = match (&instruction, event) {
+                (
+                    Instruction::ClaimAsOf { to, to_private, .. }
+                    | Instruction::Claim { to, to_private, .. },
+                    Event::Claimed { amount, .. },
+                ) => super::credits_for_claim(
+                    credited_asset(asset),
+                    to.into_value(),
+                    *to_private,
+                    *amount,
+                    state.creator,
+                    chain.float,
+                    chain.per_claim,
+                    will_empty_schedule,
+                ),
+                (Instruction::Cancel { .. }, Event::Cancelled { refund, .. }) => {
+                    super::credits_for_cancel(
+                        credited_asset(asset),
+                        state.creator,
+                        *refund,
+                        chain.float,
+                        will_empty_schedule,
+                    )
+                }
+                _ => Vec::new(),
+            };
             let non_fee_delta = match (&instruction, event) {
                 (Instruction::ClaimAsOf { to, to_private, .. }, Event::Claimed { amount, .. }) => {
                     if !*to_private && matches!(asset, Asset::Native) && *to == caller {
@@ -3137,6 +3568,7 @@ mod backend_impl {
                 programs,
                 fee_payer,
                 non_fee_delta,
+                &credits,
             )
         }
     }
@@ -3227,7 +3659,19 @@ mod backend_impl {
                 holding: holder,
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], None, Some(0))?;
+            let credits = super::credits_for_token_new(
+                holder.into_value(),
+                supply,
+                token_program.into_value(),
+            );
+            self.runtime_send(
+                accounts,
+                message,
+                vec![token_program],
+                None,
+                Some(0),
+                &credits,
+            )?;
             Ok(definition.into_value())
         }
 
@@ -3266,12 +3710,18 @@ mod backend_impl {
             drop(wallet);
             let message = borsh::to_vec(&lee_core::native_token::Message::Transfer { to, amount })
                 .expect("borsh");
+            let credits = super::credits_for_native_transfer(
+                to.into_value(),
+                amount,
+                NATIVE_TOKEN_PROGRAM_ID.into_value(),
+            );
             self.runtime_send(
                 accounts,
                 message,
                 Vec::new(),
                 None,
                 i128::try_from(amount).ok().map(|v| -v),
+                &credits,
             )
         }
 
@@ -3297,7 +3747,14 @@ mod backend_impl {
                 definition: AccountId::new(definition),
             })
             .expect("borsh");
-            self.runtime_send(accounts, message, vec![token_program], fee_payer, Some(0))
+            self.runtime_send(
+                accounts,
+                message,
+                vec![token_program],
+                fee_payer,
+                Some(0),
+                &[],
+            )
         }
 
         /// Resolve the token-holding account for `(owner, definition)` under the single destination
@@ -3444,6 +3901,7 @@ mod backend_impl {
                 message,
                 programs,
                 None,
+                &[],
             ))?;
             let est = self.fee_estimate_with_wallet(&wallet, &report)?;
             self.return_dry_run_wallet(wallet, stamp);
@@ -3461,7 +3919,15 @@ mod backend_impl {
             let mut wallet = self.wallet()?;
             let (ata, accounts, message, programs) = self
                 .build_create_token_account_tx_with_wallet(&wallet, owner, definition, fee_payer)?;
-            self.runtime_send_with_wallet(&mut wallet, accounts, message, programs, None, Some(0))?;
+            self.runtime_send_with_wallet(
+                &mut wallet,
+                accounts,
+                message,
+                programs,
+                None,
+                Some(0),
+                &[],
+            )?;
             Ok(ata)
         }
 
@@ -3545,9 +4011,49 @@ mod backend_impl {
             self.balances_with_wallet(&wallet, AccountId::new(account), token_program)
         }
 
-        /// Add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`),
-        /// funded and signed by `payer`. Respects `self.dry_run` (returning `BackendError::DryRun`
-        /// with the annotated simulation report without sending). Returns the new float balance.
+        /// Build the deduplicated actor list for `Instruction::TopUpFloat`, always declaring
+        /// `(schedule, NATIVE_TOKEN_PROGRAM_ID)` so the native transfer credit applies atomically.
+        pub(crate) fn build_top_up_float_mentions(
+            program: AccountId,
+            payer_identity: AccountIdentity,
+            schedule: AccountId,
+        ) -> Vec<AccountMention> {
+            let mut accounts = vec![
+                payer_identity.clone().select_program_actor_state(program),
+                payer_identity.select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(schedule, program),
+                Self::nosign(schedule, NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id()),
+            ];
+            dedup_mentions(&mut accounts);
+            accounts
+        }
+
+        /// Build the deduplicated actor list for `Instruction::WithdrawFloat`, always declaring
+        /// both `(schedule, NATIVE_TOKEN_PROGRAM_ID)` and `(creator, NATIVE_TOKEN_PROGRAM_ID)` so
+        /// the custody transfer applies atomically.
+        pub(crate) fn build_withdraw_float_mentions(
+            program: AccountId,
+            caller_identity: AccountIdentity,
+            creator: AccountId,
+            schedule: AccountId,
+        ) -> Vec<AccountMention> {
+            let mut accounts = vec![
+                caller_identity.select_program_actor_state(program),
+                Self::nosign(schedule, program),
+                Self::nosign(schedule, NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(creator, NATIVE_TOKEN_PROGRAM_ID),
+                Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id()),
+            ];
+            dedup_mentions(&mut accounts);
+            accounts
+        }
+
+        /// Add `amount` native LEZ (`>= per_claim`) to an active sponsored token schedule's fee
+        /// float (`per_claim > 0`), funded and signed by `payer`. Reads the chain clock to refuse
+        /// cancelled, fully claimed, or already-withdrawable schedules before building. Respects
+        /// `self.dry_run` (returning `BackendError::DryRun` with the annotated simulation report
+        /// without sending). Returns the new float balance.
         pub fn top_up_float(
             &mut self,
             id: ScheduleId,
@@ -3555,6 +4061,7 @@ mod backend_impl {
             amount: u128,
         ) -> Result<u128, BackendError> {
             let address = self.address_of(id)?;
+            let now = self.try_now()?;
             let mut wallet = self.wallet()?;
             let payer_id = AccountId::new(payer);
             Self::ensure_public_role(&wallet, payer_id, "payer")?;
@@ -3569,17 +4076,25 @@ mod backend_impl {
             let schedule = chain
                 .schedule
                 .ok_or_else(|| BackendError::Decode("schedule is being created".into()))?;
-            let (new_float, _) =
-                vesting_core::top_up_float(&schedule, payer, chain.float, chain.per_claim, amount)
-                    .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
-            let mut accounts = vec![
-                Self::identity(&wallet, payer_id).select_program_actor_state(self.program),
-                Self::identity(&wallet, payer_id)
-                    .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID),
-                Self::nosign(address, self.program),
-                Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID),
-            ];
-            dedup_mentions(&mut accounts);
+            let (new_float, _) = vesting_core::top_up_float(
+                &schedule,
+                payer,
+                chain.float,
+                chain.per_claim,
+                amount,
+                now,
+            )
+            .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
+            let accounts = Self::build_top_up_float_mentions(
+                self.program,
+                Self::identity(&wallet, payer_id),
+                address,
+            );
+            let credits = super::credits_for_top_up_float(
+                address.into_value(),
+                amount,
+                NATIVE_TOKEN_PROGRAM_ID.into_value(),
+            );
             let message = borsh::to_vec(&Instruction::TopUpFloat {
                 schedule: address,
                 amount,
@@ -3593,13 +4108,16 @@ mod backend_impl {
                 programs,
                 None,
                 i128::try_from(amount).ok().map(|v| -v),
+                &credits,
             )?;
             Ok(new_float)
         }
 
         /// Withdraw the whole remaining fee float of schedule `id` to its creator (`caller` must
-        /// be `schedule.creator`, and the schedule must be cancelled, fully claimed, or more than
-        /// 30 days past `end`). Respects `self.dry_run` (returning `BackendError::DryRun` without
+        /// be `schedule.creator`). Note that the final claim already refunds any remaining float
+        /// automatically; `WithdrawFloat` exists for tokens left unclaimed more than 365 days past
+        /// `end` or `cancel.at` (or, for uncancelled milestones, more than 365 days after
+        /// `last_time`). Respects `self.dry_run` (returning `BackendError::DryRun` without
         /// sending). Returns the withdrawn native LEZ amount.
         pub fn withdraw_float(
             &mut self,
@@ -3625,14 +4143,17 @@ mod backend_impl {
             let (amount, _) = vesting_core::withdraw_float(&schedule, caller, chain.float, now)
                 .map_err(|e| BackendError::Io(format!("vesting error {}: {e}", e.code())))?;
             let creator_id = AccountId::new(schedule.creator);
-            let mut accounts = vec![
-                Self::identity(&wallet, caller_id).select_program_actor_state(self.program),
-                Self::nosign(address, self.program),
-                Self::nosign(address, NATIVE_TOKEN_PROGRAM_ID),
-                Self::nosign(creator_id, NATIVE_TOKEN_PROGRAM_ID),
-                Self::nosign(clock::CLOCK_PROGRAM_ACCOUNT_ID, clock::clock_account_id()),
-            ];
-            dedup_mentions(&mut accounts);
+            let accounts = Self::build_withdraw_float_mentions(
+                self.program,
+                Self::identity(&wallet, caller_id),
+                creator_id,
+                address,
+            );
+            let credits = super::credits_for_withdraw_float(
+                creator_id.into_value(),
+                amount,
+                NATIVE_TOKEN_PROGRAM_ID.into_value(),
+            );
             let message =
                 borsh::to_vec(&Instruction::WithdrawFloat { schedule: address }).expect("borsh");
             let programs = vec![self.program];
@@ -3643,6 +4164,7 @@ mod backend_impl {
                 programs,
                 None,
                 i128::try_from(amount).ok(),
+                &credits,
             )?;
             Ok(amount)
         }
@@ -4308,6 +4830,131 @@ mod backend_impl {
             assert!(err.to_string().contains("schedule's own account"), "{err}");
 
             let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn float_builders_always_declare_schedule_and_creator_native_accounts_and_credit_check_catches_omission(
+        ) {
+            let program = AccountId::new([0xAA; 32]);
+            let payer = AccountId::new([0x04; 32]);
+            let creator = AccountId::new([0x01; 32]);
+            let schedule = AccountId::new([0x11; 32]);
+            let native_prog = NATIVE_TOKEN_PROGRAM_ID.into_value();
+
+            // TopUpFloat builder always declares `(schedule, NATIVE_TOKEN_PROGRAM_ID)`.
+            let top_up_mentions = LezBackend::build_top_up_float_mentions(
+                program,
+                AccountIdentity::Public(payer),
+                schedule,
+            );
+            let top_up_declared = declared_actors_from_mentions(&top_up_mentions);
+            assert!(
+                top_up_declared.contains(&(schedule.into_value(), native_prog)),
+                "TopUpFloat builder must declare (schedule, native): {top_up_declared:?}"
+            );
+            let top_up_credits = crate::lez::credits_for_top_up_float(
+                schedule.into_value(),
+                10_000_000,
+                native_prog,
+            );
+            assert!(
+                crate::lez::check_declared_transfer_credits(&top_up_declared, &top_up_credits)
+                    .is_ok()
+            );
+
+            // Rehearsal finding 3 (tx 03684d41…): omitting `(schedule, native)` makes both the
+            // pre-send check and the dry-run report refuse with a plain message.
+            let malformed_top_up: Vec<AccountMention> = top_up_mentions
+                .into_iter()
+                .filter(|m| {
+                    !(m.identity.account_id() == schedule
+                        && m.program_account_id == NATIVE_TOKEN_PROGRAM_ID)
+                })
+                .collect();
+            let malformed_declared = declared_actors_from_mentions(&malformed_top_up);
+            let pre_send_err =
+                crate::lez::check_declared_transfer_credits(&malformed_declared, &top_up_credits)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                pre_send_err.contains("undeclared")
+                    && pre_send_err.contains("fee float top-up")
+                    && pre_send_err.contains("nothing was submitted"),
+                "{pre_send_err}"
+            );
+            let raw_report = "metered cycles:   86965\nwire bytes:       684\nfee at head:      701192\naction:           applies";
+            let (dry_report, reason) = crate::lez::annotate_dry_run_credit_check(
+                raw_report,
+                &malformed_declared,
+                &top_up_credits,
+            );
+            assert!(reason.is_some());
+            assert!(!dry_report.contains("applies"), "{dry_report}");
+            assert!(
+                dry_report.contains("action: refused")
+                    && dry_report.contains("credit check: REFUSED"),
+                "{dry_report}"
+            );
+
+            // WithdrawFloat builder always declares both `(schedule, native)` and `(creator, native)`.
+            let withdraw_mentions = LezBackend::build_withdraw_float_mentions(
+                program,
+                AccountIdentity::Public(creator),
+                creator,
+                schedule,
+            );
+            let withdraw_declared = declared_actors_from_mentions(&withdraw_mentions);
+            assert!(
+                withdraw_declared.contains(&(schedule.into_value(), native_prog)),
+                "WithdrawFloat builder must declare (schedule, native): {withdraw_declared:?}"
+            );
+            assert!(
+                withdraw_declared.contains(&(creator.into_value(), native_prog)),
+                "WithdrawFloat builder must declare (creator, native): {withdraw_declared:?}"
+            );
+            let withdraw_credits = crate::lez::credits_for_withdraw_float(
+                creator.into_value(),
+                30_000_000,
+                native_prog,
+            );
+            assert!(crate::lez::check_declared_transfer_credits(
+                &withdraw_declared,
+                &withdraw_credits
+            )
+            .is_ok());
+
+            // Omitting `(creator, native)` from WithdrawFloat is refused by both pre-send and dry run.
+            let malformed_withdraw: Vec<AccountMention> = withdraw_mentions
+                .into_iter()
+                .filter(|m| {
+                    !(m.identity.account_id() == creator
+                        && m.program_account_id == NATIVE_TOKEN_PROGRAM_ID)
+                })
+                .collect();
+            let malformed_withdraw_declared = declared_actors_from_mentions(&malformed_withdraw);
+            let (withdraw_dry, withdraw_reason) = crate::lez::annotate_dry_run_credit_check(
+                raw_report,
+                &malformed_withdraw_declared,
+                &withdraw_credits,
+            );
+            assert!(withdraw_reason.is_some());
+            assert!(!withdraw_dry.contains("applies"), "{withdraw_dry}");
+            assert!(
+                withdraw_dry.contains("fee float withdrawal"),
+                "{withdraw_dry}"
+            );
+        }
+
+        #[test]
+        fn declared_actors_from_mentions_expands_blinded_private_openings() {
+            let target = AccountId::new([0x22; 32]);
+            let opening = [0x55; 32];
+            let alias = target.blinded(&opening);
+            let mut mention = AccountIdentity::PublicNoSign(target)
+                .select_program_actor_state(NATIVE_TOKEN_PROGRAM_ID);
+            mention.address_openings.insert(opening);
+            let declared = declared_actors_from_mentions(&[mention]);
+            assert!(declared.contains(&(alias.into_value(), NATIVE_TOKEN_PROGRAM_ID.into_value())));
         }
     }
 }
@@ -5324,5 +5971,197 @@ mod tests {
         let err = check_sink_claim_destination([0u8; 32], Some(sched)).unwrap_err();
         assert!(err.to_string().contains("zero address"), "{err}");
         assert!(check_sink_claim_destination(normal, Some(sched)).is_ok());
+    }
+
+    #[test]
+    fn dry_run_and_pre_send_refuse_undeclared_credited_accounts_for_every_transfer_instruction() {
+        use super::{
+            annotate_dry_run_credit_check, annotate_dry_run_report,
+            check_declared_transfer_credits, credits_for_cancel, credits_for_claim,
+            credits_for_create, credits_for_native_transfer, credits_for_top_up_float,
+            credits_for_withdraw_float, CreditedAsset,
+        };
+        use crate::{FeeEstimate, FeePayer};
+
+        let native = [0x00; 32];
+        let token_prog = [0xBB; 32];
+        let vest_prog = [0xAA; 32];
+        let creator = [0x01; 32];
+        let bene = [0x02; 32];
+        let alias = [0x22; 32];
+        let payer = [0x04; 32];
+        let sched = [0x11; 32];
+
+        // Exact padded format printed by WalletCore's DryRunReport (rehearsal step 5e).
+        let raw_padded = "metered cycles:   86965\nwire bytes:       684\nfee at head:      701192\naction:           applies";
+
+        // 1. TopUpFloat omitting `(sched, native)` (rehearsal tx 03684d41…): refused in dry run & pre-send.
+        let top_up_credits = credits_for_top_up_float(sched, 10_000_000, native);
+        let declared_missing_sched_native =
+            vec![(payer, vest_prog), (payer, native), (sched, vest_prog)];
+        let err = check_declared_transfer_credits(&declared_missing_sched_native, &top_up_credits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fee float top-up")
+                && err.contains(&hex::encode(sched))
+                && err.contains("nothing was submitted"),
+            "{err}"
+        );
+        let (dry, reason) = annotate_dry_run_credit_check(
+            raw_padded,
+            &declared_missing_sched_native,
+            &top_up_credits,
+        );
+        assert!(reason.is_some());
+        assert!(!dry.contains("applies"), "{dry}");
+        assert!(
+            dry.contains("action: refused") && dry.contains("credit check: REFUSED"),
+            "{dry}"
+        );
+        // Once `revert_reason` is populated from the credit check, `annotate_dry_run_report` keeps
+        // the credit refusal and never appends `fee check: ok`.
+        let est = FeeEstimate {
+            fee: 701_192,
+            reserve: 80_005_472,
+            payer: FeePayer::Caller,
+            available: Some(1_000_000_000),
+            revert_reason: reason,
+        };
+        let final_report = annotate_dry_run_report(&dry, &est);
+        assert!(!final_report.contains("fee check: ok"), "{final_report}");
+        assert!(
+            final_report.contains("credit check: REFUSED"),
+            "{final_report}"
+        );
+        // With `(sched, native)` declared: passes cleanly.
+        let mut declared_ok = declared_missing_sched_native.clone();
+        declared_ok.push((sched, native));
+        assert!(check_declared_transfer_credits(&declared_ok, &top_up_credits).is_ok());
+        assert_eq!(
+            annotate_dry_run_credit_check(raw_padded, &declared_ok, &top_up_credits).1,
+            None
+        );
+
+        // 2. WithdrawFloat omitting `(creator, native)`: refused.
+        let withdraw_credits = credits_for_withdraw_float(creator, 30_000_000, native);
+        let withdraw_missing_creator =
+            vec![(creator, vest_prog), (sched, vest_prog), (sched, native)];
+        let (dry, reason) =
+            annotate_dry_run_credit_check(raw_padded, &withdraw_missing_creator, &withdraw_credits);
+        assert!(reason.unwrap().contains("fee float withdrawal"));
+        assert!(!dry.contains("applies"), "{dry}");
+        assert!(check_declared_transfer_credits(
+            &[
+                (creator, vest_prog),
+                (sched, vest_prog),
+                (sched, native),
+                (creator, native),
+            ],
+            &withdraw_credits
+        )
+        .is_ok());
+
+        // 3. Private token claim: token payout `(alias, token_prog)`, fee reimbursement
+        //    `(alias, native)`, AND automatic float refund `(creator, native)` on final claim.
+        let tok_asset = CreditedAsset::Token {
+            token_program: token_prog,
+            native_program: native,
+        };
+        let priv_claim_credits = credits_for_claim(
+            tok_asset, alias, true, 500_000, creator, 30_000_000, 10_000_000, true,
+        );
+        assert_eq!(priv_claim_credits.len(), 3);
+        // Omitting `(alias, native)` (claim reimbursement) refuses dry run.
+        let missing_reimb = vec![(alias, token_prog), (creator, native)];
+        let (dry, reason) =
+            annotate_dry_run_credit_check(raw_padded, &missing_reimb, &priv_claim_credits);
+        assert!(reason.unwrap().contains("private claim fee reimbursement"));
+        assert!(!dry.contains("applies"), "{dry}");
+        // Omitting `(creator, native)` (automatic float refund on final claim) refuses dry run.
+        let missing_auto_refund = vec![(alias, token_prog), (alias, native)];
+        let (dry, reason) =
+            annotate_dry_run_credit_check(raw_padded, &missing_auto_refund, &priv_claim_credits);
+        assert!(reason.unwrap().contains("automatic fee float refund"));
+        assert!(!dry.contains("applies"), "{dry}");
+        // Omitting `(alias, token_prog)` (token payout) refuses dry run.
+        let missing_token_payout = vec![(alias, native), (creator, native)];
+        let (dry, reason) =
+            annotate_dry_run_credit_check(raw_padded, &missing_token_payout, &priv_claim_credits);
+        assert!(reason.unwrap().contains("token claim payout"));
+        assert!(!dry.contains("applies"), "{dry}");
+        // All three declared -> passes.
+        assert!(check_declared_transfer_credits(
+            &[(alias, token_prog), (alias, native), (creator, native)],
+            &priv_claim_credits
+        )
+        .is_ok());
+
+        // 4. Native claim omitting `(bene, native)`: refused.
+        let nat_claim_credits = credits_for_claim(
+            CreditedAsset::Native {
+                native_program: native,
+            },
+            bene,
+            false,
+            1_000,
+            creator,
+            0,
+            0,
+            false,
+        );
+        let (dry, reason) = annotate_dry_run_credit_check(raw_padded, &[], &nat_claim_credits);
+        assert!(reason.unwrap().contains("native claim payout"));
+        assert!(!dry.contains("applies"), "{dry}");
+
+        // 5. Cancel: native refund omitting `(creator, native)`, token refund omitting
+        //    `(creator, token_prog)`, and zero-vested cancel auto-refund omitting `(creator, native)`.
+        let nat_cancel_credits = credits_for_cancel(
+            CreditedAsset::Native {
+                native_program: native,
+            },
+            creator,
+            900_000,
+            0,
+            false,
+        );
+        let (dry, reason) = annotate_dry_run_credit_check(raw_padded, &[], &nat_cancel_credits);
+        assert!(reason.unwrap().contains("cancel refund"));
+        assert!(!dry.contains("applies"), "{dry}");
+
+        let tok_cancel_credits =
+            credits_for_cancel(tok_asset, creator, 1_000_000, 30_000_000, true);
+        assert_eq!(tok_cancel_credits.len(), 2);
+        let (_, r1) =
+            annotate_dry_run_credit_check(raw_padded, &[(creator, native)], &tok_cancel_credits);
+        assert!(r1.unwrap().contains("cancel refund to creator's token"));
+        let (_, r2) = annotate_dry_run_credit_check(
+            raw_padded,
+            &[(creator, token_prog)],
+            &tok_cancel_credits,
+        );
+        assert!(r2.unwrap().contains("automatic fee float refund"));
+        assert!(check_declared_transfer_credits(
+            &[(creator, token_prog), (creator, native)],
+            &tok_cancel_credits
+        )
+        .is_ok());
+
+        // 6. Create (sponsored token): omits `(sched, native)` -> refused; omits `(sched, token_prog)` -> refused.
+        let create_credits = credits_for_create(&[(sched, tok_asset, 1_000_000, 30_000_000)]);
+        assert_eq!(create_credits.len(), 2);
+        let (_, r_float) =
+            annotate_dry_run_credit_check(raw_padded, &[(sched, token_prog)], &create_credits);
+        assert!(r_float.unwrap().contains("fee float deposit"));
+        let (_, r_escrow) =
+            annotate_dry_run_credit_check(raw_padded, &[(sched, native)], &create_credits);
+        assert!(r_escrow.unwrap().contains("token escrow deposit"));
+
+        // 7. Direct native transfer omitting `(bene, native)`: refused.
+        let xfer_credits = credits_for_native_transfer(bene, 500, native);
+        let (dry, reason) =
+            annotate_dry_run_credit_check(raw_padded, &[(payer, native)], &xfer_credits);
+        assert!(reason.unwrap().contains("native LEZ transfer"));
+        assert!(!dry.contains("applies"), "{dry}");
     }
 }

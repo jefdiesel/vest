@@ -61,4 +61,19 @@ pub enum Event {
         /// Effective time of the withdrawal.
         at: Timestamp,
     },
+    /// Native LEZ drawn from a sponsored token schedule's fee float on a private claim.
+    FloatDrawn {
+        recipient: AccountId,
+        amount: Amount,
+        float_remaining: Amount,
+        /// Effective time of the claim.
+        at: Timestamp,
+    },
+    /// Remaining fee float automatically refunded to the creator when nothing more can be claimed.
+    FloatRefunded {
+        recipient: AccountId,
+        amount: Amount,
+        /// Effective time of the operation that triggered the automatic refund.
+        at: Timestamp,
+    },
 }

@@ -104,10 +104,14 @@ pub enum Instruction {
     /// Program header key `(V, V)` only, write-once: initialize the config PDA `(C, V)` with the
     /// canonical token program id.
     InitConfig { token_program: AccountId },
-    /// Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`).
+    /// Anyone: add `amount` native LEZ (`>= per_claim`) to an active sponsored token schedule's
+    /// fee float (`per_claim > 0`). Reads the clock at 1 ms.
     TopUpFloat { schedule: AccountId, amount: u128 },
-    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than
-    /// 30 days past `end`. Reads the clock at 1 ms.
+    /// Creator: withdraw the whole remaining fee float when tokens are left unclaimed for more
+    /// than 365 days past `end` (or `cancel.at` if cancelled with unclaimed vested tokens; or, for
+    /// uncancelled milestones, more than 365 days after `last_time` with no state change). The
+    /// float already returns to the creator automatically with the last claim (a later
+    /// `WithdrawFloat` gets code 29). Reads the clock at 1 ms.
     WithdrawFloat { schedule: AccountId },
 }
 
@@ -120,6 +124,7 @@ pub enum Op {
     SignalMilestone { index: u32 },
     TransferBeneficiary { new_beneficiary: AccountId },
     WithdrawFloat,
+    TopUpFloat { amount: u128 },
 }
 
 /// A clock read in flight; set and cleared inside one transaction.
@@ -229,6 +234,17 @@ pub enum Event {
         float_total: u128,
     },
     FloatWithdrawn {
+        recipient: AccountId,
+        amount: u128,
+        at: u64,
+    },
+    FloatDrawn {
+        recipient: AccountId,
+        amount: u128,
+        float_remaining: u128,
+        at: u64,
+    },
+    FloatRefunded {
         recipient: AccountId,
         amount: u128,
         at: u64,
@@ -561,6 +577,10 @@ mod tests {
                 },
             ),
             (Op::WithdrawFloat, vesting_program::Op::WithdrawFloat),
+            (
+                Op::TopUpFloat { amount: 500 },
+                vesting_program::Op::TopUpFloat { amount: 500 },
+            ),
         ];
         for (m, r) in op_cases {
             assert_eq!(borsh::to_vec(&m).unwrap(), borsh::to_vec(&r).unwrap());
@@ -848,6 +868,62 @@ mod tests {
         assert_eq!(
             &sha2::Sha256::digest(b"vesting::FloatWithdrawn")[..8],
             vesting_program::selector(&real_withdraw)
+        );
+
+        let mirror_drawn = Event::FloatDrawn {
+            recipient: a(2),
+            amount: 300,
+            float_remaining: 700,
+            at: 13,
+        };
+        let real_drawn = vesting_core::Event::FloatDrawn {
+            recipient: [2; 32],
+            amount: 300,
+            float_remaining: 700,
+            at: 13,
+        };
+        assert_eq!(
+            borsh::to_vec(&events::FloatDrawn {
+                schedule: sched,
+                event: mirror_drawn,
+            })
+            .unwrap(),
+            borsh::to_vec(&vesting_program::VestingEvent {
+                schedule: sched,
+                event: real_drawn.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            &sha2::Sha256::digest(b"vesting::FloatDrawn")[..8],
+            vesting_program::selector(&real_drawn)
+        );
+
+        let mirror_refunded = Event::FloatRefunded {
+            recipient: a(1),
+            amount: 400,
+            at: 14,
+        };
+        let real_refunded = vesting_core::Event::FloatRefunded {
+            recipient: [1; 32],
+            amount: 400,
+            at: 14,
+        };
+        assert_eq!(
+            borsh::to_vec(&events::FloatRefunded {
+                schedule: sched,
+                event: mirror_refunded,
+            })
+            .unwrap(),
+            borsh::to_vec(&vesting_program::VestingEvent {
+                schedule: sched,
+                event: real_refunded.clone(),
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            &sha2::Sha256::digest(b"vesting::FloatRefunded")[..8],
+            vesting_program::selector(&real_refunded)
         );
     }
 }

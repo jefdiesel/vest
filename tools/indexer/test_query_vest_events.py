@@ -17,7 +17,7 @@ SPEC.loader.exec_module(KIT)
 
 
 class QueryVestEventsTests(unittest.TestCase):
-    def test_selectors_cover_all_seven_events(self):
+    def test_selectors_cover_all_eleven_events(self):
         expected = {
             "Created": "ff55b26d55f2793a",
             "Claimed": "aa25b4641ce8cb29",
@@ -25,14 +25,126 @@ class QueryVestEventsTests(unittest.TestCase):
             "MilestoneSignalled": "0882439381b3eec9",
             "BeneficiaryTransferred": "3edd69d43332bdb2",
             "MadeIrrevocable": "b1ee48fe41415029",
+            "FloatToppedUp": "ace921d650f07cfe",
+            "FloatWithdrawn": "935719c82b800577",
+            "FloatDrawn": "4e0342583ed00ce2",
+            "FloatRefunded": "74ca136cae293329",
             "ConfigInitialized": "f0002943e0d4f65e",
         }
-        self.assertEqual(len(KIT.SELECTORS), 7)
+        self.assertEqual(len(KIT.SELECTORS), 11)
         for name, selector in expected.items():
             computed = hashlib.sha256(f"vesting::{name}".encode()).hexdigest()[:16]
             self.assertEqual(computed, selector)
             self.assertEqual(KIT.SELECTORS[selector], name)
         self.assertEqual(KIT.CONFIG_INITIALIZED_SELECTOR, "f0002943e0d4f65e")
+
+    def test_decode_float_events_6_through_9_and_unknown_tag(self):
+        sched_bytes = bytes([0x11]) * 32
+        payer_bytes = bytes([0x22]) * 32
+        creator_bytes = bytes([0x33]) * 32
+        bene_bytes = bytes([0x44]) * 32
+        at_ms = 1797187235926
+
+        # Tag 6: FloatToppedUp (no `at` field — 32 + 1 + 32 + 16 + 16 = 97 bytes).
+        top_up_payload = (
+            sched_bytes
+            + struct.pack("<B", 6)
+            + payer_bytes
+            + (500).to_bytes(16, "little")
+            + (1500).to_bytes(16, "little")
+        )
+        self.assertEqual(len(top_up_payload), 97)
+        ev6 = {
+            "program_account_id": KIT.VEST,
+            "selector": "ace921d650f07cfe",
+            "data": base64.b64encode(top_up_payload).decode("ascii"),
+        }
+        d6 = KIT.show(ev6)
+        self.assertEqual(d6["kind"], "FloatToppedUp")
+        self.assertEqual(d6["schedule"], KIT.b58(sched_bytes))
+        self.assertEqual(d6["payer"], KIT.b58(payer_bytes))
+        self.assertEqual(d6["amount"], 500)
+        self.assertEqual(d6["float_total"], 1500)
+        self.assertNotIn("at", d6)
+        self.assertNotIn("trailing_bytes", d6)
+        self.assertNotIn("selector_mismatch", d6)
+
+        # Tag 7: FloatWithdrawn (32 + 1 + 32 + 16 + 8 = 89 bytes).
+        withdraw_payload = (
+            sched_bytes
+            + struct.pack("<B", 7)
+            + creator_bytes
+            + (650).to_bytes(16, "little")
+            + struct.pack("<Q", at_ms)
+        )
+        self.assertEqual(len(withdraw_payload), 89)
+        ev7 = {
+            "program_account_id": KIT.VEST,
+            "selector": "935719c82b800577",
+            "data": base64.b64encode(withdraw_payload).decode("ascii"),
+        }
+        d7 = KIT.show(ev7)
+        self.assertEqual(d7["kind"], "FloatWithdrawn")
+        self.assertEqual(d7["recipient"], KIT.b58(creator_bytes))
+        self.assertEqual(d7["amount"], 650)
+        self.assertEqual(d7["at"], "2026-12-13 18:40:35Z")
+        self.assertNotIn("trailing_bytes", d7)
+        self.assertNotIn("selector_mismatch", d7)
+
+        # Tag 8: FloatDrawn (32 + 1 + 32 + 16 + 16 + 8 = 105 bytes).
+        drawn_payload = (
+            sched_bytes
+            + struct.pack("<B", 8)
+            + bene_bytes
+            + (300).to_bytes(16, "little")
+            + (700).to_bytes(16, "little")
+            + struct.pack("<Q", at_ms)
+        )
+        self.assertEqual(len(drawn_payload), 105)
+        ev8 = {
+            "program_account_id": KIT.VEST,
+            "selector": "4e0342583ed00ce2",
+            "data": base64.b64encode(drawn_payload).decode("ascii"),
+        }
+        d8 = KIT.show(ev8)
+        self.assertEqual(d8["kind"], "FloatDrawn")
+        self.assertEqual(d8["recipient"], KIT.b58(bene_bytes))
+        self.assertEqual(d8["amount"], 300)
+        self.assertEqual(d8["float_remaining"], 700)
+        self.assertEqual(d8["at"], "2026-12-13 18:40:35Z")
+        self.assertNotIn("trailing_bytes", d8)
+        self.assertNotIn("selector_mismatch", d8)
+
+        # Tag 9: FloatRefunded (32 + 1 + 32 + 16 + 8 = 89 bytes).
+        refund_payload = (
+            sched_bytes
+            + struct.pack("<B", 9)
+            + creator_bytes
+            + (400).to_bytes(16, "little")
+            + struct.pack("<Q", at_ms)
+        )
+        self.assertEqual(len(refund_payload), 89)
+        ev9 = {
+            "program_account_id": KIT.VEST,
+            "selector": "74ca136cae293329",
+            "data": base64.b64encode(refund_payload).decode("ascii"),
+        }
+        d9 = KIT.show(ev9)
+        self.assertEqual(d9["kind"], "FloatRefunded")
+        self.assertEqual(d9["recipient"], KIT.b58(creator_bytes))
+        self.assertEqual(d9["amount"], 400)
+        self.assertEqual(d9["at"], "2026-12-13 18:40:35Z")
+        self.assertNotIn("trailing_bytes", d9)
+        self.assertNotIn("selector_mismatch", d9)
+
+        # Unknown future tag (e.g. 99 with arbitrary non-timestamp bytes): skips tail safely.
+        unknown_payload = sched_bytes + struct.pack("<B", 99) + b"\xff" * 17
+        d_unk = KIT.decode(unknown_payload)
+        self.assertEqual(d_unk["kind"], "?99")
+        self.assertEqual(d_unk["schedule"], KIT.b58(sched_bytes))
+        self.assertEqual(d_unk["unknown_bytes"], 17)
+        self.assertNotIn("at", d_unk)
+        self.assertNotIn("trailing_bytes", d_unk)
 
     def test_decode_config_initialized_by_selector(self):
         # Exact Ag79c ConfigInitialized addresses from docs/live/events-ag79c-20261214.md (block 12614).

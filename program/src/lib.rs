@@ -44,7 +44,7 @@ use vesting_core as core;
 /// The clock's interface: LEZ v0.4.1 `clock_core` (its id comes from the system program name
 /// "clock", no longer the rc3 built-in program name, so it is not vendored any more).
 pub use clock_core as clock;
-pub use vesting_core::FLOAT_WITHDRAW_GRACE_MS;
+pub use vesting_core::FLOAT_WITHDRAW_DELAY_MS;
 
 /// What a schedule escrows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -120,13 +120,18 @@ pub enum Instruction {
     InitConfig {
         token_program: AccountId,
     },
-    /// Anyone: add `amount` native LEZ to a sponsored token schedule's fee float (`per_claim > 0`).
+    /// Anyone: add `amount` native LEZ (`>= per_claim`) to an active sponsored token schedule's
+    /// fee float (`per_claim > 0`). Reads the clock at 1 ms to refuse cancelled, fully claimed,
+    /// or already-withdrawable schedules without mutating `Schedule`.
     TopUpFloat {
         schedule: AccountId,
         amount: u128,
     },
-    /// Creator: withdraw the whole remaining fee float once cancelled, fully claimed, or more than
-    /// `FLOAT_WITHDRAW_GRACE_MS` (30 days) past `end`. Reads the clock at 1 ms.
+    /// Creator: withdraw the whole remaining fee float once fully claimed, cancelled with
+    /// everything vested claimed, more than `FLOAT_WITHDRAW_DELAY_MS` (365 days) past `end`
+    /// (time-based) or `cancel.at` (cancelled with unclaimed vested tokens), or — for uncancelled
+    /// milestone schedules — more than `FLOAT_WITHDRAW_DELAY_MS` (365 days) after `last_time`.
+    /// Reads the clock at 1 ms.
     WithdrawFloat {
         schedule: AccountId,
     },
@@ -141,6 +146,7 @@ pub enum Op {
     SignalMilestone { index: u32 },
     TransferBeneficiary { new_beneficiary: AccountId },
     WithdrawFloat,
+    TopUpFloat { amount: u128 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -164,10 +170,6 @@ pub enum Internal {
     /// Read-only assertion sent to `(C, V)` verifying that `program` is the canonical token program.
     AssertTokenProgram {
         program: AccountId,
-    },
-    /// Add `amount` native LEZ to the schedule's fee float (paired with native transfer from caller).
-    TopUpFloat {
-        amount: u128,
     },
 }
 
@@ -293,6 +295,8 @@ pub fn selector(e: &core::Event) -> [u8; 8] {
         core::Event::MadeIrrevocable { .. } => "vesting::MadeIrrevocable",
         core::Event::FloatToppedUp { .. } => "vesting::FloatToppedUp",
         core::Event::FloatWithdrawn { .. } => "vesting::FloatWithdrawn",
+        core::Event::FloatDrawn { .. } => "vesting::FloatDrawn",
+        core::Event::FloatRefunded { .. } => "vesting::FloatRefunded",
     };
     let mut out = [0u8; 8];
     out.copy_from_slice(&sha256(&[name.as_bytes()])[..8]);
@@ -542,10 +546,17 @@ fn on_instruction(input: &ReceiveInput) -> Response {
                 config_address(&program),
                 "vesting: config account is not a schedule"
             );
-            // Validate and record the top-up at (S, V) first (depth-first); if that panics,
-            // the native transfer never runs. If the native transfer panics, everything reverts.
+            // Read the clock at (S, V) and validate/record the top-up first (depth-first); if
+            // that panics, the native transfer never runs. If the native transfer panics,
+            // everything reverts.
             Response::keep_state()
-                .send(to(schedule, &Internal::TopUpFloat { amount }))
+                .send(to(
+                    schedule,
+                    &Internal::AtClock {
+                        op: Op::TopUpFloat { amount },
+                        granularity: FIXED_GRANULARITY,
+                    },
+                ))
                 .send(
                     SyncMessage::new(
                         Actor::native_balance(me),
@@ -709,19 +720,6 @@ fn on_internal(input: &ReceiveInput) -> Response {
             }
             Response::keep_state()
         }
-        Internal::TopUpFloat { amount } => {
-            let mut s = load(input);
-            assert!(s.pending.is_none(), "vesting: a clock read is pending");
-            let state = s.schedule.as_ref().expect("vesting: schedule not created");
-            if !matches!(s.asset, Asset::Token { .. }) {
-                fail(&core::VestingError::NoFloatSponsor);
-            }
-            let (new_float, e) =
-                core::top_up_float(state, id(&caller), s.float, s.per_claim, amount)
-                    .unwrap_or_else(|e| fail(&e));
-            s.float = new_float;
-            save(&s).event(event(me, e))
-        }
     }
 }
 
@@ -795,6 +793,7 @@ fn run_op(
     let creator = AccountId::new(state.creator);
     let seed = schedule_seed(&creator, &s.nonce);
     let mut sends: Vec<SyncMessage> = Vec::new();
+    let mut extra_events: Vec<core::Event> = Vec::new();
     let (next, e) = match op {
         Op::Claim { to, to_private } => {
             let cfg = config_address(&own_program);
@@ -826,6 +825,12 @@ fn run_op(
                         if draw > 0 {
                             s.float -= draw;
                             sends.push(native_token::custody_transfer(me, seed, to, draw));
+                            extra_events.push(core::Event::FloatDrawn {
+                                recipient: id(&to),
+                                amount: draw,
+                                float_remaining: s.float,
+                                at: next.last_time,
+                            });
                         }
                     }
                     sends.push(
@@ -876,6 +881,16 @@ fn run_op(
             sends.push(native_token::custody_transfer(me, seed, creator, amount));
             (state, e)
         }
+        Op::TopUpFloat { amount } => {
+            if !matches!(s.asset, Asset::Token { .. }) {
+                fail(&core::VestingError::NoFloatSponsor);
+            }
+            let (new_float, e) =
+                core::top_up_float(&state, id(&caller), s.float, s.per_claim, amount, t)
+                    .unwrap_or_else(|e| fail(&e));
+            s.float = new_float;
+            (state, e)
+        }
     };
     // Once nothing more can ever be claimed, the unused float goes back to the creator.
     let claimable_ever = next
@@ -884,11 +899,20 @@ fn run_op(
         .map_or(next.total, |c| c.vested_at_cancel);
     let done = next.claimed >= claimable_ever;
     if done && s.float > 0 {
-        sends.push(native_token::custody_transfer(me, seed, creator, s.float));
+        let refunded = s.float;
+        sends.push(native_token::custody_transfer(me, seed, creator, refunded));
         s.float = 0;
+        extra_events.push(core::Event::FloatRefunded {
+            recipient: next.creator,
+            amount: refunded,
+            at: next.last_time,
+        });
     }
     s.schedule = Some(next);
     let mut r = save(&s).event(event(me, e));
+    for fe in extra_events {
+        r = r.event(event(me, fe));
+    }
     for m in sends {
         r = r.send(m);
     }
