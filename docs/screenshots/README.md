@@ -1,6 +1,6 @@
 # Vest in Basecamp: screenshots
 
-Captured on 2026-12-15 and 2026-12-16 in a test Basecamp 0.4.2 (a disposable test wallet, testnet only) with **Vest 0.11.1** (`vesting_ui` 0.11.1, `vesting` module 0.10.1) and **Names Wallet 0.24.0** as the signer, on the current program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (official LEZ v0.4.1 testnet). Every transaction below is on that network. The token claim in section 10 ran after the in-place V-06 update of 2026-12-16, so it went through the program's new check that the receiving account holds the token.
+Captured on 2026-12-15 and 2026-12-16 (38 screenshots) in a test Basecamp 0.4.2 (a disposable test wallet, testnet only) with **Vest 0.11.1** (`vesting_ui` 0.11.1, `vesting` module 0.10.1) and **Names Wallet 0.24.0** as the signer, on the current program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (official LEZ v0.4.1 testnet). Every transaction below is on that network. The token claim in section 10 ran after the in-place V-06 update of 2026-12-16, so it went through the program's new check that the receiving account holds the token.
 
 ## 1. Recipient view (U2)
 
@@ -56,6 +56,21 @@ Captured on 2026-12-15 and 2026-12-16 in a test Basecamp 0.4.2 (a disposable tes
 
 In `10-token-claim-confirm.png` the module 0.10.1 estimate (about 783,040 LEZ) is lower than the Names Wallet dry run (about 1,193,024 LEZ) because the V-06 check made public token claims cost more. Module 0.10.2 ([`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2)) raises that estimate; the wallet always charges the real fee.
 
+## 11. Make permanent (F3, U2)
+
+- [`11-make-permanent-confirm.png`](11-make-permanent-confirm.png): Vest's confirmation for a 2 LEZ cancelable schedule (`CWeYEGdLbJVHcP2gaV7QPociBu1HpkmenBXXwGJppUky`, created in `aa2137c6c5ff1c6437aa52a75c13315a1d904d2d21c50867a59877e103c452c7`): nobody can cancel it after this.
+- [`11-make-permanent-names-sheet.png`](11-make-permanent-names-sheet.png): the Names Wallet sheet on `Ag79c…`, with the network fee.
+- [`11-make-permanent-result.png`](11-make-permanent-result.png): after it landed: "is now permanent · transaction ca0046…1a74", and the Cancel and Make permanent buttons are gone.
+- [`11-make-permanent-reloaded.png`](11-make-permanent-reloaded.png): after a fresh start, the schedule still reads "permanent", next to schedules that can still be cancelled.
+
+## 12. Transfer to another beneficiary (F4, U2)
+
+- [`12-transfer-confirm.png`](12-transfer-confirm.png): the beneficiary's view of a transferable 2 LEZ schedule (`7D2a3eKa6gf2Gw14oaJLLREPK4CSSuDzq3na8iKfpWj4`, created in `c41fcfc6208415d5002ea33bfe4d49ffe903f80784ed227ae4fd0829e0292d1e`), with the new beneficiary entered and checked.
+- [`12-transfer-names-sheet.png`](12-transfer-names-sheet.png): the Names Wallet sheet for the transfer.
+- [`12-transfer-result.png`](12-transfer-result.png): after it landed: "now goes to 7nKjuS…6SSW". Transaction `0a234f0d7be02431f043d54612976961b23a84064e703dc907068e44f35737d3`.
+- [`12-transfer-result-managed.png`](12-transfer-result-managed.png): the creator's list now shows the new beneficiary.
+- [`12-non-transferable.png`](12-non-transferable.png): a schedule created non-transferable offers no transfer at all.
+
 ## Not captured
 
 Item 9, "not enough LEZ for the fee": every public account of the test wallet held more than 400M LEZ, and no funds were moved to make one short. The 0-LEZ shortfall refusal is shown live in [`../live/basecamp-wallet-folder-20261213.md`](../live/basecamp-wallet-folder-20261213.md) and covered by `names_backend_quotes_public_claim_fee_covered_short_and_error` in CI.
@@ -75,3 +90,7 @@ To fix in the next app versions:
 9. After claiming milestone 1, the sentence "You say when milestone 2 is reached …" appears twice.
 10. The "Created schedule …" line stays on screen after switching from **Paying out** to **Claimable**.
 11. At 1280 × 1400 the tallest sheets are slightly clipped.
+12. **Technical details** shows **Receives** and **Creator** in hex instead of base58, and the **Receives** value is clipped by one character (`12-transfer-result.png`).
+13. The beneficiary's detail card has no **Receives** row, so with two accounts shared it does not say which one the schedule pays.
+14. With Names Wallet, **Transfer schedule** goes straight to the Names Wallet sheet; Vest shows its own confirmation only in wallet-folder mode (Names Wallet still asks before signing).
+15. The button and status say "permanent" while the confirmation and the Names Wallet summary say "irrevocable".
