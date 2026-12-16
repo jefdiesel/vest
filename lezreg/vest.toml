@@ -4,9 +4,9 @@
 
 [program]
 name = "vest"            # immutable once registered: [a-z0-9][a-z0-9._-]*, at most 32 bytes
-version = "0.9.0"
+version = "0.11.1"
 label = "jefdiesel"           # free-text author name, shown as UNPROVEN
-description = "Vesting schedules for LEZ and tokens of the network token program: linear, cliff and milestone, revocable or not, public and private claims (Logos RFP-017)."
+description = "Private token vesting on LEZ (Logos RFP-017): cliff + linear, linear and milestone schedules, cancelable or permanent, public and private claims. Uses Logos's token program FWX7CE."
 tags = ["vesting", "tokens", "rfp-017"]            # at most 8, [a-z0-9-]
 idl = "vest.idl.json"             # the program's IDL JSON, relative to this file
 
@@ -26,6 +26,6 @@ binary = "vesting_guest"
 features = []
 
 [deploy]
-# author = "<account>"   # the proven author (default: the program's header key)
+author = "Public/Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"   # the proven author: the program's header key
 immutable = false
-program = "H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN"
+program = "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"
