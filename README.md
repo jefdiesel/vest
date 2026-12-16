@@ -36,7 +36,7 @@ Programs and keys a user trusts today on `lez-testnet`:
 
 ### Basecamp mini-app (loads from git with no other app)
 
-You can load Vest in Basecamp directly from this git repository without installing any other app (the current releases with downloadable `.lgx` packages are `vest-0.11.1` for the app, `vesting_ui` `0.11.1`, and `vest-module-0.10.2` for the module, `vesting` `0.10.2`; install `vesting_ui` first, then `vesting`):
+You can load Vest in Basecamp directly from this git repository without installing any other app (the current release with downloadable `.lgx` packages is [`vest-0.11.2`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2): the app `vesting_ui` `0.11.2`, published under the LNS name `vest`, and the module `vesting` `0.10.2`; install `vesting` first, then `vesting_ui`. Both are also in the Names repository for Basecamp's App Manager, `https://logos-names.wrapit.workers.dev/basecamp/logos-repo.json`):
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git && cd vest
@@ -44,7 +44,7 @@ git clone https://github.com/jefdiesel/vest.git && cd vest
 (cd miniapp && nix build .#lgx-portable)
 ```
 
-In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.2.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.1.lgx`** (the app).
+In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.2.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.2.lgx`** (the app).
 
 Vest opens straight into a working read-only view of schedules from the chain, with no wallet required. To sign transactions (creating, claiming publicly or privately, cancelling, making permanent, unlocking a milestone, or transferring), pick either signer from the top banner or **Settings → Signing**:
 

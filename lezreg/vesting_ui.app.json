@@ -4,7 +4,7 @@
  "developer": "jefdiesel",
  "format": "lezreg-app/1",
  "listed": "2026-12-16",
- "lns_name": "names",
+ "lns_name": "vest",
  "module": "vesting_ui",
  "needs": [
   "vesting >=0.10.1"
@@ -14,10 +14,10 @@
  "release": {
   "files": [
    {
-    "file": "vesting_ui-0.11.1.lgx",
+    "file": "vesting_ui-0.11.2.lgx",
     "module": "vesting_ui",
-    "root": "e23c400ce081d86011e2596b2c1be90b7596463e65873a1d20522ace791d2ed1",
-    "sha256": "432f80276f0a9d0c77e8c5c0cbd80b4c34366017e5d99fc1d5deef1e51a0ffbf"
+    "root": "e2e372b352328057b00315f8dd02a470bef20ed2a63f4d681ff5ec037fe43538",
+    "sha256": "210cbb931248509a38b77056b08da65ac3bae5b5266944201089c0e489e5e114"
    },
    {
     "file": "vesting-0.10.2.lgx",
@@ -26,8 +26,8 @@
     "sha256": "87d8e2a68c1807725e0fae805d1ad0dcdbdaec43de07efceb46bc567b0e7aa4c"
    }
   ],
-  "page": "https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2",
-  "version": "0.11.1"
+  "page": "https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2",
+  "version": "0.11.2"
  },
  "repo": "https://github.com/jefdiesel/vest",
  "title": "Vest"
