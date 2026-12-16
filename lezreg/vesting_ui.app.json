@@ -9,7 +9,7 @@
  "needs": [
   "vesting >=0.10.1"
  ],
- "note": "Install from the Names repository (one click in the Registry app), or install vesting_ui and vesting from the release page. Signs with Names Wallet or a LEZ wallet folder. Program Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE (official testnet).",
+ "note": "Install from the Names repository (one click in the Registry app), or install vesting from the vest-module-0.10.2 release and vesting_ui from the vest-0.11.2 release. Signs with Names Wallet or a LEZ wallet folder. Program Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE (official testnet).",
  "platforms": "Linux (ARM64), Linux (x86-64), macOS (Apple chip)",
  "release": {
   "files": [
@@ -18,17 +18,14 @@
     "module": "vesting_ui",
     "root": "e2e372b352328057b00315f8dd02a470bef20ed2a63f4d681ff5ec037fe43538",
     "sha256": "210cbb931248509a38b77056b08da65ac3bae5b5266944201089c0e489e5e114"
-   },
-   {
-    "file": "vesting-0.10.2.lgx",
-    "module": "vesting",
-    "root": "ff75c9c6c3620d40c57ff5b93602ce7ee59f59005c55ef0bbdeb012a3774a590",
-    "sha256": "87d8e2a68c1807725e0fae805d1ad0dcdbdaec43de07efceb46bc567b0e7aa4c"
    }
   ],
   "page": "https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2",
   "version": "0.11.2"
  },
  "repo": "https://github.com/jefdiesel/vest",
- "title": "Vest"
+ "title": "Vest",
+ "programs": [
+  "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE"
+ ]
 }
