@@ -2084,7 +2084,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rust.includes("fn claim_call_to(&mut self, id: String, to: String) -> String;"),
     modMeta.version,
     appMeta.dependencies.filter(d => d.name === "vesting")[0].version,
-  ], [true, "0.10.1", ">=0.10.1"]);
+  ], [true, "0.10.2", ">=0.10.1"]);
 
   // Item 4 (updated for Job G ATA): with ATA configured (default), a beneficiary holding another
   // token NEVER blocks public claims (they go to the fixed ATA). Only when a custom network has
@@ -3035,8 +3035,8 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     rustLib.includes("fn close_wallet(&mut self) -> String;"),
     rustLib.includes("fn claim_private_start(&mut self, id: String, target: String) -> String;"),
     rustLib.includes("fn claim_private_status(&mut self, job_id: String) -> String;"),
-    coreCargo.includes('version = "0.10.1"'),
-    rustCargo.includes('version = "0.10.1"'),
+    coreCargo.includes('version = "0.10.2"'),
+    rustCargo.includes('version = "0.10.2"'),
   ], [true, true, true, true, true]);
 
   check("0.11.0: render.py includes all 7 new scenarios", [

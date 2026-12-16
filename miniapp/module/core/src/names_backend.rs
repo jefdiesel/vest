@@ -778,7 +778,17 @@ pub(crate) fn estimate_public_claim_fee(
             (c, 709)
         }
         Asset::Token { .. } => {
-            let c = if has_float { 109_000 } else { 97_000 };
+            // Post-V-06 fix (2026-12-16, image 7c29037c): public token claims read the recipient's
+            // holding via `ReadState` before transferring.
+            // - Base (no float): pre-fix `docs/COSTS.md` testnet max on `Ag79c…`/`FWX7CE…`
+            //   (107,287 cycles, "Claim to a public account, token (to the claimant's own holding)")
+            //   + worst-case V-06 delta (+46,551 cycles, clock `Claim` 133,801 -> 180,352)
+            //   = 153,838 -> rounded up to the next 1,000 = 154_000 cycles.
+            // - With fee-sponsor float: adds the `docs/COSTS.md` `Ag79c…` fee-sponsor overhead
+            //   (196,744 - 189,164 = +7,580 cycles) -> 161,418 -> rounded up to 162_000 cycles.
+            // - Wire bytes: 880 / 950 stay well above the measured 774 (ClaimAsOf) and 839
+            //   (clock Claim); V-06 added 0 wire bytes.
+            let c = if has_float { 162_000 } else { 154_000 };
             let b = if has_float { 950 } else { 880 };
             (c, b)
         }

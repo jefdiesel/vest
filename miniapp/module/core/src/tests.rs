@@ -6875,3 +6875,78 @@ fn item_c_detach_stuck_send_unlocks_app_persists_blocks_duplicate_and_delivers_o
     let det_after = parse(module.wallet_send_status("detached"));
     assert_eq!(det_after["jobs"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn public_token_claim_fee_estimate_covers_post_v06_cost() {
+    // Post-V-06 floor from `docs/COSTS.md` (2026-12-14 `Ag79c…` + `FWX7CE…`) and the 2026-12-16
+    // V-06 side-by-side measurement (`FIX-REPORT.md` §5, image `7c29037c`):
+    // - pre-fix testnet max token claim: 107,287 cycles, 774 wire bytes
+    // - worst-case V-06 delta (clock Claim 133,801 -> 180,352): +46,551 cycles (+0 bytes)
+    // - fee-sponsor overhead (`Ag79c…` Create with sponsor 196,744 - linear 189,164): +7,580 cycles
+    const PRE_FIX_MAX_CYCLES: u128 = 107_287;
+    const V06_MAX_DELTA_CYCLES: u128 = 46_551;
+    const SPONSOR_DELTA_CYCLES: u128 = 196_744 - 189_164;
+    const MEASURED_WIRE_BYTES: u128 = 774;
+
+    let token = vesting_program::Asset::Token {
+        program: lee_core::account::AccountId::new([0x61; 32]),
+        definition: lee_core::account::AccountId::new([0x62; 32]),
+    };
+    let exec = names_backend::MEASURED_BASE_FEE_EXEC;
+    let stor = names_backend::MEASURED_BASE_FEE_STOR;
+
+    let (no_float_fee, no_float_reserve) =
+        names_backend::estimate_public_claim_fee(&token, false, false, exec, stor);
+    let min_no_float_fee =
+        (PRE_FIX_MAX_CYCLES + V06_MAX_DELTA_CYCLES) * exec + MEASURED_WIRE_BYTES * stor;
+    assert!(
+        no_float_fee >= min_no_float_fee,
+        "non-float token claim fee {no_float_fee} dropped below post-V-06 floor {min_no_float_fee}"
+    );
+    assert_eq!(no_float_fee, 154_000 * exec + 880 * stor);
+    assert_eq!(
+        no_float_reserve,
+        (154_000 + 154_000 / 4) * exec + 880 * stor
+    );
+
+    let (float_fee, float_reserve) =
+        names_backend::estimate_public_claim_fee(&token, true, false, exec, stor);
+    let min_float_fee = (PRE_FIX_MAX_CYCLES + SPONSOR_DELTA_CYCLES + V06_MAX_DELTA_CYCLES) * exec
+        + MEASURED_WIRE_BYTES * stor;
+    assert!(
+        float_fee >= min_float_fee,
+        "float token claim fee {float_fee} dropped below post-V-06 floor {min_float_fee}"
+    );
+    assert_eq!(float_fee, 162_000 * exec + 950 * stor);
+    assert_eq!(float_reserve, (162_000 + 162_000 / 4) * exec + 950 * stor);
+    assert!(float_fee > no_float_fee);
+    assert!(float_reserve > no_float_reserve);
+
+    // Native and milestone figures remain unchanged.
+    assert_eq!(
+        names_backend::estimate_public_claim_fee(
+            &vesting_program::Asset::Native,
+            false,
+            false,
+            exec,
+            stor
+        ),
+        (
+            58_462 * exec + 709 * stor,
+            (58_462 + 58_462_u128.div_ceil(4)) * exec + 709 * stor
+        ),
+    );
+    assert_eq!(
+        names_backend::estimate_public_claim_fee(
+            &vesting_program::Asset::Native,
+            false,
+            true,
+            exec,
+            stor
+        ),
+        (
+            57_417 * exec + 709 * stor,
+            (57_417 + 57_417_u128.div_ceil(4)) * exec + 709 * stor
+        ),
+    );
+}
