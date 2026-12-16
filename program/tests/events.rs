@@ -1000,6 +1000,29 @@ impl BlockLedger {
                             .entry(receiver.account_id)
                             .or_insert((definition, 0));
                     }
+                    token_core::Message::ReadState => {
+                        let reply_to = from.expect("ReadState must have sender");
+                        let state_bytes = working
+                            .token_holdings
+                            .get(&receiver.account_id)
+                            .map(|&(definition_id, balance)| {
+                                token_core::TokenState::Holding(token_core::TokenHolding {
+                                    definition_id,
+                                    balance,
+                                })
+                                .encode()
+                            })
+                            .unwrap_or_default();
+                        queue.push_back((
+                            reply_to,
+                            Some(receiver),
+                            false,
+                            borsh::to_vec(&lee_core::program::StateReply {
+                                state: ActorState::from(state_bytes),
+                            })
+                            .unwrap(),
+                        ));
+                    }
                     _ => return Err("unexpected token message".into()),
                 }
                 continue;
@@ -1854,8 +1877,9 @@ fn v15_fee_float_conservation_and_stuck_float_after_cancel_with_unclaimed_vested
     assert_eq!(after_cancel.float, 650);
     assert_eq!(after_cancel.float + draw1, deposit);
 
-    // Final public claim of remaining 3_000 vested tokens triggers the 650 float refund to CREATOR.
-    let r_final = deliver(
+    // Final public claim of remaining 3_000 vested tokens triggers the 650 float refund to CREATOR
+    // once `(BENE, T)` answers the synchronous `ReadState` holding check.
+    let r_check = deliver(
         s2,
         Some(Actor::new(BENE, V)),
         false,
@@ -1867,13 +1891,29 @@ fn v15_fee_float_conservation_and_stuck_float_after_cancel_with_unclaimed_vested
         })
         .unwrap(),
     );
+    let st2_pending = state_of(&r_check, &st2);
+    let bene_holding = token_core::TokenState::Holding(token_core::TokenHolding {
+        definition_id: definition,
+        balance: 0,
+    })
+    .encode();
+    let r_final = deliver(
+        s2,
+        Some(Actor::new(BENE, token_program)),
+        false,
+        &st2_pending,
+        borsh::to_vec(&lee_core::program::StateReply {
+            state: ActorState::from(bene_holding),
+        })
+        .unwrap(),
+    );
     let refund_to_creator: u128 = native_transfers_from(&r_final, s2)
         .into_iter()
         .filter(|(to, _)| *to == CREATOR)
         .map(|(_, a)| a)
         .sum();
     assert_eq!(refund_to_creator, 650);
-    let final_state = ScheduleState::try_from_slice(&state_of(&r_final, &st2)).unwrap();
+    let final_state = ScheduleState::try_from_slice(&state_of(&r_final, &st2_pending)).unwrap();
     assert_eq!(final_state.float, 0);
     assert_eq!(final_state.float + draw1 + refund_to_creator, deposit);
 }

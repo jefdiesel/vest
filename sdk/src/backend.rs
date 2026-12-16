@@ -134,7 +134,7 @@ impl FeeEstimate {
     pub fn shortfall(&self) -> Option<Amount> {
         let have = self.available?;
         let need = self.needed();
-        (have < need).then_some(need - have)
+        (have < need).then(|| need - have)
     }
 }
 
@@ -242,5 +242,40 @@ pub trait Backend {
         Err(BackendError::Io(
             "creating a fixed token account requires the LEZ backend".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fee_estimate_shortfall_handles_covered_and_short_balances_without_underflow() {
+        let base = FeeEstimate {
+            fee: 100,
+            reserve: 125,
+            payer: FeePayer::Caller,
+            available: None,
+            revert_reason: None,
+        };
+        assert_eq!(base.shortfall(), None);
+
+        let covered_more = FeeEstimate {
+            available: Some(200),
+            ..base.clone()
+        };
+        assert_eq!(covered_more.shortfall(), None);
+
+        let covered_exact = FeeEstimate {
+            available: Some(125),
+            ..base.clone()
+        };
+        assert_eq!(covered_exact.shortfall(), None);
+
+        let short = FeeEstimate {
+            available: Some(90),
+            ..base
+        };
+        assert_eq!(short.shortfall(), Some(35));
     }
 }

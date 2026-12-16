@@ -217,6 +217,29 @@ impl ComposedLedger {
                             .token_holdings
                             .insert(to, (dst_def, dst_bal + amount));
                     }
+                    token_core::Message::ReadState => {
+                        let reply_to = from.expect("ReadState must have sender");
+                        let state_bytes = working
+                            .token_holdings
+                            .get(&receiver.account_id)
+                            .map(|&(definition_id, balance)| {
+                                token_core::TokenState::Holding(token_core::TokenHolding {
+                                    definition_id,
+                                    balance,
+                                })
+                                .encode()
+                            })
+                            .unwrap_or_default();
+                        queue.push_back((
+                            reply_to,
+                            Some(receiver),
+                            BTreeSet::new(),
+                            borsh::to_vec(&lee_core::program::StateReply {
+                                state: ActorState::from(state_bytes),
+                            })
+                            .unwrap(),
+                        ));
+                    }
                     _ => return Err("unexpected token message".into()),
                 }
                 continue;
