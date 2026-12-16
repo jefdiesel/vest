@@ -364,13 +364,16 @@ async fn in_place_update_from_ag79c_to_v06_fix_preserves_all_schedules_and_close
     // SAFETY: set before sequencer / prover threads read RISC0_DEV_MODE.
     unsafe { std::env::set_var("RISC0_DEV_MODE", "1") };
 
-    let old_elf_path = std::env::var("OLD_VESTING_ELF")
+    let Some(old_elf_path) = std::env::var("OLD_VESTING_ELF")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../neon-job/ag79c-host.bin")
-        });
+    else {
+        eprintln!(
+            "skipped: set OLD_VESTING_ELF to the vesting guest ELF of tag program-ag79c-657e2f3 to run this rehearsal"
+        );
+        return;
+    };
     let old_vesting_elf = std::fs::read(&old_elf_path).unwrap_or_else(|e| {
         panic!(
             "failed to read OLD_VESTING_ELF ({}): {e}; build tag program-ag79c-657e2f3 and pass OLD_VESTING_ELF=<path>",
