@@ -1,0 +1,34 @@
+{
+ "catalog": "https://logos-names.wrapit.workers.dev/basecamp/logos-repo.json",
+ "description": "Token vesting on LEZ (Logos RFP-017): create cliff + linear, linear and milestone schedules; claim to a public or a private account with the fee and a privacy note shown first; cancel, make permanent, transfer.",
+ "developer": "jefdiesel",
+ "format": "lezreg-app/1",
+ "listed": "2026-12-16",
+ "lns_name": "names",
+ "module": "vesting_ui",
+ "needs": [
+  "vesting >=0.10.1"
+ ],
+ "note": "Install from the Names repository (one click in the Registry app), or install vesting_ui and vesting from the release page. Signs with Names Wallet or a LEZ wallet folder. Program Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE (official testnet).",
+ "platforms": "Linux (ARM64), Linux (x86-64), macOS (Apple chip)",
+ "release": {
+  "files": [
+   {
+    "file": "vesting_ui-0.11.1.lgx",
+    "module": "vesting_ui",
+    "root": "e23c400ce081d86011e2596b2c1be90b7596463e65873a1d20522ace791d2ed1",
+    "sha256": "432f80276f0a9d0c77e8c5c0cbd80b4c34366017e5d99fc1d5deef1e51a0ffbf"
+   },
+   {
+    "file": "vesting-0.10.2.lgx",
+    "module": "vesting",
+    "root": "ff75c9c6c3620d40c57ff5b93602ce7ee59f59005c55ef0bbdeb012a3774a590",
+    "sha256": "87d8e2a68c1807725e0fae805d1ad0dcdbdaec43de07efceb46bc567b0e7aa4c"
+   }
+  ],
+  "page": "https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2",
+  "version": "0.11.1"
+ },
+ "repo": "https://github.com/jefdiesel/vest",
+ "title": "Vest"
+}

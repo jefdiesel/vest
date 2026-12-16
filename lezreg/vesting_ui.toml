@@ -1,0 +1,7 @@
+# The Vest app's listing in the LEZ Program Registry: a community entry for program Ag79c by
+# account HLM6LznF6SDKkNcjxVUuCxQrvG9mZPk7ZuptgzQkR4xP (entry A1LF5Yx1tkWSBuiw99ULvixrWKzw7fPMUH1P4y62JPTE).
+# Readers that can't reach Logos Storage read the app description below from this repository and
+# keep it only if it hashes to the entry's on-chain reference (lezreg's git fallback).
+[program]
+name = "vesting_ui"
+idl = "vesting_ui.app.json"
