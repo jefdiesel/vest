@@ -57,6 +57,12 @@ Notes:
   reserve and report any shortfall in plain words.
 - **Token claim destination cost:** A token claim costs about 10% more when it goes to the
   claimant's own holding (106,425 to 107,287 cycles) than to another existing holding (96,790).
+- **Since the V-06 fix (deployed 2026-12-16, image `7c29037c…`):** a claim of a token to a public
+  account first reads the recipient's holding, which adds about 46,000 cycles (about 370,000 LEZ
+  at a base fee of 8). Measured side by side on a local LEZ v0.4.1 sequencer: 99,868 → 145,851
+  (own holding), 96,392 → 142,391 (another holding), clock `Claim` 133,801 → 180,352. The
+  testnet rows above were measured before the fix. Native and private claims, cancels and
+  creates change by under 1%.
 - **ATA Create (`ata_core::Message::Create`):** One-time public transaction per `(owner, token)`
   creating the deterministic receive account under `programs.ata` (`CvZx4rWpfZ4hFsoUxsDNzH7ZN9R4xX8hgzdyegMoGMeQ`).
   The fee payer is an ordinary public account with LEZ (no separate transfer step is needed).
@@ -106,10 +112,9 @@ Measured 2026-12-14 on `https://testnet.lez.logos.co`, program `Ag79c…`, with 
 - **Chain limits vs CLI limits vs deployed image bound (V-14):** On the chain, **129 native** and
   **63 token** schedules apply in one transaction; **130 native** and **64 token** revert
   (`Execution exceeded its cycle budget`, and a reverted public transaction still pays its fee).
-  The deployed `Ag79c…` guest image (built at commit `657e2f3`) enforces **`MAX_BATCH = 140`** in
-  `vesting-core` (so hand-built batches of 121–140 pass the program's length check and are bounded
-  instead by the chain's 10,000,000-cycle cap at 129 native / 63 token; rebuilding from the current
-  tree where `MAX_BATCH = 120` produces a different image id). **120 native** (`MAX_BATCH`) and
+  Until 2026-12-16 the deployed `Ag79c…` image (commit `657e2f3`) enforced `MAX_BATCH = 140`
+  (hand-built batches of 121–140 were bounded only by the chain's cycle cap); since the in-place
+  update to `7c29037c…` the program itself refuses more than **`MAX_BATCH = 120`** (`vesting error 7`). **120 native** (`MAX_BATCH`) and
   **60 token** (`MAX_TOKEN_BATCH`) are the current tree / SDK / CLI limits — refused before
   simulating (exit code 7) to leave margin for heavier schedule kinds (cliff, milestone).
 - **Native batch cost & real send:** A batch of **120 native** schedules costs **74,151,920 LEZ**

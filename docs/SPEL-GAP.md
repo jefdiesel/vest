@@ -22,7 +22,7 @@ On **2026-12-04**, Logos released **SPEL v0.8.1** (`github.com/logos-co/spel`, t
 ## Crate shape and how Vest feeds `spel generate-idl`
 
 `vesting-program` (`program/`) and `vesting-core` (`core/`) are kept byte-identical to the
-deployed testnet program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, image `1335ec31…`).
+deployed testnet program (`Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, image `7c29037c…` since the 2026-12-16 update).
 Because `program/src/lib.rs` splits types across `program/` and `core/` and wraps the six schedule
 events inside a single `VestingEvent { schedule, event: core::Event }` struct, the workspace adds a
 small, self-contained mirror crate **`idl-source/`** (package `vesting`, library

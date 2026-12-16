@@ -173,8 +173,9 @@ destination's escrow actor (`(to, native)` or `(to, T)` for claims; `(creator, n
 `(creator, T)` for cancels and float refunds) in the transaction so LEZ executes the credit
 atomically inside the same transaction (and reverts the whole transaction if the destination
 holding is missing or holds another token). Vest's SDK always declares these actors. Leaving one
-out is safe for a public destination (the transaction reverts), but a token claim to a private
-account that holds another token then loses the claim (V-06, `e2e/tests/v06.rs`).
+out makes the transaction revert. Since the V-06 fix (deployed 2026-12-16) this holds for every
+destination: a public token claim reads the recipient's holding first, so `(to, T)` must be
+declared and must hold the schedule's token (`e2e/tests/v06.rs`).
 
 ---
 
@@ -210,7 +211,7 @@ in [`docs/COSTS.md`](COSTS.md)):
 | Single schedule create (milestone, 3 tranches) | 93,355 cycles · 910 B · 754,120 LEZ | 191,554 cycles |
 | Marginal cost per schedule in a batch | 77,047 cycles | 158,189 cycles |
 | Measured chain maximum under 10,000,000-cycle cap | 129 schedules (9,939,042 cycles, ~79.8M LEZ) | 63 schedules (9,965,887 cycles, ~79.9M LEZ) |
-| **SDK / CLI safe batch limit** | **`MAX_BATCH = 120`** *(deployed `657e2f3` image allows up to 140 in core; chain cycle cap stops at 129)* | **`MAX_TOKEN_BATCH = 60`** *(chain cycle cap stops at 63)* |
+| **SDK / CLI safe batch limit** | **`MAX_BATCH = 120`** *(enforced by the deployed program since 2026-12-16, image `7c29037c…`; chain cycle cap stops at 129)* | **`MAX_TOKEN_BATCH = 60`** *(chain cycle cap stops at 63)* |
 
 The binding limit is LEZ's `10,000,000`-cycle public transaction execution cap, not wire size.
 A reverted public transaction still pays its fee, so split larger investor lists into chunks of at

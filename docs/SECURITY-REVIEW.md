@@ -83,7 +83,7 @@ and V-02 needs an answer from the chain side before the same.
 | V-03 | low | A grant over `(X, V)` is full authority for every instruction; the integration guide tells users to hand it to another program without saying so | `program/src/lib.rs:337-342`; `docs/INTEGRATING.md:14-21` | yes (by design); fix is docs | documented in `docs/INTEGRATING.md` |
 | V-04 | low | Fee float: drain bound confirmed as documented, but the float is stuck for good when the beneficiary never makes the last claim, and the `to_private` event flag proves nothing | `program/src/lib.rs:740-756, 795-804` | yes | documented; open, needs a program version |
 | V-05 | low | No sink checks: a claim to the schedule's own account, a beneficiary nobody can sign for, and stray deposits are locked for good | `program/src/lib.rs:727-765`; `core/src/ops.rs:70-106, 314-342` | yes | fixed in SDK/CLI (`sdk/src/lez.rs`, `sdk/src/client.rs`, `cli/src/main.rs`); program side open, needs a program version |
-| V-06 | low | Payouts are debited at once and credited by an async message: a hand-built claim that leaves the recipient out loses the claim when it goes to a private account holding another token (demonstrated) | `program/src/lib.rs:731, 757-763, 813-822`; `vendor/lez-programs-token/program/src/transfer.rs:17-32` | yes | demonstrated in `e2e/tests/v06.rs`; program fix in progress |
+| V-06 | low | Payouts are debited at once and credited by an async message: a hand-built claim that left the recipient out lost the claim when it went to a private account holding another token (demonstrated, then fixed) | `program/src/lib.rs` (`run_op`, `on_token_state_reply`); `vendor/lez-programs-token/program/src/transfer.rs:17-32` | yes | fixed and deployed 2026-12-16 (`7c29037c…`); `e2e/tests/v06.rs`, `e2e/tests/update_in_place.rs` |
 | V-07 | low | SDK: a queued public claim destination can survive a failed fee check and steer a later claim | `sdk/src/client.rs:139-151, 268-305`; `sdk/src/lez.rs:2727-2729, 3547-3557` | no (SDK) | fixed in `sdk/src/lez.rs`, `sdk/src/client.rs` |
 | V-08 | low | CLI `create`: no confirmation, no check on times (seconds given as milliseconds vest at once), and a name's address comes from the same unauthenticated RPC | `cli/src/main.rs:53-80, 127-137, 927-970` | no (CLI) | fixed in `cli/src/main.rs`, `cli/src/args.rs`, `cli/src/render.rs` |
 | V-09 | low | CLI `wallet`: a missing wallet is created implicitly, with an empty password unless a variable is set, and its recovery phrase is thrown away | `sdk/src/lez.rs:3385-3396` | no (CLI/SDK) | fixed in `sdk/src/lez.rs` |
@@ -259,7 +259,7 @@ All self-inflicted or creator-inflicted, none lets a third party gain.
 derived address; warn when an irrevocable schedule names a beneficiary the wallet cannot verify. A
 program check (`to != S`, beneficiary not zero) needs a redeploy.
 
-### V-06 (low; demonstrated on a sequencer): payouts credit asynchronously
+### V-06 (low; demonstrated on a sequencer, fixed and deployed 2026-12-16): payouts credit asynchronously
 
 **What.** The native program and the token program debit the sender in the handler and credit the
 recipient with an async message (`LEZ:…/core/src/native_token.rs:68-70`,
@@ -294,10 +294,19 @@ but not run in the test: a `Create` that leaves out the new schedule's address r
 (it is a public address), and a cancel refund can only be published when the creator is itself a
 bound private account, and then it stays receivable.
 
-**Fix.** Before `claimed` changes, the program reads the recipient's holding (token program
-`ReadState`) and refuses unless it holds the schedule's token. It is being built on branch `v06-fix`
-and needs a new program version. The deployed program (`Ag79c…`, tag `program-ag79c-657e2f3`) still
-has this case.
+**Fix (deployed 2026-12-16).** On a public token claim (`Claim` or `ClaimAsOf` with
+`to_private: false`), the program first sends `AssertTokenProgram` and then a synchronous token
+`ReadState` to `(to, T)`, and runs the claim only in the reply, refusing unless `(to, T)` holds the
+schedule's token and the balance cannot overflow. Leaving `(to, T)` out now fails in the executor
+(the read needs a declared actor), so cases 2b and 2c revert with `claimed` and the escrow unchanged.
+Native claims, private claims, cancels and creates are unchanged. A public token claim costs about
+46k more cycles (`docs/COSTS.md`). `Pending` gains one appended variant and `STATE_VERSION` stays 1,
+so existing schedules keep working; `e2e/tests/update_in_place.rs` rehearses the in-place update
+from the old code against Logos's real token program (the `FWX7CE` ELF read from the chain) and
+claims, cancels and signals on schedules made before it.
+Both testnet programs were updated in place to the reproducible build `7c29037c…` (commit
+`4280876`, CI run 49697395556): `Ag79c…` in blocks 19102–19108 and `H4BEP7…` in blocks
+19110–19117. The update also brings `MAX_BATCH` 120 (V-14) into the program.
 
 **Fix.** Docs: state the assumption next to the R1/R2 claims in `docs/REQUIREMENTS-MAP.md` and
 `docs/INTEGRATING.md` ("declare the destination's escrow actor"). A program-side fix (read the
@@ -412,7 +421,8 @@ is discussed in `docs/CANONICAL-TOKEN-DESIGN.md`.
 ### V-14 (informational): batch bound differs between the deployed build and the docs
 
 The deployed guest was built at `657e2f3` with `MAX_BATCH = 140`; the tree, the SDK and
-`docs/INTEGRATING.md` say 120. A hand-built batch of 121 to 140 is accepted by the deployed check at
+`docs/INTEGRATING.md` say 120. *(Closed 2026-12-16: the in-place update to `7c29037c…` brings
+`MAX_BATCH = 120` into the deployed program.)* A hand-built batch of 121 to 140 is accepted by the deployed check at
 `program/src/lib.rs:352-356` and then stopped, if at all, by the cycle cap. No security effect. The
 docs should not call 120 the program's limit for the deployed image, and a rebuild from the current
 tree will not reproduce the deployed image id.
@@ -557,8 +567,8 @@ Token program
 Reliability claims
 - **R1, atomic claim.** A core error panics and the whole transaction reverts; the core functions
   borrow and return new state. Holds for every claim to a public account, hand-built or not, and for
-  every claim Vest's SDK builds. A hand-built claim that leaves out a private recipient holding
-  another token loses the claim (V-06; program fix in progress).
+  every claim Vest's SDK builds. Since the V-06 fix (deployed 2026-12-16), a hand-built public
+  token claim that leaves out the recipient reverts too, whatever the recipient is.
 - **R2, atomic cancel.** Holds for every cancel to a public creator, hand-built or not (V-06
   sequencer test).
 - **R3, independent schedules.** Each schedule's state and escrow live under its own address; the
@@ -610,7 +620,7 @@ SDK and CLI
 | V-03 | documented in `docs/INTEGRATING.md` | Rewrote `docs/INTEGRATING.md` and `sdk/src/compose.rs`: shows the safe pattern first (launchpad uses its own dedicated allocator account `A` directly, never asks end-users to sign `(user, V)` under another program's root), states plainly that a grant over `(X, V)` grants full Vest authority as `X` (`ClaimAsOf`, `Cancel`, `TransferBeneficiary`, `MakeIrrevocable`, `SignalMilestone`) plus full balance spending on `(X, native)` / `(X, T)`, and recommends deploying `L` immutable. |
 | V-04 | documented; open, needs a program version | Documented stuck-float behaviour after cancel / abandoned final claim and non-authoritative `to_private` event flag in `docs/THREAT-MODEL.md`, `docs/USER-GUIDE.md` ("Known limits"), and `docs/EVENTS.md`; added program-level float conservation and stuck-float tests in `program/tests/events.rs`. A creator-callable float withdrawal after cancel requires a future program version. |
 | V-05 | fixed in SDK/CLI (`sdk/src/lez.rs`, `sdk/src/client.rs`, `cli/src/main.rs`); program side open, needs a program version | SDK and CLI refuse zero beneficiary, beneficiary equal to the schedule's own account or Vest/config/token/ATA/system program accounts, and claims whose destination is the schedule's own account or zero, and warn on irrevocable schedules (`cli/src/render.rs`); documented in `docs/THREAT-MODEL.md` and `docs/USER-GUIDE.md` ("Known limits"). Enforcing `to != S` and `beneficiary != 0` on chain requires a future program version. |
-| V-06 | demonstrated; program fix in progress (branch `v06-fix`) | `e2e/tests/v06.rs` runs the hand-built cases on an in-process LEZ v0.4.1 sequencer: public destinations revert; a token claim to a bound private account holding another token loses the claim. The fix reads the recipient's holding before the claim. |
+| V-06 | fixed and deployed 2026-12-16 (`7c29037c…` on `Ag79c…` and `H4BEP7…`) | `e2e/tests/v06.rs` runs the hand-built cases on an in-process LEZ v0.4.1 sequencer: every case that left the recipient out now reverts (2c used to lose the claim). The program reads the recipient's holding before the claim; `program/tests/token_recipient_check.rs` (14 tests) and `e2e/tests/update_in_place.rs`. |
 | V-07 | fixed in `sdk/src/lez.rs`, `sdk/src/client.rs` | `EstimateFeeGuard` (`Drop` guard in `LezBackend::estimate_fee`) restores `dry_run` and clears `public_claim_target`, `claim_target`, `claim_as_of`, `caller`, `dry_report`, and `dry_estimate` on every exit path; `pre_claim_summary` and `Client::claim_to` also clear queued targets. Covered by tests in `sdk/src/client.rs` (`failed_estimate_does_not_steer_later_claim_destination`) and `sdk/src/lez.rs` (`estimate_fee_error_resets_dry_run_and_clears_queued_targets`). |
 | V-08 | fixed in `cli/src/main.rs`, `cli/src/args.rs`, `cli/src/render.rs` | CLI `create` (and `create-batch`) prints a full-address UTC summary with vested-now amount before sending; refuses with a plain message and `--yes-really` override when any time is before year 2001 as ms (looks like Unix seconds), when `end <= now`, or when >90% is vested at creation; prints `"<name> resolves to <address>"` for LNS names and requires interactive `y/N` in a terminal or `--yes` non-interactively; public `claim` prints its destination before sending. Covered by tests in `cli/src/main.rs` and `cli/tests/lifecycle.rs`. |
 | V-09 | fixed in `sdk/src/lez.rs` | `wallet_cli` never creates a wallet implicitly; when missing, it refuses and prints the explicit `vesting --network <url> --wallet <dir> wallet init` command. `wallet init` requires a password (empty allowed only with `--allow-empty-password`) and prints the recovery phrase once with a clear warning to write it down. Covered by tests in `sdk/src/lez.rs`. |
@@ -618,5 +628,5 @@ SDK and CLI
 | V-11 | documented in `docs/THREAT-MODEL.md` | Documented that clock-read operations (including `Cancel`) see the previous block's timestamp while `ClaimAsOf` validates against the including block's timestamp (and Vest's SDK does not use the lead). |
 | V-12 | documented in `docs/THREAT-MODEL.md` | Documented the extra signer mentions in `sdk/src/lez.rs` and their interaction with testnet updatability (V-01) in `docs/THREAT-MODEL.md` §3. |
 | V-13 | documented in `docs/THREAT-MODEL.md`, `deploy/RUNBOOK.md` | Documented in `docs/THREAT-MODEL.md` §3 that `InitConfig` cannot inspect the target program header and fails closed permanently on a wrong id; added pre/post `InitConfig` on-chain header verification to `deploy/RUNBOOK.md` ("Before mainnet"). |
-| V-14 | documented in `docs/COSTS.md`, `docs/INTEGRATING.md` | Documented in `docs/COSTS.md` and `docs/INTEGRATING.md` that the deployed `Ag79c…` image (`657e2f3`) enforces `MAX_BATCH = 140` in core, while the current tree / CLI caps batches at `120` native / `60` token and the chain's 10M-cycle cap gives `129` / `63`. |
+| V-14 | closed 2026-12-16 (the deployed program enforces 120 since the V-06 update); documented in `docs/COSTS.md`, `docs/INTEGRATING.md` | Documented in `docs/COSTS.md` and `docs/INTEGRATING.md` that the deployed `Ag79c…` image (`657e2f3`) enforces `MAX_BATCH = 140` in core, while the current tree / CLI caps batches at `120` native / `60` token and the chain's 10M-cycle cap gives `129` / `63`. |
 | V-15 | partially closed in `program/tests/events.rs`, `program/tests/compose.rs`, `sdk/src/client.rs`, `sdk/src/lez.rs` | Added cheap program/SDK tests covering V-15 items #4 (`ClaimAsOf` double-claim and post-cancel low `as_of`), #6 & #11 (fee float conservation and post-cancel stuck float), #7 (program-level `to == S`), #8 (`MakeIrrevocable` by creator over separate cancel authority), #9 (chained call forwarding `ClaimAsOf`), and #10 (V-07 stale target). Sequencer-level items #1 (V-06, added as `#[ignore]`), #2 (mismatched-token public claim on real executor), #3 (chain-enforced `as_of` validity window), and #5 (real-executor root `Internal::*` / unsolicited clock reply) remain open for live sequencer tests. |
