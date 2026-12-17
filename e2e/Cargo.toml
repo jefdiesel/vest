@@ -37,5 +37,7 @@ wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git",
 sequencer_service = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["standalone", "prove"] }
 sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["client"] }
 sequencer_storage_actor = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+sequencer_genesis = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+chain_state = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["prove"] }
 common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 kameo = "0.22.2"

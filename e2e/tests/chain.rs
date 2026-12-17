@@ -1,16 +1,16 @@
 //! End to end (RFP-017 Supportability 2, Functionality 6): a LEZ v0.4.1 standalone sequencer
 //! runs in this process (its home made as `sequencer_service setup` makes it), `scripts/e2e.sh`
-//! drives every operation through the vesting CLI over its RPC, and the program's events are read
-//! back from the sequencer's own event store (the storage behind `getEvents`), which the JSON-RPC
-//! of a standalone sequencer does not serve.
+//! drives every operation through the vesting CLI over its RPC, and the program's events are
+//! verified across every produced block: stored finalized events via `GetBlockEvents`, plus
+//! unfinalized standalone blocks replayed from the sequencer's own storage through LEZ's
+//! `chain_state::apply::apply_block` (the same entry point `indexer_service` and Bedrock
+//! finalization use, checked against the sequencer's persisted `GetLeeState`).
 //!
 //! Ignored by default; run with `cargo test -p vesting-e2e -- --ignored --nocapture` and:
 //!   LOCAL_JSON   v0.4.1 lez/sequencer/service/networks/local.json
 //!   VESTING_BIN  the vesting CLI (built with --features lez)
 //!   VESTING_ELF, TOKEN_ELF   guest ELFs (target/riscv-guest/.../vesting_guest.bin, token_guest.bin)
 //!   E2E_PORT     optional RPC port (default 3071)
-//!   E2E_ALLOW_EMPTY_EVENTS   set to `1` to explicitly allow skipping the sequencer-stored event
-//!                            check when a standalone sequencer with mock Bedrock stores 0 events
 //! Proofs are dev-mode (RISC0_DEV_MODE=1 is set for the sequencer and the CLI).
 
 use std::{
@@ -20,8 +20,11 @@ use std::{
 };
 
 use borsh::BorshDeserialize;
+use chain_state::apply::{apply_block, Tip};
 use lee_core::account::AccountId;
-use sequencer_storage_actor::protocol::GetBlockEvents;
+use sequencer_storage_actor::protocol::{
+    GetBlock, GetBlockEvents, GetFinalSnapshot, GetLatestBlockMeta, GetLeeState,
+};
 use vesting_program::{ConfigInitializedEvent, ScheduleState, VestingEvent};
 
 fn env(name: &str) -> String {
@@ -416,6 +419,7 @@ async fn every_operation_on_a_standalone_sequencer() {
 
     // 2. The sequencer, in process, serving JSON-RPC on loopback.
     let sequencer_config = sequencer_service::SequencerConfig::from_path(&config_path).unwrap();
+    let channel_id: [u8; 32] = *sequencer_config.bedrock_config.channel_id.as_ref();
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let handle = sequencer_service::run(sequencer_config, addr)
         .await
@@ -486,25 +490,113 @@ async fn every_operation_on_a_standalone_sequencer() {
             .as_u64()
             .unwrap()
     };
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for block_id in 1..=tip {
-        let stored = handle
-            .storage_ref()
-            .ask(GetBlockEvents { block_id })
-            .send()
-            .await
-            .unwrap();
-        let groups = stored.unwrap_or_default();
-        if !groups.is_empty() {
-            let programs: Vec<String> = groups
-                .iter()
-                .flat_map(|g| g.events.iter().map(|e| e.account_id.to_string()))
-                .collect();
-            println!(
-                "block {block_id}: {} transaction(s) with events from {programs:?}",
-                groups.len()
-            );
+    // 4. Verify the vesting program's events across every produced block 1..=tip.
+    //    In standalone mode Bedrock is mocked, so the sequencer only writes events to storage on
+    //    finalized blocks (typically genesis). For every block past the persisted final snapshot,
+    //    replay the stored blocks through LEZ's own `chain_state::apply::apply_block` — the exact
+    //    validate-and-apply path shared by sequencer finalization and `indexer_service` — and
+    //    check that the replayed head state matches the sequencer's persisted `GetLeeState`.
+    let final_snapshot = handle
+        .storage_ref()
+        .ask(GetFinalSnapshot)
+        .send()
+        .await
+        .unwrap();
+    let (mut replay_state, mut replay_tip) = match final_snapshot {
+        Some((state, meta)) => (state, Some(Tip::from(meta))),
+        None => (sequencer_genesis::build_initial_state(channel_id), None),
+    };
+    let final_tip_id = replay_tip.as_ref().map_or(0, |t| t.block_id);
+    // Capture a consistent (tip, head_state) pair while the 3 s block timer is running.
+    let (exact_tip, stored_head_state) = {
+        let mut captured = None;
+        for _ in 0..5 {
+            let meta_before = handle
+                .storage_ref()
+                .ask(GetLatestBlockMeta)
+                .send()
+                .await
+                .unwrap();
+            let head_state = handle.storage_ref().ask(GetLeeState).send().await.unwrap();
+            let meta_after = handle
+                .storage_ref()
+                .ask(GetLatestBlockMeta)
+                .send()
+                .await
+                .unwrap();
+            if meta_before.map(|m| (m.id, m.hash)) == meta_after.as_ref().map(|m| (m.id, m.hash)) {
+                let latest_id = meta_after.map_or(tip, |m| m.id);
+                captured = Some((latest_id, head_state));
+                break;
+            }
         }
+        captured.expect("consistent (latest block meta, head state) snapshot")
+    };
+    let mut blocks_to_replay = Vec::new();
+    let mut block_event_groups: Vec<(u64, Vec<common::transaction::TxEvents>)> = Vec::new();
+    for block_id in 1..=exact_tip {
+        if block_id <= final_tip_id {
+            let stored = handle
+                .storage_ref()
+                .ask(GetBlockEvents { block_id })
+                .send()
+                .await
+                .unwrap();
+            let groups = stored.unwrap_or_default();
+            if !groups.is_empty() {
+                block_event_groups.push((block_id, groups));
+            }
+        } else {
+            let block = handle
+                .storage_ref()
+                .ask(GetBlock { block_id })
+                .send()
+                .await
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("stored block {block_id} missing from sequencer storage")
+                });
+            blocks_to_replay.push(block);
+        }
+    }
+    let (replayed_state, replayed_groups) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for block in blocks_to_replay {
+            let block_id = block.header.block_id;
+            let groups = apply_block(replay_tip.as_ref(), &block, &mut replay_state)
+                .unwrap_or_else(|err| panic!("block {block_id} failed to replay: {err:#}"));
+            replay_tip = Some(Tip::from(&block));
+            if !groups.is_empty() {
+                out.push((block_id, groups));
+            }
+        }
+        (replay_state, out)
+    })
+    .await
+    .unwrap();
+    if let Some(expected_head) = stored_head_state.as_ref() {
+        assert!(
+            &replayed_state == expected_head,
+            "replayed head state across blocks {}..={exact_tip} must match sequencer's persisted head state",
+            final_tip_id + 1
+        );
+    }
+    println!(
+        "F6 event replay verified blocks {}..={exact_tip} against persisted head state",
+        final_tip_id + 1
+    );
+    block_event_groups.extend(replayed_groups);
+
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (block_id, groups) in block_event_groups {
+        let programs: Vec<String> = groups
+            .iter()
+            .flat_map(|g| g.events.iter().map(|e| e.account_id.to_string()))
+            .collect();
+        println!(
+            "block {block_id}: {} transaction(s) with events from {programs:?}",
+            groups.len()
+        );
         for group in groups {
             for e in group.events {
                 if e.account_id != program {
@@ -546,42 +638,19 @@ async fn every_operation_on_a_standalone_sequencer() {
     println!("events: {seen:?}");
     handle.shutdown().await;
     assert!(ok, "scripts/e2e.sh reported a failure (see RESULTS above)");
-    // An rc3 sequencer drops the events of blocks it produces (lez/sequencer/core/src/lib.rs at
-    // bafd07be: `Ok((_events, tx_reverted))`, `events: Vec::new()`) and stores them when a block
-    // comes back through Bedrock; a standalone sequencer's Bedrock is a mock, so only genesis events
-    // are stored here.
-    // Each transition's event is checked natively in program/tests/events.rs. On a chain with
-    // Bedrock (the testnet) the same check reads them through the indexer's getEvents.
-    if seen.is_empty() {
-        let allow_empty_events = std::env::var("E2E_ALLOW_EMPTY_EVENTS")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if allow_empty_events {
-            let msg = format!(
-                "SKIP [F6 sequencer getEvents]: E2E_ALLOW_EMPTY_EVENTS=1 — standalone sequencer \
-                 stored 0 vesting events across {tip} block(s) (events are stored on Bedrock \
-                 finalization, which standalone mode mocks; response event emission for every \
-                 kind is enforced in program/tests/events.rs)"
-            );
-            println!("{msg}");
-            eprintln!("{msg}");
-        } else {
-            panic!(
-                "F6: sequencer stored 0 vesting events across {tip} block(s); refusing to skip \
-                 silently. Set E2E_ALLOW_EMPTY_EVENTS=1 to explicitly opt into the standalone \
-                 mock-Bedrock skip."
-            );
-        }
-    } else {
-        for name in [
-            "Created",
-            "Claimed",
-            "Cancelled",
-            "MilestoneSignalled",
-            "MadeIrrevocable",
-            "BeneficiaryTransferred",
-            "ConfigInitialized",
-        ] {
-            assert!(seen.contains_key(name), "no {name} event was stored");
-        }
+    assert!(
+        !seen.is_empty(),
+        "F6: 0 vesting events emitted across {tip} block(s)"
+    );
+    for name in [
+        "Created",
+        "Claimed",
+        "Cancelled",
+        "MilestoneSignalled",
+        "MadeIrrevocable",
+        "BeneficiaryTransferred",
+        "ConfigInitialized",
+    ] {
+        assert!(seen.contains_key(name), "no {name} event was emitted");
     }
 }

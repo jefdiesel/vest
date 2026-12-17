@@ -170,7 +170,7 @@ taking LEZ's `networks/local.json` and the built CLI/guest binaries; dev-mode pr
 
 ```sh
 LOCAL_JSON=... VESTING_BIN=target/release/vesting VESTING_ELF=... TOKEN_ELF=... \
-  RISC0_DEV_MODE=1 E2E_ALLOW_EMPTY_EVENTS=1 cargo test --release -p vesting-e2e -- --ignored --nocapture
+  RISC0_DEV_MODE=1 cargo test --release -p vesting-e2e -- --ignored --nocapture
 ```
 
 ## Trying the rules offline (JSON backend)

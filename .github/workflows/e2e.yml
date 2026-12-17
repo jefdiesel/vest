@@ -139,10 +139,6 @@ jobs:
           TOKEN_ELF: ${{ github.workspace }}/target/riscv-guest/vesting-methods/token_guest/riscv32im-risc0-zkvm-elf/release/token_guest.bin
           E2E_DIR: ${{ runner.temp }}/e2e
           RISC0_DEV_MODE: "1"
-          # Explicit opt-in for standalone sequencer's mocked Bedrock (0 stored events past genesis);
-          # e2e prints a loud SKIP line when 0 events are stored, and program/tests/events.rs guards
-          # Response.events emission for every event kind in the `unit` job above.
-          E2E_ALLOW_EMPTY_EVENTS: "1"
         run: cargo test --release -p vesting-e2e -- --ignored --nocapture
       - name: Logs
         if: always()
