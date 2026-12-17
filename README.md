@@ -20,7 +20,7 @@ Network profile: [`networks/lez-testnet.json`](networks/lez-testnet.json) (chann
 | Earlier Vest (read, claim, cancel only) | `H4BEP7pMFjS2tiZmPfRgjfYUeMkC8A3U5VmFRs8UeDN` on its token program `DtFUN7joKQBivAnKkRhDzrsr54UggtV9bDyhngCS8BzD` (VESTTEST) |
 | LNS registry | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` |
 
-Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). On 2026-12-16 both programs were updated in place (same ids, same config) to image `7c29037c…`, the V-06 fix: a public token claim now checks the recipient's holding first ([`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) V-06). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.1` / module `0.10.1` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
+Since 2026-12-10 Vest uses Logos's official token program `FWX7CE…`: the program `Ag79c…` (image `1335ec31…`, the same Vest 0.9.0 code as before) was deployed and its write-once config pins `FWX7CE…` (init-config tx `c19bbbee…d611`, block 12614). On 2026-12-16 both programs were updated in place (same ids, same config) to image `7c29037c…`, the V-06 fix: a public token claim now checks the recipient's holding first ([`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) V-06). The first deployment `H4BEP7…` keeps its schedules on our token copy `DtFUN7…` (VESTTEST): the clients (vesting CLI, the Vest app — `0.11.2` / module `0.10.2` — and the web viewer) still read, claim and cancel them, and make no new ones there ([`VEST-TWO-DEPLOY.md`](VEST-TWO-DEPLOY.md)).
 
 ### Who you trust
 
@@ -34,9 +34,18 @@ Programs and keys a user trusts today on `lez-testnet`:
 - **LEZ system clock program & block producers (sequencers)**: chain-governed clock and block timestamps used for vesting.
 - **RPC endpoint (`https://testnet.lez.logos.co`) & LNS registry (`7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`)**: unauthenticated RPC reads for views and name resolution.
 
-### Basecamp mini-app (loads from git with no other app)
+## Using the Vest app in Basecamp
 
-You can load Vest in Basecamp directly from this git repository without installing any other app (the current release with downloadable `.lgx` packages is [`vest-0.11.2`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2): the app `vesting_ui` `0.11.2`, published under the LNS name `vest`, and the module `vesting` `0.10.2`; install `vesting` first, then `vesting_ui`. Both are also in the Names repository for Basecamp's App Manager, `https://logos-names.wrapit.workers.dev/basecamp/logos-repo.json`):
+Vest opens straight into a working read-only view of schedules on `lez-testnet`, with no wallet or other app required. Current packages: app **`vesting_ui` `0.11.2`** (release [`vest-0.11.2`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2), published under `lns:vest`) and core module **`vesting` `0.10.2`** (release [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2)).
+
+### Install
+
+Choose any of the following ways to install Vest in Basecamp:
+
+- **Basecamp App Manager (this repository):** open **App Manager → Add a repository**, paste `https://raw.githubusercontent.com/jefdiesel/vest/refs/heads/main/logos-repo.json`, then choose **Vest → Install**. Both packages are also listed in the Names repository (`https://logos-names.wrapit.workers.dev/basecamp/logos-repo.json`).
+- **LEZ Program Registry app:** open the **Program Registry** app, find the **`vest`** listing (program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, app `vesting_ui`, published under `lns:vest`), and install from there.
+- **Downloadable release `.lgx` files:** download `vesting-0.10.2.lgx` from [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2) and `vesting_ui-0.11.2.lgx` from [`vest-0.11.2`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.2). In Basecamp → Package Manager → **Install Local Package**, install **`vesting-0.10.2.lgx`** first, then **`vesting_ui-0.11.2.lgx`**.
+- **Build from git (no other app needed):**
 
 ```sh
 git clone https://github.com/jefdiesel/vest.git && cd vest
@@ -44,16 +53,43 @@ git clone https://github.com/jefdiesel/vest.git && cd vest
 (cd miniapp && nix build .#lgx-portable)
 ```
 
-In Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.2.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.2.lgx`** (the app).
+Then in Basecamp → Package Manager → **Install Local Package**, install **`miniapp/module/result/vesting-0.10.2.lgx`** (the core module) first, then **`miniapp/result/vesting_ui-0.11.2.lgx`** (the app).
 
-Vest opens straight into a working read-only view of schedules from the chain, with no wallet required. To sign transactions (creating, claiming publicly or privately, cancelling, making permanent, unlocking a milestone, or transferring), pick either signer from the top banner or **Settings → Signing**:
+### Choose a signer
+
+To create, claim, cancel, make permanent, unlock a milestone, or transfer a schedule, pick either signer from the top banner or **Settings → Signing**:
 
 - **Names Wallet (default when installed):** connect Names Wallet on `lez-testnet` (0.18+ for LEZ schedules; 0.20+ for private native and token claims; 0.21+ for token calls; 0.22+ pre-ticks the signing account).
 - **LEZ wallet folder (built-in, no other app needed):** enter a local LEZ v0.4.1 wallet folder path (for example `~/.lee/wallet`) and optional password, then press **Open**. The password stays in memory only inside the `vesting` module and is dropped when you press **Stop using this folder** or switch back to Names Wallet. Every write shows Vest's own confirmation sheet first (with simulated fee, gas check, and privacy disclosure for claims).
 
 **Security trade-off:** Names Wallet keeps your keys in its own separate app and shows its own independent approval screen before signing. A LEZ wallet folder is opened directly by Vest's `vesting` core module, with confirmation shown inside Vest itself; do not use the same wallet folder in another app or CLI at the same time.
 
-Fund a public account with test LEZ for fees (~0.47M LEZ for a public claim; ~5.6M–6.2M LEZ reserve for a private claim). Full walkthrough: [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md); click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md); release notes: [`CHANGES-0.11.1.md`](CHANGES-0.11.1.md), [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
+Fund a public account with test LEZ for fees (~0.47M LEZ for a public LEZ claim; ~1.2M LEZ for a public token claim; ~5.6M–6.2M LEZ reserve for a private claim).
+
+### Create a schedule
+
+1. Connect **Names Wallet** or open a **LEZ wallet folder** from the top banner or **Settings**.
+2. Open **Paying out** and select **New schedule**.
+3. Choose **What to pay** (**LEZ** or a canonical token; press **Add token** to add a token by definition id), **Paid from** (a public LEZ account, or Vest automatically selects an ordinary token account holding that token), **How much**, and **Who receives it** (a base58/hex address or LNS name, which Vest resolves and displays before creation).
+4. Pick the schedule kind — **Evenly** (linear), **Cliff, then evenly** (cliff + linear), or **Milestones** — set dates in the calendar or tranche amounts, and configure **You can cancel it later**, **They can hand it to someone else**, an optional claim-fee float (token schedules), or separate cancel/milestone authorities under **More options** ([screenshot](docs/screenshots/02-create-form-cliff-linear.png)).
+5. Approve the transaction (in Names Wallet, or on Vest's confirmation sheet in wallet-folder mode). The receipt shows the transaction id and **Schedule code**; the recipient's Vest discovers the schedule automatically on chain, or they can add it under **Unvested → Add a schedule by code**.
+
+### Claim (public and private)
+
+1. Open **Vest** and connect **Names Wallet** or open your **LEZ wallet folder**.
+2. Select a schedule under **Claimable** (locked schedules appear under **Unvested** with their next unlock time) to inspect what is claimable now, already claimed, and still locked.
+3. Choose a destination:
+   - **Public claim (*My public account*):** sends native LEZ to your public beneficiary account, or sends a canonical token to an existing holding or your fixed receive account (ATA — if it does not exist yet, Vest presents a one-time **"Set up your account for `<token>`"** sheet before the claim). Press **Check claim** to review the pre-claim summary (amount, destination, estimated fee, and fee check; [screenshot](docs/screenshots/07-public-claim-confirm.png)), then confirm (**Claim in Names Wallet** or **Claim**).
+   - **Private claim (*A private account*):** supported for both LEZ and canonical token schedules, paying a one-time blinded address only your wallet can link to your private account. Press **Check claim**; Vest simulates the claim, checks that your paying public account covers the fee reserve (blocking with the exact shortfall if short), and displays the **privacy disclosure** explaining what is visible on chain and what stays private ([screenshot](docs/screenshots/08-private-claim-confirm.png)). Confirm (**Claim privately**); proving runs locally (~5–10 minutes on Apple silicon) while Basecamp stays responsive, and the claim lands once included.
+
+### Cancel a schedule
+
+1. Open **Paying out** and find the schedule under **Schedules you manage**.
+2. Press **Cancel** (available only while the schedule is cancelable and has not been made permanent).
+3. Review the confirmation sheet — it shows that unvested tokens return to the creator, tokens already vested remain claimable by the beneficiary, and cancelling cannot be undone ([screenshot](docs/screenshots/04-cancel-confirm.png)) — then approve in Names Wallet or confirm on Vest's sheet.
+4. Once included, the schedule stops unlocking and records the unvested refund; the beneficiary still sees and can claim everything vested before the cancel.
+
+Full walkthrough (including milestones, making a schedule permanent, transfers, and troubleshooting): [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md). All 38 Basecamp screenshots: [`docs/screenshots/`](docs/screenshots/README.md). Click-through checklist: [`docs/BASECAMP-TEST.md`](docs/BASECAMP-TEST.md). Release notes: [`CHANGES-0.11.2.md`](CHANGES-0.11.2.md), [`CHANGES-0.11.1.md`](CHANGES-0.11.1.md), [`CHANGES-0.11.0.md`](CHANGES-0.11.0.md).
 
 ### Where tokens come from and go to
 
@@ -65,7 +101,7 @@ This is how the chain works. It is the token program's rule on Logos:
 - **One-time set-up.** If the beneficiary's fixed account does not exist yet, Vest sets it up once with one approval (about 471,000 LEZ) before your first claim (about 770,000 LEZ). Later claims for that token go straight to it.
 - **Paying out.** The payer funds token schedules from an ordinary token account — a normal wallet account that holds the token. A fixed account has no key of its own, so it cannot sign a create.
 
-### CLI quick start (official testnet)
+## CLI quick start (official testnet)
 
 Build the CLI with `--features vesting-cli/lez` (see [Build and test](#build-and-test)), initialize a wallet and create/fund a public account (`vesting --profile lez-testnet --wallet ./my-wallet wallet init` then `vesting --profile lez-testnet --wallet ./my-wallet wallet account new public`), then:
 
@@ -80,7 +116,7 @@ $V cancel 0
 
 `--profile lez-testnet` fills in the RPC, zone id, Vest program id, canonical token program id, ATA program id (`programs.ata`), and LNS registry from `networks/lez-testnet.json`. Pass a canonical token definition address to `--token` (instead of the zero address) for a token schedule. On the receiving side, default public token claims route to `token_account_for(beneficiary, token)` (the beneficiary account itself if it holds that token, else its fixed ATA; override explicitly with `claim <id> --to <public account>`). On the paying side, Vest `Create` spends from an ordinary account holding the token (not directly from a fixed ATA without changing `program/`).
 
-### Live evidence
+## Live evidence
 
 - [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — **current program `Ag79c…` / `FWX7CE…`**, full CLI live round (blocks 17180–17284): create (linear, cliff+linear, milestone; native & Names token), public claim & cliff refusal, real-proof private token claim, cancel, signal, make irrevocable, transfer, separate authorities, 59-native real batch & chain/CLI batch limits, concurrent claims in one block, `show-tx` finality, and post-0.9.0 costs.
 - [`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) — **current program `Ag79c…`**, live `indexer_service` `getEvents` read-back: 269/269 events in 89 transactions across all seven event kinds (32/32 listed 2026-12-13 transactions matched, 0 missing, 0 mismatched).
@@ -343,7 +379,7 @@ endpoint does not serve `getEvents` and a standalone sequencer serves none. Deta
 ## Mini-app and viewer
 
 - `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.2`) and the
-  `vesting_ui` app (`0.11.1`). Without a wallet
+  `vesting_ui` app (`0.11.2`). Without a wallet
   installed, Vest opens on a working read-only view of schedules from the chain and offers a signer
   picker in the top banner and **Settings → Signing**:
   - **Names Wallet (default when installed, via the Names Wallet SDK)**: keeps keys in its own app
