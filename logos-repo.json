@@ -1,0 +1,11 @@
+{
+ "schemaVersion": 1,
+ "name": "vest",
+ "displayName": "Vest",
+ "description": "Vest (Logos RFP-017): token vesting on LEZ. The Vest app and its module, signed by LNS.",
+ "homepage": "https://github.com/jefdiesel/vest",
+ "indexUrl": "https://raw.githubusercontent.com/jefdiesel/vest/refs/heads/main/basecamp/index.json",
+ "trustedSigners": [
+  "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IndubmsyemJEWTI3VGxMZmpWbWhyYUlqR0FscHNkbF9DY0VUTUt3Yk5xbXMifQ"
+ ]
+}
