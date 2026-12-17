@@ -574,13 +574,14 @@ async fn every_operation_on_a_standalone_sequencer() {
     })
     .await
     .unwrap();
-    if let Some(expected_head) = stored_head_state.as_ref() {
-        assert!(
-            &replayed_state == expected_head,
-            "replayed head state across blocks {}..={exact_tip} must match sequencer's persisted head state",
-            final_tip_id + 1
-        );
-    }
+    let expected_head = stored_head_state
+        .as_ref()
+        .expect("the sequencer must have a persisted head state to compare the replay against");
+    assert!(
+        &replayed_state == expected_head,
+        "replayed head state across blocks {}..={exact_tip} must match sequencer's persisted head state",
+        final_tip_id + 1
+    );
     println!(
         "F6 event replay verified blocks {}..={exact_tip} against persisted head state",
         final_tip_id + 1

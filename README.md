@@ -118,6 +118,7 @@ $V cancel 0
 
 ## Live evidence
 
+- [`docs/screenshots/install/`](docs/screenshots/install/README.md) — **installing Vest** on a blank Basecamp 0.4.2 (2026-12-17): from this git repo's `logos-repo.json` and from the Program Registry app (listing `lns://vest`, three checks passed), each opened and reading the testnet.
 - [`docs/live/testnet-ag79c-20261214.md`](docs/live/testnet-ag79c-20261214.md) — **current program `Ag79c…` / `FWX7CE…`**, full CLI live round (blocks 17180–17284): create (linear, cliff+linear, milestone; native & Names token), public claim & cliff refusal, real-proof private token claim, cancel, signal, make irrevocable, transfer, separate authorities, 59-native real batch & chain/CLI batch limits, concurrent claims in one block, `show-tx` finality, and post-0.9.0 costs.
 - [`docs/live/events-ag79c-20261214.md`](docs/live/events-ag79c-20261214.md) — **current program `Ag79c…`**, live `indexer_service` `getEvents` read-back: 269/269 events in 89 transactions across all seven event kinds (32/32 listed 2026-12-13 transactions matched, 0 missing, 0 mismatched).
 - [`docs/screenshots/`](docs/screenshots/README.md) — **current program `Ag79c…`**, Vest 0.11.1 in Basecamp 0.4.2 with Names Wallet 0.24.0 as signer: 38 screenshots of the recipient and creator views, create, cancel, make permanent, transfer, milestone signal, public and real-proof private claims (pre-claim summary, privacy disclosure, Names Wallet fee sheets) and a token schedule end to end, with transaction ids.
