@@ -35,12 +35,8 @@ jobs:
           node-version: 22
       - name: Mini-app, QML SDK and viewer logic (node)
         run: node --test web/viewer/test/logic.test.mjs miniapp/logic.test.mjs sdk/qml/VestSDK.test.mjs reference/faucet-miniapp/logic.test.mjs
-      # Note on `miniapp/tools/render.py` (offscreen QML screenshot & error checks):
-      # Not run in ubuntu-24.04 CI because it requires Qt 6 `qml` plus Logos Basecamp's
-      # `Logos.Theme` QML module on `QML_IMPORT_PATH` (not available in Ubuntu apt).
-      # Run locally or on a Basecamp host with:
-      #   QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=... QT_PLUGIN_PATH=... \
-      #     python3 miniapp/tools/render.py <qml-bin> <out-dir>
+      # Offscreen QML screenshot & error checks (`miniapp/tools/render.py`) run in the
+      # `qml-render` job below using Nix Qt 6.9.2 and pinned `logos-co/logos-design-system`.
 
   spel-idl:
     runs-on: ubuntu-24.04
@@ -49,6 +45,65 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Generate SPEL v0.8.1 IDL and verify against committed idl/vesting.spel.json
         run: bash scripts/generate-idl.sh --check
+
+  # Offscreen Qt 6 QML render & error checks for miniapp/qml/Main.qml (RFP-017 Supportability 3,
+  # Usability 2 / 4 / 5, Privacy 1 / 2).
+  # Qt choice: Nix qt6.qtbase + qt6.qtdeclarative (6.9.2) from the exact nixpkgs commit locked by
+  # miniapp/flake.lock (the same Qt 6.9.2 that lgx.yml and Basecamp build against), fetched
+  # pre-built via logos-co/setup-nix-cache-action (cache.nixos.org + cache.nix.logos.co/public).
+  # Chosen over install-qt-action so CI matches Basecamp's Qt version, avoids Qt mirror flakiness,
+  # and brings self-contained Linux runtime libs, SQLite LocalStorage plugin, and fonts without apt.
+  qml-render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Checkout logos-design-system (Logos.Theme, pinned)
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: logos-co/logos-design-system
+          ref: 0c606bd7ae39091d6b7231c4dad2995aa4b2701d
+          path: _deps/logos-design-system
+          persist-credentials: false
+
+      - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
+
+      - name: Fetch Qt 6.9.2 (nixpkgs rev from miniapp/flake.lock) and fonts
+        run: |
+          set -euo pipefail
+          NIXPKGS="github:NixOS/nixpkgs/e9f00bd893984bc8ce46c895c3bf7cac95331127"
+          QTBASE=$(nix build --no-link --print-out-paths "${NIXPKGS}#qt6.qtbase")
+          QTDECL=$(nix build --no-link --print-out-paths "${NIXPKGS}#qt6.qtdeclarative")
+          FONTCONF=$(nix build --no-link --print-out-paths --impure --expr \
+            "let pkgs = (builtins.getFlake \"${NIXPKGS}\").legacyPackages.x86_64-linux; in pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }")
+          echo "QTBASE=$QTBASE" >> "$GITHUB_ENV"
+          echo "QTDECL=$QTDECL" >> "$GITHUB_ENV"
+          echo "FONTCONFIG_FILE=$FONTCONF" >> "$GITHUB_ENV"
+
+      - name: Render all QML scenarios offscreen and fail on any QML error
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/qml-render"
+          mkdir -p "$OUT" "$RUNNER_TEMP/xdg-runtime" "$RUNNER_TEMP/xdg-data"
+          chmod 700 "$RUNNER_TEMP/xdg-runtime"
+          QML_IMPORT_PATH="$QTDECL/lib/qt-6/qml:$GITHUB_WORKSPACE/_deps/logos-design-system/src/qml" \
+          QT_PLUGIN_PATH="$QTBASE/lib/qt-6/plugins" \
+          QT_QPA_PLATFORM=offscreen \
+          QT_QUICK_BACKEND=software \
+          QT_QUICK_CONTROLS_STYLE=Basic \
+          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime" \
+          XDG_DATA_HOME="$RUNNER_TEMP/xdg-data" \
+          python3 miniapp/tools/render.py "$QTDECL/bin/qml" "$OUT" 2>&1 | tee "$OUT/render.out"
+          ! grep -q ' FAILED' "$OUT/render.out"
+
+      - name: Upload rendered QML screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qml-renders
+          path: ${{ runner.temp }}/qml-render
+          if-no-files-found: error
 
   e2e:
     runs-on: ubuntu-24.04

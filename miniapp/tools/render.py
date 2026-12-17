@@ -449,10 +449,16 @@ def main():
             continue
         finally:
             os.unlink(handle.name)
-        problems = [l for l in result.stderr.splitlines() if l.strip() and "qt.qpa.fonts" not in l and "propagateSizeHints" not in l]
-        ok = os.path.exists(out) and not problems
+        problems = [
+            l for l in result.stderr.splitlines()
+            if l.strip()
+            and "qt.qpa.fonts" not in l
+            and "propagateSizeHints" not in l
+            and "This plugin does not support createPlatformOpenGLContext!" not in l
+        ]
+        ok = result.returncode == 0 and os.path.exists(out) and not problems
         failed += 0 if ok else 1
-        print(name, "ok" if ok else "FAILED", *problems[:8], sep="\n  " if problems else " ")
+        print(name, "ok" if ok else "FAILED", *problems[:8], sep="\n  " if problems else " ", flush=True)
     sys.exit(1 if failed else 0)
 
 
