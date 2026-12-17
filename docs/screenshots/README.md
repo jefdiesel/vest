@@ -2,6 +2,9 @@
 
 Captured on 2026-12-15 and 2026-12-16 (38 screenshots) in a test Basecamp 0.4.2 (a disposable test wallet, testnet only) with **Vest 0.11.1** (`vesting_ui` 0.11.1, `vesting` module 0.10.1) and **Names Wallet 0.24.0** as the signer, on the current program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE` (official LEZ v0.4.1 testnet). Every transaction below is on that network. The token claim in section 10 ran after the in-place V-06 update of 2026-12-16, so it went through the program's new check that the receiving account holds the token.
 
+
+**Installing Vest:** a blank Basecamp 0.4.2, then Vest installed from this git repo and from the Program Registry app, step by step: [install/README.md](install/README.md) (U2).
+
 ## 1. Recipient view (U2)
 
 [`01-recipient-view.png`](01-recipient-view.png): a 5 LEZ linear schedule (`3Wpe3V…rk2y`) partly vested: 1 LEZ claimable, 0 of 5 claimed, 4 still locked, the next unlock, the destination picker and **Check claim**. Created in `e7935d…1e32`.
