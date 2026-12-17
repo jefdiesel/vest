@@ -94,6 +94,8 @@ Active on **both** `Ag79c…` (pinned to official Logos token program `FWX7CEBW3
 
 None of the 26 hard requirements is open (2026-12-17). Closed last: U2 (git-repo load and registry listing, recorded in [`docs/screenshots/install/`](screenshots/install/README.md)), S3 (Qt render and event read-back in CI) and S4 (app steps in the README).
 
-Still to do for the milestones: the milestone 4 acceptance run recorded on one clean install (create, public claim, private claim with a real proof, milestone signal, cancel), and the float top-up and withdrawal program version (milestone 5).
+Milestone 4 acceptance run: done 2026-12-17, 7 of 7 on one clean Basecamp 0.4.2 (install from the catalog, create, public claim, fee/gas/disclosure shown first, private claim with a real proof, milestone signal, cancel), every step and transaction in [`docs/screenshots/acceptance/`](screenshots/acceptance/README.md).
+
+Still to do for the milestones: the float top-up and withdrawal program version (milestone 5).
 
 Done since 0.11.0: macOS and Linux `.lgx` assets published ([`vest-0.11.1`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.1)); CI green on `main`; the V-06 program fix deployed in place (2026-12-16) and module 0.10.2 ([`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2)) for the public token claim fee estimate; screenshots with Names Wallet on `Ag79c…`.
