@@ -1,7 +1,7 @@
 {
  "schemaVersion": 2,
  "repositoryName": "vest",
- "generatedAt": "2026-12-17T00:00:00Z",
+ "generatedAt": "2026-12-18T14:59:29Z",
  "packages": [
   {
    "name": "vesting",
@@ -59,15 +59,15 @@
    "name": "vesting_ui",
    "versions": [
     {
-     "releasedAt": "2026-12-16T18:09:44Z",
-     "publisherRef": "vest-0.11.2",
-     "url": "https://github.com/jefdiesel/vest/releases/download/vest-0.11.2/vesting_ui-0.11.2.lgx",
+     "releasedAt": "2026-12-18T14:59:29Z",
+     "publisherRef": "vest-0.11.3",
+     "url": "https://github.com/jefdiesel/vest/releases/download/vest-0.11.3/vesting_ui-0.11.3.lgx",
      "urls": [
-      "https://github.com/jefdiesel/vest/releases/download/vest-0.11.2/vesting_ui-0.11.2.lgx"
+      "https://github.com/jefdiesel/vest/releases/download/vest-0.11.3/vesting_ui-0.11.3.lgx"
      ],
-     "size": 636278,
-     "sha256": "210cbb931248509a38b77056b08da65ac3bae5b5266944201089c0e489e5e114",
-     "rootHash": "e2e372b352328057b00315f8dd02a470bef20ed2a63f4d681ff5ec037fe43538",
+     "size": 646599,
+     "sha256": "5dbb3a72f53f9f6a4028838eb39b49a8c0f393da6ae075aa4d5cd4ba249235c3",
+     "rootHash": "81e201fd96a39c400391a7e93655935b03a6af346ba01b9c1fc0de53b0f9f443",
      "manifest": {
       "author": "lns:vest",
       "category": "finance",
@@ -81,11 +81,11 @@
       "display_name": "Vest",
       "hashes": {
        "assets": "49f3c886ec3c31aa8d00f41c123d037fb5cd0a0b3a4e5f97398525cdcaa89aa1",
-       "root": "e2e372b352328057b00315f8dd02a470bef20ed2a63f4d681ff5ec037fe43538",
-       "variants": "2afa8d5310cab52c659500cc7be38cb99b2854ef84073dfdf6cfe84036ffd5c1",
-       "variants/darwin-arm64": "9213dd43362cd17883bbd3381d745b79770543b6dc6f0263fbb24d0fdd9c30d2",
-       "variants/linux-amd64": "9213dd43362cd17883bbd3381d745b79770543b6dc6f0263fbb24d0fdd9c30d2",
-       "variants/linux-arm64": "9213dd43362cd17883bbd3381d745b79770543b6dc6f0263fbb24d0fdd9c30d2"
+       "root": "81e201fd96a39c400391a7e93655935b03a6af346ba01b9c1fc0de53b0f9f443",
+       "variants": "e57d2d9fed5d77c2be3720ce6e806ce8cf13f3de1fcef5cebd73292bd1da61e7",
+       "variants/darwin-arm64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec",
+       "variants/linux-amd64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec",
+       "variants/linux-arm64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec"
       },
       "icon": "assets/icon.png",
       "main": {},
@@ -95,14 +95,14 @@
        "names"
       ],
       "type": "ui_qml",
-      "version": "0.11.2",
+      "version": "0.11.3",
       "view": "qml/Main.qml"
      },
      "signature": {
       "algorithm": "ed25519",
       "did": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IndubmsyemJEWTI3VGxMZmpWbWhyYUlqR0FscHNkbF9DY0VUTUt3Yk5xbXMifQ",
       "linkedDids": [],
-      "signature": "ZA6d96o2qGbCQnWUJatlITL+TMzXBIJda0MlNtkLZeD1M1LXzdu8LeUXKckGizW5iOstzz+girstdOAG57CaBQ==",
+      "signature": "VQ6c1nZTGmdCKuE3JOv6p5tzWSwDaXeMIsVmpCFHn1v4yD5aFfJHNHVNXmG09qcP69589DXNTZ2ViMWgPERECw==",
       "signer": {
        "name": "LNS",
        "url": "https://github.com/jefdiesel/logos-names"
