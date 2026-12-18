@@ -2923,7 +2923,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     L.visibleMenuItems([sMine, sOther, sUnvested], true)[0].count,
     L.visibleMenuItems([sMine, sOther, sUnvested], false)[0].count,
     L.visibleMenuItems([sMine, sOther, sUnvested], false)[1].count,
-  ], [1, 2, 1, 1, 2, 1]);
+  ], [1, 2, 1, 1, -1, -1]);
 
   // 2. Signer banner states (no wallet, locked wallet folder, other zone, signed in)
   check("0.11.0: signerBanner covers read-only, locked folder, other zone, and hides when signed in", [
@@ -8033,4 +8033,58 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.includes("property bool resultMuted: false"),
     qml.includes("color: root.resultBad ? root.look.alarm : (root.resultMuted ? root.look.dim : root.look.ink)"),
   ], [true, true, true, true, true, true, true]);
+}
+
+// ── Vest 0.11.3: #2 Read-only view (no signer) ───────────────────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const roLive = L.fromModule({
+    id: "ro1", claimable: "2", claimed: "0", total: "2", claimable_display: "2 LEZ",
+    cancelled: false, mine: { beneficiary: false }, read_only: true
+  });
+  const roCancelled = L.fromModule({
+    id: "ro2", claimable: "5", claimed: "0", total: "10", claimable_display: "5 LEZ",
+    cancelled: true, mine: { beneficiary: false }, read_only: true
+  });
+  const signedMine = L.fromModule({
+    id: 1, claimable: "2", claimed: "0", total: "2", claimable_display: "2 LEZ",
+    cancelled: false, mine: { beneficiary: true }
+  });
+  const choiceBlock = qml.slice(qml.indexOf("component Choice: Rectangle"), qml.indexOf("component ChoiceInline"));
+
+  check("Vest 0.11.3 #2: read-only mode uses neutral heading, note, 'unlocked', hidden badges, and non-selectable rows", [
+    L.claimableHeading(false),
+    L.claimableHeading(true),
+    L.claimableEmptyHeading(false),
+    L.claimableEmptyHeading(true),
+    L.READ_ONLY_CLAIMABLE_NOTE,
+    L.rowState(roLive, null, false),
+    L.rowState(roCancelled, null, false),
+    L.rowState(signedMine, null, true),
+    L.rowState(signedMine, null),
+    L.visibleMenuItems([roLive, roCancelled], false).every((m) => m.count === -1),
+    L.visibleMenuItems([signedMine], true)[0].count,
+    qml.includes("Logic.claimableHeading(root.hasSigner)"),
+    qml.includes('objectName: "vest.readOnlyClaimableNote"'),
+    qml.includes("selectable: root.hasSigner"),
+    choiceBlock.includes("property bool selectable: true"),
+    choiceBlock.includes("visible: choice.selectable"),
+  ], [
+    "Schedules on the network",
+    "Ready to claim",
+    "No unlocked schedules on the network",
+    "Nothing to claim right now",
+    "Connect Names Wallet to see the ones paying you.",
+    "2 LEZ unlocked",
+    "Cancelled · 5 LEZ unlocked",
+    "2 LEZ to claim",
+    "2 LEZ to claim",
+    true,
+    1,
+    true,
+    true,
+    true,
+    true,
+    true,
+  ]);
 }

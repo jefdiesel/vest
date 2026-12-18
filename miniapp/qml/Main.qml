@@ -5565,11 +5565,13 @@ Item {
             }
             Card {
                 visible: root.tab === "claimable" && root.chainOpen && root.scanDone && !root.loading && !root.listPending && root.claimableSchedules.length === 0
-                Heading { text: "Nothing to claim right now" }
+                Heading { text: Logic.claimableEmptyHeading(root.hasSigner) }
                 Body {
-                    text: root.unvestedSchedules.length > 0
-                        ? Logic.grouped(String(root.unvestedSchedules.length)) + (root.unvestedSchedules.length === 1 ? " schedule pays you later" : " schedules pay you later") + ": see Unvested for when."
-                        : "When a schedule has unlocked tokens, it shows up here. Vest finds schedules on the chain by itself."
+                    text: !root.hasSigner
+                        ? Logic.READ_ONLY_CLAIMABLE_NOTE
+                        : (root.unvestedSchedules.length > 0
+                            ? Logic.grouped(String(root.unvestedSchedules.length)) + (root.unvestedSchedules.length === 1 ? " schedule pays you later" : " schedules pay you later") + ": see Unvested for when."
+                            : "When a schedule has unlocked tokens, it shows up here. Vest finds schedules on the chain by itself.")
                 }
             }
             Card {
@@ -5580,17 +5582,19 @@ Item {
 
             Card {
                 visible: root.tab === "claimable" && root.claimableSchedules.length > 0
-                Heading { text: "Ready to claim" }
+                Heading { objectName: "vest.claimableHeading"; text: Logic.claimableHeading(root.hasSigner) }
+                Body { objectName: "vest.readOnlyClaimableNote"; visible: !root.hasSigner; text: Logic.READ_ONLY_CLAIMABLE_NOTE }
                 Repeater {
                     model: root.tab === "claimable" ? root.claimableSchedules : []
                     delegate: Choice {
                         required property var modelData
                         objectName: "vest.claimableRow-" + modelData.id
                         Layout.fillWidth: true
+                        selectable: root.hasSigner
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData, root.pendingClaimState)
-                        chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
+                        detail: Logic.rowState(modelData, root.pendingClaimState, root.hasSigner)
+                        chosen: root.hasSigner && !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
@@ -5607,10 +5611,11 @@ Item {
                         objectName: "vest.unvestedRow-" + modelData.id
                         readonly property var row: Logic.unvestedRow(modelData, root.names, root.viewTime())
                         Layout.fillWidth: true
+                        selectable: root.hasSigner
                         label: row.label
                         detail: row.detail
                         mark: Logic.deploymentLabel(modelData)
-                        chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
+                        chosen: root.hasSigner && !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
@@ -5626,10 +5631,11 @@ Item {
                         required property var modelData
                         objectName: "vest.closedRow-" + modelData.id
                         Layout.fillWidth: true
+                        selectable: root.hasSigner
                         label: Logic.scheduleTitle(modelData) + " from " + Logic.fromName(modelData, root.names)
                         mark: Logic.deploymentLabel(modelData)
-                        detail: Logic.rowState(modelData, root.pendingClaimState)
-                        chosen: !!root.selected && String(root.selected.id) === String(modelData.id)
+                        detail: Logic.rowState(modelData, root.pendingClaimState, root.hasSigner)
+                        chosen: root.hasSigner && !!root.selected && String(root.selected.id) === String(modelData.id)
                         onPressed: root.selectRecipientRow(modelData.id)
                     }
                 }
@@ -5732,7 +5738,7 @@ Item {
                 }
                 FactRow { look: root.look; key: "Total"; visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "unvested"; value: root.selected ? root.selected.total_display : "" }
                 FactRow {
-                    look: root.look; key: "Claimable now"
+                    look: root.look; key: root.hasSigner ? "Claimable now" : "Unlocked"
                     visible: !!root.selected && Logic.receiveCategory(root.selected, root.pendingClaimState) === "claimable" && Logic.above(root.selected.claimable || "0", "0")
                     value: root.selected ? root.selected.claimable_display + (root.selected.cancelled ? " (unlocked before the cancel)" : "") : ""
                 }
@@ -7620,30 +7626,33 @@ Item {
         id: choice
         property string label: ""
         property string detail: ""
-        property string mark: ""                // vt1 item 2: "Earlier Vest (VESTTEST)", on a line of its own
+        property string mark: ""                // vt1 item 2: "Earlier Vest (VESTTEST)"
         property bool chosen: false
         property bool enabledNow: true
-        readonly property bool narrow: choice.width < 420
+        property bool selectable: true
+        readonly property bool narrow: width < 420
+        readonly property bool live: selectable && enabledNow
         signal pressed()
         implicitHeight: Math.max(42, grid.implicitHeight + 16)
         radius: 6
-        color: choice.enabledNow && choiceArea.containsMouse ? root.look.raised : "transparent"
+        color: live && choiceArea.containsMouse ? root.look.raised : "transparent"
         border.width: 1
-        border.color: chosen ? root.look.brass : root.look.line
-        opacity: choice.enabledNow ? 1 : 0.55
-        activeFocusOnTab: choice.enabledNow
-        Accessible.role: Accessible.Button
-        Accessible.name: choice.label
-        Accessible.checked: choice.chosen
-        Keys.onSpacePressed: if (choice.enabledNow) choice.pressed()
-        Keys.onReturnPressed: if (choice.enabledNow) choice.pressed()
+        border.color: selectable && chosen ? root.look.brass : root.look.line
+        opacity: enabledNow ? 1 : 0.55
+        activeFocusOnTab: live
+        Accessible.role: selectable ? Accessible.Button : Accessible.StaticText
+        Accessible.name: label
+        Accessible.checked: selectable && chosen
+        Keys.onSpacePressed: if (live) pressed()
+        Keys.onReturnPressed: if (live) pressed()
         GridLayout {
             id: grid
             anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-            columns: choice.narrow ? 2 : 3
+            columns: choice.narrow ? (choice.selectable ? 2 : 1) : (choice.selectable ? 3 : 2)
             columnSpacing: 10
             rowSpacing: choice.narrow && choice.detail !== "" ? 4 : 0
             Rectangle {
+                visible: choice.selectable
                 implicitWidth: 14; implicitHeight: 14; radius: 7
                 Layout.alignment: choice.narrow ? Qt.AlignTop : Qt.AlignVCenter
                 Layout.topMargin: choice.narrow ? 3 : 0
@@ -7682,9 +7691,9 @@ Item {
             Text {
                 visible: choice.detail !== ""
                 textFormat: Text.PlainText
-                Layout.columnSpan: choice.narrow ? 2 : 1
+                Layout.columnSpan: choice.narrow ? (choice.selectable ? 2 : 1) : 1
                 Layout.fillWidth: choice.narrow
-                Layout.leftMargin: choice.narrow ? 24 : 0
+                Layout.leftMargin: choice.narrow && choice.selectable ? 24 : 0
                 text: choice.detail
                 color: root.look.dim
                 font.family: root.look.sans
@@ -7692,7 +7701,7 @@ Item {
                 wrapMode: choice.narrow ? Text.Wrap : Text.NoWrap
             }
         }
-        MouseArea { id: choiceArea; anchors.fill: parent; hoverEnabled: true; enabled: choice.enabledNow; cursorShape: Qt.PointingHandCursor; onClicked: choice.pressed() }
+        MouseArea { id: choiceArea; anchors.fill: parent; hoverEnabled: choice.selectable; enabled: choice.selectable && choice.enabledNow; cursorShape: choice.selectable && choice.enabledNow ? Qt.PointingHandCursor : Qt.ArrowCursor; onClicked: choice.pressed() }
     }
 
     component ChoiceInline: Rectangle {

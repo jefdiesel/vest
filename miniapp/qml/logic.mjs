@@ -1164,8 +1164,9 @@ export function hasPendingClaimForSchedule(s, pending) {
     return pendingClaimRowPhase(s, pending) !== ""
 }
 
-export function rowState(s, pending) {
+export function rowState(s, pending, hasSigner) {
     s = s || {}
+    var readOnly = hasSigner === false
     var phase = pendingClaimRowPhase(s, pending)
     if (phase === "preparing") return "preparing the claim"
     if (phase === "included") {
@@ -1179,10 +1180,11 @@ export function rowState(s, pending) {
         return "claim sent, waiting for the network"
     }
     if (phase === "sent") return "claim sent, waiting for the network"
-    if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + " to claim" : "Cancelled"
+    var suffix = readOnly ? " unlocked" : " to claim"
+    if (s.cancelled) return above(s.claimable || "0", "0") ? "Cancelled · " + s.claimable_display + suffix : "Cancelled"
     if (isFullyClaimed(s)) return "Fully claimed"
     var fallback = isNative(s.token) ? "0 LEZ" : tokenAmountOf("0", s)
-    return (s.claimable_display || fallback) + " to claim"
+    return (s.claimable_display || fallback) + suffix
 }
 
 /// Whether a schedule's vested and locked amounts change continuously with the clock.
@@ -4234,8 +4236,14 @@ export function visibleSchedules(schedules, category, hasSigner, accountsLoaded,
     return sortSchedulesStable(filtered, pending)
 }
 
-/// Menu items with badge counts, supporting both signed-in and read-only chain browsing.
+/// Menu items with badge counts. With no signer (read-only), side badges show no counts (`-1`)
+/// because network schedules do not belong to the viewer.
 export function visibleMenuItems(schedules, hasSigner, accountsLoaded, pending) {
+    if (!hasSigner) {
+        return MENU.map(function(m) {
+            return { key: m.key, label: m.label, count: -1 }
+        })
+    }
     var counts = {
         claimable: visibleSchedules(schedules, "claimable", hasSigner, accountsLoaded, pending).length,
         unvested: visibleSchedules(schedules, "unvested", hasSigner, accountsLoaded, pending).length
@@ -6706,6 +6714,17 @@ export function showStopFolderControl(walletFolderOpen) {
 // ── Job T #12: Read-only top line and Unvested tab subtitle without a signer ─────────────
 
 export const READ_ONLY_TOP_LINE = "Read-only view: connect a signer to claim or create."
+export const READ_ONLY_CLAIMABLE_NOTE = "Connect Names Wallet to see the ones paying you."
+
+/// Heading for the Claimable section: personal only with a signer; neutral in read-only mode.
+export function claimableHeading(hasSigner) {
+    return hasSigner ? "Ready to claim" : "Schedules on the network"
+}
+
+/// Heading for the empty Claimable card: personal only with a signer; neutral in read-only mode.
+export function claimableEmptyHeading(hasSigner) {
+    return hasSigner ? "Nothing to claim right now" : "No unlocked schedules on the network"
+}
 
 /// Short line near the top of the screen when no signer is connected (`""` once connected).
 export function readOnlyTopLine(hasSigner) {
