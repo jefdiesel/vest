@@ -1602,7 +1602,11 @@ export function isFeeReserveFailure(v) {
 /// Whether a finished request reply should be shown as a red failure.
 export function isSendFailure(v) {
     var r = v || {}
-    return (r.state === "failed" && !isSentWaiting(r)) || isFeeReserveFailure(r)
+    if (isSentWaiting(r)) return false
+    if (isFeeReserveFailure(r)) return true
+    if (r.state === "failed" || r.state === "refused") return true
+    if (r.state === "rejected" && clean(r.error || "").trim() !== "") return true
+    return false
 }
 
 /// Snapshot of a schedule's mutable on-chain state before an action is sent, so a later refresh
@@ -1648,6 +1652,34 @@ export function sendFailedInNames(v) {
     return r.state === "failed" && !isSentWaiting(r) && String(r.error || "").trim().replace(/\.$/, "") === "the wallet couldn't send it"
 }
 
+function sanitizeReason(text) {
+    return String(text == null ? "" : text).replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+}
+
+/// Trim a Names Wallet failure/refusal reason to roughly two lines while preserving any
+/// "Nothing was sent." note Names included and avoiding double trailing punctuation.
+export function trimReasonTwoLines(text, maxChars) {
+    var limit = Number(maxChars) > 24 ? Number(maxChars) : 136
+    var s = sanitizeReason(text).replace(/\s+/g, " ").trim().replace(/\.{2,}$/, ".")
+    if (s === "") return ""
+    var hasNothingSent = /\bnothing was sent\b/i.test(s)
+    var ensureEnd = function(str) { return /[.?!…]$/.test(str) ? str : str + "." }
+    if (s.length <= limit) return ensureEnd(s)
+    var tail = hasNothingSent ? "… Nothing was sent." : "…"
+    var body = hasNothingSent
+        ? s.replace(/\s*\bnothing was sent\.?\s*$/i, "").trim()
+        : s
+    var budget = Math.max(24, limit - tail.length)
+    var cut = body.slice(0, budget)
+    var space = cut.lastIndexOf(" ")
+    if (space >= Math.floor(budget * 0.5)) cut = cut.slice(0, space)
+    cut = cut.replace(/[\s,;:.\-–—(]+$/, "")
+    return cut + tail
+}
+
+/// Plain grey line when the person cancels or declines a request in Names Wallet.
+export const CANCELLED_IN_NAMES_LINE = "Cancelled in Names Wallet. Nothing was sent."
+
 /// Plain result line for a finished request: progress when already sent and waiting for its block,
 /// plain fee-reserve guidance when Names returned `fee_reserve`, guidance to Names Wallet when
 /// Names returned its generic refusal, else the SDK's line.
@@ -1657,6 +1689,52 @@ export function sendFailedLine(v, thing) {
     if (sendFailedInNames(v))
         return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History)."
     return requestLine(v, thing)
+}
+
+/// Structured terminal result for a Names Wallet request (`failed`, `refused`, `rejected`,
+/// `cancelled`, `expired`, or sent-waiting): `{line, bad, muted, openNames, keep}`.
+/// - Failed or refused: red (`bad: true`, `keep: true`), Names' own reason trimmed to two lines,
+///   keeping "Nothing was sent." when Names says so.
+/// - Cancelled / declined by the person (without a failure reason): plain grey
+///   (`bad: false`, `muted: true`, `keep: false`) "Cancelled in Names Wallet. Nothing was sent."
+export function namesRequestResult(v, thing) {
+    var r = v || {}
+    var what = thing || "the request"
+    if (isSentWaiting(r)) {
+        return { line: sentWaitingLine(r), bad: false, muted: false, openNames: false, keep: true }
+    }
+    if (isFeeReserveFailure(r)) {
+        return { line: FEE_RESERVE_LINE, bad: true, muted: false, openNames: true, keep: true }
+    }
+    if (sendFailedInNames(r)) {
+        return { line: sendFailedLine(r, what), bad: true, muted: false, openNames: true, keep: true }
+    }
+    if (isSendFailure(r)) {
+        var rawReason = sanitizeReason(r.error || (r.state === "refused" ? r.reason : "") || "").trim()
+        var line = ""
+        if (rawReason !== "") {
+            if (/^Names\b/.test(rawReason)) {
+                line = trimReasonTwoLines(rawReason)
+            } else {
+                var prefix = r.state === "refused"
+                    ? "Names Wallet refused " + what + ": "
+                    : "Names Wallet couldn't send " + what + ": "
+                line = trimReasonTwoLines(prefix + rawReason)
+            }
+        } else {
+            line = (r.state === "refused"
+                ? "Names Wallet refused " + what
+                : "Names Wallet couldn't send " + what) + ". Nothing was sent."
+        }
+        return { line: line, bad: true, muted: false, openNames: false, keep: true }
+    }
+    if (r.state === "cancelled" || r.state === "rejected") {
+        return { line: CANCELLED_IN_NAMES_LINE, bad: false, muted: true, openNames: false, keep: false }
+    }
+    if (r.state === "expired") {
+        return { line: requestLine(r, what), bad: false, muted: true, openNames: false, keep: false }
+    }
+    return { line: requestLine(r, what) || "Nothing was sent.", bad: false, muted: true, openNames: false, keep: false }
 }
 
 // ── Token schedules through Names Wallet 0.21 (`call_reaches_tokens`) ────────────────────

@@ -7955,3 +7955,82 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
   ]);
 }
+
+// ── Vest 0.11.3: #1 Names Wallet failure / cancel feedback ───────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const privReason = "Names can't make the proof a private change needs on this computer: RISC0_PROVER=local asks for it inside names, and this names was built without that (the local-prove feature). Unset RISC0_PROVER to use r0vm, then try again. Nothing was sent.";
+  const privFail = L.namesRequestResult({ state: "failed", kind: "private_call", error: privReason }, "the private claim");
+  const pubFail = L.namesRequestResult({ state: "failed", kind: "call", error: "The network refused the claim: nonce mismatch. Nothing was sent." }, "the claim");
+  const refused = L.namesRequestResult({ state: "refused", error: "Names Wallet refused this claim. Nothing was sent." }, "the private claim");
+  const rejectedWithReason = L.namesRequestResult({ state: "rejected", error: "Names Wallet refused: prover missing. Nothing was sent." }, "the private claim");
+  const cancelled = L.namesRequestResult({ state: "cancelled" }, "the private claim");
+  const declined = L.namesRequestResult({ state: "rejected" }, "the claim");
+
+  check("Vest 0.11.3 #1: failed private claim shows red trimmed reason with 'Nothing was sent.' and stays kept", [
+    privFail.bad,
+    privFail.muted,
+    privFail.keep,
+    privFail.line.startsWith("Names can't make the proof a private change needs on this computer:"),
+    privFail.line.endsWith("… Nothing was sent."),
+    privFail.line.length <= 136,
+    !privFail.line.includes(".."),
+  ], [true, false, true, true, true, true, true]);
+
+  check("Vest 0.11.3 #1: failed public claim and refused requests show red reason and stay kept", [
+    pubFail.bad,
+    pubFail.muted,
+    pubFail.keep,
+    pubFail.line,
+    refused.bad,
+    refused.keep,
+    refused.line,
+    rejectedWithReason.bad,
+    rejectedWithReason.keep,
+    rejectedWithReason.line,
+  ], [
+    true,
+    false,
+    true,
+    "Names Wallet couldn't send the claim: The network refused the claim: nonce mismatch. Nothing was sent.",
+    true,
+    true,
+    "Names Wallet refused this claim. Nothing was sent.",
+    true,
+    true,
+    "Names Wallet refused: prover missing. Nothing was sent.",
+  ]);
+
+  check("Vest 0.11.3 #1: cancelled or declined in Names Wallet shows plain grey line", [
+    cancelled.bad,
+    cancelled.muted,
+    cancelled.keep,
+    cancelled.line,
+    declined.bad,
+    declined.muted,
+    declined.keep,
+    declined.line,
+  ], [
+    false,
+    true,
+    false,
+    "Cancelled in Names Wallet. Nothing was sent.",
+    false,
+    true,
+    false,
+    "Cancelled in Names Wallet. Nothing was sent.",
+  ]);
+
+  const refreshBlock = qml.slice(qml.indexOf("function refresh("), qml.indexOf("function readChain("));
+  const privDoneBlock = qml.slice(qml.indexOf("function privateClaimHandlers("), qml.indexOf("function handlePrivateUpdate("));
+  const pubDoneBlock = qml.slice(qml.indexOf("function confirmClaim()"), qml.indexOf("function cancelClaim()"));
+  check("Vest 0.11.3 #1: Main.qml preserves failure result across post-failure refresh(true) and styles muted grey", [
+    refreshBlock.includes("if (resultBad && !keepResult) say(\"\")"),
+    privDoneBlock.includes("Logic.namesRequestResult(v, \"the private claim\")"),
+    privDoneBlock.includes("root.refresh(true)"),
+    pubDoneBlock.includes("Logic.namesRequestResult(v, \"the claim\")"),
+    pubDoneBlock.includes("root.refresh(true)"),
+    qml.includes("property bool resultMuted: false"),
+    qml.includes("color: root.resultBad ? root.look.alarm : (root.resultMuted ? root.look.dim : root.look.ink)"),
+  ], [true, true, true, true, true, true, true]);
+}

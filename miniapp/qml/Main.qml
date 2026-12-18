@@ -204,6 +204,7 @@ Item {
     property string resultLine: ""
     property string nextLine: ""               // what happens next, after a result
     property bool resultBad: false
+    property bool resultMuted: false           // plain grey for user-cancelled / declined lines
     property bool resultSent: false            // true only for a send result (done, sent-waiting, send failure)
     property string resultAt: ""               // "" | "create" | "settings" | "claim" | "manage" | "import" | "transfer"
     property string resultFor: ""              // schedule id the result belongs to, or ""
@@ -1595,9 +1596,10 @@ Item {
 
     /// The vesting module's settings, then the active signer (Names Wallet or saved wallet folder).
     function refresh() {
+        var keepResult = arguments.length > 0 && !!arguments[0]
         loading = true
         pkgManagerUnavailable = false
-        if (resultBad) say("")
+        if (resultBad && !keepResult) say("")
         invalidateReceiverDest(true)
         call("settings", [], function(r) {
             if (!r.ok) { loading = false; if (r.missing) say(r.error, true); return }
@@ -2201,10 +2203,11 @@ Item {
     }
 
     /// The result line under the active section, and what happens next; red only for a problem.
-    function say(message, bad, next, openNames, tx, sent) {
+    function say(message, bad, next, openNames, tx, sent, muted) {
         var t = String(message || "").trim()
         resultLine = t === "" ? "" : t.charAt(0).toUpperCase() + t.substr(1) + (/[.?!…]$/.test(t) ? "" : ".")
         resultBad = !!bad
+        resultMuted = !bad && !!muted
         resultSent = t !== "" && !!sent
         nextLine = bad ? "" : (next || "")
         resultOpenNames = !!bad && !!openNames
@@ -2857,10 +2860,11 @@ Item {
                         root.refresh()
                     } else {
                         clearPendingNamesRequest()
-                        var cBad = Logic.isSendFailure(v)
-                        root.failedAction = cBad ? { kind: "claim", scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(schedRow) } : null
-                        root.say(Logic.sendFailedLine(v, "the claim"), cBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", cBad)
-                        root.refresh()
+                        var cRes = Logic.namesRequestResult(v, "the claim")
+                        root.failedAction = cRes.bad ? { kind: "claim", scheduleId: sid, snapshot: saved.snapshot || Logic.scheduleSnapshot(schedRow) } : null
+                        root.say(cRes.line, cRes.bad, "", cRes.openNames, "", cRes.keep, cRes.muted)
+                        Qt.callLater(root.scrollResultIntoView)
+                        root.refresh(true)
                     }
                 },
                 failed: function(r) {
@@ -2963,9 +2967,10 @@ Item {
                     root.refresh()
                 } else {
                     clearPendingNamesRequest()
-                    var wBad = Logic.isSendFailure(v)
-                    root.say(Logic.sendFailedLine(v, thing), wBad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", wBad)
-                    root.refresh()
+                    var wRes = Logic.namesRequestResult(v, thing)
+                    root.say(wRes.line, wRes.bad, "", wRes.openNames, "", wRes.keep, wRes.muted)
+                    Qt.callLater(root.scrollResultIntoView)
+                    root.refresh(true)
                 }
             },
             failed: function(r) {
@@ -3085,10 +3090,11 @@ Item {
                     root.confirm = null
                     root.resultAt = "claim"
                     root.resultFor = sid
-                    var bad = Logic.isSendFailure(v)
-                    root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) } : null
-                    root.say(Logic.sendFailedLine(v, "the private claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
-                    root.refresh()
+                    var pRes = Logic.namesRequestResult(v, "the private claim")
+                    root.failedAction = pRes.bad ? { kind: "claim", scheduleId: sid, snapshot: snapshot || Logic.scheduleSnapshot(findById(root.schedules, sid)) } : null
+                    root.say(pRes.line, pRes.bad, "", pRes.openNames, "", pRes.keep, pRes.muted)
+                    Qt.callLater(root.scrollResultIntoView)
+                    root.refresh(true)
                 }
             },
             failed: function(r) {
@@ -4336,10 +4342,11 @@ Item {
                     root.refresh()
                 } else {
                     clearPendingNamesRequest()
-                    var bad = Logic.isSendFailure(v)
-                    root.failedAction = bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
-                    root.say(Logic.sendFailedLine(v, "the claim"), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
-                    root.refresh()
+                    var claimRes = Logic.namesRequestResult(v, "the claim")
+                    root.failedAction = claimRes.bad ? { kind: "claim", scheduleId: sid, snapshot: snap } : null
+                    root.say(claimRes.line, claimRes.bad, "", claimRes.openNames, "", claimRes.keep, claimRes.muted)
+                    Qt.callLater(root.scrollResultIntoView)
+                    root.refresh(true)
                 }
             },
             failed: function(r) {
@@ -4586,11 +4593,12 @@ Item {
                         root.refresh()
                     } else {
                         clearPendingNamesRequest()
-                        var bad = Logic.isSendFailure(v)
-                        root.failedAction = bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
-                        root.say(Logic.sendFailedLine(v, thing), bad, "", Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v), "", bad)
+                        var writeRes = Logic.namesRequestResult(v, thing)
+                        root.failedAction = writeRes.bad ? { kind: actionKind, scheduleId: targetFor, snapshot: snap, scheduleAddress: r.schedule_address || "" } : null
+                        root.say(writeRes.line, writeRes.bad, "", writeRes.openNames, "", writeRes.keep, writeRes.muted)
+                        Qt.callLater(root.scrollResultIntoView)
                         root.readTokenHoldings()
-                        root.refresh()
+                        root.refresh(true)
                     }
                 },
                 failed: function(e) {
@@ -7401,7 +7409,7 @@ Item {
             text: (root.pendingAction !== null && root.pendingAction.tx && root.resultTx === String(root.pendingAction.tx))
                 ? Logic.namesPendingStatusLine(root.pendingAction, root.currentScanTip)
                 : root.resultLine
-            color: root.resultBad ? root.look.alarm : root.look.ink
+            color: root.resultBad ? root.look.alarm : (root.resultMuted ? root.look.dim : root.look.ink)
             font.family: root.look.sans
             font.pixelSize: root.look.px(16)
             font.weight: Font.Medium

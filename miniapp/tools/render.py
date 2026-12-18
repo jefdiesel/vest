@@ -373,6 +373,27 @@ SCENARIOS = {
                                      "account_balances": [{"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public", "balance": "28431410"}]},
                                     "root.tab = 'pay'",
                                     "root.cAssetMode = 'holding'; root.cTokenDef = '7ktZK7a28phex41kcsct6YBHQt38MMezsoecq1UuiKFh'"),
+    # Vest 0.11.3 #1: private claim fails in Names Wallet -> red result line stays visible in Vest.
+    "private-claim-failed": ({"settings": DONE_GUIDE,
+                              "private_claim_call": {
+                                  "ok": True, "program": SAMPLE_PROGRAM,
+                                  "account": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR",
+                                  "caller": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD",
+                                  "caller_hex": ME, "amount": "31333", "amount_display": lez("31333"),
+                                  "is_token": False, "summary": "Claim privately",
+                                  "disclosure": WALLET_DISCLOSURE,
+                                  "call": {"programs": [], "accounts": [], "instruction_hex": "05"}
+                              }},
+                             {"get_config": dict(CONFIG, features=["call_reads_clock", "private_call_signer"]),
+                              "granted_accounts": {"connected": True, "accounts": [
+                                  {"account": "Public/2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD", "account_kind": "public"},
+                                  {"account": "Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR", "account_kind": "private"}
+                              ]},
+                              "account_balances": [],
+                              "propose_private_call": {"request": "ef" * 16, "kind": "private_call", "state": "pending"},
+                              "request_status": {"request": "ef" * 16, "kind": "private_call", "state": "failed",
+                                                 "error": "Names can't make the proof a private change needs on this computer: RISC0_PROVER=local asks for it inside names, and this names was built without that (the local-prove feature). Unset RISC0_PROVER to use r0vm, then try again. Nothing was sent."}},
+                             "root.claimDest = 'Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'; root.beginPrivateClaim('Private/3DyBfLzS7f9yJeKHsQ2FoLxNbyAvKMq4QEo1WdLm8vZR'); scroll.start()"),
 }
 
 BRIDGE = r"""
