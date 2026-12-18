@@ -475,6 +475,15 @@ export function fromModule(row) {
     out.tokenLabel = isNative(row.token)
         ? TOKEN
         : (tokenWord !== "" ? tokenWord : short(out.tokenBase58 || row.token))
+    // Vest 0.11.3: cap long fractional display strings (e.g. 18-decimal repeating fractions)
+    // to at most min(token decimals, MAX_DISPLAY_DECIMALS), trailing zeros trimmed.
+    var dispFields = ["total_display", "claimed_display", "claimable_display", "locked_display", "refund_display"]
+    for (var j = 0; j < dispFields.length; j++) {
+        var f = dispFields[j]
+        if (typeof out[f] === "string" && out[f] !== "") {
+            out[f] = trimModuleDisplayAmount(out[f], row.decimals)
+        }
+    }
     return out
 }
 
@@ -2164,6 +2173,10 @@ export function lezText(base, decimals) {
     return fromBase(base, dec) + " LEZ"
 }
 
+/// Maximum fractional digits shown in human-facing schedule/claim amounts (exact base units stay
+/// intact in Technical details and on-chain payloads).
+export const MAX_DISPLAY_DECIMALS = 6
+
 /// Vest 0.10.3: base units as whole tokens of `decimals` places, grouped, trailing zeros
 /// dropped: ("1500000000000000000", 18) → "1.5", ("100000000000000000000", 18) → "100". Exact:
 /// works on the digits, never on floats (100 TKNA is 10^20 base units, past 2^53). The module's
@@ -2175,6 +2188,69 @@ export function fromBase(base, decimals) {
     while (d.length <= dec) d = "0" + d
     var whole = d.slice(0, d.length - dec), frac = d.slice(d.length - dec).replace(/0+$/, "")
     return grouped(whole) + (frac ? "." + frac : "")
+}
+
+function tinyLessThan(cap) {
+    var zeros = ""
+    for (var i = 1; i < cap; i++) zeros += "0"
+    return "< 0." + zeros + "1"
+}
+
+/// Human-facing decimal formatting from integer base-unit digits: pure string arithmetic (no
+/// floats, no BigInt), at most `min(decimals, maxDecimals)` fractional digits (default 6),
+/// floored (never rounded up), trailing zeros trimmed, and tiny positive values shown as
+/// `"< 0.000001"` instead of `"0"`.
+export function fromBaseDisplay(base, decimals, maxDecimals) {
+    var dec = decimalsOf(decimals)
+    var d = norm(base)
+    if (dec <= 0) return grouped(d)
+    var maxCap = (maxDecimals === undefined || maxDecimals === null) ? MAX_DISPLAY_DECIMALS : decimalsOf(maxDecimals)
+    var cap = Math.min(dec, maxCap)
+    while (d.length <= dec) d = "0" + d
+    var whole = norm(d.slice(0, d.length - dec))
+    var frac = d.slice(d.length - dec)
+    if (cap <= 0) {
+        if (whole !== "0") return grouped(whole)
+        return frac.replace(/0/g, "") !== "" ? "< 1" : "0"
+    }
+    var shownFrac = frac.slice(0, cap).replace(/0+$/, "")
+    if (whole === "0" && shownFrac === "" && frac.replace(/0/g, "") !== "") {
+        return tinyLessThan(cap)
+    }
+    return grouped(whole) + (shownFrac ? "." + shownFrac : "")
+}
+
+/// Trim a formatted amount string (e.g. `"3.274029166666666667 TKNA"`) to at most
+/// `min(tokenDecimals, maxDecimals)` fractional digits using pure string operations (no floats,
+/// no BigInt), trailing zeros trimmed.
+export function trimDisplayAmount(text, decimals, maxDecimals) {
+    var raw = String(text == null ? "" : text)
+    var m = /^\s*([0-9][0-9,]*)(?:\.([0-9]+))?(\s+.*)?$/.exec(raw)
+    if (!m) return raw
+    var wholeDigits = norm(m[1].replace(/,/g, ""))
+    var frac = m[2] || ""
+    var suffix = m[3] || ""
+    if (frac === "") return grouped(wholeDigits) + suffix
+    var decKnown = knownDecimals(decimals)
+    var maxCap = (maxDecimals === undefined || maxDecimals === null) ? MAX_DISPLAY_DECIMALS : decimalsOf(maxDecimals)
+    var cap = decKnown === null ? maxCap : Math.min(decKnown, maxCap)
+    if (cap <= 0) {
+        if (wholeDigits === "0" && frac.replace(/0/g, "") !== "") return "< 1" + suffix
+        return grouped(wholeDigits) + suffix
+    }
+    var shownFrac = frac.slice(0, cap).replace(/0+$/, "")
+    if (wholeDigits === "0" && shownFrac === "" && frac.replace(/0/g, "") !== "") {
+        return tinyLessThan(cap) + suffix
+    }
+    return grouped(wholeDigits) + (shownFrac ? "." + shownFrac : "") + suffix
+}
+
+export function trimModuleDisplayAmount(text, decimals) {
+    var raw = String(text == null ? "" : text)
+    if (knownDecimals(decimals) !== null) return trimDisplayAmount(raw, decimals)
+    var m = /^\s*[0-9][0-9,]*\.([0-9]+)/.exec(raw)
+    if (m && m[1].length > 9) return trimDisplayAmount(raw, null)
+    return raw
 }
 
 /// Parse a token's known decimals (`0..38`), or `null` when decimals are unknown (`null`,
@@ -2328,6 +2404,19 @@ export function formatAmount(amount, x, nativeDecimals) {
     if (x && x.token !== undefined && isNative(x.token)) return lezText(amount, nativeDecimals)
     var t = tokenInfo(x)
     return tokenAmountText(amount, tokenUnit(t), t.decimalsKnown ? t.decimals : 0)
+}
+
+/// Human-facing amount formatter (same unit rules as `formatAmount`, capped to at most
+/// `min(tokenDecimals, MAX_DISPLAY_DECIMALS)` fractional digits with pure string arithmetic).
+export function formatDisplayAmount(amount, x, nativeDecimals, maxDecimals) {
+    if (x && x.token !== undefined && isNative(x.token)) {
+        var dec = (nativeDecimals === undefined || nativeDecimals === null) ? DECIMALS : decimalsOf(nativeDecimals)
+        return fromBaseDisplay(amount, dec, maxDecimals) + " " + TOKEN
+    }
+    var t = tokenInfo(x)
+    var u = clean(tokenUnit(t)).trim()
+    if (!u || u.toUpperCase() === TOKEN) u = "base units"
+    return fromBaseDisplay(amount, t.decimalsKnown ? t.decimals : 0, maxDecimals) + " " + u
 }
 
 /// A schedule's (or holding's) token amount in base units, as Vest shows it: "300 Names",
@@ -3625,16 +3714,19 @@ export function cancelResultLine(id, code, refund, estimate, drifts, tx) {
     var label = hasId ? (String(id).trim() + (code ? " · " + code : "")) : (code || "")
     var head = (label ? "Cancelled schedule " + label : "Cancelled the schedule") + ". "
     var txPart = tx ? " · transaction " + short(tx) : ""
-    if (refund) return head + refund + " went back to the creator" + txPart + "."
+    var refDisp = refund ? trimModuleDisplayAmount(refund, null) : ""
+    var estDisp = estimate ? trimModuleDisplayAmount(estimate, null) : ""
+    if (refDisp) return head + refDisp + " went back to the creator" + txPart + "."
     if (drifts)
-        return head + "About " + estimate + " went back to the creator (the exact refund is what was still locked when the block landed)" + txPart + "."
-    return head + estimate + " went back to the creator" + txPart + "."
+        return head + "About " + estDisp + " went back to the creator (the exact refund is what was still locked when the block landed)" + txPart + "."
+    return head + estDisp + " went back to the creator" + txPart + "."
 }
 
 /// The line once a sent change shows on the chain; for a cancel, with what moved back.
 export function confirmedLine(kind, refund, tx) {
+    var refDisp = refund ? trimModuleDisplayAmount(refund, null) : ""
     return "Confirmed on the chain"
-        + (kind === "cancel" && refund ? ". " + refund + " went back to the creator" : "")
+        + (kind === "cancel" && refDisp ? ". " + refDisp + " went back to the creator" : "")
         + (tx ? " · transaction " + short(tx) : "") + "."
 }
 
@@ -5250,14 +5342,14 @@ export function applyClaimResultToSchedules(schedules, scheduleId, claimResult, 
             ? norm(String(res.locked))
             : (norm(nextClaimed) === total ? "0" : norm(s.locked || "0"))
         var claimedDisplay = res.claimed_total_display
-            ? String(res.claimed_total_display)
-            : formatAmount(nextClaimed, s, dec)
+            ? trimModuleDisplayAmount(String(res.claimed_total_display), s.decimals)
+            : formatDisplayAmount(nextClaimed, s, dec)
         var claimableDisplay = res.claimable_display
-            ? String(res.claimable_display)
-            : formatAmount(nextClaimable, s, dec)
+            ? trimModuleDisplayAmount(String(res.claimable_display), s.decimals)
+            : formatDisplayAmount(nextClaimable, s, dec)
         var lockedDisplay = res.locked_display
-            ? String(res.locked_display)
-            : (norm(nextClaimed) === total ? formatAmount("0", s, dec) : (s.locked_display || formatAmount(nextLocked, s, dec)))
+            ? trimModuleDisplayAmount(String(res.locked_display), s.decimals)
+            : (norm(nextClaimed) === total ? formatDisplayAmount("0", s, dec) : (s.locked_display || formatDisplayAmount(nextLocked, s, dec)))
         var next = Object.assign({}, s, {
             claimed: nextClaimed,
             claimed_display: claimedDisplay,
@@ -6336,7 +6428,7 @@ export function walletPublicConfirmBeforeFee(s, sum, opts) {
         allClaimed: claimTakesTheRest(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
-        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
         destAccount: resolvedDest,
         to: toArg,
         approveAs: "",
@@ -6368,7 +6460,7 @@ export function walletPublicConfirmAfterFee(prev, reply, decimals, fallbackBenef
     return Object.assign({}, prev, {
         checkingFee: false,
         amount: sum.claimable || prev.amount || "",
-        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        amountDisplay: trimModuleDisplayAmount(sum.claimable_display || prev.amountDisplay || "", sum.decimals),
         feeText: parsed.fee,
         fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
     })
@@ -6451,7 +6543,7 @@ export function walletPrivateConfirmBeforeFee(s, sum, privateAccount) {
         allClaimed: claimTakesTheRest(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
-        amountDisplay: sm.claimable_display || sched.claimable_display || "",
+        amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
         destAccount: sm.destination || String(privateAccount || ""),
         signer: "Public/" + base58Of(sched.beneficiary || ""),
         signerHex: sched.beneficiary || "",
@@ -6491,7 +6583,7 @@ export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallb
         quoteChecked: true,
         checkResult: checked.check,
         amount: sum.claimable || prev.amount || "",
-        amountDisplay: sum.claimable_display || prev.amountDisplay || "",
+        amountDisplay: trimModuleDisplayAmount(sum.claimable_display || prev.amountDisplay || "", sum.decimals),
         disclosure: checked.disclosure || prev.disclosure || "",
         feeText: checked.parsed.fee,
         fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }

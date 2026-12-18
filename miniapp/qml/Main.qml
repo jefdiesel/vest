@@ -4075,6 +4075,7 @@ Item {
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var resolved = Logic.namesClaimDestination(r, to, s.beneficiary, receiverToken)
             var dest = resolved.destAccount
+            var amtDisp = Logic.trimModuleDisplayAmount(r.amount_display, s.decimals)
             // No holding of the token yet: offer one-sheet fixed account set-up first; claim follows once it lands.
             if (r.needs_holding === true) {
                 if (r.needs_ata === true) {
@@ -4091,7 +4092,7 @@ Item {
                     })
                     confirm = { id: String(s.id), isPrivate: false, isToken: true, needsHolding: true, needsAtaSetup: true, setup: r.setup,
                                 tokenBase58: r.token_base58 || "", ataAccount: r.ata_account || "", ataFallback: "",
-                                offer: ataOffer, snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
+                                offer: ataOffer, snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: amtDisp,
                                 destAccount: r.ata_account || dest, to: r.to || to, approveAs: r.caller_hex || s.beneficiary,
                                 feePayer: r.caller_hex || s.beneficiary, feeText: ataOffer.feeLine,
                                 fee: { ok: true, message: "Names Wallet confirms the exact network fee before you approve." } }
@@ -4099,7 +4100,7 @@ Item {
                 }
                 confirm = { id: String(s.id), isPrivate: false, needsHolding: true, setup: r.setup,
                             offer: to !== "" ? Logic.holdingSetupOfferFor(r, Logic.labelled(dest, root.names)) : Logic.holdingSetupOffer(r),
-                            snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display, destAccount: dest,
+                            snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: amtDisp, destAccount: dest,
                             to: to, approveAs: to !== "" ? dest : "", feePayer: dest,
                             fee: { ok: true, message: "Names Wallet shows the network fee before you approve; it is paid from this account." } }
                 return
@@ -4114,7 +4115,7 @@ Item {
                         setupJustDone: namesJustDone,
                         vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
-                        snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: r.amount_display,
+                        snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: amtDisp,
                         destAccount: dest, to: to, approveAs: to !== "" ? payer : "",
                         feePayer: payer,
                         feeText: "Estimating the fee… " + Logic.publicFeeLine(Logic.labelled(payer, root.names)),
@@ -4169,13 +4170,14 @@ Item {
             var otherProgram = Logic.callProgramProblem(r, s)
             if (otherProgram !== "") { resultAt = "claim"; resultFor = String(s.id); say(otherProgram, true); return }
             var isToken = r.is_token === true
+            var privAmtDisp = Logic.trimModuleDisplayAmount(r.amount_display, s.decimals)
             confirm = {
                 id: String(s.id),
                 isPrivate: true,
                 isToken: isToken,
                 vestsOverTime: Logic.vestsOverTime(s),
                 amount: r.amount || "",
-                amountDisplay: r.amount_display,
+                amountDisplay: privAmtDisp,
                 destAccount: r.account,
                 signer: r.caller,
                 signerHex: r.caller_hex,
@@ -4188,7 +4190,7 @@ Item {
                 feeText: "Working out the fee…",
                 fee: { ok: false, message: "Names Wallet is working out the fee…" }
             }
-            wallet.proposePrivateCall(r.account, r.call, r.summary, privateClaimHandlers(gen, String(s.id), r.amount_display, isToken, snap), { open: false })
+            wallet.proposePrivateCall(r.account, r.call, r.summary, privateClaimHandlers(gen, String(s.id), privAmtDisp, isToken, snap), { open: false })
         }, 120000)
     }
 
@@ -4937,11 +4939,11 @@ Item {
                     var ref = Logic.scheduleRef(s, code)
                     var feePart = Logic.txFeeSuffix(r, root.nativeDecimals)
                     if (k === "cancel") {
-                        say(Logic.cancelResultLine(Logic.scheduleNumber(s), code, r.refund_display || "", "", false, tx).replace(/\.$/, "") + feePart + ".", false, Logic.nextLine("cancel"), false, tx, true)
+                        say(Logic.cancelResultLine(Logic.scheduleNumber(s), code, Logic.trimModuleDisplayAmount(r.refund_display || "", s.decimals), "", false, tx).replace(/\.$/, "") + feePart + ".", false, Logic.nextLine("cancel"), false, tx, true)
                     } else if (k === "irrevocable") {
                         say((ref ? "Schedule " + ref : "This schedule") + " is now permanent" + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("irrevocable"), false, tx, true)
                     } else {
-                        say("Unlocked milestone " + (Number(idx) + 1) + " of " + (ref ? "schedule " + ref : "this schedule") + ": " + (r.amount_display || "") + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
+                        say("Unlocked milestone " + (Number(idx) + 1) + " of " + (ref ? "schedule " + ref : "this schedule") + ": " + Logic.trimModuleDisplayAmount(r.amount_display || "", s.decimals) + feePart + (tx ? " · transaction " + Logic.short(tx) : "") + ".", false, Logic.nextLine("signal"), false, tx, true)
                     }
                 }
             })

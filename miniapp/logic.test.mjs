@@ -8088,3 +8088,104 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
   ]);
 }
+
+// ── Vest 0.11.3: #3 Amounts: no long decimals (exact BigInt-free string arithmetic) ──────
+{
+  const logicSrc = readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8");
+  const E18 = "1000000000000000000";
+  const fiveTkna = "5" + E18.slice(1);
+  // 5 TKNA evenly over 1,200,000 ms, read at t = 785,767 ms -> exact repeating fraction 3.274029166666666666...
+  const tknaSched = {
+    kind: "linear",
+    start: 0,
+    end: 1200000,
+    total: fiveTkna,
+    claimed: "0",
+    token: "04".repeat(32),
+    symbol: "TKNA",
+    token_name: "TKNA",
+    decimals: 18,
+  };
+  const exactVestedStr = L.mulDivFloorString(fiveTkna, "785767", "1200000");
+  const exactThirdStr = L.mulDivFloorString(fiveTkna, "1", "3");
+  // Screenshot b10-vest-read.png case: 5 TKNA with 1.725970833333333333 claimed -> 3.274029166666666667 remaining.
+  const b10Row = L.fromModule({
+    id: "DkCka911111111111111111111111111111111111CTXQ",
+    address_base58: "DkCka911111111111111111111111111111111111CTXQ",
+    kind: { type: "linear", start: 0, end: 1200000 },
+    token: "04".repeat(32),
+    token_name: "TKNA",
+    symbol: "TKNA",
+    decimals: 18,
+    total: fiveTkna,
+    total_display: "5 TKNA",
+    claimed: "1725970833333333333",
+    claimed_display: "1.725970833333333333 TKNA",
+    claimable: "3274029166666666667",
+    claimable_display: "3.274029166666666667 TKNA",
+    locked: "0",
+    locked_display: "0 TKNA",
+    mine: { beneficiary: false },
+    read_only: true,
+  });
+
+  check("Vest 0.11.3 #3: 5 TKNA evenly at repeating-fraction time uses exact BigInt-free string math and caps long decimals", [
+    exactVestedStr,
+    L.vested(tknaSched, 785767),
+    L.claimable(tknaSched, 785767),
+    L.fromBaseDisplay(exactVestedStr, 18),
+    L.formatDisplayAmount(exactVestedStr, tknaSched),
+    exactThirdStr,
+    L.formatDisplayAmount(exactThirdStr, tknaSched),
+    b10Row.claimable_display,
+    b10Row.claimed_display,
+    L.rowState(b10Row, null, false),
+    L.rowState(b10Row, null, true),
+  ], [
+    "3274029166666666666",
+    "3274029166666666666",
+    "3274029166666666666",
+    "3.274029",
+    "3.274029 TKNA",
+    "1666666666666666666",
+    "1.666666 TKNA",
+    "3.274029 TKNA",
+    "1.72597 TKNA",
+    "3.274029 TKNA unlocked",
+    "3.274029 TKNA to claim",
+  ]);
+
+  check("Vest 0.11.3 #3: respects token decimals, whole units for LEZ/no-decimals, trims trailing zeros, handles tiny non-zero, and has no BigInt literal", [
+    L.formatDisplayAmount("5000000000000000000", { symbol: "TKNA", decimals: 18 }),
+    L.formatDisplayAmount("1500000000000000000", { symbol: "TKNA", decimals: 18 }),
+    L.formatDisplayAmount("3274000000000000000", { symbol: "TKNA", decimals: 18 }),
+    L.formatDisplayAmount("1", { symbol: "TKNA", decimals: 18 }),
+    L.formatDisplayAmount("0", { symbol: "TKNA", decimals: 18 }),
+    L.formatDisplayAmount("327", { symbol: "USDC", decimals: 2 }),
+    L.formatDisplayAmount("320", { symbol: "USDC", decimals: 2 }),
+    L.formatDisplayAmount("2", { token: "LEZ" }, 0),
+    L.formatDisplayAmount("300", { name: "Names", decimals: 0 }),
+    L.formatDisplayAmount("300", { name: "Acme" }),
+    L.trimDisplayAmount("3.2740291666666667 TKNA", 18),
+    L.trimDisplayAmount("3.2740291666666667 USDC", 2),
+    L.trimDisplayAmount("3.2740291666666667 LEZ", 0),
+    L.trimDisplayAmount("5.000000 TKNA", 18),
+    /\b\d+n\b/.test(logicSrc),
+  ], [
+    "5 TKNA",
+    "1.5 TKNA",
+    "3.274 TKNA",
+    "< 0.000001 TKNA",
+    "0 TKNA",
+    "3.27 USDC",
+    "3.2 USDC",
+    "2 LEZ",
+    "300 Names",
+    "300 base units of Acme",
+    "3.274029 TKNA",
+    "3.27 USDC",
+    "3 LEZ",
+    "5 TKNA",
+    false,
+  ]);
+}
