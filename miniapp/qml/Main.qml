@@ -196,6 +196,7 @@ Item {
     property string creatorWanted: ""          // 0.9.2: the "Paid from" account to keep across a re-share
     property var cancelLanded: null            // 0.9.2: {id, code, tx, line} until a read shows what the cancel refunded
     property int privateClaimGen: 0            // bumped on cancel, new private claim or disconnect
+    property var seenFees: null                // fees read this session, for the Paying out form (Logic.rememberFee)
     property int publicFeeGen: 0               // bumped on cancel or new public claim fee quote
     property bool pendingResumeDone: false     // checked settings.pending_private_claim once
     property bool namesRequestResumeDone: false // checked settings.pending_names_request once
@@ -280,6 +281,10 @@ Item {
     property var addTokenSheet: null           // {source, input, checking, plan, error, working}
     property bool tokenHoldingsLoading: false
     property string tokenHoldingsError: ""
+    // The same error for the Paying out form: kept while a new read runs, so the form stays still.
+    property string payHoldingsError: ""
+    onTokenHoldingsErrorChanged: if (tokenHoldingsError !== "" || !tokenHoldingsLoading) payHoldingsError = tokenHoldingsError
+    onTokenHoldingsLoadingChanged: if (!tokenHoldingsLoading) payHoldingsError = tokenHoldingsError
     property bool tokenHoldingsLoaded: false
     property var receiverDestCache: ({})       // Job M #2: "benB58:tokB58" -> authoritative token_setup_plan result
     property int receiverDestGen: 0            // bumped on signer change / refresh / write landing
@@ -359,6 +364,7 @@ Item {
         cCreator ? [cCreator] : []
     ) : ""
     readonly property string newText: hasSigner ? Logic.newLine(Logic.pruneNewFound(newFound, schedules, hasSigner, activeSignerAccounts), names) : ""
+    readonly property bool chainLinesShown: chainOpen && (scanProblem !== "" || listQuietLine !== "" || (!receiveScanWaiting && (scanText !== "" || earlierScanText !== "")))
     readonly property string hiddenSchedulesText: Logic.hiddenSchedulesLine(hiddenSchedules, skippedNonCanonical)
     readonly property bool tokenProgramLocked: Logic.tokenProgramLocked(info)
     readonly property var mySchedules: Logic.visibleMySchedules(schedules, hasSigner, accountsLoaded, pendingClaimState)
@@ -388,6 +394,10 @@ Item {
     readonly property var payTokenStatus: isTokenCreate && selectedPayToken
         ? Logic.tokenPayerStatus(selectedPayToken, activeSigner, "", [], tokenPayerAccount, Logic.sponsorDepositBase(cSponsorOn, sponsorDepositField.text, nativeDecimals), nativeDecimals, tokenHoldingsLoaded)
         : null
+    // A LEZ schedule on the form: its fees, the amount typed ("" while empty or invalid) and the payer.
+    readonly property var lezFees: isTokenCreate ? null : Logic.lezScheduleFees(cKind, info ? info.network : null, seenFees)
+    readonly property string typedLez: (trancheEdits, isTokenCreate ? "" : Logic.typedLezAmount(cKind, amountField.text, cTranches, nativeDecimals))
+    readonly property var lezPayer: isTokenCreate ? null : findById(publicAccounts, cCreator)
     readonly property bool privateSupported: isWalletSigner() ? true : Logic.privateClaimSupported(wallet.features)
     readonly property bool privateReady: isWalletSigner() ? privateAccountList.length > 0 : Logic.privateClaimReady(wallet.features, accounts)
     readonly property string networkName: info && info.network && info.network.name ? info.network.name : ""
@@ -3269,6 +3279,7 @@ Item {
                 var feeGen = publicFeeGen
                 call("pre_claim_summary", [Logic.scheduleArg(s), targetArg], function(q) {
                     if (feeGen !== root.publicFeeGen || !root.confirm || !root.confirm.walletSigner || root.confirm.isPrivate || root.confirm.needsHolding || String(root.confirm.id) !== String(s.id)) return
+                    if (q && q.ok) root.seenFees = Logic.rememberFee(root.seenFees, root.info ? root.info.network : null, "claim", "", Logic.claimFeeSeen(s, q.summary))
                     root.confirm = Logic.walletPublicConfirmAfterFee(root.confirm, q, root.nativeDecimals, s.beneficiary)
                 }, 120000)
             }
@@ -4127,6 +4138,7 @@ Item {
             call("pre_claim_summary", [Logic.scheduleArg(s), payerArg], function(q) {
                 if (feeGen !== root.publicFeeGen || !root.confirm || root.confirm.isPrivate || root.confirm.walletSigner || root.confirm.needsHolding) return
                 var payerLabel = Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)
+                if (q && q.ok) root.seenFees = Logic.rememberFee(root.seenFees, root.info ? root.info.network : null, "claim", "", Logic.claimFeeSeen(s, q.summary))
                 var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals, root.confirm.toUnlock)
                 root.confirm = Object.assign({}, root.confirm, {
                     feeText: parsed.fee,
@@ -4795,7 +4807,7 @@ Item {
                     toLabel: toLabel,
                     creator: creatorId,
                     sponsorLine: spLine,
-                    feeLine: isTok && tokenFeeCheck ? tokenFeeCheck.line : Logic.createFeeNote("wallet"),
+                    feeLine: isTok && tokenFeeCheck ? tokenFeeCheck.line : Logic.createFeeNote("wallet", root.lezFees, root.nativeDecimals),
                     feeOk: isTok && tokenFeeCheck ? tokenFeeCheck.ok : true
                 }, root.names)
             }
@@ -4863,6 +4875,7 @@ Item {
             fallbackError: "Couldn't create schedule.",
             onDone: function(r, sent) {
                 justCreated = true
+                if (Logic.isNative(wc.p.token) && r.tx) seenFees = Logic.rememberFee(seenFees, info ? info.network : null, "create", wc.p.kind, r.tx.fee_charged)
                 var sv = sent || wc.sentValues || {}
                 if (beneficiaryField.text.trim() === String(sv.beneficiary || "").trim()) {
                     beneficiaryField.text = ""
@@ -5462,49 +5475,58 @@ Item {
                 visible: root.chainOpen && root.hiddenSchedulesText !== ""
                 text: root.hiddenSchedulesText
             }
-            Text {
-                objectName: "vest.scanStatus"
-                textFormat: Text.PlainText
-                visible: root.chainOpen && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
+            // These come and go by themselves. On Paying out they sit under the form, so they never
+            // move its fields and buttons while someone types or taps.
+            ColumnLayout { id: chainLinesTop; visible: root.chainLinesShown && root.tab !== "pay"; Layout.fillWidth: true; spacing: 0 }
+            ColumnLayout {
+                id: chainLines
+                parent: root.tab === "pay" ? chainLinesUnderForm : chainLinesTop
                 Layout.fillWidth: true
-                text: root.scanText
-                color: look.dim
-                font.family: look.sans
-                font.pixelSize: look.px(14)
-                wrapMode: Text.Wrap
-            }
-            Text {
-                objectName: "vest.earlierScanStatus"
-                textFormat: Text.PlainText
-                visible: root.chainOpen && root.earlierScanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
-                Layout.fillWidth: true
-                text: root.earlierScanText
-                color: look.dim
-                font.family: look.sans
-                font.pixelSize: look.px(12)
-                wrapMode: Text.Wrap
-            }
-            Text {
-                objectName: "vest.scanProblem"
-                textFormat: Text.PlainText
-                visible: root.chainOpen && root.scanProblem !== ""
-                Layout.fillWidth: true
-                text: Logic.scanProblemLine(root.scanProblem)
-                color: look.dim
-                font.family: look.sans
-                font.pixelSize: look.px(14)
-                wrapMode: Text.Wrap
-            }
-            Text {
-                objectName: "vest.listStillLoading"
-                textFormat: Text.PlainText
-                visible: root.chainOpen && root.listQuietLine !== ""
-                Layout.fillWidth: true
-                text: root.listQuietLine
-                color: look.dim
-                font.family: look.sans
-                font.pixelSize: look.px(14)
-                wrapMode: Text.Wrap
+                spacing: 16
+                Text {
+                    objectName: "vest.scanStatus"
+                    textFormat: Text.PlainText
+                    visible: root.chainOpen && root.scanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
+                    Layout.fillWidth: true
+                    text: root.scanText
+                    color: look.dim
+                    font.family: look.sans
+                    font.pixelSize: look.px(14)
+                    wrapMode: Text.Wrap
+                }
+                Text {
+                    objectName: "vest.earlierScanStatus"
+                    textFormat: Text.PlainText
+                    visible: root.chainOpen && root.earlierScanText !== "" && root.scanProblem === "" && !root.receiveScanWaiting
+                    Layout.fillWidth: true
+                    text: root.earlierScanText
+                    color: look.dim
+                    font.family: look.sans
+                    font.pixelSize: look.px(12)
+                    wrapMode: Text.Wrap
+                }
+                Text {
+                    objectName: "vest.scanProblem"
+                    textFormat: Text.PlainText
+                    visible: root.chainOpen && root.scanProblem !== ""
+                    Layout.fillWidth: true
+                    text: Logic.scanProblemLine(root.scanProblem)
+                    color: look.dim
+                    font.family: look.sans
+                    font.pixelSize: look.px(14)
+                    wrapMode: Text.Wrap
+                }
+                Text {
+                    objectName: "vest.listStillLoading"
+                    textFormat: Text.PlainText
+                    visible: root.chainOpen && root.listQuietLine !== ""
+                    Layout.fillWidth: true
+                    text: root.listQuietLine
+                    color: look.dim
+                    font.family: look.sans
+                    font.pixelSize: look.px(14)
+                    wrapMode: Text.Wrap
+                }
             }
             RowLayout {
                 visible: root.chainOpen && root.newText !== ""
@@ -6404,12 +6426,29 @@ Item {
                     chosen: root.cAssetMode === "custom"
                     onPressed: { root.cAssetMode = "custom"; root.cTokenDef = "" }
                 }
-                Action {
-                    objectName: "vest.payAddTokenButton"
+                RowLayout {
                     visible: root.addTokenSheet === null
-                    look: root.look; changes: true; busy: root.busy
-                    label: "Add token"
-                    onPressed: root.openAddToken("pay", "")
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Action {
+                        objectName: "vest.payAddTokenButton"
+                        look: root.look; changes: true; busy: root.busy
+                        label: "Add token"
+                        onPressed: root.openAddToken("pay", "")
+                    }
+                    // Beside the button, which is taller: it comes and goes without moving the form.
+                    Body {
+                        objectName: "vest.tokenHoldingsStatus"
+                        opacity: root.tokenHoldingsLoading ? 1 : 0
+                        Layout.preferredHeight: 38
+                        Layout.alignment: Qt.AlignVCenter
+                        verticalAlignment: Text.AlignVCenter
+                        lineHeight: 1
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        font.pixelSize: look.px(12)
+                        text: Logic.tokenHoldingsStatusLine(root.tokenHoldingsLoading, root.tokenHoldingsLoaded, root.tokenHoldingsError)
+                    }
                 }
                 AddTokenSheet {
                     objectName: "vest.payAddTokenSheet"
@@ -6430,15 +6469,15 @@ Item {
                     onPressed: if (root.selectedPayToken) root.openAddToken("pay", root.selectedPayToken.definition)
                 }
                 Body {
-                    objectName: "vest.tokenHoldingsStatus"
-                    visible: root.tokenHoldingsLoading || root.tokenHoldingsError !== ""
-                    color: root.tokenHoldingsError !== "" ? look.alarm : look.dim
-                    font.pixelSize: root.tokenHoldingsLoading && root.tokenHoldingsLoaded ? look.px(12) : look.px(14)
-                    text: Logic.tokenHoldingsStatusLine(root.tokenHoldingsLoading, root.tokenHoldingsLoaded, root.tokenHoldingsError)
+                    objectName: "vest.tokenHoldingsError"
+                    visible: root.payHoldingsError !== ""
+                    color: look.alarm
+                    font.pixelSize: look.px(14)
+                    text: Logic.tokenHoldingsStatusLine(false, true, root.payHoldingsError)
                 }
                 Action {
                     objectName: "vest.refreshTokensButton"
-                    visible: root.tokenHoldingsError !== ""
+                    visible: root.payHoldingsError !== ""
                     look: root.look
                     label: "Check tokens again"
                     busyLabel: "Working…"
@@ -6528,6 +6567,7 @@ Item {
                 Timeline { kind: root.cKind }
                 Body { text: Logic.kindExplain(root.cKind) }
                 GridLayout {
+                    id: dateFields
                     visible: root.cKind !== "milestone"
                     Layout.fillWidth: true
                     columns: width >= (root.cKind === "cliff-linear" ? 520 : 350) ? (root.cKind === "cliff-linear" ? 3 : 2) : 1
@@ -6539,7 +6579,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Starts" }
-                        DateTimeField { id: startField; objectName: "vest.startField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
+                        DateTimeField { id: startField; objectName: "vest.startField"; look: root.look; room: dateFields.width; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                     ColumnLayout {
                         visible: root.cKind === "cliff-linear"
@@ -6548,7 +6588,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Cliff" }
-                        DateTimeField { id: cliffField; objectName: "vest.cliffField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
+                        DateTimeField { id: cliffField; objectName: "vest.cliffField"; look: root.look; room: dateFields.width; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -6556,7 +6596,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         spacing: 4
                         Label { text: "Fully unlocked" }
-                        DateTimeField { id: endField; objectName: "vest.endField"; look: root.look; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
+                        DateTimeField { id: endField; objectName: "vest.endField"; look: root.look; room: dateFields.width; panelRight: true; Layout.fillWidth: true; hint: "Pick a date"; onMsChanged: root.clearCreateError() }
                     }
                 }
                 Body {
@@ -6729,7 +6769,19 @@ Item {
                 Body {
                     objectName: "vest.createFeeNote"
                     visible: root.createAllowed && root.walletCreateSheet === null
-                    text: Logic.createFeeNote(root.activeSigner)
+                    text: Logic.createFeeNote(root.activeSigner, root.lezFees, root.nativeDecimals)
+                }
+                Body {
+                    objectName: "vest.createClaimWarning"
+                    visible: root.createAllowed && text !== ""
+                    color: look.alarm
+                    text: Logic.createClaimWarning(root.typedLez, root.lezFees, root.nativeDecimals)
+                }
+                Body {
+                    objectName: "vest.createFundsWarning"
+                    visible: root.createAllowed && text !== ""
+                    color: look.alarm
+                    text: Logic.createFundsWarning(root.typedLez, root.lezPayer ? root.lezPayer.balance : null, root.lezFees, root.nativeDecimals)
                 }
                 Action {
                     objectName: "vest.createButton"
@@ -6790,6 +6842,8 @@ Item {
                 }
                 ResultLines { id: createResultLines; objectName: "vest.createResult"; active: root.resultAt === "create" }
             }
+
+            ColumnLayout { id: chainLinesUnderForm; visible: root.chainLinesShown && root.tab === "pay"; Layout.fillWidth: true; spacing: 0 }
 
             // The receipt of the last create: what was made, between whom, and the proof.
             Sheet {
@@ -7184,7 +7238,7 @@ Item {
                 Body {
                     text: root.isWalletSigner()
                         ? "Each token has its own account in your wallet folder. Add a token by its definition address so you can pay it out or receive it."
-                        : "Add a token by its definition address so it appears in Paying out and Receiving even at zero balance. " + Logic.NAMES_RECEIVE_ADDRESS_NOTE
+                        : "Add a token by its definition address so it appears under Paying out even at zero balance. " + Logic.NAMES_RECEIVE_ADDRESS_NOTE
                 }
                 Body {
                     visible: root.payTokens.length === 0
@@ -7815,7 +7869,7 @@ Item {
         }
     }
 
-    // Inline "Add token" sheet used from Settings, Paying out, and Receiving.
+    // Inline "Add token" sheet used from Settings, Paying out and a token schedule paying you.
     component AddTokenSheet: Sheet {
         id: ats
         readonly property var view: root.addTokenSheet && root.addTokenSheet.plan

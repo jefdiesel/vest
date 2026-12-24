@@ -205,6 +205,8 @@ ME_B58 = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2"
 ME_GUIDE = dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=[ME_B58]))
 ME_ON = dict(WALLET_ON, granted_accounts={"connected": True, "accounts": [{"account": "Public/" + ME_B58, "account_kind": "public"}]})
 ME_ACCOUNTS = {"ok": True, "accounts": [dict(ACCOUNTS["accounts"][0], base58=ME_B58, balance="29263768", balance_display="29,263,768 LEZ")]}
+# Whole LEZ, as the testnet has it (settings carry the profile's native decimals and Vest's id).
+ME_LEZ = dict(ME_GUIDE, network=dict(ME_GUIDE["network"], native_decimals=0))
 SMALL_CALL = dict(CLAIM_CALL, amount="161", amount_display="161 LEZ")
 
 
@@ -242,7 +244,25 @@ SCENARIOS = {
     "create-fee-note": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; scroll.start()", "page.contentY = 900"),
     "create-fee-note-390": ({"settings": DONE_GUIDE}, WALLET_ON, "root.width = 390; root.tab = 'pay'; scroll.start()"),
     "wallet-folder-create-sheet": ({"settings": WALLET_OPEN}, {"__missing": True}, "root.tab = 'pay'; scroll.start()",
-        "root.walletCreateSheet = { sheet: Logic.walletActionSheet('create', { kind: 'linear', amountDisplay: '25 LEZ', toLabel: 'bob', creator: '" + ME + "', feeLine: Logic.createFeeNote('wallet') }, root.names) }"),
+        "root.walletCreateSheet = { sheet: Logic.walletActionSheet('create', { kind: 'linear', amountDisplay: '25 LEZ', toLabel: 'bob', creator: '" + ME + "', feeLine: Logic.createFeeNote('wallet', root.lezFees, root.nativeDecimals) }, root.names) }"),
+    # Creating LEZ schedules: what it costs, and too little to be worth claiming or paying for.
+    "create-tiny": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; amountField.text = '25'; scroll.start()"),
+    "create-tiny-390": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 390; root.tab = 'pay'; amountField.text = '25'; scroll.start()"),
+    "create-worth": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; amountField.text = '9000000'; scroll.start()"),
+    "create-short": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; amountField.text = '29000000'; scroll.start()"),
+    "create-tiny-milestones": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; root.cKind = 'milestone'; root.cTranches = ['100', '200']; root.trancheCount = 2; root.trancheEdits += 1; scroll.start()"),
+    # The calendar open: in a 390 px Basecamp window Vest itself gets 289 px, and the field 205.
+    "create-calendar": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'", "startField.show(); page.contentY = 450; calendar.start()"),
+    "create-calendar-289": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 289; root.tab = 'pay'", "startField.show(); page.contentY = 850; calendar.start()"),
+    "create-calendar-390": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 390; root.tab = 'pay'", "startField.show(); page.contentY = 750; calendar.start()"),
+    "create-calendar-end-470": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 470; root.tab = 'pay'", "endField.show(); page.contentY = 550; calendar.start()"),
+    # Reading tokens and the chain comes and goes; Create must not move (`still` complains if it does).
+    "create-still": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; scroll.start()", "still.start()"),
+    "create-still-390": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 390; root.tab = 'pay'; scroll.start()", "still.start()"),
+    "create-updating-390": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.width = 390; root.tab = 'pay'", "root.tokenHoldingsLoaded = false; root.tokenHoldingsLoading = true"),
+    "create-updating": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'", "root.tokenHoldingsLoading = true"),
+    "pay-chain-lines": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "root.tab = 'pay'; scroll.start()", "root.scanProblem = 'no answer'"),
+    "claimable-chain-lines": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON, "", "root.scanProblem = 'no answer'"),
     "claim-approval-pending": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                                {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": [],
                                 "propose_call": {"request": "cd" * 16, "kind": "call", "state": "pending"},
@@ -488,6 +508,53 @@ BRIDGE = r"""
             var a = answers[method]
             // Basecamp may hand the module's JSON text encoded once more.
             return a === undefined ? JSON.stringify(JSON.stringify({ ok: false, error: "no answer in this scenario" })) : JSON.stringify(JSON.stringify(a))
+        }
+    }
+    function renderFind(item, name) {
+        if (item.objectName === name) return item
+        for (var i = 0; i < item.children.length; i++) { var hit = renderFind(item.children[i], name); if (hit) return hit }
+        return null
+    }
+    // Complains when any visible part of an open calendar is outside the window's width, or its
+    // Hours and Minutes boxes don't line up.
+    function renderOutside(item) {
+        if (!item.visible) return ""
+        var x = item.mapToItem(root, 0, 0).x
+        if (item.width > 0 && (x < 0 || x + item.width > root.width)) return (item.text || String(item)) + " at " + x + ".." + (x + item.width)
+        for (var i = 0; i < item.children.length; i++) { var hit = renderOutside(item.children[i]); if (hit) return hit }
+        return ""
+    }
+    Timer {
+        id: calendar; interval: 300
+        onTriggered: {
+            var open = startField.open ? startField : endField
+            var out = renderOutside(open)
+            if (out) console.warn("Calendar outside the window: " + out)
+            var h = renderFind(open, "dateTime.hours"), m = renderFind(open, "dateTime.minutes")
+            if (h && m && Math.abs(h.x - m.x) > 0.5) console.warn("Hours at " + h.x + ", Minutes at " + m.x)
+        }
+    }
+    Timer {
+        id: still; interval: 120; repeat: true
+        property int step: 0
+        property real y0: 0
+        readonly property var states: [
+            ["tokens being read again", function() { root.tokenHoldingsLoading = true }],
+            ["tokens read", function() { root.tokenHoldingsLoading = false }],
+            ["first read of tokens", function() { root.tokenHoldingsLoaded = false; root.tokenHoldingsLoading = true }],
+            ["first read done", function() { root.tokenHoldingsLoaded = true; root.tokenHoldingsLoading = false }],
+            ["chain being read", function() { root.scan = { ok: true, from_block: 38700, to_block: 40699, tip: 45883, done: false } }],
+            ["chain problem", function() { root.scanProblem = "no answer" }],
+            ["list still loading", function() { root.scanProblem = ""; root.listQuietLine = "Still loading your schedules…" }],
+            ["all quiet", function() { root.listQuietLine = ""; root.scan = { ok: true, tip: 45883, done: true } }]
+        ]
+        onTriggered: {
+            var y = renderFind(root, "vest.createButton").mapToItem(column, 0, 0).y
+            if (step === 0) y0 = y
+            else if (Math.abs(y - y0) > 0.5) console.warn("Create moved by " + (y - y0) + " px: " + states[step - 1][0])
+            if (step === states.length) { stop(); return }
+            states[step][1]()
+            step += 1
         }
     }
     Timer { id: later; interval: 400; onTriggered: root.confirmClaim() }

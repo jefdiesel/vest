@@ -2622,6 +2622,8 @@ export const MEASURED_TOKEN_CREATE_FEE = "1521856"
 export const MEASURED_TOKEN_CREATE_RESERVE = "1925000"
 export const MEASURED_TOKEN_CREATE_SPONSOR_RESERVE = "1995000"
 export const MEASURED_NATIVE_CREATE_FEE = "734968"
+export const MEASURED_NATIVE_CREATE_CLIFF_FEE = "737688"
+export const MEASURED_NATIVE_CREATE_MILESTONE_FEE = "754120"
 export const MEASURED_NATIVE_CREATE_RESERVE = "941000"
 
 /// Native LEZ sponsor deposit in base units (always native decimals, never the paid token's
@@ -3843,10 +3845,91 @@ export function createAllowed(canCall, tokenProblem, assetMode, tokenRefusal) {
     return !!canCall && String(tokenProblem || "") === "" && (assetMode !== "custom" || String(tokenRefusal || "") === "")
 }
 
-/// Said before Create is pressed. No figure: the module has no fee estimate for a new schedule.
-export function createFeeNote(signer) {
-    return "There is also a network fee, paid in LEZ on top of the amount."
-        + (signer === "names" ? " Names Wallet shows it before anything is sent." : "")
+/// The network and Vest program the measured fees in this file were read on: no figure from them
+/// is shown anywhere else.
+export const MEASURED_ON = { chain_id: "0404040404040404040404040404040404040404040404040404040404040404", program: "Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE" }
+
+/// The network and Vest program a fee was read on, as one key ("" when not known).
+export function feeKey(network) {
+    var n = network || {}
+    return n.chain_id && n.program ? String(n.chain_id).toLowerCase() + "/" + String(n.program) : ""
+}
+
+/// `seen` (`{ key, claim, create: { <kind>: fee } }`, fees read this session) with one more fee.
+/// Fees from another network or program are dropped.
+export function rememberFee(seen, network, what, kind, fee) {
+    var key = feeKey(network), f = String(fee === null || fee === undefined ? "" : fee).trim()
+    if (key === "" || !/^\d+$/.test(f) || !above(f, "0")) return seen
+    var old = seen && seen.key === key ? seen : { key: key, claim: "", create: {} }
+    if (what === "claim") return { key: key, claim: f, create: old.create }
+    var create = Object.assign({}, old.create)
+    create[kind] = f
+    return { key: key, claim: old.claim, create: create }
+}
+
+/// The fee of one public LEZ claim, from a claim check's `summary`, or "" when it says nothing
+/// about a new schedule's (a token, an earlier Vest program, a refused or unread claim).
+export function claimFeeSeen(s, summary) {
+    var m = summary || {}
+    if (isEarlier(s) || m.is_token !== false || !m.fee_simulated || m.revert_reason || !above(m.claimable || "0", "0")) return ""
+    return String(m.estimated_fee || "")
+}
+
+/// What creating a LEZ schedule of `kind` and claiming from it cost: `{ create, createSeen, claim,
+/// claimSeen }`. `…Seen` is true for a fee read this session; otherwise it is the measured one, on
+/// the network it was measured on, or "".
+export function lezScheduleFees(kind, network, seen) {
+    var key = feeKey(network)
+    var mine = seen && key !== "" && seen.key === key ? seen : { claim: "", create: {} }
+    var measured = key !== "" && key === feeKey(MEASURED_ON)
+    var create = mine.create[kind] || ""
+    return {
+        create: create !== "" ? create : !measured ? ""
+            : kind === "milestone" ? MEASURED_NATIVE_CREATE_MILESTONE_FEE
+            : kind === "cliff-linear" ? MEASURED_NATIVE_CREATE_CLIFF_FEE : MEASURED_NATIVE_CREATE_FEE,
+        createSeen: create !== "",
+        claim: mine.claim !== "" ? mine.claim : measured ? MEASURED_PUBLIC_CLAIM_FEE : "",
+        claimSeen: mine.claim !== ""
+    }
+}
+
+/// The network fee, said before Create is pressed. `fees` (`lezScheduleFees`) only for LEZ; without
+/// it, or without a figure for this network, words only.
+export function createFeeNote(signer, fees, decimals) {
+    var f = fees || {}
+    var names = signer === "names"
+    if (!f.create)
+        return "There is also a network fee, paid in LEZ on top of the amount."
+            + (names ? " Names Wallet shows it before anything is sent." : "")
+    return "Creating also costs a network fee on top of the amount: about " + lezText(f.create, decimals)
+        + (f.createSeen ? " last time." : " when last measured.")
+        + (names ? " Names Wallet shows the exact fee before anything is sent." : "")
+}
+
+/// The whole LEZ amount typed on the form, in base units; "" while any of it is empty or invalid.
+export function typedLezAmount(kind, amountText, tranches, decimals) {
+    if (kind !== "milestone") return toBase(amountText, decimals)
+    var parts = (tranches || []).map(function(t) { return toBase(t, decimals) })
+    return parts.length === 0 || parts.indexOf("") >= 0 ? "" : sumAmounts(parts)
+}
+
+/// The warning when a LEZ schedule of `amount` is less than one claim from it costs, or "".
+export function createClaimWarning(amount, fees, decimals) {
+    var a = String(amount || ""), f = fees || {}
+    if (a === "" || !f.claim || !above(f.claim, a)) return ""
+    return "Claiming costs them about " + lezText(f.claim, decimals) + " each time" + (f.claimSeen ? "" : " (when last measured)")
+        + ", more than the " + lezText(a, decimals) + " you're giving. They would pay more than they get."
+}
+
+/// The warning when the paying account's `balance` can't cover `amount` and the network fee, or "".
+export function createFundsWarning(amount, balance, fees, decimals) {
+    var a = String(amount || ""), b = balance === null || balance === undefined ? "" : String(balance).trim()
+    if (a === "" || !/^\d+$/.test(b)) return ""
+    var holds = "The paying account holds " + lezText(b, decimals)
+    if (atLeast(a, b)) return holds + ". That doesn't cover " + lezText(a, decimals) + " and the network fee."
+    if (fees && fees.create && above(sumAmounts([a, fees.create]), b))
+        return holds + ". That probably won't cover " + lezText(a, decimals) + " and the network fee."
+    return ""
 }
 
 /// C11: the line above Create when it can't go ahead because the typed token was refused ("" when

@@ -8264,11 +8264,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // Create: words only, and Names Wallet is named only when it is the one asked.
   const createAt = qml.indexOf('objectName: "vest.createButton"');
   const noteAt = qml.indexOf('objectName: "vest.createFeeNote"');
-  check("The network fee is said right above Create, without a figure", [
+  check("The network fee is said right above Create, without a figure where none is known", [
     L.createFeeNote("names"), L.createFeeNote("wallet"),
-    noteAt > 0 && noteAt < createAt && createAt - noteAt < 400,
-    qml.includes("text: Logic.createFeeNote(root.activeSigner)"),
-    qml.includes('tokenFeeCheck.line : Logic.createFeeNote("wallet")'),
+    noteAt > 0 && noteAt < createAt && createAt - noteAt < 1200,
+    qml.includes("text: Logic.createFeeNote(root.activeSigner, root.lezFees, root.nativeDecimals)"),
+    qml.includes('tokenFeeCheck.line : Logic.createFeeNote("wallet", root.lezFees, root.nativeDecimals)'),
   ], [
     "There is also a network fee, paid in LEZ on top of the amount. Names Wallet shows it before anything is sent.",
     "There is also a network fee, paid in LEZ on top of the amount.", true, true, true,
@@ -8277,4 +8277,79 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     qml.split("toUnlock: Logic.stillToUnlock(s)").length - 1,
     ["claim-fee-over", "claim-fee-over-390", "claim-fee-under", "create-fee-note", "create-fee-note-390", "wallet-folder-create-sheet"].every(n => renderPy.includes('"' + n + '"')),
   ], [2, true]);
+}
+
+// ── Paying out LEZ: what creating costs, amounts not worth claiming, and a form that stays still ──
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const profile = JSON.parse(readFileSync(new URL("./module/core/network/lez-testnet.json", import.meta.url), "utf8"));
+  const net = { chain_id: profile.channel_id, program: profile.programs.vesting.id };
+  const other = { chain_id: "11".repeat(32), program: net.program };
+  check("Measured fees belong to the built-in testnet profile's chain and Vest program", L.MEASURED_ON, net);
+
+  const at = (kind, network, seen) => L.lezScheduleFees(kind, network, seen);
+  check("Measured fees by kind, and only where they were measured", [
+    at("linear", net).create, at("cliff-linear", net).create, at("milestone", net).create, at("linear", net).claim,
+    at("linear", other), at("linear", { chain_id: net.chain_id, program: "Other" }).create, at("linear", null).claim,
+  ], ["734968", "737688", "754120", "500000", { create: "", createSeen: false, claim: "", claimSeen: false }, "", ""]);
+
+  let seen = L.rememberFee(null, net, "claim", "", "473368");
+  seen = L.rememberFee(seen, net, "create", "linear", "703976");
+  check("A fee read this session is used first, for its own kind and network", [
+    at("linear", net, seen), at("milestone", net, seen).create, at("linear", other, seen).claim,
+    at("linear", other, L.rememberFee(seen, other, "claim", "", "9")), L.rememberFee(seen, net, "claim", "", "") === seen, L.rememberFee(seen, net, "claim", "", "0") === seen, L.rememberFee(null, {}, "claim", "", "5"),
+  ], [
+    { create: "703976", createSeen: true, claim: "473368", claimSeen: true }, "754120", "",
+    { create: "", createSeen: false, claim: "9", claimSeen: true }, true, true, null,
+  ]);
+  const sum = { claimable: "161", is_token: false, fee_simulated: true, estimated_fee: "473368" };
+  check("Only a public LEZ claim of the current Vest says what claiming costs", [
+    L.claimFeeSeen({ id: 1 }, sum), L.claimFeeSeen({ id: 1, earlier: true }, sum), L.claimFeeSeen({}, { ...sum, is_token: true }),
+    L.claimFeeSeen({}, { ...sum, fee_simulated: false }), L.claimFeeSeen({}, { ...sum, revert_reason: "x" }), L.claimFeeSeen({}, null),
+  ], ["473368", "", "", "", "", ""]);
+
+  const M = at("linear", net), S = at("linear", net, seen), NONE = at("linear", other);
+  check("The fee note says where its figure comes from", [
+    L.createFeeNote("names", M, 0), L.createFeeNote("wallet", M, 0), L.createFeeNote("names", S, 0), L.createFeeNote("names", NONE, 0), L.createFeeNote("names", null, 0),
+  ], [
+    "Creating also costs a network fee on top of the amount: about 734,968 LEZ when last measured. Names Wallet shows the exact fee before anything is sent.",
+    "Creating also costs a network fee on top of the amount: about 734,968 LEZ when last measured.",
+    "Creating also costs a network fee on top of the amount: about 703,976 LEZ last time. Names Wallet shows the exact fee before anything is sent.",
+    "There is also a network fee, paid in LEZ on top of the amount. Names Wallet shows it before anything is sent.",
+    "There is also a network fee, paid in LEZ on top of the amount. Names Wallet shows it before anything is sent.",
+  ]);
+  check("An amount smaller than one claim's fee is warned about", [
+    L.createClaimWarning("25", M, 0), L.createClaimWarning("25", S, 0), L.createClaimWarning("500000", M, 0), L.createClaimWarning("473367", S, 0) !== "",
+    L.createClaimWarning("473368", S, 0), L.createClaimWarning("", M, 0), L.createClaimWarning("25", NONE, 0), L.createClaimWarning("25", null, 0),
+  ], [
+    "Claiming costs them about 500,000 LEZ each time (when last measured), more than the 25 LEZ you're giving. They would pay more than they get.",
+    "Claiming costs them about 473,368 LEZ each time, more than the 25 LEZ you're giving. They would pay more than they get.",
+    "", true, "", "", "", "",
+  ]);
+  check("The typed amount: nothing while empty or invalid, milestones added up once all are filled", [
+    L.typedLezAmount("linear", "1,000", [], 0), L.typedLezAmount("linear", "", [], 0), L.typedLezAmount("linear", "1.5", [], 0), L.typedLezAmount("linear", "0", [], 0),
+    L.typedLezAmount("milestone", "9", ["100", "200"], 0), L.typedLezAmount("milestone", "9", ["100", ""], 0), L.typedLezAmount("milestone", "9", [""], 0),
+  ], ["1000", "", "", "", "300", "", ""]);
+  check("A balance that can't cover amount and fee: certain, probable, fine, or unknown", [
+    L.createFundsWarning("1000", "1000", NONE, 0), L.createFundsWarning("1000", "735967", M, 0), L.createFundsWarning("1000", "735968", M, 0),
+    L.createFundsWarning("1000", "1001", NONE, 0), L.createFundsWarning("1000", null, M, 0), L.createFundsWarning("", "0", M, 0),
+  ], [
+    "The paying account holds 1,000 LEZ. That doesn't cover 1,000 LEZ and the network fee.",
+    "The paying account holds 735,967 LEZ. That probably won't cover 1,000 LEZ and the network fee.", "", "", "", "",
+  ]);
+  const button = qml.slice(qml.indexOf('objectName: "vest.createButton"'), qml.indexOf('objectName: "vest.createPendingSendNote"'));
+  check("The warnings don't touch the Create button", [button.includes("enabled: root.createAllowed\n"), button.includes("Warning"), /createAllowed:[\s\S]{0,700}Warning/.test(qml)], [true, false, false]);
+}
+
+// ── The calendar in a narrow window, and Settings' tab names ───────────────────────────────
+{
+  const dtf = readFileSync(new URL("./qml/kit/DateTimeField.qml", import.meta.url), "utf8");
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  check("DateTimeField: the calendar is never wider than its room, and the time boxes share one label width", [
+    dtf.includes("width: Math.max(field.width, Math.min(look.px(300), field.room))"),
+    dtf.split("Layout.preferredWidth: panel.labelWidth").length - 1,
+    qml.split("room: dateFields.width").length - 1,
+    /endField;[^\n]*panelRight: true/.test(qml),
+  ], [true, 2, 3, true]);
+  check("Settings names only tabs the menu has", [qml.includes("Paying out and Receiving"), L.MENU.some(m => m.label === "Paying out")], [false, true]);
 }

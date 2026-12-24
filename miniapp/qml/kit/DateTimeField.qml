@@ -12,6 +12,8 @@ Item {
     property string hint: ""
     property real ms: -1                 // epoch ms, or -1 for empty (two-way)
     property bool open: false
+    property real room: 0                // the width the panel may take when the field is narrower
+    property bool panelRight: false      // the panel ends at the field's right edge (a last column)
     signal changed()
 
     implicitHeight: box.height + (open ? panel.height + 4 : 0)
@@ -114,13 +116,15 @@ Item {
         visible: field.open
         z: 10
         anchors { top: box.bottom; topMargin: 4 }
-        x: 0
-        width: Math.max(field.width, look.px(300))
+        width: Math.max(field.width, Math.min(look.px(300), field.room))
+        x: field.panelRight ? field.width - width : 0
+        readonly property bool narrow: width < look.px(260)
         height: inner.implicitHeight + 24
         radius: 8
         color: look.card
         border.width: 1
         border.color: look.line
+        readonly property real labelWidth: Math.ceil(Math.max(hoursLabel.implicitWidth, minutesLabel.implicitWidth))
         focus: true
         Keys.onEscapePressed: field.close()
 
@@ -143,18 +147,18 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                Link { look: field.look; text: "‹"; font.pixelSize: look.px(20); onPressed: field.shiftMonth(-1) }
+                Link { look: field.look; text: "‹"; font.pixelSize: look.px(20); Layout.preferredWidth: look.px(32); onPressed: field.shiftMonth(-1) }
                 Text {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
                     textFormat: Text.PlainText
-                    text: field.monthName(panel.month) + " " + panel.year
+                    text: (panel.narrow ? field.monthName(panel.month).slice(0, 3) : field.monthName(panel.month)) + " " + panel.year
                     color: look.ink
                     font.family: look.sans
                     font.pixelSize: look.px(16)
                     font.weight: Font.DemiBold
                 }
-                Link { look: field.look; text: "›"; font.pixelSize: look.px(20); onPressed: field.shiftMonth(1) }
+                Link { look: field.look; text: "›"; font.pixelSize: look.px(20); Layout.preferredWidth: look.px(32); horizontalAlignment: Text.AlignRight; onPressed: field.shiftMonth(1) }
             }
 
             RowLayout {
@@ -167,7 +171,7 @@ Item {
                         Layout.preferredWidth: 1
                         horizontalAlignment: Text.AlignHCenter
                         textFormat: Text.PlainText
-                        text: modelData
+                        text: panel.narrow ? modelData.slice(0, 2) : modelData
                         color: look.dim
                         font.family: look.sans
                         font.pixelSize: look.px(12)
@@ -217,17 +221,17 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                Text { textFormat: Text.PlainText; text: "Hours"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14) }
+                Text { id: hoursLabel; Layout.preferredWidth: panel.labelWidth; textFormat: Text.PlainText; text: "Hours"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14) }
                 Link { look: field.look; text: "−"; onPressed: field.bumpHour(-1) }
-                Field { id: hourInput; look: field.look; Layout.preferredWidth: look.px(44); onAccepted: field.setHour(text) }
+                Field { id: hourInput; objectName: "dateTime.hours"; look: field.look; Layout.preferredWidth: look.px(44); onAccepted: field.setHour(text) }
                 Link { look: field.look; text: "+"; onPressed: field.bumpHour(1) }
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                Text { textFormat: Text.PlainText; text: "Minutes"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14) }
+                Text { id: minutesLabel; Layout.preferredWidth: panel.labelWidth; textFormat: Text.PlainText; text: "Minutes"; color: look.dim; font.family: look.sans; font.pixelSize: look.px(14) }
                 Link { look: field.look; text: "−"; onPressed: field.bumpMinute(-5) }
-                Field { id: minuteInput; look: field.look; Layout.preferredWidth: look.px(44); onAccepted: field.setMinute(text) }
+                Field { id: minuteInput; objectName: "dateTime.minutes"; look: field.look; Layout.preferredWidth: look.px(44); onAccepted: field.setMinute(text) }
                 Link { look: field.look; text: "+"; onPressed: field.bumpMinute(5) }
             }
 
