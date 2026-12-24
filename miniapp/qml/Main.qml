@@ -3167,13 +3167,15 @@ Item {
                     if (v.request) wallet.withdraw(v.request, function() {}, function() {})
                     return
                 }
-                var parsed = Logic.privateFeeText(chk, root.nativeDecimals)
+                var parsed = Logic.privateFeeText(chk, root.nativeDecimals, {
+                    amount: root.confirm.amount, isToken: root.confirm.isToken, toUnlock: root.confirm.toUnlock
+                })
                 root.confirm = Object.assign({}, root.confirm, {
                     checkingFee: false,
                     checkResult: chk,
                     feeText: parsed.fee,
                     disclosure: chk.disclosure || root.confirm.disclosure,
-                    fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+                    fee: { ok: parsed.ok, message: parsed.status, action: parsed.action, alarm: parsed.alarm === true }
                 })
                 if (!chk.covered || (v.quote && v.quote.refused)) {
                     if (v.request) wallet.withdraw(v.request, function() {}, function() {})
@@ -4115,6 +4117,7 @@ Item {
                         setupJustDone: namesJustDone,
                         vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
+                        toUnlock: Logic.stillToUnlock(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: amtDisp,
                         destAccount: dest, to: to, approveAs: to !== "" ? payer : "",
                         feePayer: payer,
@@ -4124,7 +4127,7 @@ Item {
             call("pre_claim_summary", [Logic.scheduleArg(s), payerArg], function(q) {
                 if (feeGen !== root.publicFeeGen || !root.confirm || root.confirm.isPrivate || root.confirm.walletSigner || root.confirm.needsHolding) return
                 var payerLabel = Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)
-                var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals)
+                var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals, root.confirm.toUnlock)
                 root.confirm = Object.assign({}, root.confirm, {
                     feeText: parsed.fee,
                     fee: { ok: true, message: parsed.status, alarm: parsed.alarm }
@@ -4175,6 +4178,7 @@ Item {
                 id: String(s.id),
                 isPrivate: true,
                 isToken: isToken,
+                toUnlock: Logic.stillToUnlock(s),
                 vestsOverTime: Logic.vestsOverTime(s),
                 amount: r.amount || "",
                 amountDisplay: privAmtDisp,
@@ -4791,7 +4795,7 @@ Item {
                     toLabel: toLabel,
                     creator: creatorId,
                     sponsorLine: spLine,
-                    feeLine: isTok && tokenFeeCheck ? tokenFeeCheck.line : "",
+                    feeLine: isTok && tokenFeeCheck ? tokenFeeCheck.line : Logic.createFeeNote("wallet"),
                     feeOk: isTok && tokenFeeCheck ? tokenFeeCheck.ok : true
                 }, root.names)
             }
@@ -6721,6 +6725,11 @@ Item {
                             : root.cCreator !== ""
                                 ? "Names Wallet opens with the schedule. Approve from " + Logic.labelled(root.cCreator, root.names) + " there, then come back here."
                                 : "Names Wallet opens with the schedule. Approve there, then come back here."
+                }
+                Body {
+                    objectName: "vest.createFeeNote"
+                    visible: root.createAllowed && root.walletCreateSheet === null
+                    text: Logic.createFeeNote(root.activeSigner)
                 }
                 Action {
                     objectName: "vest.createButton"

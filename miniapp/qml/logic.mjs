@@ -752,6 +752,35 @@ export function privateProofMinutes(isToken) {
 /// (docs/live/testnet-041-20261206.md: 466,192 LEZ linear, 457,832 LEZ milestone — about 500,000).
 export const MEASURED_PUBLIC_CLAIM_FEE = "500000"
 
+/// What `s` still has to unlock, in base units: "0" when nothing more will (also once cancelled),
+/// or "" when unknown.
+export function stillToUnlock(s) {
+    if (!s) return ""
+    if (claimTakesTheRest(s)) return "0"
+    var l = s.locked !== undefined && s.locked !== null ? String(s.locked).trim() : ""
+    return /^\d+$/.test(l) ? l : ""
+}
+
+/// The warning when a LEZ claim's fee is more than the claim itself, with what to do about it; ""
+/// otherwise. `fee`, `claim` and `toUnlock` (see `stillToUnlock`) are base units. Token claims
+/// (`isToken` anything but false) aren't compared: their fee is in LEZ and the claim isn't.
+/// A warning only, never a refusal: a sheet whose claim can go ahead adds `STILL_CLAIM`.
+export function feeOverClaimLine(fee, claim, isToken, toUnlock, decimals) {
+    var f = String(fee === null || fee === undefined ? "" : fee).trim()
+    var c = String(claim === null || claim === undefined ? "" : claim).trim()
+    if (isToken !== false || !/^\d+$/.test(f) || !/^\d+$/.test(c) || !above(c, "0") || !above(f, c)) return ""
+    var line = "The fee is more than this claim: you'd pay about " + lezText(f, decimals) + " to receive " + lezText(c, decimals) + "."
+    var more = String(toUnlock === null || toUnlock === undefined ? "" : toUnlock).trim()
+    if (/^\d+$/.test(more)) {
+        var left = sumAmounts([c, more])
+        if (!above(more, "0")) line += " Nothing more will unlock in this schedule."
+        else if (atLeast(left, f)) line += " If you wait until more has unlocked, one fee covers a bigger claim."
+        else line += " Even everything left in this schedule (" + lezText(left, decimals) + ") is less than the fee."
+    }
+    return line
+}
+const STILL_CLAIM = " You can still claim."
+
 /// Extra explanation lines under Network fee on the private-claim sheet: why the fee is fixed per
 /// proof, what will be left in the paying account, and a warning when a public claim is cheaper.
 /// `opts`: `{ isToken, claimAmount, payer, names, decimals }`.
@@ -774,7 +803,8 @@ export function privateFeeNotes(check, opts) {
     }
     var smaller = ""
     var claimAmt = o.claimAmount !== null && o.claimAmount !== undefined ? String(o.claimAmount).trim() : ""
-    if (!isTok && /^\d+$/.test(claimAmt) && above(claimAmt, "0") && above(feeAbout, claimAmt)) {
+    // Only when a public claim is both cheaper than this one and worth it: its fee under the claim.
+    if (!isTok && /^\d+$/.test(claimAmt) && above(feeAbout, claimAmt) && above(claimAmt, MEASURED_PUBLIC_CLAIM_FEE)) {
         smaller = "For a claim this small, claiming publicly is cheaper."
     }
     return { explain: explain, leaves: leaves, smaller: smaller }
@@ -812,8 +842,10 @@ export function privateRefusalText(code) {
     return "Names Wallet refused this claim. Nothing was sent."
 }
 
-/// Format `private_claim_check`'s reply for the confirmation sheet: `{fee, status, ok, action}`.
-export function privateFeeText(check, decimals) {
+/// Format `private_claim_check`'s reply for the confirmation sheet: `{fee, status, ok, action}`,
+/// plus `alarm: true` when the fee is more than the claim (the claim stays possible).
+/// `claim`: `{ amount, isToken, toUnlock }`, for that comparison.
+export function privateFeeText(check, decimals, claim) {
     if (!check) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
     var about = check.fee_about_display || (check.fee_about ? lezText(check.fee_about, decimals) : "")
     var atMost = check.fee_at_most_display || (check.fee_at_most ? lezText(check.fee_at_most, decimals) : "")
@@ -824,7 +856,10 @@ export function privateFeeText(check, decimals) {
         var rev = check.action || ("The network would refuse this claim" + (check.revert_reason ? ": " + clean(check.revert_reason) : "") + ". Nothing was sent.")
         return { fee: feeLine, status: rev, ok: false, action: rev }
     }
+    var cl = claim || {}
+    var over = feeOverClaimLine(check.fee_about, cl.amount, cl.isToken, cl.toUnlock, decimals)
     if (check.covered === true) {
+        if (over !== "") return { fee: feeLine, status: over + STILL_CLAIM, ok: true, action: "", alarm: true }
         var have = check.available_display || (check.available ? lezText(check.available, decimals) : "")
         var res = check.reserve_display || (check.reserve ? lezText(check.reserve, decimals) : "")
         var okLine = "Fee check: ok" + (have ? " (holds " + have + (res ? "; reserves " + res : "") + ")" : "")
@@ -836,7 +871,7 @@ export function privateFeeText(check, decimals) {
     }
     var shortDisp = check.short_by_display || (check.short_by && above(check.short_by, "0") ? lezText(check.short_by, decimals) : "")
     var shortMsg = check.action || (shortDisp ? "Not enough LEZ for the fee: add at least " + shortDisp + ", then Check claim again." : privateRefusalText(check.refusal || "fee_short"))
-    return { fee: feeLine, status: shortMsg, ok: false, action: shortMsg }
+    return { fee: feeLine, status: over !== "" ? shortMsg + " " + over : shortMsg, ok: false, action: shortMsg }
 }
 
 /// Whether an open private-claim request can still be withdrawn (pending, or running before submit).
@@ -1864,8 +1899,9 @@ export const NAMES_PUBLIC_FEE_FALLBACK = "Couldn't estimate the fee just now. Na
 /// - Words the fee check with `"holds <have>; Names Wallet may hold more than the fee while the
 ///   call runs"`, and never prints `"ok"` unless the balance covers at least the reserve Vest
 ///   itself computes.
+/// - Says so instead when the fee is more than the LEZ claimed (`toUnlock`: see `stillToUnlock`).
 /// - Always returns `ok: true` so the sheet never blocks on the estimate (Names Wallet decides).
-export function namesPublicFee(summary, account, decimals) {
+export function namesPublicFee(summary, account, decimals, toUnlock) {
     if (!summary || !summary.fee_simulated) {
         return { fee: NAMES_PUBLIC_FEE_FALLBACK, status: "", ok: true, alarm: false }
     }
@@ -1878,6 +1914,7 @@ export function namesPublicFee(summary, account, decimals) {
     if (!above(summary.claimable || "0", "0")) {
         return { fee: feeLine, status: "Nothing is claimable right now.", ok: true, alarm: true }
     }
+    var over = feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, toUnlock, decimals)
     var haveRaw = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available).trim() : ""
     var haveDisp = summary.fee_available_display || (haveRaw !== "" && /^\d+$/.test(haveRaw) ? lezText(haveRaw, decimals) : "")
     var needRaw = String(summary.fee_needed || summary.fee_reserve || "").trim()
@@ -1889,8 +1926,9 @@ export function namesPublicFee(summary, account, decimals) {
         var msg = shortDisp !== ""
             ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
             : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
-        return { fee: feeLine, status: msg, ok: true, alarm: true }
+        return { fee: feeLine, status: over !== "" ? msg + " " + over : msg, ok: true, alarm: true }
     }
+    if (over !== "") return { fee: feeLine, status: over + STILL_CLAIM, ok: true, alarm: true }
     var coversReserve = summary.fee_covered === true && reserveKnown && (haveRaw === "" || (/^\d+$/.test(haveRaw) && atLeast(haveRaw, needRaw)))
     if (haveDisp !== "") {
         var detail = "holds " + haveDisp + "; Names Wallet may hold more than the fee while the call runs"
@@ -3805,6 +3843,12 @@ export function createAllowed(canCall, tokenProblem, assetMode, tokenRefusal) {
     return !!canCall && String(tokenProblem || "") === "" && (assetMode !== "custom" || String(tokenRefusal || "") === "")
 }
 
+/// Said before Create is pressed. No figure: the module has no fee estimate for a new schedule.
+export function createFeeNote(signer) {
+    return "There is also a network fee, paid in LEZ on top of the amount."
+        + (signer === "names" ? " Names Wallet shows it before anything is sent." : "")
+}
+
 /// C11: the line above Create when it can't go ahead because the typed token was refused ("" when
 /// it can).
 export function createRefusedLine(assetMode, tokenRefusal) {
@@ -4436,7 +4480,8 @@ export function needsSignerLine(action) {
 /// Format `pre_claim_summary` for a wallet-folder public claim confirmation sheet.
 /// LEZ execution and storage base fees can move between quote time and block inclusion, so a
 /// simulated fee states the fee at current head plus the upper reserve bound in plain words.
-export function walletPublicFee(summary, decimals) {
+/// `alarm: true` when the fee is more than the LEZ claimed (`toUnlock`: see `stillToUnlock`).
+export function walletPublicFee(summary, decimals, toUnlock) {
     if (!summary) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
     var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
     var resDisp = summary.fee_reserve_display || (summary.fee_reserve ? lezText(summary.fee_reserve, decimals) : "")
@@ -4452,6 +4497,7 @@ export function walletPublicFee(summary, decimals) {
     if (!above(summary.claimable || "0", "0")) {
         return { fee: feeText, status: "Nothing is claimable right now.", ok: false, action: "" }
     }
+    var over = summary.fee_simulated ? feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, toUnlock, decimals) : ""
     if (summary.fee_simulated && summary.fee_covered === false) {
         var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
         var haveDisp = summary.fee_available_display || (summary.fee_available ? lezText(summary.fee_available, decimals) : "")
@@ -4459,8 +4505,9 @@ export function walletPublicFee(summary, decimals) {
         var msg = shortDisp !== ""
             ? "Not enough LEZ for the fee: add at least " + shortDisp + (haveDisp !== "" ? " (holds " + haveDisp + "; needs " + needDisp + ")" : "") + ", then Check claim again."
             : "Not enough LEZ in the paying account to cover the fee. Nothing was sent."
-        return { fee: feeText, status: msg, ok: false, action: msg }
+        return { fee: feeText, status: over !== "" ? msg + " " + over : msg, ok: false, action: msg }
     }
+    if (over !== "") return { fee: feeText, status: over + STILL_CLAIM, ok: true, action: "", alarm: true }
     var okLine = summary.fee_simulated ? "Fee check: ok" + (summary.fee_available_display ? " (holds " + summary.fee_available_display + ")" : "") : ""
     return { fee: feeText, status: okLine, ok: true, action: "" }
 }
@@ -4479,7 +4526,7 @@ export function txFeeSuffix(res, decimals) {
 
 /// Convert `pre_claim_summary` for a wallet-folder private claim into `{ check, parsed, disclosure }`,
 /// reusing `privateFeeText` so the gas check and exact shortfall match Names Wallet's wording.
-export function walletPrivateCheck(summary, decimals, names) {
+export function walletPrivateCheck(summary, decimals, names, toUnlock) {
     if (!summary) {
         return {
             check: null,
@@ -4537,7 +4584,9 @@ export function walletPrivateCheck(summary, decimals, names) {
     }
     return {
         check: check,
-        parsed: privateFeeText(check, decimals),
+        parsed: privateFeeText(check, decimals, {
+            amount: summary.claimable, isToken: summary.fee_simulated ? summary.is_token : undefined, toUnlock: toUnlock
+        }),
         disclosure: String(summary.disclosure || "")
     }
 }
@@ -6426,6 +6475,7 @@ export function walletPublicConfirmBeforeFee(s, sum, opts) {
         setupJustDone: o.setupJustDone || null,
         vestsOverTime: vestsOverTime(sched),
         allClaimed: claimTakesTheRest(sched),
+        toUnlock: stillToUnlock(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
         amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
@@ -6456,13 +6506,13 @@ export function walletPublicConfirmAfterFee(prev, reply, decimals, fallbackBenef
         })
     }
     var sum = reply.summary
-    var parsed = walletPublicFee(sum, decimals)
+    var parsed = walletPublicFee(sum, decimals, prev.toUnlock)
     return Object.assign({}, prev, {
         checkingFee: false,
         amount: sum.claimable || prev.amount || "",
         amountDisplay: trimModuleDisplayAmount(sum.claimable_display || prev.amountDisplay || "", sum.decimals),
         feeText: parsed.fee,
-        fee: { ok: parsed.ok, message: parsed.status, action: parsed.action }
+        fee: { ok: parsed.ok, message: parsed.status, action: parsed.action, alarm: parsed.alarm === true }
     })
 }
 
@@ -6541,6 +6591,7 @@ export function walletPrivateConfirmBeforeFee(s, sum, privateAccount) {
         isToken: sm.is_token === true || !isNative(sched.token),
         vestsOverTime: vestsOverTime(sched),
         allClaimed: claimTakesTheRest(sched),
+        toUnlock: stillToUnlock(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
         amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
@@ -6577,7 +6628,7 @@ export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallb
         })
     }
     var sum = reply.summary
-    var checked = walletPrivateCheck(sum, decimals, names)
+    var checked = walletPrivateCheck(sum, decimals, names, prev.toUnlock)
     return Object.assign({}, prev, {
         checkingFee: false,
         quoteChecked: true,
@@ -6586,7 +6637,7 @@ export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallb
         amountDisplay: trimModuleDisplayAmount(sum.claimable_display || prev.amountDisplay || "", sum.decimals),
         disclosure: checked.disclosure || prev.disclosure || "",
         feeText: checked.parsed.fee,
-        fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action }
+        fee: { ok: checked.parsed.ok, message: checked.parsed.status, action: checked.parsed.action, alarm: checked.parsed.alarm === true }
     })
 }
 

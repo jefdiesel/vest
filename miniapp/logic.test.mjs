@@ -1537,7 +1537,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     {
       explain: "A private claim costs about this much whatever the amount: it pays for the proof. Claiming publicly costs about 500,000 LEZ.",
       leaves: "Leaves about 2,007,708 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
-      smaller: "For a claim this small, claiming publicly is cheaper."
+      smaller: ""
     },
     "Leaves about 1,747,412 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
     "",
@@ -1545,9 +1545,15 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "Leaves about 1,600,112 LEZ in alice · " + L.short(L.base58Of(HEXID)) + ".",
     "",
     "",
-    "For a claim this small, claiming publicly is cheaper.",
+    "",
     { explain: "", leaves: "", smaller: "" }
   ]);
+  // Public claiming is recommended only when its own fee (about 500,000) is under the claim.
+  const smallerFor = (claimAmount, fee) => L.privateFeeNotes({ fee_about: fee || "5559904", available: "7567612", covered: true },
+    { isToken: false, claimAmount, decimals: 0 }).smaller;
+  check("N3: the private sheet recommends a public claim only when that costs less than the claim", [
+    smallerFor("161"), smallerFor("500000"), smallerFor("500001"), smallerFor("5559903"), smallerFor("5559904"), smallerFor("450000", "460000"),
+  ], ["", "", "For a claim this small, claiming publicly is cheaper.", "For a claim this small, claiming publicly is cheaper.", "", ""]);
   check("N3: Main.qml renders privateFeeNotes under Network fee", [
     qml.includes('"vest.privateFeeLeaves"'),
     qml.includes('"vest.privateFeeExplain"'),
@@ -8188,4 +8194,87 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "5 TKNA",
     false,
   ]);
+}
+
+// ── A fee bigger than the claim, and the fee before Create ─────────────────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+  const OVER = "The fee is more than this claim: you'd pay about 473,368 LEZ to receive 161 LEZ.";
+  const WAIT = " If you wait until more has unlocked, one fee covers a bigger claim.";
+  const sum = (extra) => Object.assign({
+    claimable: "161", claimable_display: "161 LEZ", is_token: false,
+    estimated_fee: "473368", estimated_fee_display: "473,368 LEZ", fee_reserve: "590344", fee_needed: "590344",
+    fee_simulated: true, fee_covered: true, fee_available: "29263768", fee_available_display: "29,263,768 LEZ",
+  }, extra || {});
+  const SHORT = { fee_covered: false, fee_available: "1000", fee_available_display: "1,000 LEZ", fee_needed_display: "590,344 LEZ", short_by: "589344", short_by_display: "589,344 LEZ" };
+  const row = (extra) => Object.assign({ id: 1, token: "00".repeat(32), kind: "linear", total: "1000000", claimed: "0", claimable: "161", locked: "999839" }, extra || {});
+
+  // Both public sheets: Names Wallet's and the wallet folder's.
+  for (const [who, f] of [["Names Wallet", (x, more) => L.namesPublicFee(x, "alice", 0, more)], ["wallet folder", (x, more) => L.walletPublicFee(x, 0, more)]]) {
+    const over = f(sum(), "999839");
+    check(who + ": a fee bigger than the LEZ claimed is said plainly and doesn't block", [over.status, over.ok, over.alarm],
+      [OVER + WAIT + " You can still claim.", true, true]);
+    check(who + ": what to do next depends on what will still unlock", [
+      f(sum(), "0").status, f(sum(), "473207").status, f(sum(), "473206").status, f(sum(), "").status, f(sum()).status,
+    ], [
+      OVER + " Nothing more will unlock in this schedule. You can still claim.",
+      OVER + WAIT + " You can still claim.",
+      OVER + " Even everything left in this schedule (473,367 LEZ) is less than the fee. You can still claim.",
+      OVER + " You can still claim.",
+      OVER + " You can still claim.",
+    ]);
+    check(who + ": a token claim, a claim as big as the fee and an unknown fee are not compared", [
+      sum({ is_token: true }), sum({ is_token: undefined }), sum({ claimable: "473368" }), sum({ claimable: "9007199254740993000" }),
+      sum({ fee_simulated: false }), sum({ estimated_fee: "0" }), sum({ estimated_fee: null }),
+    ].map(x => f(x, "999839").status.includes("more than this claim")), [false, false, false, false, false, false, false]);
+    check(who + ": a claim worth more than its fee still says ok", f(sum({ claimable: "473369" }), "0").status.startsWith("Fee check: ok (holds 29,263,768 LEZ"), true);
+    check(who + ": a short balance says both, the shortfall first", f(sum(SHORT), "0").status,
+      "Not enough LEZ for the fee: add at least 589,344 LEZ (holds 1,000 LEZ; needs 590,344 LEZ), then Check claim again. " + OVER + " Nothing more will unlock in this schedule.");
+    check(who + ": a refused claim says only why", f(sum({ revert_reason: "clock" }), "0").status, "The network would refuse this claim: clock. Nothing was sent.");
+  }
+  check("Exact past 2^53: one unit decides", [
+    L.feeOverClaimLine("9007199254740993", "9007199254740992", false, "", 0) !== "", L.feeOverClaimLine("9007199254740992", "9007199254740993", false, "", 0),
+  ], [true, ""]);
+
+  // Private claims: Names Wallet's quote and the wallet folder's dry run.
+  const quote = { fee_about: "5559904", available: "7567612", covered: true };
+  const PRIV = "The fee is more than this claim: you'd pay about 5,559,904 LEZ to receive 161 LEZ.";
+  const priv = L.privateFeeText(quote, 0, { amount: "161", isToken: false, toUnlock: "0" });
+  check("Private claim through Names Wallet: the same warning, not blocked", [priv.status, priv.ok, priv.alarm],
+    [PRIV + " Nothing more will unlock in this schedule. You can still claim.", true, true]);
+  check("Private token claim through Names Wallet: ok as before", L.privateFeeText(quote, 0, { amount: "161", isToken: true, toUnlock: "0" }).status, "Fee check: ok (holds 7,567,612 LEZ)");
+
+  // The open wallet-folder sheets keep the button live and show the warning in the alarm colour.
+  const privSum = sum({ estimated_fee: "5559904", estimated_fee_display: "5,559,904 LEZ" });
+  const pub = L.walletPublicConfirmAfterFee(L.walletPublicConfirmBeforeFee(row(), sum(), {}), { ok: true, summary: sum() }, 0);
+  const prv = L.walletPrivateConfirmAfterFee(L.walletPrivateConfirmBeforeFee(row(), privSum, "Private/x"), { ok: true, summary: privSum }, 0, {});
+  const fine = L.walletPublicConfirmAfterFee(L.walletPublicConfirmBeforeFee(row(), sum(), {}), { ok: true, summary: sum({ claimable: "900000" }) }, 0);
+  check("Wallet folder sheets: warned, in the alarm colour, and still claimable", [
+    pub.fee.message, pub.fee.alarm, L.confirmClaimButtonEnabled(pub, null, null, null),
+    prv.fee.message, prv.fee.alarm, L.confirmClaimButtonEnabled(prv, null, null, null), fine.fee.alarm,
+  ], [
+    OVER + WAIT + " You can still claim.", true, true,
+    PRIV + " Even everything left in this schedule (1,000,000 LEZ) is less than the fee. You can still claim.", true, true, false,
+  ]);
+  check("What is still to unlock: nothing once cancelled, unknown when the row doesn't say", [
+    L.stillToUnlock(row()), L.stillToUnlock(row({ cancelled: true, locked: "347117" })), L.stillToUnlock(row({ locked: "0" })), L.stillToUnlock(row({ locked: undefined })), L.stillToUnlock(null),
+  ], ["999839", "0", "0", "", ""]);
+
+  // Create: words only, and Names Wallet is named only when it is the one asked.
+  const createAt = qml.indexOf('objectName: "vest.createButton"');
+  const noteAt = qml.indexOf('objectName: "vest.createFeeNote"');
+  check("The network fee is said right above Create, without a figure", [
+    L.createFeeNote("names"), L.createFeeNote("wallet"),
+    noteAt > 0 && noteAt < createAt && createAt - noteAt < 400,
+    qml.includes("text: Logic.createFeeNote(root.activeSigner)"),
+    qml.includes('tokenFeeCheck.line : Logic.createFeeNote("wallet")'),
+  ], [
+    "There is also a network fee, paid in LEZ on top of the amount. Names Wallet shows it before anything is sent.",
+    "There is also a network fee, paid in LEZ on top of the amount.", true, true, true,
+  ]);
+  check("Both public sheets and the private one know what is still to unlock; render.py covers the screens", [
+    qml.split("toUnlock: Logic.stillToUnlock(s)").length - 1,
+    ["claim-fee-over", "claim-fee-over-390", "claim-fee-under", "create-fee-note", "create-fee-note-390", "wallet-folder-create-sheet"].every(n => renderPy.includes('"' + n + '"')),
+  ], [2, true]);
 }

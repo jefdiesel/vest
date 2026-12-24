@@ -195,6 +195,25 @@ TKNA_HOLDINGS = {"ok": True, "token_program": "FWX7CEBW3fkYDYgrJUVvuhDgEP1XEk7Qm
 # a schedule. Only the fourth answer names bob, so the line shows only if the loop went on.
 SCAN_LOOP = [dict(SCAN_DONE, done=False, to_block=b, from_block=b - 1999) for b in (40699, 42699, 44699)] + [SCAN_NEW]
 
+# A small LEZ schedule: 161 to claim, 25,000 in all, against a fee of 473,368 (amounts as 0 decimals).
+SMALL_LIST = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
+    schedule(0, {"type": "linear", "start": NOW - 2 * DAY, "end": NOW + 300 * DAY}, "25000", "0", "161",
+             {"beneficiary": True, "creator": True, "cancel_authority": True, "milestone_authority": True},
+             total_display="25,000 LEZ", claimed_display="0 LEZ", claimable_display="161 LEZ", locked_display="24,839 LEZ")]}
+# Names Wallet with ME itself shared (ME's own base58), so the claim sheet opens under the schedule.
+ME_B58 = "29d2S7vB453rNYFdR5Ycwt7y9haRT5fwVwL9zTmBhfV2"
+ME_GUIDE = dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=[ME_B58]))
+ME_ON = dict(WALLET_ON, granted_accounts={"connected": True, "accounts": [{"account": "Public/" + ME_B58, "account_kind": "public"}]})
+ME_ACCOUNTS = {"ok": True, "accounts": [dict(ACCOUNTS["accounts"][0], base58=ME_B58, balance="29263768", balance_display="29,263,768 LEZ")]}
+SMALL_CALL = dict(CLAIM_CALL, amount="161", amount_display="161 LEZ")
+
+
+def small_summary(claimable):
+    return {"ok": True, "summary": dict(WALLET_PUBLIC_SUMMARY["summary"], claimable=claimable, claimable_display=f"{int(claimable):,} LEZ",
+            estimated_fee="473368", estimated_fee_display="473,368 LEZ", fee_reserve="590344", fee_reserve_display="590,344 LEZ",
+            fee_needed="590344", fee_needed_display="590,344 LEZ", fee_available="29263768", fee_available_display="29,263,768 LEZ")}
+
+
 # Each scenario: (vesting answers, names answers, script[, late script]). The late script runs
 # after the app's first reads and its first scan have answered. Names answers are values (wrapped
 # in the Provider SDK's envelope by the bridge).
@@ -214,6 +233,16 @@ SCENARIOS = {
                       {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
     "claim-confirm-fee-estimate": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL, "pre_claim_summary": WALLET_PUBLIC_SUMMARY},
                                    {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": []}, "root.beginClaim(); scroll.start()"),
+    "claim-fee-over": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST, "claim_call": SMALL_CALL, "pre_claim_summary": small_summary("161")},
+                       ME_ON, "scroll.start()", "root.beginClaim()"),
+    "claim-fee-over-390": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST, "claim_call": SMALL_CALL, "pre_claim_summary": small_summary("161")},
+                           ME_ON, "root.width = 390; scroll.start()", "root.beginClaim()"),
+    "claim-fee-under": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "claim_call": dict(CLAIM_CALL, amount="900000", amount_display="900,000 LEZ"), "pre_claim_summary": small_summary("900000")},
+                        ME_ON, "scroll.start()", "root.beginClaim()"),
+    "create-fee-note": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; scroll.start()", "page.contentY = 900"),
+    "create-fee-note-390": ({"settings": DONE_GUIDE}, WALLET_ON, "root.width = 390; root.tab = 'pay'; scroll.start()"),
+    "wallet-folder-create-sheet": ({"settings": WALLET_OPEN}, {"__missing": True}, "root.tab = 'pay'; scroll.start()",
+        "root.walletCreateSheet = { sheet: Logic.walletActionSheet('create', { kind: 'linear', amountDisplay: '25 LEZ', toLabel: 'bob', creator: '" + ME + "', feeLine: Logic.createFeeNote('wallet') }, root.names) }"),
     "claim-approval-pending": ({"settings": dict(NAMES_SETTINGS, settings=dict(SETTINGS["settings"], guide_done=["2BhKj8RUHy3bhKXGrxpYy1sZgVNXfcG3kGSbZ1EZfGrD"])), "claim_call": CLAIM_CALL},
                                {"get_config": CONFIG, "granted_accounts": GRANTED, "account_balances": [],
                                 "propose_call": {"request": "cd" * 16, "kind": "call", "state": "pending"},
