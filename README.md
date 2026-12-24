@@ -36,7 +36,7 @@ Programs and keys a user trusts today on `lez-testnet`:
 
 ## Using the Vest app in Basecamp
 
-Vest opens straight into a working read-only view of schedules on `lez-testnet`, with no wallet or other app required. Current packages: app **`vesting_ui` `0.11.3`** (release [`vest-0.11.3`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.3), published under `lns:vest`) and core module **`vesting` `0.10.2`** (release [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2)).
+Vest opens straight into a working read-only view of schedules on `lez-testnet`, with no wallet or other app required. Current packages: app **`vesting_ui` `0.11.4`** (release [`vest-0.11.4`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.4), published under `lns:vest`) and core module **`vesting` `0.10.2`** (release [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2)).
 
 ### Install
 
@@ -44,7 +44,7 @@ Choose any of the following ways to install Vest in Basecamp:
 
 - **Basecamp App Manager (this repository):** open **App Manager → Add a repository**, paste `https://raw.githubusercontent.com/jefdiesel/vest/refs/heads/main/logos-repo.json`, then choose **Vest → Install**. Both packages are also listed in the Names repository (`https://logos-names.wrapit.workers.dev/basecamp/logos-repo.json`).
 - **LEZ Program Registry app:** open the **Program Registry** app, find the **`vest`** listing (program `Ag79cViDXWm9GaSeWF5CnRMjpMTVSwrdVpWzSCSYz4WE`, app `vesting_ui`, published under `lns:vest`), and install from there.
-- **Downloadable release `.lgx` files:** download `vesting-0.10.2.lgx` from [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2) and `vesting_ui-0.11.3.lgx` from [`vest-0.11.3`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.3). In Basecamp → Package Manager → **Install Local Package**, install **`vesting-0.10.2.lgx`** first, then **`vesting_ui-0.11.3.lgx`**.
+- **Downloadable release `.lgx` files:** download `vesting-0.10.2.lgx` from [`vest-module-0.10.2`](https://github.com/jefdiesel/vest/releases/tag/vest-module-0.10.2) and `vesting_ui-0.11.4.lgx` from [`vest-0.11.4`](https://github.com/jefdiesel/vest/releases/tag/vest-0.11.4). In Basecamp → Package Manager → **Install Local Package**, install **`vesting-0.10.2.lgx`** first, then **`vesting_ui-0.11.4.lgx`**.
 - **Build from git (no other app needed):**
 
 ```sh
@@ -380,7 +380,7 @@ endpoint does not serve `getEvents` and a standalone sequencer serves none. Deta
 ## Mini-app and viewer
 
 - `miniapp/`: two Basecamp packages, the `vesting` core module (`0.10.2`) and the
-  `vesting_ui` app (`0.11.3`). Without a wallet
+  `vesting_ui` app (`0.11.4`). Without a wallet
   installed, Vest opens on a working read-only view of schedules from the chain and offers a signer
   picker in the top banner and **Settings → Signing**:
   - **Names Wallet (default when installed, via the Names Wallet SDK)**: keeps keys in its own app

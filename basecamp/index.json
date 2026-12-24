@@ -59,15 +59,15 @@
    "name": "vesting_ui",
    "versions": [
     {
-     "releasedAt": "2026-12-18T14:59:29Z",
-     "publisherRef": "vest-0.11.3",
-     "url": "https://github.com/jefdiesel/vest/releases/download/vest-0.11.3/vesting_ui-0.11.3.lgx",
+     "releasedAt": "2026-12-24T14:55:35Z",
+     "publisherRef": "vest-0.11.4",
+     "url": "https://github.com/jefdiesel/vest/releases/download/vest-0.11.4/vesting_ui-0.11.4.lgx",
      "urls": [
-      "https://github.com/jefdiesel/vest/releases/download/vest-0.11.3/vesting_ui-0.11.3.lgx"
+      "https://github.com/jefdiesel/vest/releases/download/vest-0.11.4/vesting_ui-0.11.4.lgx"
      ],
-     "size": 646599,
-     "sha256": "5dbb3a72f53f9f6a4028838eb39b49a8c0f393da6ae075aa4d5cd4ba249235c3",
-     "rootHash": "81e201fd96a39c400391a7e93655935b03a6af346ba01b9c1fc0de53b0f9f443",
+     "size": 658128,
+     "sha256": "9d1c4d2acec6b316a14726fbee143a06c69f2ef1929a7d28a33e8a62d5fb0cce",
+     "rootHash": "9319e1c987c291fa4a6aac9d44a83fa1e101fe15d211eda7a5a2b9e29ee35bfd",
      "manifest": {
       "author": "lns:vest",
       "category": "finance",
@@ -81,11 +81,11 @@
       "display_name": "Vest",
       "hashes": {
        "assets": "49f3c886ec3c31aa8d00f41c123d037fb5cd0a0b3a4e5f97398525cdcaa89aa1",
-       "root": "81e201fd96a39c400391a7e93655935b03a6af346ba01b9c1fc0de53b0f9f443",
-       "variants": "e57d2d9fed5d77c2be3720ce6e806ce8cf13f3de1fcef5cebd73292bd1da61e7",
-       "variants/darwin-arm64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec",
-       "variants/linux-amd64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec",
-       "variants/linux-arm64": "b46e01126c27a43d0f46860a2eb019e9a3e7536cb129142af88dd0421f1fd0ec"
+       "root": "9319e1c987c291fa4a6aac9d44a83fa1e101fe15d211eda7a5a2b9e29ee35bfd",
+       "variants": "39a1d951e42891918b08591ea9d06b7260b37954af827fde6fd0f4c7652b7d72",
+       "variants/darwin-arm64": "3d2d1591439e78ed1392ca5b560c1f3523741f757ed43c8576387b93ee62c6b5",
+       "variants/linux-amd64": "3d2d1591439e78ed1392ca5b560c1f3523741f757ed43c8576387b93ee62c6b5",
+       "variants/linux-arm64": "3d2d1591439e78ed1392ca5b560c1f3523741f757ed43c8576387b93ee62c6b5"
       },
       "icon": "assets/icon.png",
       "main": {},
@@ -95,14 +95,14 @@
        "names"
       ],
       "type": "ui_qml",
-      "version": "0.11.3",
+      "version": "0.11.4",
       "view": "qml/Main.qml"
      },
      "signature": {
       "algorithm": "ed25519",
       "did": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IndubmsyemJEWTI3VGxMZmpWbWhyYUlqR0FscHNkbF9DY0VUTUt3Yk5xbXMifQ",
       "linkedDids": [],
-      "signature": "VQ6c1nZTGmdCKuE3JOv6p5tzWSwDaXeMIsVmpCFHn1v4yD5aFfJHNHVNXmG09qcP69589DXNTZ2ViMWgPERECw==",
+      "signature": "CqhfeSsSJVJnxvDPnHww2s7TfOpluWDC0qfaJrCKaZdWU3fJ4gtpYVsmY6BUO8xzf9XEHnr36sitLKMe3gdTCg==",
       "signer": {
        "name": "LNS",
        "url": "https://github.com/jefdiesel/logos-names"
