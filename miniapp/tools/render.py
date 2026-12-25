@@ -253,7 +253,8 @@ SCENARIOS = {
                         ME_ON, "scroll.start()", "root.beginClaim()"),
     # Vest 0.11.5: the list says 161 to claim and 24,839 locked; by Check claim 216 can be claimed. All
     # that is left is still 25,000 (total minus claimed), never 216 + 24,839 = 25,055.
-    "claim-fee-later-read": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST, "claim_call": SMALL_CALL, "pre_claim_summary": small_summary("216")},
+    "claim-fee-later-read": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST, "claim_call": dict(CLAIM_CALL, amount="216", amount_display="216 LEZ"),
+                              "pre_claim_summary": small_summary("216")},
                              ME_ON, "scroll.start()", "root.beginClaim()"),
     # Vest 0.11.5: once Names Wallet has sent the create, Paying out says to wait, not to finish or withdraw it.
     "sent-request-reason": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON,
