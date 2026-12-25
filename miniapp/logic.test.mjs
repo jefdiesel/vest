@@ -1027,7 +1027,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true,
     false,
     false,
-    "Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and History).",
+    "Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and its Activity page).",
     "Names Wallet couldn't send the claim: no fee.",
     "You declined the claim in Names Wallet. Nothing was sent.",
     true,
@@ -1489,7 +1489,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     true, true, true, true, true, false, false, true,
     wantFeeReserve,
     wantFeeReserve,
-    "Names Wallet couldn't send the cancel. It says why in Names Wallet (its notice and History)."
+    "Names Wallet couldn't send the cancel. It says why in Names Wallet (its notice and its Activity page)."
   ]);
   check("fee_reserve: Main.qml wires isFeeReserveFailure in send failure branches",
     qml.includes("Logic.sendFailedInNames(v) || Logic.isFeeReserveFailure(v)"), true);
@@ -1960,7 +1960,7 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   ], [true, true, true, true, true, true, true]);
 
   const meta = JSON.parse(readFileSync(new URL("./metadata.json", import.meta.url), "utf8"));
-  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.4");
+  check("0.11.0: app version (read-only + signer picker; module 0.10.0, >=0.10.0)", meta.version, "0.11.5");
 }
 
 // ── 0.9.3 round-9 fixes ─────────────────────────────────────────────────────────────────────
@@ -2860,12 +2860,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
 
   // Item 2: sendFailedLine does not guess the cause on "the wallet couldn't send it".
   const hidden = L.sendFailedLine({ state: "failed", error: "the wallet couldn't send it" }, "the claim");
-  check("0.10.6 item 2: sendFailedLine stops after Names Wallet's notice/History without guessing a fee cause", [
+  check("0.10.6 item 2: sendFailedLine stops after Names Wallet's notice/Activity page without guessing a fee cause", [
     hidden,
     hidden.includes("Often"),
     hidden.includes("Nothing was sent"),
   ], [
-    "Names Wallet couldn't send the claim. It says why in Names Wallet (its notice and History).",
+    "Names Wallet couldn't send the claim. It says why in Names Wallet (its notice and its Activity page).",
     false,
     false,
   ]);
@@ -8211,12 +8211,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   const row = (extra) => Object.assign({ id: 1, token: "00".repeat(32), kind: "linear", total: "1000000", claimed: "0", claimable: "161", locked: "999839" }, extra || {});
 
   // Both public sheets: Names Wallet's and the wallet folder's.
-  for (const [who, f] of [["Names Wallet", (x, more) => L.namesPublicFee(x, "alice", 0, more)], ["wallet folder", (x, more) => L.walletPublicFee(x, 0, more)]]) {
-    const over = f(sum(), "999839");
+  for (const [who, f] of [["Names Wallet", (x, left) => L.namesPublicFee(x, "alice", 0, left)], ["wallet folder", (x, left) => L.walletPublicFee(x, 0, left)]]) {
+    const over = f(sum(), "1000000");
     check(who + ": a fee bigger than the LEZ claimed is said plainly and doesn't block", [over.status, over.ok, over.alarm],
       [OVER + WAIT + " You can still claim.", true, true]);
-    check(who + ": what to do next depends on what will still unlock", [
-      f(sum(), "0").status, f(sum(), "473207").status, f(sum(), "473206").status, f(sum(), "").status, f(sum()).status,
+    check(who + ": what to do next depends on what will still unlock (what is left minus this claim)", [
+      f(sum(), "161").status, f(sum(), "473368").status, f(sum(), "473367").status, f(sum(), "").status, f(sum()).status,
     ], [
       OVER + " Nothing more will unlock in this schedule. You can still claim.",
       OVER + WAIT + " You can still claim.",
@@ -8227,11 +8227,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     check(who + ": a token claim, a claim as big as the fee and an unknown fee are not compared", [
       sum({ is_token: true }), sum({ is_token: undefined }), sum({ claimable: "473368" }), sum({ claimable: "9007199254740993000" }),
       sum({ fee_simulated: false }), sum({ estimated_fee: "0" }), sum({ estimated_fee: null }),
-    ].map(x => f(x, "999839").status.includes("more than this claim")), [false, false, false, false, false, false, false]);
-    check(who + ": a claim worth more than its fee still says ok", f(sum({ claimable: "473369" }), "0").status.startsWith("Fee check: ok (holds 29,263,768 LEZ"), true);
-    check(who + ": a short balance says both, the shortfall first", f(sum(SHORT), "0").status,
+    ].map(x => f(x, "1000000").status.includes("more than this claim")), [false, false, false, false, false, false, false]);
+    check(who + ": a claim worth more than its fee still says ok", f(sum({ claimable: "473369" }), "473369").status.startsWith("Fee check: ok (holds 29,263,768 LEZ"), true);
+    check(who + ": a short balance says both, the shortfall first", f(sum(SHORT), "161").status,
       "Not enough LEZ for the fee: add at least 589,344 LEZ (holds 1,000 LEZ; needs 590,344 LEZ), then Check claim again. " + OVER + " Nothing more will unlock in this schedule.");
-    check(who + ": a refused claim says only why", f(sum({ revert_reason: "clock" }), "0").status, "The network would refuse this claim: clock. Nothing was sent.");
+    check(who + ": a refused claim says only why", f(sum({ revert_reason: "clock" }), "161").status, "The network would refuse this claim: clock. Nothing was sent.");
   }
   check("Exact past 2^53: one unit decides", [
     L.feeOverClaimLine("9007199254740993", "9007199254740992", false, "", 0) !== "", L.feeOverClaimLine("9007199254740992", "9007199254740993", false, "", 0),
@@ -8240,10 +8240,10 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
   // Private claims: Names Wallet's quote and the wallet folder's dry run.
   const quote = { fee_about: "5559904", available: "7567612", covered: true };
   const PRIV = "The fee is more than this claim: you'd pay about 5,559,904 LEZ to receive 161 LEZ.";
-  const priv = L.privateFeeText(quote, 0, { amount: "161", isToken: false, toUnlock: "0" });
+  const priv = L.privateFeeText(quote, 0, { amount: "161", isToken: false, left: "161" });
   check("Private claim through Names Wallet: the same warning, not blocked", [priv.status, priv.ok, priv.alarm],
     [PRIV + " Nothing more will unlock in this schedule. You can still claim.", true, true]);
-  check("Private token claim through Names Wallet: ok as before", L.privateFeeText(quote, 0, { amount: "161", isToken: true, toUnlock: "0" }).status, "Fee check: ok (holds 7,567,612 LEZ)");
+  check("Private token claim through Names Wallet: ok as before", L.privateFeeText(quote, 0, { amount: "161", isToken: true, left: "161" }).status, "Fee check: ok (holds 7,567,612 LEZ)");
 
   // The open wallet-folder sheets keep the button live and show the warning in the alarm colour.
   const privSum = sum({ estimated_fee: "5559904", estimated_fee_display: "5,559,904 LEZ" });
@@ -8257,9 +8257,11 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     OVER + WAIT + " You can still claim.", true, true,
     PRIV + " Even everything left in this schedule (1,000,000 LEZ) is less than the fee. You can still claim.", true, true, false,
   ]);
-  check("What is still to unlock: nothing once cancelled, unknown when the row doesn't say", [
-    L.stillToUnlock(row()), L.stillToUnlock(row({ cancelled: true, locked: "347117" })), L.stillToUnlock(row({ locked: "0" })), L.stillToUnlock(row({ locked: undefined })), L.stillToUnlock(null),
-  ], ["999839", "0", "0", "", ""]);
+  check("What is left in a schedule: total minus claimed; once cancelled only its claimable; unknown when the row doesn't say", [
+    L.stillInSchedule(row()), L.stillInSchedule(row({ claimed: "52000" })), L.stillInSchedule(row({ cancelled: true, claimable: "43", locked: "347117" })),
+    L.stillInSchedule(row({ total: undefined })), L.stillInSchedule(row({ claimed: "x" })), L.stillInSchedule(row({ claimed: "1000001" })), L.stillInSchedule(null),
+    L.stillInSchedule(row({ total: "9007199254740993000", claimed: "1" })),
+  ], ["1000000", "948000", "43", "", "", "", "", "9007199254740992999"]);
 
   // Create: words only, and Names Wallet is named only when it is the one asked.
   const createAt = qml.indexOf('objectName: "vest.createButton"');
@@ -8273,10 +8275,101 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     "There is also a network fee, paid in LEZ on top of the amount. Names Wallet shows it before anything is sent.",
     "There is also a network fee, paid in LEZ on top of the amount.", true, true, true,
   ]);
-  check("Both public sheets and the private one know what is still to unlock; render.py covers the screens", [
-    qml.split("toUnlock: Logic.stillToUnlock(s)").length - 1,
+  check("Both public sheets and the private one know what is left in the schedule; render.py covers the screens", [
+    qml.split("left: Logic.stillInSchedule(s)").length - 1,
     ["claim-fee-over", "claim-fee-over-390", "claim-fee-under", "create-fee-note", "create-fee-note-390", "wallet-folder-create-sheet"].every(n => renderPy.includes('"' + n + '"')),
   ], [2, true]);
+}
+
+// ── Vest 0.11.5: fixes from the real create-and-claim journey (2026-12-24) ─────────────────
+{
+  const qml = readFileSync(new URL("./qml/Main.qml", import.meta.url), "utf8");
+  const renderPy = readFileSync(new URL("./tools/render.py", import.meta.url), "utf8");
+  // Bug 1: the list is read, a block or two pass (more unlocks), then Check claim reads the claim
+  // again. The journey's figures: a 5,000 LEZ evenly schedule against a fee of 481,160.
+  const FEE = "481160";
+  const listRow = (claimed, claimable) => ({ id: 7, token: "00".repeat(32), kind: "linear", total: "5000", claimed, claimable,
+    locked: String(5000 - Number(claimed) - Number(claimable)) });
+  const fresh = (claimable) => ({ claimable, claimable_display: claimable + " LEZ", is_token: false, estimated_fee: FEE, estimated_fee_display: "481,160 LEZ",
+    fee_reserve: "600000", fee_needed: "600000", fee_simulated: true, fee_covered: true, fee_available: "9038775", fee_available_display: "9,038,775 LEZ" });
+  const everything = (n) => " Even everything left in this schedule (" + n + " LEZ) is less than the fee.";
+  const cases = [
+    // [list's claimed, list's claimable, claim read later, what is really left]
+    ["0", "700", "755", "5,000"],      // before claim 1: 55 unlocked in between (the old line said 5,055)
+    ["755", "500", "556", "4,245"],    // before claim 2: 56 unlocked in between (the old line said 4,301)
+    ["1311", "3000", "3000", "3,689"], // no block in between: right before and after
+  ];
+  for (const [who, f] of [["Names Wallet", (x, left) => L.namesPublicFee(x, "alice", 0, left)], ["wallet folder", (x, left) => L.walletPublicFee(x, 0, left)]]) {
+    check(who + ": everything left is total minus claimed, however much unlocked after the list was read", cases.map(([cl, ca, now]) => {
+      const st = f(fresh(now), L.stillInSchedule(listRow(cl, ca))).status;
+      return st.slice(st.indexOf(" Even"), st.indexOf(" You can still claim."));
+    }), cases.map(c => everything(c[3])));
+  }
+  check("The old sum of the newer claim and the older still-locked figure is gone", [
+    L.namesPublicFee(fresh("755"), "alice", 0, L.stillInSchedule(listRow("0", "700"))).status.includes("5,055"),
+    L.namesPublicFee(fresh("556"), "alice", 0, L.stillInSchedule(listRow("755", "500"))).status.includes("4,301"),
+  ], [false, false]);
+  check("Fully unlocked between the list and the check: nothing more will unlock", [
+    L.feeOverClaimLine(FEE, "3689", false, L.stillInSchedule(listRow("1311", "3600")), 0),
+    L.feeOverClaimLine(FEE, "3689", false, "3600", 0), // an older, smaller figure never makes "left" smaller than the claim
+  ], [
+    "The fee is more than this claim: you'd pay about 481,160 LEZ to receive 3,689 LEZ. Nothing more will unlock in this schedule.",
+    "The fee is more than this claim: you'd pay about 481,160 LEZ to receive 3,689 LEZ. Nothing more will unlock in this schedule.",
+  ]);
+  check("A cancelled schedule: only what had vested is left, nothing more will unlock", L.feeOverClaimLine(FEE, "43", false, L.stillInSchedule({ total: "1000", claimed: "0", claimable: "43", locked: "0", cancelled: true }), 0),
+    "The fee is more than this claim: you'd pay about 481,160 LEZ to receive 43 LEZ. Nothing more will unlock in this schedule.");
+  check("Waiting helps when what is left covers the fee, whatever the list said was locked", L.feeOverClaimLine("1000", "155", false, L.stillInSchedule(listRow("0", "100")), 0),
+    "The fee is more than this claim: you'd pay about 1,000 LEZ to receive 155 LEZ. If you wait until more has unlocked, one fee covers a bigger claim.");
+  const prvAfter = L.walletPrivateConfirmAfterFee(L.walletPrivateConfirmBeforeFee(listRow("0", "700"), fresh("755"), "Private/x"),
+    { ok: true, summary: fresh("755") }, 0, {});
+  check("The private sheets carry the same figure", [prvAfter.left, prvAfter.fee.message.includes(everything("5,000")), L.privateFeeText({ fee_about: FEE, available: "9038775", covered: true }, 0, { amount: "755", isToken: false, left: "5000" }).status.includes(everything("5,000"))],
+    ["5000", true, true]);
+  check("Main.qml passes what is left, never the old still-locked figure", [
+    qml.includes("Logic.stillToUnlock"), qml.includes("root.confirm.toUnlock"), qml.includes("left: root.confirm.left"), qml.includes("root.nativeDecimals, root.confirm.left)"),
+  ], [false, false, true, true]);
+
+  // Bug 2a: a request Names Wallet has sent is not open there any more; actions still wait for it.
+  const OPEN = "A request is still open in Names Wallet. Finish or withdraw it before starting another action.";
+  const SENDING = "A transaction is still being sent. Wait for it to finish before starting another action.";
+  const tx = "b9502e88122132bf50b636dfa600e2c27894efec080379b65c0ffae7e22e4d19";
+  check("An open request asks to finish or withdraw it; a sent one only to wait; neither, nothing", [
+    L.pendingSendRefusal({ writeRequest: { request: "ab", kind: "call", state: "pending" } }),
+    L.pendingSendRefusal({ writeRequest: { request: "ab", kind: "call", state: "running", phase: "prove" } }),
+    L.pendingSendRefusal({ writeRequest: { request: "ab", kind: "call", state: "running", phase: "confirm", tx } }),
+    L.pendingSendRefusal({ writeRequest: { request: "ab", kind: "call", state: "sent", tx } }),
+    L.pendingSendRefusal({ claimRequest: { request: "cd", kind: "call", state: "sent" } }),
+    L.pendingSendRefusal({ claimRequest: { request: "cd", kind: "call", submitted: true, confirmed: false } }),
+    L.pendingSendRefusal({ claimRequest: { request: "cd", kind: "call", state: "done", tx_hash: tx } }),
+    L.pendingSendRefusal({ claimRequest: { request: "cd", state: "sent", tx }, writeRequest: { request: "ab", state: "pending" } }),
+    L.pendingSendRefusal({}),
+  ], [OPEN, OPEN, SENDING, SENDING, SENDING, SENDING, SENDING, OPEN, ""]);
+  check("The two refusal lines are the exported constants", [L.OPEN_REQUEST_REFUSAL_LINE, L.PENDING_SEND_REFUSAL_LINE], [OPEN, SENDING]);
+
+  // Bug 2b: a grey Check claim and a grey Add schedule say why at once, as Create does.
+  const at = (name) => qml.indexOf('objectName: "' + name + '"');
+  const block = (name) => qml.slice(at(name), qml.indexOf("\n                    }", at(name)) + 1);
+  check("Check claim, Add schedule and a claim hidden by another schedule's open claim show the reason without a press", [
+    at("vest.claimPendingSendNote") > at("vest.checkClaimButton") && at("vest.claimPendingSendNote") < at("vest.schedulePendingSendNote"),
+    qml.includes("id: checkClaimAction"),
+    block("vest.claimPendingSendNote").includes("root.pendingSendBlocked && !checkClaimAction.live"),
+    block("vest.claimPendingSendNote").includes("text: root.pendingSendRefusalText"),
+    at("vest.importPendingSendNote") > qml.indexOf("ImportRow {}") && at("vest.importPendingSendNote") < at("vest.importResult"),
+    block("vest.importPendingSendNote").includes("root.pendingSendBlocked && root.busy"),
+    at("vest.claimWaitsForOtherNote") > at("vest.checkClaimWaitLine") && at("vest.claimWaitsForOtherNote") < at("vest.setupDoneLine"),
+  ], [true, true, true, true, true, true, true]);
+  check("Once pressed, the red line is the only copy of the reason", [
+    block("vest.claimPendingSendNote").includes('!(root.resultAt === "claim" && root.resultLine === root.pendingSendRefusalText)'),
+    block("vest.importPendingSendNote").includes('!(root.resultAt === "import" && root.resultLine === root.pendingSendRefusalText)'),
+  ], [true, true]);
+
+  // Bug 3: Names Wallet's page is called Activity.
+  check("A refused send points to Names Wallet's Activity page, and History is named nowhere in the app", [
+    L.sendFailedLine({ state: "failed", error: "the wallet couldn't send it" }, "the new schedule"),
+    /History/.test(readFileSync(new URL("./qml/logic.mjs", import.meta.url), "utf8")), /History/.test(qml),
+  ], ["Names Wallet couldn't send the new schedule. It says why in Names Wallet (its notice and its Activity page).", false, false]);
+
+  check("render.py shows each fix", ["claim-fee-later-read", "sent-request-reason", "grey-check-claim-reason", "claim-waits-for-other-reason", "send-refused-activity"]
+    .every(n => renderPy.includes('"' + n + '"')), true);
 }
 
 // ── Paying out LEZ: what creating costs, amounts not worth claiming, and a form that stays still ──

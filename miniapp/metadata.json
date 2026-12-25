@@ -2,7 +2,7 @@
   "name": "vesting_ui",
   "display_name": "Vest",
   "author": "lns:vest",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "type": "ui_qml",
   "category": "finance",
   "description": "Pay tokens out over time, or claim what has vested to you; opens read-only without a wallet, and signs through Names Wallet or a LEZ wallet folder",

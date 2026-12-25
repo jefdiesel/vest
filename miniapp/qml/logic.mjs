@@ -20,6 +20,8 @@ export const STOP_WAITING_AFTER_MS = 180000
 export const STOP_WAITING_NOTE = "This transaction may still be included; Vest keeps its id and will show the result if it lands. Stopping here unlocks the app, while the same action stays blocked for this schedule until the transaction lands or its nonce is used."
 export const DETACHED_ACTION_BLOCKED_LINE = "This action already has a transaction waiting on the network. Vest won't send a second copy until that transaction lands or its nonce is used."
 export const PENDING_SEND_REFUSAL_LINE = "A transaction is still being sent. Wait for it to finish before starting another action."
+/// Why actions wait while a Names Wallet request is still open there (not sent yet).
+export const OPEN_REQUEST_REFUSAL_LINE = "A request is still open in Names Wallet. Finish or withdraw it before starting another action."
 export const KINDS = ["cliff-linear", "linear", "milestone"]
 
 /// Native LEZ, the token of a schedule whose token is the zero account.
@@ -752,30 +754,37 @@ export function privateProofMinutes(isToken) {
 /// (docs/live/testnet-041-20261206.md: 466,192 LEZ linear, 457,832 LEZ milestone — about 500,000).
 export const MEASURED_PUBLIC_CLAIM_FEE = "500000"
 
-/// What `s` still has to unlock, in base units: "0" when nothing more will (also once cancelled),
-/// or "" when unknown.
-export function stillToUnlock(s) {
+/// What schedule `s` still holds for its beneficiary, in base units: its total minus what was
+/// claimed, which stays the same as more unlocks, so it still holds when the claim was read after
+/// the list (Vest 0.11.5: adding the newer claim to the list's older "still locked" counted what
+/// unlocked in between twice). Once cancelled, only what had vested by the cancel: its claimable.
+/// "" when unknown.
+export function stillInSchedule(s) {
     if (!s) return ""
-    if (claimTakesTheRest(s)) return "0"
-    var l = s.locked !== undefined && s.locked !== null ? String(s.locked).trim() : ""
-    return /^\d+$/.test(l) ? l : ""
+    var digits = function(v) { var t = v !== undefined && v !== null ? String(v).trim() : ""; return /^\d+$/.test(t) ? t : "" }
+    if (s.cancelled) return digits(s.claimable)
+    var total = digits(s.total), claimed = digits(s.claimed)
+    if (total === "" || claimed === "" || !atLeast(total, claimed)) return ""
+    return decSub(total, claimed)
 }
 
 /// The warning when a LEZ claim's fee is more than the claim itself, with what to do about it; ""
-/// otherwise. `fee`, `claim` and `toUnlock` (see `stillToUnlock`) are base units. Token claims
+/// otherwise. `fee`, `claim` and `left` (see `stillInSchedule`) are base units; what will still
+/// unlock is `left` minus the claim, so both come from the claim's own read. Token claims
 /// (`isToken` anything but false) aren't compared: their fee is in LEZ and the claim isn't.
 /// A warning only, never a refusal: a sheet whose claim can go ahead adds `STILL_CLAIM`.
-export function feeOverClaimLine(fee, claim, isToken, toUnlock, decimals) {
+export function feeOverClaimLine(fee, claim, isToken, left, decimals) {
     var f = String(fee === null || fee === undefined ? "" : fee).trim()
     var c = String(claim === null || claim === undefined ? "" : claim).trim()
     if (isToken !== false || !/^\d+$/.test(f) || !/^\d+$/.test(c) || !above(c, "0") || !above(f, c)) return ""
     var line = "The fee is more than this claim: you'd pay about " + lezText(f, decimals) + " to receive " + lezText(c, decimals) + "."
-    var more = String(toUnlock === null || toUnlock === undefined ? "" : toUnlock).trim()
-    if (/^\d+$/.test(more)) {
-        var left = sumAmounts([c, more])
-        if (!above(more, "0")) line += " Nothing more will unlock in this schedule."
-        else if (atLeast(left, f)) line += " If you wait until more has unlocked, one fee covers a bigger claim."
-        else line += " Even everything left in this schedule (" + lezText(left, decimals) + ") is less than the fee."
+    var rest = String(left === null || left === undefined ? "" : left).trim()
+    if (/^\d+$/.test(rest)) {
+        // The claim is part of what is left; a smaller `left` can only be an older row: nothing more.
+        var all = atLeast(rest, c) ? rest : c
+        if (!above(all, c)) line += " Nothing more will unlock in this schedule."
+        else if (atLeast(all, f)) line += " If you wait until more has unlocked, one fee covers a bigger claim."
+        else line += " Even everything left in this schedule (" + lezText(all, decimals) + ") is less than the fee."
     }
     return line
 }
@@ -844,7 +853,7 @@ export function privateRefusalText(code) {
 
 /// Format `private_claim_check`'s reply for the confirmation sheet: `{fee, status, ok, action}`,
 /// plus `alarm: true` when the fee is more than the claim (the claim stays possible).
-/// `claim`: `{ amount, isToken, toUnlock }`, for that comparison.
+/// `claim`: `{ amount, isToken, left }`, for that comparison.
 export function privateFeeText(check, decimals, claim) {
     if (!check) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
     var about = check.fee_about_display || (check.fee_about ? lezText(check.fee_about, decimals) : "")
@@ -857,7 +866,7 @@ export function privateFeeText(check, decimals, claim) {
         return { fee: feeLine, status: rev, ok: false, action: rev }
     }
     var cl = claim || {}
-    var over = feeOverClaimLine(check.fee_about, cl.amount, cl.isToken, cl.toUnlock, decimals)
+    var over = feeOverClaimLine(check.fee_about, cl.amount, cl.isToken, cl.left, decimals)
     if (check.covered === true) {
         if (over !== "") return { fee: feeLine, status: over + STILL_CLAIM, ok: true, action: "", alarm: true }
         var have = check.available_display || (check.available ? lezText(check.available, decimals) : "")
@@ -1733,7 +1742,7 @@ export function sendFailedLine(v, thing) {
     if (isSentWaiting(v)) return sentWaitingLine(v)
     if (isFeeReserveFailure(v)) return FEE_RESERVE_LINE
     if (sendFailedInNames(v))
-        return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and History)."
+        return "Names Wallet couldn't send " + (thing || "the request") + ". It says why in Names Wallet (its notice and its Activity page)."
     return requestLine(v, thing)
 }
 
@@ -1899,9 +1908,9 @@ export const NAMES_PUBLIC_FEE_FALLBACK = "Couldn't estimate the fee just now. Na
 /// - Words the fee check with `"holds <have>; Names Wallet may hold more than the fee while the
 ///   call runs"`, and never prints `"ok"` unless the balance covers at least the reserve Vest
 ///   itself computes.
-/// - Says so instead when the fee is more than the LEZ claimed (`toUnlock`: see `stillToUnlock`).
+/// - Says so instead when the fee is more than the LEZ claimed (`left`: see `stillInSchedule`).
 /// - Always returns `ok: true` so the sheet never blocks on the estimate (Names Wallet decides).
-export function namesPublicFee(summary, account, decimals, toUnlock) {
+export function namesPublicFee(summary, account, decimals, left) {
     if (!summary || !summary.fee_simulated) {
         return { fee: NAMES_PUBLIC_FEE_FALLBACK, status: "", ok: true, alarm: false }
     }
@@ -1914,7 +1923,7 @@ export function namesPublicFee(summary, account, decimals, toUnlock) {
     if (!above(summary.claimable || "0", "0")) {
         return { fee: feeLine, status: "Nothing is claimable right now.", ok: true, alarm: true }
     }
-    var over = feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, toUnlock, decimals)
+    var over = feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, left, decimals)
     var haveRaw = summary.fee_available !== null && summary.fee_available !== undefined ? String(summary.fee_available).trim() : ""
     var haveDisp = summary.fee_available_display || (haveRaw !== "" && /^\d+$/.test(haveRaw) ? lezText(haveRaw, decimals) : "")
     var needRaw = String(summary.fee_needed || summary.fee_reserve || "").trim()
@@ -4563,8 +4572,8 @@ export function needsSignerLine(action) {
 /// Format `pre_claim_summary` for a wallet-folder public claim confirmation sheet.
 /// LEZ execution and storage base fees can move between quote time and block inclusion, so a
 /// simulated fee states the fee at current head plus the upper reserve bound in plain words.
-/// `alarm: true` when the fee is more than the LEZ claimed (`toUnlock`: see `stillToUnlock`).
-export function walletPublicFee(summary, decimals, toUnlock) {
+/// `alarm: true` when the fee is more than the LEZ claimed (`left`: see `stillInSchedule`).
+export function walletPublicFee(summary, decimals, left) {
     if (!summary) return { fee: "Working out the fee…", status: "", ok: false, action: "" }
     var est = summary.estimated_fee_display || (summary.estimated_fee ? lezText(summary.estimated_fee, decimals) : "0 LEZ")
     var resDisp = summary.fee_reserve_display || (summary.fee_reserve ? lezText(summary.fee_reserve, decimals) : "")
@@ -4580,7 +4589,7 @@ export function walletPublicFee(summary, decimals, toUnlock) {
     if (!above(summary.claimable || "0", "0")) {
         return { fee: feeText, status: "Nothing is claimable right now.", ok: false, action: "" }
     }
-    var over = summary.fee_simulated ? feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, toUnlock, decimals) : ""
+    var over = summary.fee_simulated ? feeOverClaimLine(summary.estimated_fee, summary.claimable, summary.is_token, left, decimals) : ""
     if (summary.fee_simulated && summary.fee_covered === false) {
         var shortDisp = summary.short_by_display || (summary.short_by && above(summary.short_by, "0") ? lezText(summary.short_by, decimals) : "")
         var haveDisp = summary.fee_available_display || (summary.fee_available ? lezText(summary.fee_available, decimals) : "")
@@ -4609,7 +4618,7 @@ export function txFeeSuffix(res, decimals) {
 
 /// Convert `pre_claim_summary` for a wallet-folder private claim into `{ check, parsed, disclosure }`,
 /// reusing `privateFeeText` so the gas check and exact shortfall match Names Wallet's wording.
-export function walletPrivateCheck(summary, decimals, names, toUnlock) {
+export function walletPrivateCheck(summary, decimals, names, left) {
     if (!summary) {
         return {
             check: null,
@@ -4668,7 +4677,7 @@ export function walletPrivateCheck(summary, decimals, names, toUnlock) {
     return {
         check: check,
         parsed: privateFeeText(check, decimals, {
-            amount: summary.claimable, isToken: summary.fee_simulated ? summary.is_token : undefined, toUnlock: toUnlock
+            amount: summary.claimable, isToken: summary.fee_simulated ? summary.is_token : undefined, left: left
         }),
         disclosure: String(summary.disclosure || "")
     }
@@ -6558,7 +6567,7 @@ export function walletPublicConfirmBeforeFee(s, sum, opts) {
         setupJustDone: o.setupJustDone || null,
         vestsOverTime: vestsOverTime(sched),
         allClaimed: claimTakesTheRest(sched),
-        toUnlock: stillToUnlock(sched),
+        left: stillInSchedule(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
         amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
@@ -6589,7 +6598,7 @@ export function walletPublicConfirmAfterFee(prev, reply, decimals, fallbackBenef
         })
     }
     var sum = reply.summary
-    var parsed = walletPublicFee(sum, decimals, prev.toUnlock)
+    var parsed = walletPublicFee(sum, decimals, prev.left)
     return Object.assign({}, prev, {
         checkingFee: false,
         amount: sum.claimable || prev.amount || "",
@@ -6674,7 +6683,7 @@ export function walletPrivateConfirmBeforeFee(s, sum, privateAccount) {
         isToken: sm.is_token === true || !isNative(sched.token),
         vestsOverTime: vestsOverTime(sched),
         allClaimed: claimTakesTheRest(sched),
-        toUnlock: stillToUnlock(sched),
+        left: stillInSchedule(sched),
         snapshot: scheduleSnapshot(sched),
         amount: sm.claimable || "",
         amountDisplay: trimModuleDisplayAmount(sm.claimable_display || sched.claimable_display || "", sched.decimals),
@@ -6711,7 +6720,7 @@ export function walletPrivateConfirmAfterFee(prev, reply, decimals, names, fallb
         })
     }
     var sum = reply.summary
-    var checked = walletPrivateCheck(sum, decimals, names, prev.toUnlock)
+    var checked = walletPrivateCheck(sum, decimals, names, prev.left)
     return Object.assign({}, prev, {
         checkingFee: false,
         quoteChecked: true,
@@ -7225,7 +7234,10 @@ export function pendingSendRefusal(state) {
         return PENDING_SEND_REFUSAL_LINE
     }
     if (s.claimRequest || s.writeRequest) {
-        return "A request is still open in Names Wallet. Finish or withdraw it before starting another action."
+        // Vest 0.11.5: a request Names Wallet has already sent is no longer open there (nothing to
+        // finish or withdraw); its transaction is on its way, so the plain sending line says why.
+        var open = [s.claimRequest, s.writeRequest].some(function(r) { return !!r && requestTx(r) === "" && !isSentWaiting(r) })
+        return open ? OPEN_REQUEST_REFUSAL_LINE : PENDING_SEND_REFUSAL_LINE
     }
     return ""
 }

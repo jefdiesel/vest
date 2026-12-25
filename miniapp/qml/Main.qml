@@ -3178,7 +3178,7 @@ Item {
                     return
                 }
                 var parsed = Logic.privateFeeText(chk, root.nativeDecimals, {
-                    amount: root.confirm.amount, isToken: root.confirm.isToken, toUnlock: root.confirm.toUnlock
+                    amount: root.confirm.amount, isToken: root.confirm.isToken, left: root.confirm.left
                 })
                 root.confirm = Object.assign({}, root.confirm, {
                     checkingFee: false,
@@ -4128,7 +4128,7 @@ Item {
                         setupJustDone: namesJustDone,
                         vestsOverTime: Logic.vestsOverTime(s),
                         allClaimed: Logic.claimTakesTheRest(s),
-                        toUnlock: Logic.stillToUnlock(s),
+                        left: Logic.stillInSchedule(s),
                         snapshot: Logic.scheduleSnapshot(s), names: r, amountDisplay: amtDisp,
                         destAccount: dest, to: to, approveAs: to !== "" ? payer : "",
                         feePayer: payer,
@@ -4139,7 +4139,7 @@ Item {
                 if (feeGen !== root.publicFeeGen || !root.confirm || root.confirm.isPrivate || root.confirm.walletSigner || root.confirm.needsHolding) return
                 var payerLabel = Logic.labelled(root.confirm.feePayer || root.confirm.destAccount, root.names)
                 if (q && q.ok) root.seenFees = Logic.rememberFee(root.seenFees, root.info ? root.info.network : null, "claim", "", Logic.claimFeeSeen(s, q.summary))
-                var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals, root.confirm.toUnlock)
+                var parsed = Logic.namesPublicFee(q && q.ok ? q.summary : null, payerLabel, root.nativeDecimals, root.confirm.left)
                 root.confirm = Object.assign({}, root.confirm, {
                     feeText: parsed.fee,
                     fee: { ok: true, message: parsed.status, alarm: parsed.alarm }
@@ -4190,7 +4190,7 @@ Item {
                 id: String(s.id),
                 isPrivate: true,
                 isToken: isToken,
-                toUnlock: Logic.stillToUnlock(s),
+                left: Logic.stillInSchedule(s),
                 vestsOverTime: Logic.vestsOverTime(s),
                 amount: r.amount || "",
                 amountDisplay: privAmtDisp,
@@ -5939,6 +5939,7 @@ Item {
                         text: Logic.TOKEN_PUBLIC_CLAIM_BLOCKED
                     }
                     Action {
+                        id: checkClaimAction
                         objectName: "vest.checkClaimButton"
                         look: root.look; strong: true; changes: true; busy: root.busy
                         notifyBlocked: root.pendingSendBlocked
@@ -5947,6 +5948,15 @@ Item {
                         label: "Check claim"; busyLabel: "Checking…"; working: root.workingOn === "summary"
                         onPressed: root.claimDest === "public" || root.claimDest.indexOf("Public/") === 0 ? root.beginClaim() : root.beginPrivateClaim(root.claimDest)
                         onBlockedPressed: root.showBlockedReason("claim", root.selected ? String(root.selected.id) : "")
+                    }
+                    Body {
+                        // Vest 0.11.5: a grey Check claim says why at once, as Create does on Paying out.
+                        objectName: "vest.claimPendingSendNote"
+                        visible: root.pendingSendBlocked && !checkClaimAction.live
+                            && Logic.schedulePendingSendNote(root.selected, root.walletSendJob, root.walletPrivateJob) === ""
+                            && !(root.resultAt === "claim" && root.resultLine === root.pendingSendRefusalText)
+                        text: root.pendingSendRefusalText
+                        color: look.dim
                     }
                     Body {
                         objectName: "vest.schedulePendingSendNote"
@@ -5962,6 +5972,15 @@ Item {
                         text: Logic.checkClaimWaitLine(root.claimCheckStartedAt, root.tick, root.claimCheckLabel)
                         color: look.dim
                     }
+                }
+                // Vest 0.11.5: while a claim of another schedule is open, this one's claim part is hidden; say why.
+                Body {
+                    objectName: "vest.claimWaitsForOtherNote"
+                    visible: !!root.selected && root.hasSigner && root.confirm !== null && (!!root.claimRequest || !!root.walletPrivateJob)
+                        && String(root.confirm.id) !== String(root.selected.id) && root.pendingSendRefusalText !== ""
+                        && Logic.receiveCategory(root.selected, root.pendingClaimState) === "claimable" && !Logic.hasPendingClaimForSchedule(root.selected, root.pendingClaimState)
+                    text: root.pendingSendRefusalText
+                    color: look.dim
                 }
 
                 // Vest 0.10.3: the holding set-up has landed; the claim card follows.
@@ -7053,6 +7072,13 @@ Item {
                 Body { text: "Schedules paying your accounts show up by themselves. One missing? Paste the schedule code the person paying you has (Vest shows it to them after they create it)." }
                 Label { text: "Schedule code" }
                 ImportRow {}
+                Body {
+                    // Vest 0.11.5: a grey Add schedule says why at once, as Create does on Paying out.
+                    objectName: "vest.importPendingSendNote"
+                    visible: root.pendingSendBlocked && root.busy && !(root.resultAt === "import" && root.resultLine === root.pendingSendRefusalText)
+                    text: root.pendingSendRefusalText
+                    color: look.dim
+                }
                 ResultLines { id: importResultLines; objectName: "vest.importResult"; active: root.resultAt === "import" && Logic.addScheduleByCodeShown(root.tab, root.chainOpen) }
             }
 

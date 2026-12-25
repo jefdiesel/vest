@@ -216,6 +216,16 @@ def small_summary(claimable):
             fee_needed="590344", fee_needed_display="590,344 LEZ", fee_available="29263768", fee_available_display="29,263,768 LEZ")}
 
 
+# Vest 0.11.5 (journey fixes): a request Names Wallet already sent, one still open, and two of the
+# person's own schedules (for a claim open on the other one).
+SENT_TX = "b9502e88122132bf50b636dfa600e2c27894efec080379b65c0ffae7e22e4d19"
+TWO_LIST = {"ok": True, "time": NOW, "names": {ME: "alice"}, "schedules": [
+    SMALL_LIST["schedules"][0],
+    schedule(1, {"type": "linear", "start": NOW - 9 * DAY, "end": NOW + 30 * DAY}, "1000", "0", "230",
+             {"beneficiary": True, "creator": True, "cancel_authority": True, "milestone_authority": True},
+             address="45" * 32, total_display="1,000 LEZ", claimed_display="0 LEZ", claimable_display="230 LEZ", locked_display="770 LEZ")]}
+
+
 # Each scenario: (vesting answers, names answers, script[, late script]). The late script runs
 # after the app's first reads and its first scan have answered. Names answers are values (wrapped
 # in the Provider SDK's envelope by the bridge).
@@ -241,6 +251,28 @@ SCENARIOS = {
                            ME_ON, "root.width = 390; scroll.start()", "root.beginClaim()"),
     "claim-fee-under": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "claim_call": dict(CLAIM_CALL, amount="900000", amount_display="900,000 LEZ"), "pre_claim_summary": small_summary("900000")},
                         ME_ON, "scroll.start()", "root.beginClaim()"),
+    # Vest 0.11.5: the list says 161 to claim and 24,839 locked; by Check claim 216 can be claimed. All
+    # that is left is still 25,000 (total minus claimed), never 216 + 24,839 = 25,055.
+    "claim-fee-later-read": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST, "claim_call": SMALL_CALL, "pre_claim_summary": small_summary("216")},
+                             ME_ON, "scroll.start()", "root.beginClaim()"),
+    # Vest 0.11.5: once Names Wallet has sent the create, Paying out says to wait, not to finish or withdraw it.
+    "sent-request-reason": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON,
+                            "root.tab = 'pay'; amountField.text = '5000'",
+                            "root.busy = true; root.workingOn = 'create'; root.writeRequest = ({ request: 'ab', kind: 'call', state: 'sent', tx: '" + SENT_TX + "' }); "
+                            "root.resultAt = 'create'; root.resultFor = ''; root.say(Logic.sentWaitingLine(root.writeRequest), false); page.contentY = page.contentHeight - page.height - 420"),
+    # Vest 0.11.5: a create request is open in Names Wallet; grey Check claim and Add schedule say why at once.
+    "grey-check-claim-reason": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": SMALL_LIST}, ME_ON,
+                                "scroll.start()", "root.busy = true; root.workingOn = 'create'; root.writeRequest = ({ request: 'ab', kind: 'call', state: 'pending' })"),
+    # Vest 0.11.5: a claim of schedule 1 is open in Names Wallet; schedule 0's claim part is hidden and says why.
+    "claim-waits-for-other-reason": ({"settings": ME_GUIDE, "accounts": ME_ACCOUNTS, "list": TWO_LIST}, ME_ON,
+                                     "scroll.start()",
+                                     "root.confirm = ({ id: '1', isPrivate: false, isToken: false, amountDisplay: '230 LEZ', feeText: '', fee: { ok: true, message: '', alarm: false } }); "
+                                     "root.claimRequest = ({ request: 'cd', kind: 'call', state: 'pending', scheduleId: '1' }); root.busy = true; root.workingOn = 'claim'"),
+    # Vest 0.11.5: a send Names Wallet refused points to its Activity page.
+    "send-refused-activity": ({"settings": ME_LEZ, "accounts": ME_ACCOUNTS}, ME_ON,
+                              "root.tab = 'pay'; amountField.text = '5000'",
+                              "root.resultAt = 'create'; root.resultFor = ''; root.say(Logic.sendFailedLine({ state: 'failed', error: \"the wallet couldn't send it\" }, 'the new schedule'), true, '', true); "
+                              "page.contentY = page.contentHeight - page.height - 420"),
     "create-fee-note": ({"settings": DONE_GUIDE}, WALLET_ON, "root.tab = 'pay'; scroll.start()", "page.contentY = 900"),
     "create-fee-note-390": ({"settings": DONE_GUIDE}, WALLET_ON, "root.width = 390; root.tab = 'pay'; scroll.start()"),
     "wallet-folder-create-sheet": ({"settings": WALLET_OPEN}, {"__missing": True}, "root.tab = 'pay'; scroll.start()",
