@@ -8358,9 +8358,12 @@ check("atLocal and partsOf round-trip a local moment", L.partsOf(L.atLocal(2026,
     at("vest.claimWaitsForOtherNote") > at("vest.checkClaimWaitLine") && at("vest.claimWaitsForOtherNote") < at("vest.setupDoneLine"),
   ], [true, true, true, true, true, true, true]);
   check("Once pressed, the red line is the only copy of the reason", [
-    block("vest.claimPendingSendNote").includes('!(root.resultAt === "claim" && root.resultLine === root.pendingSendRefusalText)'),
+    block("vest.claimPendingSendNote").includes('!(root.resultAt === "claim" && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)'),
+    block("vest.claimPendingSendNote").includes("&& root.resultLine === root.pendingSendRefusalText)"),
     block("vest.importPendingSendNote").includes('!(root.resultAt === "import" && root.resultLine === root.pendingSendRefusalText)'),
-  ], [true, true]);
+  ], [true, true, true]);
+  // The claim's red line shows only for the schedule it was said for (resultFor); so does the hiding.
+  check("The claim's red line and the note's hiding test the same schedule", qml.includes('active: root.resultAt === "claim" && root.receiving && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)'), true);
 
   // Bug 3: Names Wallet's page is called Activity.
   check("A refused send points to Names Wallet's Activity page, and History is named nowhere in the app", [

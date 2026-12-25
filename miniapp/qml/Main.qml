@@ -5954,7 +5954,9 @@ Item {
                         objectName: "vest.claimPendingSendNote"
                         visible: root.pendingSendBlocked && !checkClaimAction.live
                             && Logic.schedulePendingSendNote(root.selected, root.walletSendJob, root.walletPrivateJob) === ""
-                            && !(root.resultAt === "claim" && root.resultLine === root.pendingSendRefusalText)
+                            // hidden only while the red line below says it for this same schedule
+                            && !(root.resultAt === "claim" && root.selected !== null && (root.resultFor === "" || String(root.selected.id) === root.resultFor)
+                                 && root.resultLine === root.pendingSendRefusalText)
                         text: root.pendingSendRefusalText
                         color: look.dim
                     }
