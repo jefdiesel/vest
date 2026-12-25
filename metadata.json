@@ -2,7 +2,7 @@
   "name": "vesting_ui",
   "display_name": "Vest",
   "author": "lns:vest",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Private token vesting on LEZ (Logos RFP-017). The app's own metadata is miniapp/metadata.json and the core module's is miniapp/module/metadata.json; this file names the publisher (lns:vest) for the LEZ Program Registry's repository check.",
   "repository": "https://github.com/jefdiesel/vest"
 }
